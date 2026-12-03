@@ -24,16 +24,16 @@ use space_os::projectors::{
 };
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM, KernelContract,
+    CAP_FS_MOUNT, CAP_SRV_CONNECT, CONTRACT_SURFACE_WM, KernelContract,
 };
 const PKG_WORKBENCH: &str = "sys.workbench";
+use space_fs::{FsBackend, FsError, FsLogFlags, FsPath, FsWritePolicy, MemoryBackend};
+use space_os::fs::{QuarantineReason, SpaceFsBackend};
 use space_os::runtime_services::media::{
     ContentDigest, MediaError, SafeImageBounds, SafeRasterMime, read_safe_image, sanitize_raster,
 };
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
-use space_os::vfs::{QuarantineReason, SpaceVfsBackend};
-use space_vfs::{MemoryBackend, VfsBackend, VfsError, VfsLogFlags, VfsPath, VfsWritePolicy};
 
 const TEST_ICON_SVG: &[u8] =
     b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
@@ -56,13 +56,13 @@ struct Harness {
 
 async fn make_desktop_sys_tree() -> Arc<SysTree> {
     let mem = Arc::new(MemoryBackend::new());
-    mem.mkdir(&VfsPath::parse("/apps").expect("p"))
+    mem.mkdir(&FsPath::parse("/apps").expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
+    mem.mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
+    mem.mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
         .await
         .expect("mkdir");
     let workbench_pkg = serde_json::json!({
@@ -86,19 +86,19 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
         }
     });
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
         workbench_pkg.to_string().as_bytes(),
     )
     .await
     .expect("write workbench package.json");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
         TEST_ICON_WEBP,
     )
     .await
     .expect("write workbench icon");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
         b"<html><body>workbench</body></html>",
     )
     .await
@@ -306,63 +306,63 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
         .expect("create space");
     share_domain_to_peers(&alice, &[&bob, &carol], domain).await;
 
-    let carol_vfs = SpaceVfsBackend::for_space(Arc::clone(&carol.facade), space);
+    let carol_fs = SpaceFsBackend::for_space(Arc::clone(&carol.facade), space);
     // 1. Ordinary Editor MUST NOT tighten subdirs or logs under DomainEditors `/files`.
     for tightened in [
-        VfsWritePolicy::AuthorOnly,
-        VfsWritePolicy::ManagersOnly,
-        VfsWritePolicy::Group([0x99; 32]),
+        FsWritePolicy::AuthorOnly,
+        FsWritePolicy::ManagersOnly,
+        FsWritePolicy::Group([0x99; 32]),
     ] {
-        let err = carol_vfs
-            .mkdir_with_policy(&VfsPath::parse("/data/carol-locked").expect("p"), tightened)
+        let err = carol_fs
+            .mkdir_with_policy(&FsPath::parse("/data/carol-locked").expect("p"), tightened)
             .await
             .expect_err("editor tightening subdir must fail");
-        assert_eq!(err, VfsError::PermissionDenied);
-        let log_err = carol_vfs
+        assert_eq!(err, FsError::PermissionDenied);
+        let log_err = carol_fs
             .create_log_with_policy(
-                &VfsPath::parse("/data/carol-log-locked").expect("p"),
-                VfsLogFlags::default(),
+                &FsPath::parse("/data/carol-log-locked").expect("p"),
+                FsLogFlags::default(),
                 tightened,
             )
             .await
             .expect_err("editor tightening log must fail");
-        assert_eq!(log_err, VfsError::PermissionDenied);
+        assert_eq!(log_err, FsError::PermissionDenied);
     }
 
     // Ordinary Editor CAN create normal DomainEditors subdirs & logs.
-    carol_vfs
-        .mkdir(&VfsPath::parse("/data/carol-shared").expect("p"))
+    carol_fs
+        .mkdir(&FsPath::parse("/data/carol-shared").expect("p"))
         .await
         .expect("editor normal mkdir");
-    carol_vfs
+    carol_fs
         .create_log(
-            &VfsPath::parse("/data/carol-shared/log").expect("p"),
-            VfsLogFlags::default(),
+            &FsPath::parse("/data/carol-shared/log").expect("p"),
+            FsLogFlags::default(),
         )
         .await
         .expect("editor normal create_log");
 
     // 2. Manager (Bob) CAN tighten subdirs & logs under DomainEditors `/files`.
-    let bob_vfs = SpaceVfsBackend::for_space(Arc::clone(&bob.facade), space);
-    bob_vfs
+    let bob_fs = SpaceFsBackend::for_space(Arc::clone(&bob.facade), space);
+    bob_fs
         .mkdir_with_policy(
-            &VfsPath::parse("/data/official").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/official").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("manager tightened ManagersOnly dir");
-    bob_vfs
+    bob_fs
         .mkdir_with_policy(
-            &VfsPath::parse("/data/bob-owned").expect("p"),
-            VfsWritePolicy::AuthorOnly,
+            &FsPath::parse("/data/bob-owned").expect("p"),
+            FsWritePolicy::AuthorOnly,
         )
         .await
         .expect("manager tightened AuthorOnly dir");
-    bob_vfs
+    bob_fs
         .create_log_with_policy(
-            &VfsPath::parse("/data/official-log").expect("p"),
-            VfsLogFlags::default(),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/official-log").expect("p"),
+            FsLogFlags::default(),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("manager tightened ManagersOnly log");
@@ -387,10 +387,10 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
 
     // 4. Historical directories/logs created while Bob WAS Manager MUST stay visible via
     //    historical `effective_role_at_phase` (NOT live role)!
-    let alice_vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
-    for vfs in [&alice_vfs, &bob_vfs, &carol_vfs] {
-        let entries = vfs
-            .readdir(&VfsPath::parse("/data").expect("p"))
+    let alice_fs = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
+    for fs in [&alice_fs, &bob_fs, &carol_fs] {
+        let entries = fs
+            .readdir(&FsPath::parse("/data").expect("p"))
             .await
             .expect("readdir /files");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -407,31 +407,31 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
             "historical manager log must survive demotion"
         );
         assert!(
-            vfs.stat(&VfsPath::parse("/data/official").expect("p"))
+            fs.stat(&FsPath::parse("/data/official").expect("p"))
                 .await
                 .is_ok()
         );
         assert!(
-            vfs.stat(&VfsPath::parse("/data/bob-owned").expect("p"))
+            fs.stat(&FsPath::parse("/data/bob-owned").expect("p"))
                 .await
                 .is_ok()
         );
         assert!(
-            vfs.stat(&VfsPath::parse("/data/official-log").expect("p"))
+            fs.stat(&FsPath::parse("/data/official-log").expect("p"))
                 .await
                 .is_ok()
         );
     }
 
     // 5. After demotion to Editor, Bob can NO LONGER create new tightened containers.
-    let err = bob_vfs
+    let err = bob_fs
         .mkdir_with_policy(
-            &VfsPath::parse("/data/post-demotion").expect("p"),
-            VfsWritePolicy::AuthorOnly,
+            &FsPath::parse("/data/post-demotion").expect("p"),
+            FsWritePolicy::AuthorOnly,
         )
         .await
         .expect_err("demoted manager cannot tighten new subdir");
-    assert_eq!(err, VfsError::PermissionDenied);
+    assert_eq!(err, FsError::PermissionDenied);
 }
 
 #[tokio::test]
@@ -451,16 +451,16 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
         .create_space(domain, "Quarantine Space", "/space", members, [71; 32])
         .await
         .expect("create space");
-    let alice_vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
-    alice_vfs
+    let alice_fs = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
+    alice_fs
         .mkdir_with_policy(
-            &VfsPath::parse("/data/owner-official").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/owner-official").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("owner official dir");
-    let owner_official_ref = alice_vfs
-        .resolve_object_ref(&VfsPath::parse("/data/owner-official").expect("p"))
+    let owner_official_ref = alice_fs
+        .resolve_object_ref(&FsPath::parse("/data/owner-official").expect("p"))
         .await
         .expect("resolve official");
     share_domain_to_peers(&alice, &[&carol], domain).await;
@@ -605,8 +605,8 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
     sync_pair(&alice, &carol, domain).await;
 
     // 1. Ordinary `readdir` and `walk` MUST quarantine all 5 malicious entries!
-    let visible = alice_vfs
-        .readdir(&VfsPath::parse("/data").expect("p"))
+    let visible = alice_fs
+        .readdir(&FsPath::parse("/data").expect("p"))
         .await
         .expect("readdir");
     let visible_names: Vec<&str> = visible.iter().map(|e| e.name.as_str()).collect();
@@ -619,8 +619,8 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
         "/data/stolen-official",
     ] {
         assert_eq!(
-            alice_vfs.stat(&VfsPath::parse(forged).expect("p")).await,
-            Err(VfsError::NotFound),
+            alice_fs.stat(&FsPath::parse(forged).expect("p")).await,
+            Err(FsError::NotFound),
             "quarantined entry {forged} must be hidden from walk/stat"
         );
     }
@@ -639,51 +639,51 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
         .await
         .expect("promote carol");
     assert_eq!(
-        alice_vfs
-            .stat(&VfsPath::parse("/data/squatted-tight").expect("p"))
+        alice_fs
+            .stat(&FsPath::parse("/data/squatted-tight").expect("p"))
             .await,
-        Err(VfsError::NotFound),
+        Err(FsError::NotFound),
         "later promotion must not retroactively unquarantine forged tightened dir"
     );
 
     // 3. `AlreadyExists` alignment: creating/renaming legitimate containers at the squatted paths
     //    MUST succeed and resolve cleanly without `AlreadyExists` or `Conflict`!
-    alice_vfs
-        .mkdir(&VfsPath::parse("/data/squatted-tight").expect("p"))
+    alice_fs
+        .mkdir(&FsPath::parse("/data/squatted-tight").expect("p"))
         .await
         .expect("mkdir over quarantined tight name must succeed");
-    alice_vfs
-        .mkdir(&VfsPath::parse("/data/squatted-direct").expect("p"))
+    alice_fs
+        .mkdir(&FsPath::parse("/data/squatted-direct").expect("p"))
         .await
         .expect("mkdir over quarantined direct dir must succeed");
-    alice_vfs
+    alice_fs
         .create_log(
-            &VfsPath::parse("/data/squatted-log-direct").expect("p"),
-            VfsLogFlags::default(),
+            &FsPath::parse("/data/squatted-log-direct").expect("p"),
+            FsLogFlags::default(),
         )
         .await
         .expect("create_log over quarantined direct log must succeed");
-    alice_vfs
-        .write(&VfsPath::parse("/data/tmp-src.txt").expect("p"), b"ok")
+    alice_fs
+        .write(&FsPath::parse("/data/tmp-src.txt").expect("p"), b"ok")
         .await
         .expect("write tmp");
-    alice_vfs
+    alice_fs
         .rename(
-            &VfsPath::parse("/data/tmp-src.txt").expect("p"),
-            &VfsPath::parse("/data/squatted-type").expect("p"),
+            &FsPath::parse("/data/tmp-src.txt").expect("p"),
+            &FsPath::parse("/data/squatted-type").expect("p"),
         )
         .await
         .expect("rename over quarantined type mismatch must succeed");
     assert_eq!(
-        alice_vfs
-            .read(&VfsPath::parse("/data/squatted-type").expect("p"))
+        alice_fs
+            .read(&FsPath::parse("/data/squatted-type").expect("p"))
             .await
             .expect("read renamed legit file"),
         b"ok"
     );
     assert!(
-        alice_vfs
-            .stat(&VfsPath::parse("/data/squatted-tight").expect("p"))
+        alice_fs
+            .stat(&FsPath::parse("/data/squatted-tight").expect("p"))
             .await
             .is_ok()
     );
@@ -702,16 +702,16 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
         .await
         .expect("demote carol");
     sync_pair(&alice, &carol, domain).await;
-    let carol_vfs = SpaceVfsBackend::for_space(Arc::clone(&carol.facade), space);
+    let carol_fs = SpaceFsBackend::for_space(Arc::clone(&carol.facade), space);
     assert_eq!(
-        carol_vfs
-            .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
+        carol_fs
+            .list_quarantined_entries(&FsPath::parse("/data").expect("p"))
             .await,
-        Err(VfsError::PermissionDenied)
+        Err(FsError::PermissionDenied)
     );
 
-    let quarantined = alice_vfs
-        .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
+    let quarantined = alice_fs
+        .list_quarantined_entries(&FsPath::parse("/data").expect("p"))
         .await
         .expect("owner lists quarantined");
     assert_eq!(quarantined.len(), 5);
@@ -734,14 +734,14 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
     }));
 
     for q in &quarantined {
-        alice_vfs
-            .remove_quarantined_entry(&VfsPath::parse("/data").expect("p"), &q.entry_hex)
+        alice_fs
+            .remove_quarantined_entry(&FsPath::parse("/data").expect("p"), &q.entry_hex)
             .await
             .expect("owner removes quarantined entry");
     }
     assert!(
-        alice_vfs
-            .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
+        alice_fs
+            .list_quarantined_entries(&FsPath::parse("/data").expect("p"))
             .await
             .expect("empty quarantined")
             .is_empty()
@@ -775,32 +775,32 @@ async fn partial_replica_missing_genesis_fails_closed_in_walk_readdir_and_alread
     )
     .await;
 
-    let vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+    let fs = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
     // Must fail closed: hidden in readdir, NotFound on stat/walk, not blocking mkdir!
     assert!(
-        vfs.readdir(&VfsPath::parse("/data").expect("p"))
+        fs.readdir(&FsPath::parse("/data").expect("p"))
             .await
             .expect("readdir")
             .is_empty()
     );
     assert_eq!(
-        vfs.stat(&VfsPath::parse("/data/partial-dir").expect("p"))
+        fs.stat(&FsPath::parse("/data/partial-dir").expect("p"))
             .await,
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     );
-    let quarantined = vfs
-        .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
+    let quarantined = fs
+        .list_quarantined_entries(&FsPath::parse("/data").expect("p"))
         .await
         .expect("list quarantined");
     assert_eq!(quarantined.len(), 1);
     assert_eq!(quarantined[0].reason, QuarantineReason::MissingGenesis);
 
     // Aligned AlreadyExists: creating a legitimate dir with the same name succeeds and resolves!
-    vfs.mkdir(&VfsPath::parse("/data/partial-dir").expect("p"))
+    fs.mkdir(&FsPath::parse("/data/partial-dir").expect("p"))
         .await
         .expect("mkdir over missing-genesis entry must succeed");
     assert!(
-        vfs.stat(&VfsPath::parse("/data/partial-dir").expect("p"))
+        fs.stat(&FsPath::parse("/data/partial-dir").expect("p"))
             .await
             .is_ok()
     );
@@ -875,26 +875,26 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .expect("create space");
 
     // Install a minimal Space app mounting `/data` so `read_safe_image` runs through real
-    // process VFS namespace permissions with ZERO hardcoded path hooks!
+    // process FS namespace permissions with ZERO hardcoded path hooks!
     let space_hex = hex::encode(space.as_bytes());
     let app_id = "org.example.mediareader";
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
     backend
         .mkdir_with_policy(
-            &VfsPath::parse("/data/apps").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/apps").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir apps");
-    let app_root = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
+    let app_root = FsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
     backend
-        .mkdir_with_policy(&app_root, VfsWritePolicy::ManagersOnly)
+        .mkdir_with_policy(&app_root, FsWritePolicy::ManagersOnly)
         .await
         .expect("mkdir app");
     backend
         .mkdir_with_policy(
             &app_root.join_segment("assets").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir assets");
@@ -908,7 +908,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
             "entry": "index.html",
             "capabilities": [
                 {
-                    "id": CAP_VFS_MOUNT,
+                    "id": CAP_FS_MOUNT,
                     "arguments": {
                         "path": "/data",
                         "mode": "rw"
@@ -927,7 +927,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .expect("write pkg");
     backend
         .write(
-            &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
+            &FsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
             TEST_ICON_WEBP,
         )
         .await
@@ -944,7 +944,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .install_from_source(
             Some(space),
             app_id,
-            vec!["vfs:mount:rw:/data".to_owned()],
+            vec!["fs:mount:rw:/data".to_owned()],
             vec![],
             1_000,
         )
@@ -983,7 +983,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     // Write valid GIF under an opaque `.bin` extension; `read_safe_image` sniffs authoritative MIME.
     backend
         .write(
-            &VfsPath::parse("/data/opaque.bin").expect("p"),
+            &FsPath::parse("/data/opaque.bin").expect("p"),
             &safe_gif.bytes,
         )
         .await
@@ -1002,7 +1002,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
 
     // 2. SVG disguised with `.png` extension MUST be hard-rejected.
     backend
-        .write(&VfsPath::parse("/data/fake.png").expect("p"), TEST_ICON_SVG)
+        .write(&FsPath::parse("/data/fake.png").expect("p"), TEST_ICON_SVG)
         .await
         .expect("write fake svg");
     assert!(
@@ -1023,7 +1023,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         Err(MediaError::UnsupportedAnimatedPng)
     );
     backend
-        .write(&VfsPath::parse("/data/anim.png").expect("p"), &apng)
+        .write(&FsPath::parse("/data/anim.png").expect("p"), &apng)
         .await
         .expect("write apng");
     assert!(
@@ -1040,7 +1040,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     // 4. 121-frame GIF bomb and >512 KiB file MUST be hard-rejected before decoding.
     let bomb_gif = build_gif(64, 64, 121);
     backend
-        .write(&VfsPath::parse("/data/bomb.gif").expect("p"), &bomb_gif)
+        .write(&FsPath::parse("/data/bomb.gif").expect("p"), &bomb_gif)
         .await
         .expect("write bomb gif");
     assert!(
@@ -1057,10 +1057,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     let mut oversized_png = build_png(64, 64, &[]);
     oversized_png.resize(513 * 1024, 0);
     backend
-        .write(
-            &VfsPath::parse("/data/huge.png").expect("p"),
-            &oversized_png,
-        )
+        .write(&FsPath::parse("/data/huge.png").expect("p"), &oversized_png)
         .await
         .expect("write huge");
     assert!(
@@ -1074,7 +1071,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .is_err()
     );
 
-    // 5. VFS mount permission boundary: reading outside `/spaces/<hex>/data` (e.g. `/.meta/info.json`) fails closed.
+    // 5. FS mount permission boundary: reading outside `/spaces/<hex>/data` (e.g. `/.meta/info.json`) fails closed.
     assert!(
         read_safe_image(
             &alice.pm,
@@ -1100,12 +1097,12 @@ async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_e
         .create_space(domain, "Reduce Space", "/space", BTreeMap::new(), [91; 32])
         .await
         .expect("create space");
-    let vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+    let fs = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
 
     // 1. Mergeable(64) file with 140 concurrent tips -> grouped tree-reduction (64 per group) to 1 tip!
-    let file_path = VfsPath::parse("/data/many-tips.txt").expect("p");
-    vfs.write(&file_path, b"base").await.expect("write base");
-    let file_ref = vfs
+    let file_path = FsPath::parse("/data/many-tips.txt").expect("p");
+    fs.write(&file_path, b"base").await.expect("write base");
+    let file_ref = fs
         .resolve_object_ref(&file_path)
         .await
         .expect("resolve file");
@@ -1140,14 +1137,14 @@ async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_e
         concurrent_hexes.push(hex::encode(rid.as_bytes()));
     }
     // Plain write must auto-reduce all 140 tips down to 1!
-    vfs.write(&file_path, b"merged-via-write")
+    fs.write(&file_path, b"merged-via-write")
         .await
         .expect("write must reduce 140 tips cleanly");
     assert_eq!(
-        vfs.read(&file_path).await.expect("read"),
+        fs.read(&file_path).await.expect("read"),
         b"merged-via-write"
     );
-    assert_eq!(vfs.read_tips(&file_path).await.expect("tips").len(), 1);
+    assert_eq!(fs.read_tips(&file_path).await.expect("tips").len(), 1);
 
     // Explicit merge_write with 140 parent hexes must ALSO tree-reduce cleanly!
     let mut branch2 = Vec::new();
@@ -1181,29 +1178,26 @@ async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_e
             .expect("append b2");
         branch2.push(hex::encode(rid.as_bytes()));
     }
-    let _ = vfs
+    let _ = fs
         .merge_write(&file_path, &branch2, b"merged-via-merge-write")
         .await
         .expect("merge_write must reduce 140 parents cleanly");
     assert_eq!(
-        vfs.read(&file_path).await.expect("read2"),
+        fs.read(&file_path).await.expect("read2"),
         b"merged-via-merge-write"
     );
-    assert_eq!(vfs.read_tips(&file_path).await.expect("tips2").len(), 1);
+    assert_eq!(fs.read_tips(&file_path).await.expect("tips2").len(), 1);
 
     // 2. Mergeable(8) log with 20 concurrent edits on the SAME event subkey -> grouped tree-reduction (8 per group)!
-    let log_path = VfsPath::parse("/data/chat.log").expect("p");
-    vfs.create_log(&log_path, space_vfs::VfsLogFlags::default())
+    let log_path = FsPath::parse("/data/chat.log").expect("p");
+    fs.create_log(&log_path, space_fs::FsLogFlags::default())
         .await
         .expect("create log");
-    let first_ev = vfs
+    let first_ev = fs
         .append_log(&log_path, b"hello")
         .await
         .expect("append log event");
-    let log_ref = vfs
-        .resolve_object_ref(&log_path)
-        .await
-        .expect("resolve log");
+    let log_ref = fs.resolve_object_ref(&log_path).await.expect("resolve log");
     let ev_owner = peer_fabric::UserId::from_hex(&first_ev.subkey_owner_hex).expect("owner");
     let ev_nonce: [u8; 32] = hex::decode(&first_ev.subkey_nonce_hex)
         .expect("nonce hex")
@@ -1235,33 +1229,28 @@ async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_e
         edit_tips.push(hex::encode(rid.as_bytes()));
     }
     // Mutating with 20 parents on a Mergeable(8) log MUST reduce in groups of 8 cleanly!
-    let _ = vfs
+    let _ = fs
         .mutate_log(
             &log_path,
             &first_ev.subkey_owner_hex,
             &first_ev.subkey_nonce_hex,
             &edit_tips,
-            space_vfs::VfsLogMutationOp::Edit(b"final-reduced-edit".to_vec()),
+            space_fs::FsLogMutationOp::Edit(b"final-reduced-edit".to_vec()),
         )
         .await
         .expect("mutate_log must reduce 20 parents in groups of 8");
-    let log_page = vfs
-        .read_log(
-            &log_path,
-            None,
-            10,
-            space_vfs::VfsLogReadDirection::Backward,
-        )
+    let log_page = fs
+        .read_log(&log_path, None, 10, space_fs::FsLogReadDirection::Backward)
         .await
         .expect("read log");
     assert_eq!(log_page.events.len(), 1);
     assert_eq!(log_page.events[0].active_record_hexes.len(), 1);
     assert_eq!(
         log_page.events[0].content,
-        space_vfs::VfsLogEventContent::Active(b"final-reduced-edit".to_vec())
+        space_fs::FsLogEventContent::Active(b"final-reduced-edit".to_vec())
     );
     // Also verify append_log weaves concurrent tips cleanly without exceeding Mergeable(8).
-    let _ = vfs
+    let _ = fs
         .append_log(&log_path, b"second-msg")
         .await
         .expect("append second msg");
@@ -1274,8 +1263,8 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
         BlobChunkId, BlobChunkPage, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp,
         PageCursor, RawStorePort, ScanDirection,
     };
+    use space_fs::{FsLogEventContent, FsLogMutationOp, FsLogReadDirection};
     use space_os::projectors::{LogPayloadV1, project_log};
-    use space_vfs::{VfsLogEventContent, VfsLogMutationOp, VfsLogReadDirection};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MeteringRawStore {
@@ -1405,16 +1394,16 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     )
     .await
     .expect("create space");
-    let vfs = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
-    let log_path = VfsPath::parse("/data/incremental-log").expect("p");
-    vfs.create_log(&log_path, VfsLogFlags::default())
+    let fs = SpaceFsBackend::for_space(Arc::clone(&facade), space);
+    let log_path = FsPath::parse("/data/incremental-log").expect("p");
+    fs.create_log(&log_path, FsLogFlags::default())
         .await
         .expect("create log");
 
     // 1. Append 120 events.
     let mut appended = Vec::new();
     for i in 0..120usize {
-        let ev = vfs
+        let ev = fs
             .append_log(&log_path, format!("msg-{i:03}").as_bytes())
             .await
             .expect("append");
@@ -1425,54 +1414,54 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     //    plus redact event #3 at the very tail!
     let mut cur_p0 = appended[0].latest_record_hex.clone();
     for i in 0..100usize {
-        cur_p0 = vfs
+        cur_p0 = fs
             .mutate_log(
                 &log_path,
                 &appended[0].subkey_owner_hex,
                 &appended[0].subkey_nonce_hex,
                 &[cur_p0],
-                VfsLogMutationOp::Edit(format!("msg-000-edited-{i}").as_bytes().to_vec()),
+                FsLogMutationOp::Edit(format!("msg-000-edited-{i}").as_bytes().to_vec()),
             )
             .await
             .expect("edit 0");
     }
     let mut cur_p1 = appended[1].latest_record_hex.clone();
     for i in 0..100usize {
-        cur_p1 = vfs
+        cur_p1 = fs
             .mutate_log(
                 &log_path,
                 &appended[1].subkey_owner_hex,
                 &appended[1].subkey_nonce_hex,
                 &[cur_p1],
-                VfsLogMutationOp::Edit(format!("msg-001-edited-{i}").as_bytes().to_vec()),
+                FsLogMutationOp::Edit(format!("msg-001-edited-{i}").as_bytes().to_vec()),
             )
             .await
             .expect("edit 1");
     }
-    let redact3 = vfs
+    let redact3 = fs
         .mutate_log(
             &log_path,
             &appended[3].subkey_owner_hex,
             &appended[3].subkey_nonce_hex,
             &[appended[3].latest_record_hex.clone()],
-            VfsLogMutationOp::Redact,
+            FsLogMutationOp::Redact,
         )
         .await
         .expect("redact 3");
     // Late Edit built on top of Redact MUST NEVER resurrect event #3!
-    let _ = vfs
+    let _ = fs
         .mutate_log(
             &log_path,
             &appended[3].subkey_owner_hex,
             &appended[3].subkey_nonce_hex,
             &[redact3],
-            VfsLogMutationOp::Edit(b"resurrect-attempt".to_vec()),
+            FsLogMutationOp::Edit(b"resurrect-attempt".to_vec()),
         )
         .await
         .expect("late edit after redact");
 
     // 3. Inject 5 corrupt-CBOR subkeys at the very tail of the log!
-    let log_ref = vfs.resolve_object_ref(&log_path).await.expect("resolve");
+    let log_ref = fs.resolve_object_ref(&log_path).await.expect("resolve");
     let mut tip = peer_fabric::RecordId::from_hex(&appended[119].latest_record_hex).expect("rid");
     for c in 0u8..5 {
         let bad_sk = SubkeyClaimV1 {
@@ -1519,10 +1508,10 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     //    Total admitted records in the log = 1 + 120 + 202 + 6 = 329 records, including 200+ tail
     //    mutations. O(limit) pagination MUST NOT scan the full 329-record log!
     // Warm directory path resolution cache once so we measure `read_log` itself cleanly.
-    let _ = vfs.stat(&log_path).await.expect("warm stat");
+    let _ = fs.stat(&log_path).await.expect("warm stat");
     kv_reads.store(0, Ordering::SeqCst);
-    let tail_page = vfs
-        .read_log(&log_path, None, 10, VfsLogReadDirection::Backward)
+    let tail_page = fs
+        .read_log(&log_path, None, 10, FsLogReadDirection::Backward)
         .await
         .expect("backward tail page");
     let tail_reads = kv_reads.load(Ordering::SeqCst);
@@ -1539,8 +1528,8 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     );
 
     // 5. `read_log(Forward, limit=5)` on the earliest page MUST see edited #0/#1 and redacted #3!
-    let head_page = vfs
-        .read_log(&log_path, None, 5, VfsLogReadDirection::Forward)
+    let head_page = fs
+        .read_log(&log_path, None, 5, FsLogReadDirection::Forward)
         .await
         .expect("forward head page");
     assert_eq!(head_page.events.len(), 5);
@@ -1554,7 +1543,7 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     );
     assert_eq!(head_page.events[2].body(), Some(b"msg-002".as_slice()));
     assert!(
-        matches!(head_page.events[3].content, VfsLogEventContent::Redacted),
+        matches!(head_page.events[3].content, FsLogEventContent::Redacted),
         "remote tail redact MUST make early event #3 Redacted even on head-only page read"
     );
     assert_eq!(head_page.events[4].body(), Some(b"msg-004".as_slice()));
@@ -1571,13 +1560,8 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     let mut fwd_all = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let p = vfs
-            .read_log(
-                &log_path,
-                cursor.as_deref(),
-                7,
-                VfsLogReadDirection::Forward,
-            )
+        let p = fs
+            .read_log(&log_path, cursor.as_deref(), 7, FsLogReadDirection::Forward)
             .await
             .expect("fwd page");
         fwd_all.extend(p.events);
@@ -1601,12 +1585,12 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     let mut bwd_all = Vec::new();
     let mut bcursor: Option<String> = None;
     loop {
-        let p = vfs
+        let p = fs
             .read_log(
                 &log_path,
                 bcursor.as_deref(),
                 7,
-                VfsLogReadDirection::Backward,
+                FsLogReadDirection::Backward,
             )
             .await
             .expect("bwd page");
@@ -1619,15 +1603,15 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     bwd_all.reverse();
     assert_eq!(bwd_all, fwd_all);
 
-    // 7. Malformed cursor MUST fail closed with `VfsError::InvalidInput`.
+    // 7. Malformed cursor MUST fail closed with `FsError::InvalidInput`.
     assert!(matches!(
-        vfs.read_log(
+        fs.read_log(
             &log_path,
             Some("not-a-valid-cursor"),
             5,
-            VfsLogReadDirection::Forward
+            FsLogReadDirection::Forward
         )
         .await,
-        Err(VfsError::InvalidInput(_))
+        Err(FsError::InvalidInput(_))
     ));
 }

@@ -34,11 +34,11 @@ use node_substrate::{
 use peer_fabric::{
     DomainGenesisSpec, FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags, SpaceId, StorageClass,
 };
+use space_fs::{FsBackend, FsLogEventContent, FsLogFlags, FsLogReadDirection, FsPath};
 use space_os::SpaceOs;
+use space_os::fs::SpaceFsBackend;
 use space_os::runtime_services::model::AccountNodeState;
 use space_os::runtime_services::{accounts, host};
-use space_os::vfs::SpaceVfsBackend;
-use space_vfs::{VfsBackend, VfsLogEventContent, VfsLogFlags, VfsLogReadDirection, VfsPath};
 
 fn log_metric(args: std::fmt::Arguments<'_>) {
     use std::io::Write as _;
@@ -338,8 +338,8 @@ impl MultiSpaceNode {
         }
     }
 
-    fn backend(&self, domain: AccessDomainId) -> SpaceVfsBackend {
-        SpaceVfsBackend::for_domain(Arc::clone(&self.fabric) as Arc<dyn FabricDataPlane>, domain)
+    fn backend(&self, domain: AccessDomainId) -> SpaceFsBackend {
+        SpaceFsBackend::for_domain(Arc::clone(&self.fabric) as Arc<dyn FabricDataPlane>, domain)
     }
 
     fn shutdown(&mut self) {
@@ -594,8 +594,8 @@ struct MultiSpaceProfile {
 }
 
 async fn stream_write_deterministic_file(
-    backend: &SpaceVfsBackend,
-    path: &VfsPath,
+    backend: &SpaceFsBackend,
+    path: &FsPath,
     seed: u64,
     total_bytes: u64,
 ) -> String {
@@ -733,7 +733,7 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
     let forget_start = cfg.hot_war_spaces;
     let forget_end = forget_start + cfg.churn_forget_spaces;
     let survive_shared_start = forget_end;
-    let shared_file_path = VfsPath::parse("/data/shared-artifact.bin").expect("p");
+    let shared_file_path = FsPath::parse("/data/shared-artifact.bin").expect("p");
     let mut shared_payloads: Vec<Vec<u8>> = Vec::with_capacity(shared_payload_count);
     for k in 0..shared_payload_count {
         let mut bytes = vec![0u8; 384 * 1024];
@@ -758,12 +758,12 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
     let quiet_end = (quiet_start + cfg.quiet_fairness_spaces).min(cfg.total_spaces);
     for &dom in &spaces[..cfg.hot_war_spaces] {
         let b = client.backend(dom);
-        b.mkdir(&VfsPath::parse("/data/War").expect("p"))
+        b.mkdir(&FsPath::parse("/data/War").expect("p"))
             .await
             .expect("mkdir war");
         b.create_log(
-            &VfsPath::parse("/data/War/chat").expect("p"),
-            VfsLogFlags::default(),
+            &FsPath::parse("/data/War/chat").expect("p"),
+            FsLogFlags::default(),
         )
         .await
         .expect("create war chat");
@@ -776,12 +776,12 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
     }
     for (offset, &dom) in spaces[quiet_start..quiet_end].iter().enumerate() {
         let b = client.backend(dom);
-        b.mkdir(&VfsPath::parse("/data/Quiet").expect("p"))
+        b.mkdir(&FsPath::parse("/data/Quiet").expect("p"))
             .await
             .expect("mkdir quiet");
         b.create_log(
-            &VfsPath::parse("/data/Quiet/chat").expect("p"),
-            VfsLogFlags::default(),
+            &FsPath::parse("/data/Quiet/chat").expect("p"),
+            FsLogFlags::default(),
         )
         .await
         .expect("create quiet chat");
@@ -802,11 +802,9 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
         let c_fab = Arc::clone(&client.fabric);
         let blob_bytes = cfg.hot_blob_bytes;
         hot_tasks.push(tokio::spawn(async move {
-            let b = SpaceVfsBackend::for_domain(
-                Arc::clone(&c_fab) as Arc<dyn FabricDataPlane>,
-                hot_dom,
-            );
-            let blob_path = VfsPath::parse(&format!("/data/War/heavy-{hot_i}.bin")).expect("p");
+            let b =
+                SpaceFsBackend::for_domain(Arc::clone(&c_fab) as Arc<dyn FabricDataPlane>, hot_dom);
+            let blob_path = FsPath::parse(&format!("/data/War/heavy-{hot_i}.bin")).expect("p");
             let stream_fut = stream_write_deterministic_file(
                 &b,
                 &blob_path,
@@ -840,11 +838,11 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
             let p_fab = Arc::clone(&peer.fabric);
             let c_ep = client.endpoint;
             hot_tasks.push(tokio::spawn(async move {
-                let b = SpaceVfsBackend::for_domain(
+                let b = SpaceFsBackend::for_domain(
                     Arc::clone(&p_fab) as Arc<dyn FabricDataPlane>,
                     hot_dom,
                 );
-                let chat = VfsPath::parse("/data/War/chat").expect("p");
+                let chat = FsPath::parse("/data/War/chat").expect("p");
                 for m in 0..6u32 {
                     let payload = format!("hot-{hot_i}-peer-{p_idx}-msg-{m}");
                     let _ = b.append_log(&chat, payload.as_bytes()).await;
@@ -917,9 +915,9 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
                 .await
                 .expect("quiet space control op MUST NOT starve");
             let cb =
-                SpaceVfsBackend::for_domain(Arc::clone(&c_fab) as Arc<dyn FabricDataPlane>, q_dom);
+                SpaceFsBackend::for_domain(Arc::clone(&c_fab) as Arc<dyn FabricDataPlane>, q_dom);
             cb.append_log(
-                &VfsPath::parse("/data/Quiet/chat").expect("p"),
+                &FsPath::parse("/data/Quiet/chat").expect("p"),
                 msg.as_bytes(),
             )
             .await
@@ -1007,10 +1005,10 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
         let events = peers[*peer_idx]
             .backend(*q_dom)
             .read_log(
-                &VfsPath::parse("/data/Quiet/chat").expect("p"),
+                &FsPath::parse("/data/Quiet/chat").expect("p"),
                 None,
                 64,
-                VfsLogReadDirection::Forward,
+                FsLogReadDirection::Forward,
             )
             .await
             .expect("peer read quiet chat");
@@ -1018,8 +1016,8 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
             .events
             .iter()
             .filter_map(|e| match &e.content {
-                VfsLogEventContent::Active(b) => Some(String::from_utf8(b.clone()).expect("utf8")),
-                VfsLogEventContent::Redacted => None,
+                FsLogEventContent::Active(b) => Some(String::from_utf8(b.clone()).expect("utf8")),
+                FsLogEventContent::Redacted => None,
             })
             .collect();
         assert!(
@@ -1054,7 +1052,7 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
 
     // Spot-check Hot World-War Space Merkle blob random-seek AND surviving shared-blob read post-reboot!
     for (hot_i, &hot_dom) in spaces.iter().enumerate().take(cfg.hot_war_spaces) {
-        let blob_path = VfsPath::parse(&format!("/data/War/heavy-{hot_i}.bin")).expect("p");
+        let blob_path = FsPath::parse(&format!("/data/War/heavy-{hot_i}.bin")).expect("p");
         let mid_off = cfg.hot_blob_bytes / 2 + 77;
         let mut expected = vec![0u8; 4096];
         fill_deterministic_range(0xC0DE_0000 + hot_i as u64, mid_off, &mut expected);

@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use peer_fabric::{AccessDomainId, ObjectId, SpaceId};
-use space_vfs::{
-    DevBackend, MemoryBackend, Namespace, ReadOnlyBackend, SubtreeBackend, VfsBackend, VfsError,
-    VfsPath,
+use space_fs::{
+    DevBackend, FsBackend, FsError, FsPath, MemoryBackend, Namespace, ReadOnlyBackend,
+    SubtreeBackend,
 };
 
 use super::app_process::{http_hosts_in, slice_backend_subtree, space_mount_grants_in};
@@ -16,6 +16,7 @@ use super::{
     AppBundleFile, AppProcess, BoundOpenFile, BoundOpenSource, BoundSpaceMount, ExistingOpenHandle,
     LaunchedProcess, ProcessKind, ProcessManager, TargetKind, UnitTriggerMatch,
 };
+use crate::fs::{LocalFsBackend, map_fabric_err};
 use crate::runtime_services::bindings::{list_bindings, resolve_contract_binding};
 use crate::runtime_services::grants::{GrantState, HandleGrant, SpaceBinding, SubjectKey};
 use crate::runtime_services::instances::{
@@ -23,8 +24,8 @@ use crate::runtime_services::instances::{
     MatchExistingOutcome, SessionSnapshot, VisibleResumeOutcome, WmEvent,
 };
 use crate::runtime_services::manifest::{
-    CONTRACT_SURFACE_WM, GrantedCapability, KernelContract, PackageRef, UnitKind, UnitSpec,
-    UnitSubject, UnitTrigger, VfsGrant, collect_tree_entries, guess_bundle_mime,
+    CONTRACT_SURFACE_WM, FsGrant, GrantedCapability, KernelContract, PackageRef, UnitKind,
+    UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime,
     load_safe_icon_data_url, parse_capability_set, validate_capability_invariants,
     validate_package_id,
 };
@@ -33,7 +34,6 @@ use crate::runtime_services::package::{
     resolve_bundled_contract_provider, resolve_installed_contract_provider,
     resolve_runnable_package,
 };
-use crate::vfs::{LocalFsBackend, map_fabric_err};
 
 pub(super) struct SpawnProcessOptions {
     pub(super) ppid: Option<u64>,
@@ -47,7 +47,7 @@ impl ProcessManager {
         &self,
         pkg: ResolvedRunnablePackage,
         opts: SpawnProcessOptions,
-    ) -> Result<(Arc<AppProcess>, LaunchedProcess), VfsError> {
+    ) -> Result<(Arc<AppProcess>, LaunchedProcess), FsError> {
         let SpawnProcessOptions {
             ppid,
             kind,
@@ -79,7 +79,7 @@ impl ProcessManager {
 
         let mut granted_caps =
             parse_capability_set(pkg.approved_capabilities.iter().map(String::as_str))
-                .map_err(|_| VfsError::PermissionDenied)?;
+                .map_err(|_| FsError::PermissionDenied)?;
         let grant_snap = self.grants.snapshot_for_subject(&subject_key, None).await?;
         for (cap, state) in &grant_snap.capabilities {
             if !declared_caps.iter().any(|decl| cap.is_covered_by(decl)) {
@@ -94,7 +94,7 @@ impl ProcessManager {
                 }
             }
         }
-        validate_capability_invariants(&granted_caps).map_err(|_| VfsError::PermissionDenied)?;
+        validate_capability_invariants(&granted_caps).map_err(|_| FsError::PermissionDenied)?;
         let http_hosts = http_hosts_in(&granted_caps);
         let ns = Arc::new(Namespace::new());
 
@@ -102,7 +102,7 @@ impl ProcessManager {
             GrantedCapability::kernel_srv(KernelContract::PkgRead).is_runtime_granted_by(g)
         }) {
             ns.bind(
-                VfsPath::parse("/sys")?,
+                FsPath::parse("/sys")?,
                 self.sys.backend().clone(),
                 false,
                 "sys",
@@ -110,34 +110,34 @@ impl ProcessManager {
         } else {
             let sdk_sub = Arc::new(SubtreeBackend::new(
                 self.sys.backend().clone(),
-                VfsPath::parse("/sdk")?,
+                FsPath::parse("/sdk")?,
             ));
-            ns.bind(VfsPath::parse("/sys/sdk")?, sdk_sub, false, "sys-sdk")?;
+            ns.bind(FsPath::parse("/sys/sdk")?, sdk_sub, false, "sys-sdk")?;
         }
         ns.bind(
-            VfsPath::parse("/var")?,
+            FsPath::parse("/var")?,
             var_backend,
             true,
             format!("var:{}:{unit_id}", pkg.app_id),
         )?;
-        ns.bind(VfsPath::parse("/dev")?, dev_backend, true, "dev")?;
+        ns.bind(FsPath::parse("/dev")?, dev_backend, true, "dev")?;
 
         let app_backend = pkg.app_backend;
         let mut raw_files = Vec::new();
-        collect_tree_entries(&*app_backend, &VfsPath::root(), &mut raw_files).await?;
+        collect_tree_entries(&*app_backend, &FsPath::root(), &mut raw_files).await?;
         let icon_data_url =
-            load_safe_icon_data_url(&*app_backend, &VfsPath::root(), &pkg.manifest.icon).await;
+            load_safe_icon_data_url(&*app_backend, &FsPath::root(), &pkg.manifest.icon).await;
         // Materialize an immutable in-memory `/app` snapshot tied to this exact PackageRevision
         // so concurrent upgrades or superseded-dir pruning never mutate or break running processes.
         let app_snapshot = Arc::new(MemoryBackend::new());
         for (rel_path, bytes) in &raw_files {
-            let full = VfsPath::parse(&format!("/{rel_path}"))?;
+            let full = FsPath::parse(&format!("/{rel_path}"))?;
             if let Some(parent) = full.parent() {
-                let mut cur = VfsPath::root();
+                let mut cur = FsPath::root();
                 for seg in parent.segments() {
                     cur = cur.join_segment(seg)?;
                     match app_snapshot.mkdir(&cur).await {
-                        Ok(()) | Err(VfsError::AlreadyExists) => {}
+                        Ok(()) | Err(FsError::AlreadyExists) => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -153,20 +153,20 @@ impl ProcessManager {
             .collect();
 
         ns.bind(
-            VfsPath::parse("/app")?,
-            Arc::new(ReadOnlyBackend::new(app_snapshot as Arc<dyn VfsBackend>)),
+            FsPath::parse("/app")?,
+            Arc::new(ReadOnlyBackend::new(app_snapshot as Arc<dyn FsBackend>)),
             false,
             format!("app:{}", pkg.app_id),
         )?;
 
-        // Device-local read-only `/local` mount (`VfsGrant::LocalRead`):
-        if granted_caps.contains(&GrantedCapability::Vfs(VfsGrant::LocalRead)) {
+        // Device-local read-only `/local` mount (`FsGrant::LocalRead`):
+        if granted_caps.contains(&GrantedCapability::Fs(FsGrant::LocalRead)) {
             let local_ro = slice_backend_subtree(
-                Arc::clone(&self.local_fs) as Arc<dyn VfsBackend>,
+                Arc::clone(&self.local_fs) as Arc<dyn FsBackend>,
                 None,
                 false,
             );
-            ns.bind(VfsPath::parse("/local")?, local_ro, false, "local-root")?;
+            ns.bind(FsPath::parse("/local")?, local_ro, false, "local-root")?;
         }
 
         // Uniform Space volume mounts (`/spaces/<spaceHex>[<path>]`) governed by per-mount `SpaceBinding`:
@@ -203,10 +203,10 @@ impl ProcessManager {
             }
         }
 
-        let entry_path = VfsPath::parse("/app")?.join(&pkg.manifest.entry)?;
+        let entry_path = FsPath::parse("/app")?.join(&pkg.manifest.entry)?;
         let entry_bytes = ns.read(&entry_path).await?;
         let entry_html = String::from_utf8(entry_bytes)
-            .map_err(|_| VfsError::InvalidInput("app entry HTML must be UTF-8".into()))?;
+            .map_err(|_| FsError::InvalidInput("app entry HTML must be UTF-8".into()))?;
         let mounts = ns.mounts()?;
         let caps_vec: Vec<String> = granted_caps.iter().map(GrantedCapability::to_key).collect();
 
@@ -241,7 +241,7 @@ impl ProcessManager {
             let mut map = self
                 .processes
                 .write()
-                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
             map.insert(pid, Arc::clone(&proc_arc));
         }
 
@@ -272,7 +272,7 @@ impl ProcessManager {
     /// Device-local contract bindings are honored in `SessionGraphical`; `SessionRescue`
     /// bypasses custom bindings and runs the read-only distribution fallback provider for
     /// `CONTRACT_SURFACE_WM` with `safe_mode = true`.
-    pub async fn spawn_workbench(&self, target: TargetKind) -> Result<LaunchedProcess, VfsError> {
+    pub async fn spawn_workbench(&self, target: TargetKind) -> Result<LaunchedProcess, FsError> {
         let rescue_mode = target == TargetKind::SessionRescue;
         let ready_home = ready_personal_space(&self.fabric).await?;
 
@@ -360,15 +360,12 @@ impl ProcessManager {
         Ok(launched)
     }
 
-    pub fn session_snapshot_for_pid(
-        &self,
-        workbench_pid: u64,
-    ) -> Result<SessionSnapshot, VfsError> {
+    pub fn session_snapshot_for_pid(&self, workbench_pid: u64) -> Result<SessionSnapshot, FsError> {
         let _ = self.ensure_wm(workbench_pid)?;
         let guard = self
             .instances
             .read()
-            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
         Ok(guard.snapshot())
     }
 
@@ -388,7 +385,7 @@ impl ProcessManager {
         source_surface: Option<String>,
         focus_grant: Option<String>,
         seat_epoch: Option<u64>,
-    ) -> Result<(Option<LaunchedProcess>, WmEvent), VfsError> {
+    ) -> Result<(Option<LaunchedProcess>, WmEvent), FsError> {
         validate_package_id(app_id)?;
         let wb = self.ensure_wm(workbench_pid)?;
 
@@ -404,7 +401,7 @@ impl ProcessManager {
         drop(_guard);
 
         if resolved.manifest.provides_contract(CONTRACT_SURFACE_WM) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
 
         let unit = narrow_package_to_surface_unit(&mut resolved, None)?;
@@ -415,7 +412,7 @@ impl ProcessManager {
             let guard = self
                 .instances
                 .read()
-                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
             guard.find_dedup_instance(&pkg_ref, &unit.id, unit.launch_type, None)
         };
 
@@ -424,7 +421,7 @@ impl ProcessManager {
                 let mut guard = self
                     .instances
                     .write()
-                    .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+                    .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
                 guard.activate_existing_on_open_or_launch(
                     &inst_id,
                     source_surface.clone(),
@@ -452,7 +449,7 @@ impl ProcessManager {
                             .await?;
                         let complete = {
                             let mut guard = self.instances.write().map_err(|_| {
-                                VfsError::Backend("instance registry lock poisoned".into())
+                                FsError::Backend("instance registry lock poisoned".into())
                             })?;
                             guard.complete_resume(op_id, launched.pid, focus_grant)
                         };
@@ -466,14 +463,14 @@ impl ProcessManager {
                                     reason = "best-effort cleanup of tombstoned resume pid"
                                 )]
                                 let _ = self.kill_process(new_pid);
-                                Err(VfsError::NotFound)
+                                Err(FsError::NotFound)
                             }
                         };
                     }
                     MatchExistingOutcome::CoalescedIntoResume { .. } => {
                         let snap_seq = {
                             let guard = self.instances.read().map_err(|_| {
-                                VfsError::Backend("instance registry lock poisoned".into())
+                                FsError::Backend("instance registry lock poisoned".into())
                             })?;
                             guard.wm_seq()
                         };
@@ -481,11 +478,11 @@ impl ProcessManager {
                             .instances
                             .read()
                             .map_err(|_| {
-                                VfsError::Backend("instance registry lock poisoned".into())
+                                FsError::Backend("instance registry lock poisoned".into())
                             })?
                             .get_by_instance(&inst_id)
                             .cloned()
-                            .ok_or(VfsError::NotFound)?;
+                            .ok_or(FsError::NotFound)?;
                         return Ok((
                             None,
                             WmEvent::InstanceStateChanged {
@@ -525,7 +522,7 @@ impl ProcessManager {
             let mut guard = self
                 .instances
                 .write()
-                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
             guard.register_new_running(
                 launched.pid,
                 &pkg_ref,
@@ -548,13 +545,13 @@ impl ProcessManager {
         workbench_pid: u64,
         instance_id: &str,
         reason: InstanceCloseReason,
-    ) -> Result<Option<(Vec<u64>, WmEvent)>, VfsError> {
+    ) -> Result<Option<(Vec<u64>, WmEvent)>, FsError> {
         let _ = self.ensure_wm(workbench_pid)?;
         let closed = {
             let mut guard = self
                 .instances
                 .write()
-                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
             guard.close_instance(instance_id, reason)
         };
         let Some((maybe_pid, ev)) = closed else {
@@ -568,12 +565,12 @@ impl ProcessManager {
         Ok(Some((killed, ev)))
     }
 
-    pub fn suspend_instance(&self, instance_id: &str) -> Result<Option<WmEvent>, VfsError> {
+    pub fn suspend_instance(&self, instance_id: &str) -> Result<Option<WmEvent>, FsError> {
         let outcome = {
             let mut guard = self
                 .instances
                 .write()
-                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
             guard.suspend_instance(instance_id)
         };
         if let Some((retired_pid, ev)) = outcome {
@@ -592,29 +589,26 @@ impl ProcessManager {
         surface_id: &str,
         focus_eligible: bool,
         seat_epoch: Option<u64>,
-    ) -> Result<VisibleResumeOutcome, VfsError> {
+    ) -> Result<VisibleResumeOutcome, FsError> {
         let mut guard = self
             .instances
             .write()
-            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
         Ok(guard.request_visible_resume(surface_id, focus_eligible, seat_epoch))
     }
 
     pub fn notify_surface_hidden(
         &self,
         surface_id: &str,
-    ) -> Result<HideDuringResumeOutcome, VfsError> {
+    ) -> Result<HideDuringResumeOutcome, FsError> {
         let mut guard = self
             .instances
             .write()
-            .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
         Ok(guard.on_surface_hidden(surface_id))
     }
 
-    pub fn report_surface_crashed(
-        &self,
-        pid: u64,
-    ) -> Result<(Vec<u64>, Option<WmEvent>), VfsError> {
+    pub fn report_surface_crashed(&self, pid: u64) -> Result<(Vec<u64>, Option<WmEvent>), FsError> {
         let is_compositor = self
             .processes
             .read()
@@ -629,7 +623,7 @@ impl ProcessManager {
             let mut map = self
                 .processes
                 .write()
-                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
             let killed = if let Some(proc_ref) = map.remove(&pid) {
                 proc_ref.namespace.invalidate();
                 vec![pid]
@@ -643,7 +637,7 @@ impl ProcessManager {
             let mut guard = self
                 .instances
                 .write()
-                .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
             guard
                 .close_by_pid(pid, InstanceCloseReason::Crashed)
                 .map(|(_, _, ev)| ev)
@@ -696,7 +690,7 @@ impl ProcessManager {
         source_space_hex: Option<&str>,
         app_id: &str,
         unit_id: &str,
-    ) -> Result<(Arc<AppProcess>, LaunchedProcess), VfsError> {
+    ) -> Result<(Arc<AppProcess>, LaunchedProcess), FsError> {
         validate_package_id(app_id)?;
         let _guard = self.registry_lock.lock().await;
         let mut resolved =
@@ -708,9 +702,9 @@ impl ProcessManager {
             .manifest
             .unit(unit_id.trim())
             .cloned()
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         if unit.kind == UnitKind::Surface {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let narrowed_unit = narrow_package_to_unit(&mut resolved, unit)?;
         self.build_and_register_process(
@@ -725,7 +719,7 @@ impl ProcessManager {
         .await
     }
 
-    pub async fn list_unit_triggers(&self) -> Result<Vec<UnitTriggerMatch>, VfsError> {
+    pub async fn list_unit_triggers(&self) -> Result<Vec<UnitTriggerMatch>, FsError> {
         let sources = {
             let _guard = self.registry_lock.lock().await;
             list_installed_unit_sources(&self.sys, &self.local_fs).await?
@@ -748,14 +742,14 @@ impl ProcessManager {
         Ok(out)
     }
 
-    pub async fn resolve_matching_vfs_triggers(
+    pub async fn resolve_matching_fs_triggers(
         &self,
         space: SpaceId,
-        vfs_subpath: Option<&str>,
-    ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
+        fs_subpath: Option<&str>,
+    ) -> Result<Vec<UnitTriggerMatch>, FsError> {
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let sub_path = match vfs_subpath {
-            Some(raw) => Some(VfsPath::parse(raw)?),
+        let sub_path = match fs_subpath {
+            Some(raw) => Some(FsPath::parse(raw)?),
             None => None,
         };
         let sources = {
@@ -767,7 +761,7 @@ impl ProcessManager {
             let pkg_ref = match src.source_space_hex.as_deref() {
                 Some(hex_str) => {
                     let sp = SpaceId::from_hex(hex_str)
-                        .map_err(|_| VfsError::InvalidInput("invalid source_space_hex".into()))?;
+                        .map_err(|_| FsError::InvalidInput("invalid source_space_hex".into()))?;
                     PackageRef::domain(sp.default_domain(), &src.app_id)
                 }
                 None => PackageRef::bundled(&src.app_id),
@@ -784,14 +778,14 @@ impl ProcessManager {
                 let snap = self.grants.snapshot_for_subject(&subject, None).await?;
                 let grants = unit.granted_capabilities().unwrap_or_default();
                 for trig in &unit.triggers {
-                    let UnitTrigger::VfsChange { mount } = trig else {
+                    let UnitTrigger::FsChange { mount } = trig else {
                         continue;
                     };
-                    let Ok(mount_norm) = VfsPath::parse(mount) else {
+                    let Ok(mount_norm) = FsPath::parse(mount) else {
                         continue;
                     };
                     let approved_match = grants.iter().any(|g| {
-                        let GrantedCapability::Vfs(VfsGrant::Space(sm)) = g else {
+                        let GrantedCapability::Fs(FsGrant::Space(sm)) = g else {
                             return false;
                         };
                         if snap.capabilities.get(g).is_some_and(|st| !st.is_granted()) {
@@ -834,11 +828,11 @@ impl ProcessManager {
         source_space: Option<SpaceId>,
         app_id: &str,
         unit_id: &str,
-    ) -> Result<Option<u64>, VfsError> {
+    ) -> Result<Option<u64>, FsError> {
         let map = self
             .processes
             .read()
-            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
         for p in map.values() {
             if p.kind == ProcessKind::Service
                 && p.source_space == source_space
@@ -857,7 +851,7 @@ impl ProcessManager {
         source_space_hex: Option<&str>,
         app_id: &str,
         unit_id_trimmed: &str,
-    ) -> Result<(ResolvedRunnablePackage, UnitSpec), VfsError> {
+    ) -> Result<(ResolvedRunnablePackage, UnitSpec), FsError> {
         let mut resolved =
             resolve_runnable_package(&self.sys, &self.local_fs, source_space_hex, app_id, false)
                 .await?;
@@ -866,9 +860,9 @@ impl ProcessManager {
             .manifest
             .unit(unit_id_trimmed)
             .cloned()
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         if !matches!(unit.kind, UnitKind::Service | UnitKind::Oneshot) {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "unit '{unit_id_trimmed}' is not a Service or Oneshot unit"
             )));
         }
@@ -881,11 +875,11 @@ impl ProcessManager {
         source_space_hex: Option<&str>,
         app_id: &str,
         unit_id: &str,
-    ) -> Result<(u64, bool), VfsError> {
+    ) -> Result<(u64, bool), FsError> {
         validate_package_id(app_id)?;
         let unit_id_trimmed = unit_id.trim();
         if unit_id_trimmed.is_empty() {
-            return Err(VfsError::InvalidInput("unit_id must not be empty".into()));
+            return Err(FsError::InvalidInput("unit_id must not be empty".into()));
         }
         let _guard = self.registry_lock.lock().await;
         let (resolved, unit) = self
@@ -922,13 +916,13 @@ impl ProcessManager {
         unit_id: &str,
         source_space: Option<SpaceId>,
         target_ref: Option<(AccessDomainId, ObjectId)>,
-        space_path: &VfsPath,
+        space_path: &FsPath,
         writable: bool,
-    ) -> Result<Option<ExistingOpenHandle>, VfsError> {
+    ) -> Result<Option<ExistingOpenHandle>, FsError> {
         let map = self
             .processes
             .read()
-            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
             if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
                 && proc_ref.kind == ProcessKind::Gui
@@ -964,11 +958,11 @@ impl ProcessManager {
         app_id: &str,
         unit_id: &str,
         source_space: Option<SpaceId>,
-    ) -> Result<Option<Arc<AppProcess>>, VfsError> {
+    ) -> Result<Option<Arc<AppProcess>>, FsError> {
         let map = self
             .processes
             .read()
-            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
             if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
                 && proc_ref.kind == ProcessKind::Gui

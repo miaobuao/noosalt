@@ -2,14 +2,14 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
-use space_vfs::{VfsError, VfsPath};
+use space_fs::{FsError, FsPath};
 
 use super::{
-    CAP_IO_HTTP, CAP_IO_MEDIA, CAP_IO_SHELL, CAP_SRV_CONNECT, CAP_VFS_LOCAL, CAP_VFS_MOUNT,
-    CONTRACT_BUILDER_STATIC, GrantedCapability, HttpHostPattern, IoGrant, LocalizedText,
-    MediaDeviceScope, SpaceMountGrant, SrvGrant, VfsGrant, VfsMountMode,
+    CAP_FS_LOCAL, CAP_FS_MOUNT, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_IO_SHELL, CAP_SRV_CONNECT,
+    CONTRACT_BUILDER_STATIC, FsGrant, FsMountMode, GrantedCapability, HttpHostPattern, IoGrant,
+    LocalizedText, MediaDeviceScope, SpaceMountGrant, SrvGrant,
 };
-use crate::vfs::SchemaVersionV1;
+use crate::fs::SchemaVersionV1;
 
 fn default_builder_contract() -> String {
     CONTRACT_BUILDER_STATIC.to_owned()
@@ -86,7 +86,7 @@ pub enum UnitTrigger {
     ServiceConnect {
         contract: String,
     },
-    VfsChange {
+    FsChange {
         mount: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -99,21 +99,21 @@ pub enum UnitTrigger {
 // Manifest Declarative Capability Envelopes (`package.json`)
 // =============================================================================
 
-/// Typed argument payload for `vfs:mount`.
+/// Typed argument payload for `fs:mount`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpaceMountArgs {
     #[serde(default = "default_mount_path")]
     pub path: String,
     #[serde(default)]
-    pub mode: VfsMountMode,
+    pub mode: FsMountMode,
 }
 
 impl Default for SpaceMountArgs {
     fn default() -> Self {
         Self {
             path: default_mount_path(),
-            mode: VfsMountMode::Ro,
+            mode: FsMountMode::Ro,
         }
     }
 }
@@ -143,8 +143,8 @@ pub struct IoMediaArgs {
 /// Strongly typed declarative capability payload covering the 3 capability planes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CapabilityKind {
-    VfsMount(SpaceMountArgs),
-    VfsLocal,
+    FsMount(SpaceMountArgs),
+    FsLocal,
     SrvConnect(SrvConnectArgs),
     IoHttp(IoHttpArgs),
     IoMedia(IoMediaArgs),
@@ -154,8 +154,8 @@ pub enum CapabilityKind {
 impl CapabilityKind {
     pub const fn id(&self) -> &'static str {
         match self {
-            Self::VfsMount(_) => CAP_VFS_MOUNT,
-            Self::VfsLocal => CAP_VFS_LOCAL,
+            Self::FsMount(_) => CAP_FS_MOUNT,
+            Self::FsLocal => CAP_FS_LOCAL,
             Self::SrvConnect(_) => CAP_SRV_CONNECT,
             Self::IoHttp(_) => CAP_IO_HTTP,
             Self::IoMedia(_) => CAP_IO_MEDIA,
@@ -197,7 +197,7 @@ impl Serialize for CapabilityGrantSpec {
         let id = self.kind.id();
         let reason = self.reason.as_ref();
         match &self.kind {
-            CapabilityKind::VfsMount(args) => SerializeCapabilityEnvelope {
+            CapabilityKind::FsMount(args) => SerializeCapabilityEnvelope {
                 id,
                 arguments: Some(args),
                 reason,
@@ -221,7 +221,7 @@ impl Serialize for CapabilityGrantSpec {
                 reason,
             }
             .serialize(serializer),
-            CapabilityKind::VfsLocal | CapabilityKind::IoShell => {
+            CapabilityKind::FsLocal | CapabilityKind::IoShell => {
                 SerializeCapabilityEnvelope::<()> {
                     id,
                     arguments: None,
@@ -272,10 +272,10 @@ impl<'de> Deserialize<'de> for CapabilityGrantSpec {
         let raw = RawCapabilityEnvelope::deserialize(deserializer)?;
         let id = raw.id.trim();
         let kind = match id {
-            CAP_VFS_MOUNT => CapabilityKind::VfsMount(parse_optional_args(id, raw.arguments)?),
-            CAP_VFS_LOCAL => {
+            CAP_FS_MOUNT => CapabilityKind::FsMount(parse_optional_args(id, raw.arguments)?),
+            CAP_FS_LOCAL => {
                 reject_unexpected_args(id, raw.arguments)?;
-                CapabilityKind::VfsLocal
+                CapabilityKind::FsLocal
             }
             CAP_SRV_CONNECT => CapabilityKind::SrvConnect(parse_required_args(id, raw.arguments)?),
             CAP_IO_HTTP => CapabilityKind::IoHttp(parse_required_args(id, raw.arguments)?),
@@ -303,21 +303,21 @@ impl CapabilityGrantSpec {
     }
 
     /// Expands a validated manifest capability entry into its canonical atomic [`GrantedCapability`] set.
-    pub fn expanded_grants(&self) -> Result<Vec<GrantedCapability>, VfsError> {
+    pub fn expanded_grants(&self) -> Result<Vec<GrantedCapability>, FsError> {
         match &self.kind {
-            CapabilityKind::VfsMount(args) => {
-                let path = VfsPath::parse(&args.path)?;
-                Ok(vec![GrantedCapability::Vfs(VfsGrant::Space(
+            CapabilityKind::FsMount(args) => {
+                let path = FsPath::parse(&args.path)?;
+                Ok(vec![GrantedCapability::Fs(FsGrant::Space(
                     SpaceMountGrant {
                         path,
                         mode: args.mode,
                     },
                 ))])
             }
-            CapabilityKind::VfsLocal => Ok(vec![GrantedCapability::Vfs(VfsGrant::LocalRead)]),
+            CapabilityKind::FsLocal => Ok(vec![GrantedCapability::Fs(FsGrant::LocalRead)]),
             CapabilityKind::SrvConnect(args) => {
                 if args.contracts.is_empty() {
-                    return Err(VfsError::InvalidInput(
+                    return Err(FsError::InvalidInput(
                         "srv:connect requires a non-empty contracts list".into(),
                     ));
                 }
@@ -329,7 +329,7 @@ impl CapabilityGrantSpec {
             }
             CapabilityKind::IoHttp(args) => {
                 if args.hosts.is_empty() {
-                    return Err(VfsError::InvalidInput(
+                    return Err(FsError::InvalidInput(
                         "io:http requires a non-empty hosts list".into(),
                     ));
                 }
@@ -408,7 +408,7 @@ pub struct UnitSpec {
 }
 
 impl UnitSpec {
-    pub fn granted_capabilities(&self) -> Result<BTreeSet<GrantedCapability>, VfsError> {
+    pub fn granted_capabilities(&self) -> Result<BTreeSet<GrantedCapability>, FsError> {
         let mut out = BTreeSet::new();
         for cap in &self.capabilities {
             for grant in cap.expanded_grants()? {

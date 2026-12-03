@@ -5,13 +5,13 @@ import { parseCompiledWasmTestArtifacts, resolveWasmTestConcurrency } from './ru
 
 test('parseCompiledWasmTestArtifacts extracts .wasm test executables from cargo JSON output', () => {
   const sample = [
-    JSON.stringify({ reason: 'compiler-artifact', target: { name: 'space_vfs' }, executable: '/tmp/a/space_vfs.wasm' }),
+    JSON.stringify({ reason: 'compiler-artifact', target: { name: 'space_fs' }, executable: '/tmp/a/space_fs.wasm' }),
     JSON.stringify({ reason: 'compiler-artifact', target: { name: 'helper' }, executable: null }),
     JSON.stringify({ reason: 'build-finished', success: true }),
     'not-json-line',
   ].join('\n');
   assert.deepEqual(parseCompiledWasmTestArtifacts(sample), [
-    { name: 'space_vfs', executable: '/tmp/a/space_vfs.wasm' },
+    { name: 'space_fs', executable: '/tmp/a/space_fs.wasm' },
   ]);
   assert.equal(resolveWasmTestConcurrency(7, 2), 2);
   assert.equal(resolveWasmTestConcurrency(7, 2, null, 7 * 1024 ** 3), 1);

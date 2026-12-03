@@ -735,50 +735,52 @@ export function buildIsolatedWorkerPreludeJs(): string {
       call: call,
       on: on,
       srv: srvApi,
-      vfs: Object.freeze({
-        stat: (path) => call('vfs.stat', { path }),
-        readdir: (path) => call('vfs.readdir', { path }),
-        read: (path) => call('vfs.read', { path, encoding: 'utf8' }),
-        readText: (path) => call('vfs.read', { path, encoding: 'utf8' }).then((r) => (r && typeof r.text === 'string' ? r.text : '')),
-        readBytes: (path) => call('vfs.read', { path, encoding: 'bytes' }).then((r) => toBytes(r && r.bytes !== undefined ? r.bytes : r)),
+      fs: Object.freeze({
+        stat: (path) => call('fs.stat', { path }),
+        readdir: (path) => call('fs.readdir', { path }),
+        read: (path) => call('fs.read', { path, encoding: 'utf8' }),
+        readText: (path) => call('fs.read', { path, encoding: 'utf8' }).then((r) => (r && typeof r.text === 'string' ? r.text : '')),
+        readBytes: (path) => call('fs.read', { path, encoding: 'bytes' }).then((r) => toBytes(r && r.bytes !== undefined ? r.bytes : r)),
         write: (path, data, opts) => {
           const p = typeof data === 'string' ? { path, text: data } : { path, bytes: toBytes(data) };
           if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
-          return call('vfs.write', p);
+          return call('fs.write', p);
         },
         writeText: (path, text, opts) => {
           const p = { path, text };
           if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
-          return call('vfs.write', p);
+          return call('fs.write', p);
         },
         writeBytes: (path, bytes, opts) => {
           const p = { path, bytes: toBytes(bytes) };
           if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
-          return call('vfs.write', p);
+          return call('fs.write', p);
         },
-        open: (path, opts) => call('vfs.open', { path, writable: Boolean(opts && opts.writable) }),
-        readRange: (handleId, offset, len) => call('vfs.readRange', { handleId, offset, len }),
-        close: (handleId) => call('vfs.close', { handleId }),
-        remove: (path) => call('vfs.remove', { path }),
+        open: (path, opts) => call('fs.open', { path, writable: Boolean(opts && opts.writable) }),
+        readRange: (handleId, offset, len) => call('fs.readRange', { handleId, offset, len }),
+        close: (handleId) => call('fs.close', { handleId }),
+        remove: (path) => call('fs.remove', { path }),
         mkdir: (path, opts) => {
           const p = { path };
           if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
-          return call('vfs.mkdir', p);
+          return call('fs.mkdir', p);
         },
-        createLog: (path, opts) => call('vfs.createLog', Object.assign({ path }, opts || {})),
-        appendLog: (path, content) => {
-          const p = typeof content === 'string' ? { path, text: content } : { path, bytes: toBytes(content) };
-          return call('vfs.appendLog', p);
-        },
-        mutateLog: (path, ownerHex, nonceHex, parentRecordHexes, op) => {
-          const p = { path, ownerHex, nonceHex, parentRecordHexes: Array.isArray(parentRecordHexes) ? parentRecordHexes : [], kind: op && op.kind ? op.kind : 'Redact' };
-          if (op && op.kind === 'Edit') {
-            if (typeof op.body === 'string') p.text = op.body;
-            else p.bytes = toBytes(op.body);
-          }
-          return call('vfs.mutateLog', p);
-        },
-        readLog: (path, opts) => call('vfs.readLog', Object.assign({ path }, opts || {})),
+        log: Object.freeze({
+          create: (path, opts) => call('fs.createLog', Object.assign({ path }, opts || {})),
+          append: (path, content) => {
+            const p = typeof content === 'string' ? { path, text: content } : { path, bytes: toBytes(content) };
+            return call('fs.appendLog', p);
+          },
+          mutate: (path, ownerHex, nonceHex, parentRecordHexes, op) => {
+            const p = { path, ownerHex, nonceHex, parentRecordHexes: Array.isArray(parentRecordHexes) ? parentRecordHexes : [], kind: op && op.kind ? op.kind : 'Redact' };
+            if (op && op.kind === 'Edit') {
+              if (typeof op.body === 'string') p.text = op.body;
+              else p.bytes = toBytes(op.body);
+            }
+            return call('fs.mutateLog', p);
+          },
+          read: (path, opts) => call('fs.readLog', Object.assign({ path }, opts || {})),
+        }),
       }),
       media: Object.freeze({
         sanitizeRaster: (bytes, bounds) => call('media.sanitizeRaster', Object.assign({ bytes: toBytes(bytes) }, bounds ? { bounds } : {})),

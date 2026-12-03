@@ -2,21 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use peer_fabric::SpaceId;
-use space_vfs::{VfsBackend, VfsError, VfsPath};
+use space_fs::{FsBackend, FsError, FsPath};
 
 use super::app_process::slice_backend_subtree;
 use super::{
-    AppProcess, ProcessManager, grant_persistence_kind, grant_state_kind, host_grant_decision_from,
-    http_endpoint_scheme_from, http_scheme_kind_from, parse_package_ref_key_display,
-    permission_commit_info_from, permission_query_info_from, picked_handle_info_from,
-    space_binding_from_info, subject_grant_item_cap, vfs_mount_info_from,
+    AppProcess, ProcessManager, fs_mount_info_from, grant_persistence_kind, grant_state_kind,
+    host_grant_decision_from, http_endpoint_scheme_from, http_scheme_kind_from,
+    parse_package_ref_key_display, permission_commit_info_from, permission_query_info_from,
+    picked_handle_info_from, space_binding_from_info, subject_grant_item_cap,
 };
+use crate::fs::map_fabric_err;
 use crate::runtime_services::grants::{
     GrantPersistence, GrantState, GrantTarget, HandleGrant, HostGrantDecision, HttpEndpointGrant,
     PendingApprovalKind, SpaceBinding, SubjectKey, validate_handle_id,
 };
 use crate::runtime_services::manifest::{
-    GrantedCapability, KernelContract, PackageRef, UnitSubject, VfsGrant, parse_capability_set,
+    FsGrant, GrantedCapability, KernelContract, PackageRef, UnitSubject, parse_capability_set,
     validate_capability_invariants,
 };
 use crate::runtime_services::model::{
@@ -26,46 +27,45 @@ use crate::runtime_services::model::{
     SubjectPermissionsInfo,
 };
 use crate::runtime_services::package::parse_space_id_hex;
-use crate::vfs::map_fabric_err;
 
 impl ProcessManager {
-    pub fn ensure_workbench(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_workbench(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         self.ensure_wm(pid)
     }
 
-    pub fn ensure_spaces_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_spaces_read(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if proc_ref.has_kernel_contract(KernelContract::SpacesRead) {
             Ok(proc_ref)
         } else {
-            Err(VfsError::PermissionDenied)
+            Err(FsError::PermissionDenied)
         }
     }
 
-    pub fn ensure_wm(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_wm(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::Wm) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
 
-    pub fn ensure_bindings_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_bindings_manage(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         self.ensure_pkg_manage(pid)
     }
 
-    pub fn ensure_pkg_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_pkg_manage(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_pkg_manage() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
 
-    pub fn ensure_pkg_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_pkg_read(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_pkg_read() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
@@ -74,10 +74,10 @@ impl ProcessManager {
         &self,
         pid: u64,
         contract: KernelContract,
-    ) -> Result<Arc<AppProcess>, VfsError> {
+    ) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_security_action(contract) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
@@ -90,10 +90,10 @@ impl ProcessManager {
         pid: u64,
         target_space_hex: Option<&str>,
         allow_personal: bool,
-    ) -> Result<(Arc<AppProcess>, SpaceId), VfsError> {
+    ) -> Result<(Arc<AppProcess>, SpaceId), FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::DomainsGovernance) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let space = match target_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
@@ -103,55 +103,52 @@ impl ProcessManager {
                     && !proc_ref.has_kernel_contract(KernelContract::SpacesRead)
                     && !proc_ref.has_kernel_contract(KernelContract::DomainsAllRead)
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 target
             }
             None => proc_ref.personal_space,
         };
         if !allow_personal && space == SpaceId::personal(proc_ref.actor) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok((proc_ref, space))
     }
 
     /// `kernel.domains.children.manage@1` does NOT implicitly grant read; callers needing both must declare both.
-    pub fn ensure_domains_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_domains_read(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_any_domain_read() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
 
     /// Allows connecting to child-domain service operations only;
     /// `kernel.domains.governance@1` does NOT unlock child-domain operations.
-    pub fn ensure_domains_any(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_domains_any(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !(proc_ref.has_any_domain_read()
             || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage))
         {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
 
-    pub fn ensure_domains_manage_app_children(
-        &self,
-        pid: u64,
-    ) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_domains_manage_app_children(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
 
-    fn parse_permission_target(input: &PermissionTargetInput) -> Result<GrantTarget, VfsError> {
+    fn parse_permission_target(input: &PermissionTargetInput) -> Result<GrantTarget, FsError> {
         match input {
             PermissionTargetInput::Capability { key } => {
                 let cap = GrantedCapability::parse_key(key).ok_or_else(|| {
-                    VfsError::InvalidInput(format!("invalid capability key '{key}'"))
+                    FsError::InvalidInput(format!("invalid capability key '{key}'"))
                 })?;
                 Ok(GrantTarget::Capability(cap))
             }
@@ -191,7 +188,7 @@ impl ProcessManager {
         &self,
         pid: u64,
         input: &PermissionTargetInput,
-    ) -> Result<PermissionQueryInfo, VfsError> {
+    ) -> Result<PermissionQueryInfo, FsError> {
         let proc_ref = self.process(pid)?;
         let target = Self::parse_permission_target(input)?;
         let subject = proc_ref.subject_key();
@@ -333,7 +330,7 @@ impl ProcessManager {
         &self,
         pid: u64,
         input: &PermissionTargetInput,
-    ) -> Result<PermissionRequestOutcomeInfo, VfsError> {
+    ) -> Result<PermissionRequestOutcomeInfo, FsError> {
         let proc_ref = self.process(pid)?;
         let query = self.permissions_query(pid, input).await?;
         match query.state {
@@ -396,12 +393,12 @@ impl ProcessManager {
         state: GrantState,
         handle_opt: Option<&HandleGrant>,
         space_binding_opt: Option<&SpaceBinding>,
-    ) -> Result<Vec<PermissionProcessUpdateInfo>, VfsError> {
+    ) -> Result<Vec<PermissionProcessUpdateInfo>, FsError> {
         let matching: Vec<Arc<super::AppProcess>> = {
             let map = self
                 .processes
                 .read()
-                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
             map.values()
                 .filter(|p| &p.subject_key() == subject && !p.namespace.is_invalidated())
                 .cloned()
@@ -409,7 +406,7 @@ impl ProcessManager {
         };
         let needs_space_reconcile = matches!(
             target,
-            GrantTarget::Capability(GrantedCapability::Vfs(VfsGrant::Space(_)))
+            GrantTarget::Capability(GrantedCapability::Fs(FsGrant::Space(_)))
         );
         let ready_spaces = if needs_space_reconcile && !matching.is_empty() {
             self.list_ready_root_spaces_with_access().await?
@@ -432,13 +429,13 @@ impl ProcessManager {
                             caps.insert(cap.clone());
                         }
                         match cap {
-                            GrantedCapability::Vfs(VfsGrant::LocalRead) => {
+                            GrantedCapability::Fs(FsGrant::LocalRead) => {
                                 let local_ro = slice_backend_subtree(
-                                    Arc::clone(&self.local_fs) as Arc<dyn VfsBackend>,
+                                    Arc::clone(&self.local_fs) as Arc<dyn FsBackend>,
                                     None,
                                     false,
                                 );
-                                let local_path = VfsPath::parse("/local")?;
+                                let local_path = FsPath::parse("/local")?;
                                 let _ = proc_ref.namespace.unbind(&local_path)?;
                                 proc_ref.namespace.bind(
                                     local_path,
@@ -447,7 +444,7 @@ impl ProcessManager {
                                     "local-root",
                                 )?;
                             }
-                            GrantedCapability::Vfs(VfsGrant::Space(mount)) => {
+                            GrantedCapability::Fs(FsGrant::Space(mount)) => {
                                 if let Some(binding) = space_binding_opt
                                     && let Ok(mut bindings) = proc_ref.space_bindings.write()
                                 {
@@ -464,10 +461,10 @@ impl ProcessManager {
                             caps.remove(cap);
                         }
                         match cap {
-                            GrantedCapability::Vfs(VfsGrant::LocalRead) => {
-                                let _ = proc_ref.namespace.unbind(&VfsPath::parse("/local")?)?;
+                            GrantedCapability::Fs(FsGrant::LocalRead) => {
+                                let _ = proc_ref.namespace.unbind(&FsPath::parse("/local")?)?;
                             }
-                            GrantedCapability::Vfs(VfsGrant::Space(mount)) => {
+                            GrantedCapability::Fs(FsGrant::Space(mount)) => {
                                 if matches!(state, GrantState::Denied)
                                     && let Ok(mut bindings) = proc_ref.space_bindings.write()
                                 {
@@ -518,7 +515,7 @@ impl ProcessManager {
                     .namespace
                     .mounts()?
                     .into_iter()
-                    .map(vfs_mount_info_from)
+                    .map(fs_mount_info_from)
                     .collect(),
                 capabilities: proc_ref.capabilities(),
             });
@@ -534,7 +531,7 @@ impl ProcessManager {
         approval_id: &str,
         decision: PermissionDecisionKind,
         space_binding: Option<&SpaceBindingInfo>,
-    ) -> Result<PermissionCommitInfo, VfsError> {
+    ) -> Result<PermissionCommitInfo, FsError> {
         let proc_ref = self.process(pid)?;
         let subject = proc_ref.subject_key();
         let ticket = self
@@ -589,7 +586,7 @@ impl ProcessManager {
                     .set_handle_state(&subject, &handle_id, host_dec, Some(pid))
                     .await?
                 else {
-                    return Err(VfsError::NotFound);
+                    return Err(FsError::NotFound);
                 };
                 let updates = self
                     .apply_hot_grant_to_live_processes(
@@ -612,7 +609,7 @@ impl ProcessManager {
                     updates,
                 ))
             }
-            PendingApprovalKind::KernelWrite { .. } => Err(VfsError::PermissionDenied),
+            PendingApprovalKind::KernelWrite { .. } => Err(FsError::PermissionDenied),
         }
     }
 
@@ -622,7 +619,7 @@ impl ProcessManager {
         &self,
         pid: u64,
         input: &PermissionTargetInput,
-    ) -> Result<PermissionCommitInfo, VfsError> {
+    ) -> Result<PermissionCommitInfo, FsError> {
         let proc_ref = self.process(pid)?;
         let subject = proc_ref.subject_key();
         let target = Self::parse_permission_target(input)?;
@@ -691,9 +688,7 @@ impl ProcessManager {
 
     /// Lists all subjects and their capabilities, Space bindings, HTTP endpoints, and
     /// `/open/<handle>` grants for the local actor (used by Settings Permissions view and host).
-    pub async fn permissions_list_for_actor(
-        &self,
-    ) -> Result<Vec<SubjectPermissionsInfo>, VfsError> {
+    pub async fn permissions_list_for_actor(&self) -> Result<Vec<SubjectPermissionsInfo>, FsError> {
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let actor_hex = hex::encode(actor.as_bytes());
         let stored = self.grants.list_for_actor(actor).await?;
@@ -748,7 +743,7 @@ impl ProcessManager {
                             }
                         });
                     let binding = match &cap {
-                        GrantedCapability::Vfs(VfsGrant::Space(m)) => {
+                        GrantedCapability::Fs(FsGrant::Space(m)) => {
                             snap.and_then(|s| s.space_bindings.get(m))
                         }
                         _ => None,
@@ -759,9 +754,7 @@ impl ProcessManager {
                     for (cap, st) in &s.capabilities {
                         if !seen_caps.contains(cap) {
                             let binding = match cap {
-                                GrantedCapability::Vfs(VfsGrant::Space(m)) => {
-                                    s.space_bindings.get(m)
-                                }
+                                GrantedCapability::Fs(FsGrant::Space(m)) => s.space_bindings.get(m),
                                 _ => None,
                             };
                             entries.push(subject_grant_item_cap(cap.clone(), *st, binding));
@@ -822,7 +815,7 @@ impl ProcessManager {
             let mut entries = Vec::new();
             for (cap, st) in snap.capabilities {
                 let binding = match &cap {
-                    GrantedCapability::Vfs(VfsGrant::Space(m)) => snap.space_bindings.get(m),
+                    GrantedCapability::Fs(FsGrant::Space(m)) => snap.space_bindings.get(m),
                     _ => None,
                 };
                 entries.push(subject_grant_item_cap(cap, st, binding));
@@ -890,13 +883,13 @@ impl ProcessManager {
         input: &PermissionTargetInput,
         decision: PermissionDecisionKind,
         space_binding: Option<&SpaceBindingInfo>,
-    ) -> Result<PermissionCommitInfo, VfsError> {
+    ) -> Result<PermissionCommitInfo, FsError> {
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let subject = SubjectKey::from_raw(actor, package_ref_key, unit_id)?;
         let target = Self::parse_permission_target(input)?;
         let host_dec = host_grant_decision_from(decision);
         if matches!(host_dec, HostGrantDecision::GrantSession) {
-            return Err(VfsError::InvalidInput(
+            return Err(FsError::InvalidInput(
                 "host settings mutation must be persistent, prompt, or deny".into(),
             ));
         }
@@ -922,7 +915,7 @@ impl ProcessManager {
                         })
                         .unwrap_or_default();
                     if !unit_declared.iter().any(|d| cap.is_covered_by(d)) {
-                        return Err(VfsError::PermissionDenied);
+                        return Err(FsError::PermissionDenied);
                     }
                 }
                 let mut base_caps = matched_pkg
@@ -984,7 +977,7 @@ impl ProcessManager {
                     .set_handle_state(&subject, &handle_id, host_dec, None)
                     .await?
                 else {
-                    return Err(VfsError::NotFound);
+                    return Err(FsError::NotFound);
                 };
                 let updates = self
                     .apply_hot_grant_to_live_processes(
@@ -1010,18 +1003,18 @@ impl ProcessManager {
         }
     }
 
-    pub fn ensure_pubsub(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_pubsub(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::Pubsub) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
 
-    pub fn ensure_stream(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_stream(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::Stream) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(proc_ref)
     }

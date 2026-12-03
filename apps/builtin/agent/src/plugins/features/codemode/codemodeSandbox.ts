@@ -3,7 +3,7 @@
  * `@earendil-works/pi-codemode`, adapted for browser/WebView CSP (`script-src ... blob:`).
  *
  * Scripts execute inside an isolated dedicated Web Worker thread via `workerSandbox.ts`:
- * - Zero DOM, window, parent, VFS, LLM proxy, network, storage, or timer access
+ * - Zero DOM, window, parent, FS, LLM proxy, network, storage, or timer access
  * - Closed-IIFE bridge + prototype lockdown (preserving override-mistake setters)
  * - Balanced syntax pre-check preventing wrapper escape
  * - Preemptive `worker.terminate()` on `timeout_ms` or `AbortSignal`

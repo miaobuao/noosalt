@@ -9,11 +9,11 @@
  *
  * Higher-precedence tiers override lower tiers with the same `name`.
  */
-import type { VfsMountInfo } from "@spacekernel/sdk";
+import type { FsMountInfo } from "@spacekernel/sdk";
 import { parse as parseYaml } from "yaml";
 import { resolveHomeBase } from "../../../config/homeRoot.ts";
 
-export interface SkillVfsReader {
+export interface SkillFsReader {
   readdir(path: string): Promise<Array<{ name: string; kind: string }>>;
   readText(path: string): Promise<string>;
 }
@@ -68,13 +68,13 @@ export function parseSkillFrontmatter(raw: string): {
 }
 
 async function scanSkillsDir(
-  vfs: SkillVfsReader,
+  fs: SkillFsReader,
   baseDir: string,
   source: SkillSourceTier,
 ): Promise<DiscoveredSkill[]> {
   let entries: Array<{ name: string; kind: string }>;
   try {
-    entries = await vfs.readdir(baseDir);
+    entries = await fs.readdir(baseDir);
   } catch {
     return [];
   }
@@ -84,7 +84,7 @@ async function scanSkillsDir(
     if (entry.kind !== "Directory") continue;
     const skillPath = `${baseDir.replace(/\/+$/, "")}/${entry.name}/SKILL.md`;
     try {
-      const raw = await vfs.readText(skillPath);
+      const raw = await fs.readText(skillPath);
       const parsed = parseSkillFrontmatter(raw);
       const name = (parsed.name || entry.name).trim();
       const description = (parsed.description || `Skill "${name}"`).trim();
@@ -117,10 +117,10 @@ function escapeXmlText(raw: string): string {
 }
 
 export async function discoverAllSkills(
-  vfs: SkillVfsReader,
+  fs: SkillFsReader,
   opts: {
     hasHomeMount: boolean;
-    ctxMounts: VfsMountInfo[];
+    ctxMounts: FsMountInfo[];
     workspaceRoots?: ReadonlyArray<string>;
   },
 ): Promise<DiscoveredSkill[]> {
@@ -137,11 +137,11 @@ export async function discoverAllSkills(
   };
 
   // Tier 1: App-bundled read-only skills (/app/.agents/skills/*)
-  ingest(await scanSkillsDir(vfs, "/app/.agents/skills", "builtin"));
+  ingest(await scanSkillsDir(fs, "/app/.agents/skills", "builtin"));
 
   // Tier 2: User E2EE Personal Space global skills (<homeRoot>/skills/*)
   if (opts.hasHomeMount) {
-    ingest(await scanSkillsDir(vfs, `${resolveHomeBase()}/skills`, "home"));
+    ingest(await scanSkillsDir(fs, `${resolveHomeBase()}/skills`, "home"));
   }
 
   // Tier 3: Active workspace skills (<root>/.agents/skills & <root>/.pi/skills)
@@ -160,8 +160,8 @@ export async function discoverAllSkills(
   for (const root of scanRoots) {
     if (seenRoots.has(root)) continue;
     seenRoots.add(root);
-    ingest(await scanSkillsDir(vfs, `${root}/.agents/skills`, "workspace"));
-    ingest(await scanSkillsDir(vfs, `${root}/.pi/skills`, "workspace"));
+    ingest(await scanSkillsDir(fs, `${root}/.agents/skills`, "workspace"));
+    ingest(await scanSkillsDir(fs, `${root}/.pi/skills`, "workspace"));
   }
 
   return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));

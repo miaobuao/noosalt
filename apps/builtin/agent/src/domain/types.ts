@@ -122,7 +122,7 @@ export type ThreadStatus = "idle" | ThreadRunStatus;
 export interface AttachmentRef {
   id: string;
   name: string;
-  vfsPath: string;
+  fsPath: string;
   mimeType: string;
   kind: "image" | "file";
   sizeBytes: number;

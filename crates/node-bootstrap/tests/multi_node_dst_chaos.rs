@@ -28,11 +28,11 @@ use peer_fabric::{
     FabricEvent, FabricNode, GrantAudience, PeerCaps, ProtocolFlags, SpaceId, StorageClass,
     derive_domain_blind_mailbox,
 };
-use space_os::SpaceOs;
-use space_os::vfs::SpaceVfsBackend;
-use space_vfs::{
-    VfsBackend, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsPath,
+use space_fs::{
+    FsBackend, FsLogEventContent, FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsPath,
 };
+use space_os::SpaceOs;
+use space_os::fs::SpaceFsBackend;
 
 struct SimNode {
     user: UserIdentity,
@@ -354,7 +354,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                     .expect("reg sec");
             }
         }
-        n.os.mount_space(domain, space.root_dir, VfsPath::parse("/").expect("r"))
+        n.os.mount_space(domain, space.root_dir, FsPath::parse("/").expect("r"))
             .expect("mount");
         n.fabric.join_domain_topic(domain).await.expect("join");
     }
@@ -362,13 +362,13 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     // Pre-create shared AppendLog and 4 files so concurrent writers contend across partitions!
     let ns0 = nodes[0].os.namespace();
     ns0.create_log(
-        &VfsPath::parse("/events.log").expect("log"),
-        VfsLogFlags::default(),
+        &FsPath::parse("/events.log").expect("log"),
+        FsLogFlags::default(),
     )
     .await
     .expect("create log");
     for idx in 0..4 {
-        let p = VfsPath::parse(&format!("/doc-{idx}.txt")).expect("p");
+        let p = FsPath::parse(&format!("/doc-{idx}.txt")).expect("p");
         ns0.write(&p, format!("init-{idx}").as_bytes())
             .await
             .expect("init file");
@@ -422,7 +422,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                     }
                 }
                 let ns = nodes[actor].os.namespace();
-                let path = VfsPath::parse(&format!("/doc-{file_idx}.txt")).expect("p");
+                let path = FsPath::parse(&format!("/doc-{file_idx}.txt")).expect("p");
                 let body = format!("step-{step}-actor-{actor}-seed-{seed}");
                 let _ = ns.write(&path, body.as_bytes()).await;
                 if silent_drop {
@@ -438,7 +438,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                 let ns = nodes[actor].os.namespace();
                 let body = format!("log-{step}-by-{actor}");
                 let _ = ns
-                    .append_log(&VfsPath::parse("/events.log").expect("p"), body.as_bytes())
+                    .append_log(&FsPath::parse("/events.log").expect("p"), body.as_bytes())
                     .await;
             }
             3 => {
@@ -505,7 +505,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                 nodes[victim]._stream_task = stream_task;
                 nodes[victim]
                     .os
-                    .mount_space(domain, space.root_dir, VfsPath::parse("/").expect("r"))
+                    .mount_space(domain, space.root_dir, FsPath::parse("/").expect("r"))
                     .expect("mount");
                 nodes[victim]
                     .fabric
@@ -567,17 +567,17 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     for idx in 0..4 {
         let p = format!("/doc-{idx}.txt");
         let bytes = ref_ns
-            .read(&VfsPath::parse(&p).expect("p"))
+            .read(&FsPath::parse(&p).expect("p"))
             .await
             .expect("read");
         ref_files.insert(p, bytes);
     }
     let ref_log = ref_ns
         .read_log(
-            &VfsPath::parse("/events.log").expect("p"),
+            &FsPath::parse("/events.log").expect("p"),
             None,
             1_000,
-            VfsLogReadDirection::Forward,
+            FsLogReadDirection::Forward,
         )
         .await
         .expect("read log")
@@ -598,7 +598,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
         );
         let ns = n.os.namespace();
         for (p, expected) in &ref_files {
-            let actual = ns.read(&VfsPath::parse(p).expect("p")).await.expect("read");
+            let actual = ns.read(&FsPath::parse(p).expect("p")).await.expect("read");
             assert_eq!(
                 &actual, expected,
                 "Node {idx} file {p} must converge deterministically to Node 0"
@@ -606,10 +606,10 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
         }
         let log = ns
             .read_log(
-                &VfsPath::parse("/events.log").expect("p"),
+                &FsPath::parse("/events.log").expect("p"),
                 None,
                 1_000,
-                VfsLogReadDirection::Forward,
+                FsLogReadDirection::Forward,
             )
             .await
             .expect("log")
@@ -1770,25 +1770,25 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
     let all_indices: Vec<usize> = (0..TOTAL_CLIENTS).collect();
     sync_all_honest_via_hub(&nodes, &all_indices, domain, &mut rng).await;
 
-    let backends: Vec<SpaceVfsBackend> = nodes
+    let backends: Vec<SpaceFsBackend> = nodes
         .iter()
         .map(|n| {
-            SpaceVfsBackend::for_space(Arc::clone(&n.fabric) as Arc<dyn FabricDataPlane>, space)
+            SpaceFsBackend::for_space(Arc::clone(&n.fabric) as Arc<dyn FabricDataPlane>, space)
         })
         .collect();
 
-    let chats_dir = VfsPath::parse("/data/Chats").expect("p");
-    let general_dir = VfsPath::parse("/data/Chats/general").expect("p");
-    let messages_log = VfsPath::parse("/data/Chats/general/messages").expect("p");
-    let attachments_dir = VfsPath::parse("/data/Chats/general/attachments").expect("p");
-    let reactions_root = VfsPath::parse("/data/Chats/general/reactions").expect("p");
-    let reactions_month = VfsPath::parse("/data/Chats/general/reactions/2026-12").expect("p");
+    let chats_dir = FsPath::parse("/data/Chats").expect("p");
+    let general_dir = FsPath::parse("/data/Chats/general").expect("p");
+    let messages_log = FsPath::parse("/data/Chats/general/messages").expect("p");
+    let attachments_dir = FsPath::parse("/data/Chats/general/attachments").expect("p");
+    let reactions_root = FsPath::parse("/data/Chats/general/reactions").expect("p");
+    let reactions_month = FsPath::parse("/data/Chats/general/reactions/2026-12").expect("p");
     let hot_reaction_log =
-        VfsPath::parse("/data/Chats/general/reactions/2026-12/msg-hot").expect("p");
-    let boards_root = VfsPath::parse("/data/Chats/general/boards").expect("p");
-    let boards_month = VfsPath::parse("/data/Chats/general/boards/2026-12").expect("p");
-    let board0_dir = VfsPath::parse("/data/Chats/general/boards/2026-12/b0").expect("p");
-    let board0_ops = VfsPath::parse("/data/Chats/general/boards/2026-12/b0/ops").expect("p");
+        FsPath::parse("/data/Chats/general/reactions/2026-12/msg-hot").expect("p");
+    let boards_root = FsPath::parse("/data/Chats/general/boards").expect("p");
+    let boards_month = FsPath::parse("/data/Chats/general/boards/2026-12").expect("p");
+    let board0_dir = FsPath::parse("/data/Chats/general/boards/2026-12/b0").expect("p");
+    let board0_ops = FsPath::parse("/data/Chats/general/boards/2026-12/b0/ops").expect("p");
 
     // 4. Cold-start Phase A: Partition into 4 isolated islands; 12 clients concurrently mkdir
     //    `/data/Chats` + `/data/Chats/general` with ZERO prior directory initialization!
@@ -1851,11 +1851,11 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
 
     let mut expected_honest_msgs: BTreeSet<String> = BTreeSet::new();
     let mut expected_honest_board_ops: BTreeSet<String> = BTreeSet::new();
-    let mut offline_chat_events: Vec<(usize, space_vfs::VfsLogEvent)> = Vec::new();
+    let mut offline_chat_events: Vec<(usize, space_fs::FsLogEvent)> = Vec::new();
 
     for (idx, backend) in backends.iter().enumerate().take(16) {
         let _ = backend
-            .create_log(&messages_log, VfsLogFlags::default())
+            .create_log(&messages_log, FsLogFlags::default())
             .await;
         let body = format!("msg:offline-c{idx:03}");
         let ev = backend
@@ -1865,9 +1865,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
         expected_honest_msgs.insert(body);
         offline_chat_events.push((idx, ev));
 
-        let _ = backend
-            .create_log(&board0_ops, VfsLogFlags::default())
-            .await;
+        let _ = backend.create_log(&board0_ops, FsLogFlags::default()).await;
         let op = format!("stroke:offline-c{idx:03}:pts=0,0-100,80");
         backend
             .append_log(&board0_ops, op.as_bytes())
@@ -1885,7 +1883,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
     sync_all_honest_via_hub(&nodes, &all_indices, domain, &mut rng).await;
 
     let phase_b_msgs = backends[50]
-        .read_log(&messages_log, None, 200, VfsLogReadDirection::Forward)
+        .read_log(&messages_log, None, 200, FsLogReadDirection::Forward)
         .await
         .expect("merged read_log after 16-way concurrent create_log");
     assert_eq!(phase_b_msgs.events.len(), 16);
@@ -1897,7 +1895,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
     //    - 30 clients racing `create_log` + `append_log` + `Edit`/`Redact` on the hot reaction shard
     //    - 100 clients concurrently drawing on the shared whiteboard `b0/ops` (>64 tips!)
     //    - Edit of an offline message that landed in a non-primary sibling AppendLog!
-    let mut expected_attachments: Vec<(VfsPath, Vec<u8>)> = Vec::new();
+    let mut expected_attachments: Vec<(FsPath, Vec<u8>)> = Vec::new();
     let mut expected_active_reactions: BTreeSet<String> = BTreeSet::new();
     let mut expected_redacted_count = 0usize;
 
@@ -1911,7 +1909,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
                 &ev.subkey_owner_hex,
                 &ev.subkey_nonce_hex,
                 &ev.active_record_hexes,
-                VfsLogMutationOp::Edit(new_body.as_bytes().to_vec()),
+                FsLogMutationOp::Edit(new_body.as_bytes().to_vec()),
             )
             .await
             .expect("mutate offline chat event in sibling log");
@@ -1935,7 +1933,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
             0 => {
                 // Multimodal PNG image attachment (12 KB)
                 let att_path =
-                    VfsPath::parse(&format!("/data/Chats/general/attachments/c{idx:03}.png"))
+                    FsPath::parse(&format!("/data/Chats/general/attachments/c{idx:03}.png"))
                         .expect("p");
                 let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
                 bytes.resize(12 * 1024, idx_u8.wrapping_mul(17).wrapping_add(3));
@@ -1950,7 +1948,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
             }
             1 => {
                 // Multimodal WAV voice note attachment (24 KB)
-                let att_path = VfsPath::parse(&format!(
+                let att_path = FsPath::parse(&format!(
                     "/data/Chats/general/attachments/voice-{idx:03}.wav"
                 ))
                 .expect("p");
@@ -1967,7 +1965,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
             }
             2 if idx < 12 => {
                 // Multi-chunk encrypted binary file attachment (160 KB -> exercises FastCDC + Merkle tree!)
-                let att_path = VfsPath::parse(&format!(
+                let att_path = FsPath::parse(&format!(
                     "/data/Chats/general/attachments/blob-{idx:03}.bin"
                 ))
                 .expect("p");
@@ -2006,7 +2004,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
         // First 30 clients concurrently race `create_log` + `append_log` + `Edit`/`Redact` on hot reaction shard!
         if idx < 30 {
             let _ = backend
-                .create_log(&hot_reaction_log, VfsLogFlags::default())
+                .create_log(&hot_reaction_log, FsLogFlags::default())
                 .await;
             let initial_rx = format!("react:c{idx:03}:thumbsup");
             let rx_ev = backend
@@ -2021,7 +2019,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
                         &rx_ev.subkey_owner_hex,
                         &rx_ev.subkey_nonce_hex,
                         &rx_ev.active_record_hexes,
-                        VfsLogMutationOp::Edit(edited_rx.as_bytes().to_vec()),
+                        FsLogMutationOp::Edit(edited_rx.as_bytes().to_vec()),
                     )
                     .await
                     .expect("edit reaction");
@@ -2033,7 +2031,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
                         &rx_ev.subkey_owner_hex,
                         &rx_ev.subkey_nonce_hex,
                         &rx_ev.active_record_hexes,
-                        VfsLogMutationOp::Redact,
+                        FsLogMutationOp::Redact,
                     )
                     .await
                     .expect("redact reaction");
@@ -2098,15 +2096,15 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
 
     // 8. Exhaustive convergence & integrity verification across ALL 99 surviving honest clients!
     let ref_msgs = backends[0]
-        .read_log(&messages_log, None, 500, VfsLogReadDirection::Forward)
+        .read_log(&messages_log, None, 500, FsLogReadDirection::Forward)
         .await
         .expect("hub read messages");
     let ref_board = backends[0]
-        .read_log(&board0_ops, None, 500, VfsLogReadDirection::Forward)
+        .read_log(&board0_ops, None, 500, FsLogReadDirection::Forward)
         .await
         .expect("hub read board ops");
     let ref_rx = backends[0]
-        .read_log(&hot_reaction_log, None, 200, VfsLogReadDirection::Forward)
+        .read_log(&hot_reaction_log, None, 200, FsLogReadDirection::Forward)
         .await
         .expect("hub read hot reactions");
 
@@ -2114,8 +2112,8 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
         .events
         .iter()
         .filter_map(|e| match &e.content {
-            VfsLogEventContent::Active(b) => Some(String::from_utf8_lossy(b).into_owned()),
-            VfsLogEventContent::Redacted => None,
+            FsLogEventContent::Active(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            FsLogEventContent::Redacted => None,
         })
         .collect();
     assert!(
@@ -2131,8 +2129,8 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
         .events
         .iter()
         .filter_map(|e| match &e.content {
-            VfsLogEventContent::Active(b) => Some(String::from_utf8_lossy(b).into_owned()),
-            VfsLogEventContent::Redacted => None,
+            FsLogEventContent::Active(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            FsLogEventContent::Redacted => None,
         })
         .collect();
     assert!(
@@ -2148,10 +2146,10 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
     let mut observed_redacted_rx = 0usize;
     for ev in &ref_rx.events {
         match &ev.content {
-            VfsLogEventContent::Active(b) => {
+            FsLogEventContent::Active(b) => {
                 observed_active_rx.insert(String::from_utf8_lossy(b).into_owned());
             }
-            VfsLogEventContent::Redacted => {
+            FsLogEventContent::Redacted => {
                 observed_redacted_rx += 1;
             }
         }
@@ -2162,7 +2160,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
     // Verify ALL 99 surviving honest clients converged bit-identically!
     for &idx in &honest_indices[1..] {
         let m = backends[idx]
-            .read_log(&messages_log, None, 500, VfsLogReadDirection::Forward)
+            .read_log(&messages_log, None, 500, FsLogReadDirection::Forward)
             .await
             .expect("peer read messages");
         assert_eq!(
@@ -2170,7 +2168,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
             "honest client {idx} diverged on #general/messages"
         );
         let b = backends[idx]
-            .read_log(&board0_ops, None, 500, VfsLogReadDirection::Forward)
+            .read_log(&board0_ops, None, 500, FsLogReadDirection::Forward)
             .await
             .expect("peer read board ops");
         assert_eq!(
@@ -2178,7 +2176,7 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
             "honest client {idx} diverged on collaborative whiteboard ops"
         );
         let r = backends[idx]
-            .read_log(&hot_reaction_log, None, 200, VfsLogReadDirection::Forward)
+            .read_log(&hot_reaction_log, None, 200, FsLogReadDirection::Forward)
             .await
             .expect("peer read hot reactions");
         assert_eq!(

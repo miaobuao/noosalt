@@ -1,7 +1,7 @@
 /**
  * Lightweight browser-safe model capability, display-name & context-window resolver.
  * Uses live/persisted `@opencode-ai/models` (`models.dev/api.json`) metadata
- * (cached via TanStack Query in VFS with 24h TTL) plus simple protocol defaults
+ * (cached via TanStack Query in FS with 24h TTL) plus simple protocol defaults
  * when uncataloged so the embedded Agent bundle stays lean with zero static bloat.
  */
 import type { Api, Model } from "@earendil-works/pi-ai";

@@ -10,7 +10,7 @@ async-trait.workspace = true
 bashkit.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-space-vfs.workspace = true
+space-fs.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bashkit = { workspace = true, features = ["wasm_js"] }

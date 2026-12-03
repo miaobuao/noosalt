@@ -230,7 +230,7 @@ export function App() {
 
   let domainsConn: DomainsServiceConnection | null = null;
   let pubsubConn: PubsubServiceConnection | null = null;
-  const activeVfsWatches = new Map<string, () => Promise<void>>();
+  const activeFsWatches = new Map<string, () => Promise<void>>();
   const activeTypingSubs = new Map<string, string>();
   let pubsubSyncQueue: Promise<void> = Promise.resolve();
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -249,7 +249,7 @@ export function App() {
   const locallyTouchedFailedIds = new Set<string>();
   const lifecycleAbort = new AbortController();
   const voiceRecorder = new VoiceRecorderController();
-  let vfsReady = false;
+  let fsReady = false;
   let disposed = false;
 
   const activeSpace = createMemo<SpaceStatusSummary | null>(() => {
@@ -503,7 +503,7 @@ export function App() {
           caption,
           loadBytes: (signal, maxBytes) =>
             streamReadAttachmentBytes(
-              spacekernel.vfs,
+              spacekernel.fs,
               { path: attPath, conversationRootPath: convRoot, maxBytes },
               { signal },
             ),
@@ -593,8 +593,8 @@ export function App() {
     return failedDrafts().some((d) => d.conversationId === conversationId);
   }
 
-  function enqueueVfsOp(key: string, op: () => Promise<void>): Promise<void> {
-    if (!vfsReady) return Promise.resolve();
+  function enqueueFsOp(key: string, op: () => Promise<void>): Promise<void> {
+    if (!fsReady) return Promise.resolve();
     const prev = draftWriteQueue.get(key) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
@@ -616,10 +616,10 @@ export function App() {
       text: draft.text,
       attachment: draft.attachment,
     };
-    enqueueVfsOp(`c:${conversationId}`, () =>
+    enqueueFsOp(`c:${conversationId}`, () =>
       snapshot.text.length === 0 && snapshot.attachment.kind === "none"
-        ? deleteComposerDraft(spacekernel.vfs, conversationId)
-        : saveComposerDraft(spacekernel.vfs, conversationId, snapshot),
+        ? deleteComposerDraft(spacekernel.fs, conversationId)
+        : saveComposerDraft(spacekernel.fs, conversationId, snapshot),
     ).catch(() => {});
   }
 
@@ -685,15 +685,15 @@ export function App() {
 
   function persistFailedDraftNow(draft: FailedOutgoingDraft): Promise<void> {
     locallyTouchedFailedIds.add(draft.clientMessageId);
-    return enqueueVfsOp(`f:${draft.clientMessageId}`, () =>
-      saveFailedDraft(spacekernel.vfs, draft),
+    return enqueueFsOp(`f:${draft.clientMessageId}`, () =>
+      saveFailedDraft(spacekernel.fs, draft),
     );
   }
 
   function removePersistedFailedDraftNow(clientMessageId: string): Promise<void> {
     locallyTouchedFailedIds.add(clientMessageId);
-    return enqueueVfsOp(`f:${clientMessageId}`, () =>
-      deleteFailedDraft(spacekernel.vfs, clientMessageId),
+    return enqueueFsOp(`f:${clientMessageId}`, () =>
+      deleteFailedDraft(spacekernel.fs, clientMessageId),
     );
   }
 
@@ -737,7 +737,7 @@ export function App() {
       messageId: latest.messageId,
     });
     writeConversationReadReceipt(
-      spacekernel.vfs,
+      spacekernel.fs,
       conv,
       selfHex(),
       latest.messageId,
@@ -763,18 +763,18 @@ export function App() {
     if (!conv) return;
     const isPrivate = conv.kind !== "SpaceChannel";
     const [page, receiptRes] = await Promise.all([
-      listConversationMessagesPage(spacekernel.vfs, conv, {
+      listConversationMessagesPage(spacekernel.fs, conv, {
         limit: DEFAULT_MESSAGE_PAGE_LIMIT,
         selfUserHex: selfHex(),
       }),
       isPrivate
-        ? readConversationReceipts(spacekernel.vfs, conv).catch(() => null)
+        ? readConversationReceipts(spacekernel.fs, conv).catch(() => null)
         : Promise.resolve(null),
     ]);
     if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpaceHex) return;
     const freshItems = page.messages;
     const reactionEvents = await listReactionsForMessages(
-      spacekernel.vfs,
+      spacekernel.fs,
       conv,
       freshItems,
     ).catch(() => [] as ConversationReactionEvent[]);
@@ -879,14 +879,14 @@ export function App() {
     if (!cursor) return;
     setLoadingOlderByConv((prev) => ({ ...prev, [convId]: true }));
     try {
-      const page = await listConversationMessagesPage(spacekernel.vfs, conv, {
+      const page = await listConversationMessagesPage(spacekernel.fs, conv, {
         limit: DEFAULT_MESSAGE_PAGE_LIMIT,
         cursor,
         selfUserHex: selfHex(),
       });
       if (disposed) return;
       const olderReactions = await listReactionsForMessages(
-        spacekernel.vfs,
+        spacekernel.fs,
         conv,
         page.messages,
       ).catch(() => [] as ConversationReactionEvent[]);
@@ -960,19 +960,19 @@ export function App() {
           }
         }
 
-        // Remove stale VFS watches
-        for (const [path, unwatch] of Array.from(activeVfsWatches.entries())) {
+        // Remove stale FS watches
+        for (const [path, unwatch] of Array.from(activeFsWatches.entries())) {
           if (!desiredWatchPaths.has(path)) {
-            activeVfsWatches.delete(path);
+            activeFsWatches.delete(path);
             await unwatch().catch(() => {});
           }
         }
-        // Register new VFS watches
+        // Register new FS watches
         for (const path of desiredWatchPaths) {
           if (disposed) return;
-          if (activeVfsWatches.has(path)) continue;
+          if (activeFsWatches.has(path)) continue;
           try {
-            const unwatch = await spacekernel.vfs.watch(
+            const unwatch = await spacekernel.fs.watch(
               path,
               () => {
                 scheduleRefresh();
@@ -983,7 +983,7 @@ export function App() {
               await unwatch().catch(() => {});
               return;
             }
-            activeVfsWatches.set(path, unwatch);
+            activeFsWatches.set(path, unwatch);
           } catch {
             // Retry on next sync pass if mount or directory is not yet ready.
           }
@@ -1036,7 +1036,7 @@ export function App() {
           .list({ spaceHex: spHex })
           .catch(() => [] as MemberInfo[]),
         listDirectMessageSpaces({
-          vfs: spacekernel.vfs,
+          fs: spacekernel.fs,
           spaces: spaces(),
           listSpaceMembers: async (hex) => {
             const list = await spacekernel.members.list({ spaceHex: hex });
@@ -1053,7 +1053,7 @@ export function App() {
       hydrateSpaceMemberAvatars(spHex, safeMembers);
 
       const items = await listAllConversations({
-        vfs: spacekernel.vfs,
+        fs: spacekernel.fs,
         domainsConn,
         spaceHex: spHex,
         canWriteSpace: canWriteActiveSpace(),
@@ -1243,7 +1243,7 @@ export function App() {
     setCreateModal({ kind: "channel", busy: true });
     try {
       const created = await createSpaceChannel({
-        vfs: spacekernel.vfs,
+        fs: spacekernel.fs,
         spaceHex: activeSpaceHex(),
         rawTitle,
         members: members(),
@@ -1284,7 +1284,7 @@ export function App() {
     setCreateModal({ kind: "dm", busy: true });
     try {
       const created = await createPrivateConversation({
-        vfs: spacekernel.vfs,
+        fs: spacekernel.fs,
         domainsConn,
         spaceHex: activeSpaceHex(),
         kind: "Dm",
@@ -1336,7 +1336,7 @@ export function App() {
     try {
       const cleanTitle = modal.title.trim();
       const created = await createPrivateConversation({
-        vfs: spacekernel.vfs,
+        fs: spacekernel.fs,
         domainsConn,
         spaceHex: activeSpaceHex(),
         kind: "PrivateGroup",
@@ -1380,7 +1380,7 @@ export function App() {
         src: loadedHint?.originalUrl,
         loadBytes: (signal, maxBytes) =>
           streamReadAttachmentBytes(
-            spacekernel.vfs,
+            spacekernel.fs,
             { path: attPath, conversationRootPath: convRoot, maxBytes },
             { signal },
           ),
@@ -1461,7 +1461,7 @@ export function App() {
       });
       const first = Array.isArray(picked) ? picked[0] : undefined;
       if (!first) return;
-      const bytes = await spacekernel.vfs.readBytes(first.path);
+      const bytes = await spacekernel.fs.readBytes(first.path);
       setConversationDraft(
         conv.conversationId,
         (prev) => ({
@@ -1592,7 +1592,7 @@ export function App() {
 
     try {
       const committed = await upsertConversationReaction(
-        spacekernel.vfs,
+        spacekernel.fs,
         conv,
         {
           targetMessage,
@@ -1651,7 +1651,7 @@ export function App() {
             )
           : undefined;
         const uploaded = await streamUploadAttachment(
-          spacekernel.vfs,
+          spacekernel.fs,
           conv.rootPath,
           clientMessageId,
           attachment,
@@ -1660,7 +1660,7 @@ export function App() {
         attachmentRefs = [uploaded];
       }
       const message = await appendConversationMessage(
-        spacekernel.vfs,
+        spacekernel.fs,
         conv,
         {
           clientMessageId,
@@ -1747,9 +1747,9 @@ export function App() {
     locallyTouchedDrafts.add(conv.conversationId);
     locallyTouchedFailedIds.add(clientMessageId);
     try {
-      await enqueueVfsOp(`c:${conv.conversationId}`, () =>
-        enqueueVfsOp(`f:${clientMessageId}`, () =>
-          commitOutgoingSendIntent(spacekernel.vfs, outgoingIntent),
+      await enqueueFsOp(`c:${conv.conversationId}`, () =>
+        enqueueFsOp(`f:${clientMessageId}`, () =>
+          commitOutgoingSendIntent(spacekernel.fs, outgoingIntent),
         ),
       );
     } catch (err) {
@@ -1799,7 +1799,7 @@ export function App() {
     onMutated?: () => void,
   ): BoardSyncAdapter {
     return createSpaceKernelBoardAdapter({
-      vfs: spacekernel.vfs,
+      fs: spacekernel.fs,
       bundleDir: board.bundlePath,
       pubsub: pubsubConn,
       channel: `chat.board.${board.boardId}`,
@@ -1846,7 +1846,7 @@ export function App() {
       const boardId = generateBoardId();
       const clientMessageId = generateClientMessageId();
       const message = await appendConversationMessage(
-        spacekernel.vfs,
+        spacekernel.fs,
         conv,
         {
           clientMessageId,
@@ -1888,7 +1888,7 @@ export function App() {
   ) {
     try {
       await streamSaveAttachment(
-        spacekernel.vfs,
+        spacekernel.fs,
         spacekernel.portal,
         {
           path,
@@ -1991,11 +1991,11 @@ export function App() {
       .ready()
       .then(async () => {
         if (disposed) return;
-        vfsReady = true;
+        fsReady = true;
         const [dConn, pConn, persisted, spaceList] = await Promise.all([
           spacekernel.connect(SRV_DOMAINS, "1"),
           spacekernel.connect(SRV_PUBSUB, "1"),
-          loadAllPersistedDrafts(spacekernel.vfs).catch(() => ({
+          loadAllPersistedDrafts(spacekernel.fs).catch(() => ({
             composerByConv: {},
             failedDrafts: [],
           })),
@@ -2059,10 +2059,10 @@ export function App() {
       document.removeEventListener("keydown", handleDocumentKeyDown);
       if (refreshTimer) clearTimeout(refreshTimer);
       if (typingCleanupTimer) clearInterval(typingCleanupTimer);
-      for (const unwatch of activeVfsWatches.values()) {
+      for (const unwatch of activeFsWatches.values()) {
         void unwatch().catch(() => {});
       }
-      activeVfsWatches.clear();
+      activeFsWatches.clear();
       activeTypingSubs.clear();
       offSpacesList();
       offPubsubEvent?.();
@@ -3183,7 +3183,7 @@ export function App() {
                 });
                 const dst = picked[0];
                 if (dst?.path) {
-                  await spacekernel.vfs.writeBytes(dst.path, inlineBytes);
+                  await spacekernel.fs.writeBytes(dst.path, inlineBytes);
                 }
               } catch (err) {
                 if (!disposed) {
@@ -3216,7 +3216,7 @@ export function App() {
                 });
                 const dst = picked[0];
                 if (dst?.path) {
-                  await spacekernel.vfs.writeBytes(dst.path, bytes);
+                  await spacekernel.fs.writeBytes(dst.path, bytes);
                 }
               }}
               onClose={closeBoardModal}

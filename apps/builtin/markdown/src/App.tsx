@@ -308,7 +308,7 @@ export function App() {
       return;
     }
     try {
-      const list = await spacekernel.vfs.history(tgt.path);
+      const list = await spacekernel.fs.versions.list(tgt.path);
       setVersions(list || []);
     } catch {
       setVersions([]);
@@ -337,7 +337,7 @@ export function App() {
     }
 
     try {
-      const st = await spacekernel.vfs.stat(nextTarget.path, {
+      const st = await spacekernel.fs.stat(nextTarget.path, {
         signal: abortController.signal,
       });
       if (seq !== openSeq) return;
@@ -445,7 +445,7 @@ export function App() {
       });
       const dst = picked[0];
       if (!dst || !dst.path) return;
-      await spacekernel.vfs.writeBytes(dst.path, bytes);
+      await spacekernel.fs.writeBytes(dst.path, bytes);
       const createdTarget: OpenTarget = {
         handleId: dst.handleId,
         path: dst.path,
@@ -460,7 +460,7 @@ export function App() {
       setSavedEol(eol);
       setByteLength(bytes.byteLength);
       setIsDirty(false);
-      const st = await spacekernel.vfs.stat(createdTarget.path).catch(() => null);
+      const st = await spacekernel.fs.stat(createdTarget.path).catch(() => null);
       setLoadedVersionHex(st?.kind === "File" ? (st.versionHex ?? null) : null);
       setBanner(null);
     } catch (err) {
@@ -490,7 +490,7 @@ export function App() {
       const nextText = controller ? controller.getText() : "";
       const nextEol = currentEol();
       const nextBytes = encodeDocumentText(nextText, nextEol, hasBom());
-      const nextVer = await spacekernel.vfs.writeCas(
+      const nextVer = await spacekernel.fs.versions.writeCas(
         curTarget.path,
         nextBytes,
         loadedVersionHex(),
@@ -502,7 +502,7 @@ export function App() {
       if (nextVer) {
         setLoadedVersionHex(nextVer);
       } else {
-        const st = await spacekernel.vfs.stat(curTarget.path).catch(() => null);
+        const st = await spacekernel.fs.stat(curTarget.path).catch(() => null);
         if (st?.kind === "File" && st.versionHex) {
           setLoadedVersionHex(st.versionHex);
         }
@@ -535,7 +535,7 @@ export function App() {
       return;
     }
     try {
-      const st = await spacekernel.vfs.stat(cur.path);
+      const st = await spacekernel.fs.stat(cur.path);
       if (st.kind === "File" && st.versionHex && st.versionHex !== loadedVersionHex()) {
         if (isDirty()) {
           setBanner({ kind: "remote-updated" });
@@ -639,7 +639,7 @@ export function App() {
     const path = target()?.path;
     if (!path) return;
     const ac = new AbortController();
-    void spacekernel.vfs
+    void spacekernel.fs
       .watch(
         path,
         () => {

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::host::{
-    get_node_service_bus, get_node_streaming, get_node_vfs, get_node_vfs_watches,
+    get_node_fs, get_node_fs_watches, get_node_service_bus, get_node_streaming,
     get_node_with_icon_cache, run_on_runtime,
 };
 use crate::runtime_services::kernel_services::{self, ok_typed};
@@ -149,7 +149,7 @@ impl ServiceBusState {
                 }
                 Err(err) => {
                     revoke_call_scoped_handles(pm, provider_pid, &all_mounted_ids);
-                    return Err(ClientError::from_vfs("srv.call mount handle", &err));
+                    return Err(ClientError::from_fs("srv.call mount handle", &err));
                 }
             }
         }
@@ -337,7 +337,7 @@ impl ServiceBusState {
                     let mounted = pm
                         .grant_receiver_owned_handle(pid, caller_pid, &h.path, h.writable)
                         .await
-                        .map_err(|e| ClientError::from_vfs("srv.callReply handle", &e))?;
+                        .map_err(|e| ClientError::from_fs("srv.callReply handle", &e))?;
                     reply_handles_wire.push(ReplyHandleWire {
                         handle_id: mounted.handle_id,
                         path: mounted.path,
@@ -574,7 +574,7 @@ pub async fn srv_list_instances(
     contract: String,
 ) -> Result<Vec<ServiceInstanceInfo>, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         service_bus.list_instances(&pm, pid, &contract).await
     })
@@ -587,13 +587,13 @@ pub async fn srv_list_contract_providers(
     contract: String,
 ) -> Result<Vec<ServiceProviderCandidateInfo>, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let caller = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("srv.listContractProviders process", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.listContractProviders process", &e))?;
         pm.list_contract_provider_candidates(caller.personal_space, &contract)
             .await
-            .map_err(|e| ClientError::from_vfs("srv.listContractProviders", &e))
+            .map_err(|e| ClientError::from_fs("srv.listContractProviders", &e))
     })
     .await
 }
@@ -605,7 +605,7 @@ pub async fn srv_connect_target(
     version_range: Option<String>,
 ) -> Result<ServiceConnectionInfo, ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (fabric, pm) = get_node_fs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         service_bus
             .connect_target(
@@ -641,7 +641,7 @@ pub async fn srv_connect(
 
 pub async fn srv_ready(node_id: u64, pid: u64, contracts: Vec<String>) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         service_bus.mark_ready(&pm, pid, contracts)
     })
@@ -654,7 +654,7 @@ pub async fn srv_unready(
     contracts: Vec<String>,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         service_bus.mark_unready(&pm, pid, contracts)
     })
@@ -680,7 +680,7 @@ pub async fn srv_disconnect(
     connection_id: String,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (fabric, pm) = get_node_fs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         let (_, dropped) = service_bus.disconnect_with_pm(Some(&pm), pid, &connection_id)?;
         super::state::release_bus_resources(fabric.as_ref(), dropped).await;
@@ -696,7 +696,7 @@ pub async fn srv_send_frame(
     frame: ServiceFrameInput,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         service_bus
             .send_userland_frame(&pm, pid, &connection_id, frame)
@@ -759,9 +759,9 @@ pub async fn srv_call_with_handles(
                     .await;
                     if method == "unmountChild"
                         && resp.is_ok()
-                        && let Ok(vfs_watches) = get_node_vfs_watches(node_id)
+                        && let Ok(fs_watches) = get_node_fs_watches(node_id)
                     {
-                        vfs_watches.prune_for_pid(pid, &pm);
+                        fs_watches.prune_for_pid(pid, &pm);
                     }
                     resp
                 }

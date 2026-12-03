@@ -3,7 +3,7 @@
 //! All supported media types (images and videos alike) are stored uniformly in fixed-size
 //! 2 MiB chunks inside the node's AEAD-sealed device-local KV (`NS_SEALED_LOCAL_KV`), keyed
 //! by validated slot identifier (e.g. `"workbench.backdrop"`), giving identical behavior
-//! across Native and Web/WASM32, constant-memory streaming ingest from VFS handles or raw
+//! across Native and Web/WASM32, constant-memory streaming ingest from FS handles or raw
 //! bytes, and O(1) byte-range reads for HTTP 206 playback.
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -11,16 +11,16 @@ use std::sync::OnceLock;
 
 use peer_fabric::FabricDataPlane;
 use serde::{Deserialize, Serialize};
-use space_vfs::{VfsError, VfsNodeKind, VfsPath};
+use space_fs::{FsError, FsNodeKind, FsPath};
 use tokio::sync::Mutex;
 
 use super::content_type::sniff_content_type;
 use super::error::{ClientError, ClientErrorCode};
 use super::manifest::{GrantedCapability, KernelContract, validate_host_asset_slot};
-use super::model::{HostAssetInfo, HostAssetMediaKind, VfsReadChunkInfo};
+use super::model::{FsReadChunkInfo, HostAssetInfo, HostAssetMediaKind};
 use super::process::ProcessManager;
 use super::streaming::STREAMING_MAX_CHUNK_BYTES;
-use crate::vfs::VersionedJson;
+use crate::fs::VersionedJson;
 
 const HOST_ASSET_CHUNK_BYTES_U32: NonZeroU32 = match NonZeroU32::new(2 * 1024 * 1024) {
     Some(v) => v,
@@ -36,7 +36,7 @@ pub struct HostAssetSlot(String);
 impl HostAssetSlot {
     pub fn parse(raw: &str) -> Result<Self, ClientError> {
         let normalized = validate_host_asset_slot(raw)
-            .map_err(|e| ClientError::from_vfs("host asset slot", &e))?;
+            .map_err(|e| ClientError::from_fs("host asset slot", &e))?;
         Ok(Self(normalized))
     }
 
@@ -163,7 +163,7 @@ async fn load_meta_classified(
     };
     match VersionedJson::decode_v1(&bytes, "decode host asset metadata") {
         Ok(meta) => Ok(LoadedHostAssetMeta::Valid(meta)),
-        Err(e @ VfsError::VersionTooNew { .. }) => Err(ClientError::new(
+        Err(e @ FsError::VersionTooNew { .. }) => Err(ClientError::new(
             ClientErrorCode::StorageVersionTooNew,
             e.to_string(),
         )),
@@ -215,7 +215,7 @@ async fn delete_revision_chunks(
 fn ensure_can_read_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientError> {
     let proc_ref = pm
         .process(pid)
-        .map_err(|e| ClientError::from_vfs("host asset read pid", &e))?;
+        .map_err(|e| ClientError::from_fs("host asset read pid", &e))?;
     if proc_ref.has_capability(&GrantedCapability::kernel_srv(
         KernelContract::HostAssetsRead,
     )) || proc_ref.has_capability(&GrantedCapability::kernel_srv(
@@ -233,7 +233,7 @@ fn ensure_can_read_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErro
 fn ensure_can_write_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientError> {
     let proc_ref = pm
         .process(pid)
-        .map_err(|e| ClientError::from_vfs("host asset write pid", &e))?;
+        .map_err(|e| ClientError::from_fs("host asset write pid", &e))?;
     if proc_ref.has_capability(&GrantedCapability::kernel_srv(
         KernelContract::HostAssetsWrite,
     )) {
@@ -246,10 +246,10 @@ fn ensure_can_write_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErr
     }
 }
 
-/// Streams a verified media file from `caller_pid`'s VFS namespace (including `/open/<handle>`
+/// Streams a verified media file from `caller_pid`'s FS namespace (including `/open/<handle>`
 /// mounts passed over userland `/srv`) into encrypted device-local 2 MiB chunks for `slot`.
 /// Strictly gated by `kernel.host.assets.write@1` with constant-memory streaming ingest.
-pub async fn commit_host_asset_from_vfs_path(
+pub async fn commit_host_asset_from_fs_path(
     fabric: &dyn FabricDataPlane,
     pm: &ProcessManager,
     caller_pid: u64,
@@ -260,15 +260,15 @@ pub async fn commit_host_asset_from_vfs_path(
     ensure_can_write_asset(pm, caller_pid)?;
     let caller = pm
         .process(caller_pid)
-        .map_err(|e| ClientError::from_vfs("commit host asset pid", &e))?;
-    let vfs_path = VfsPath::parse(raw_path)
-        .map_err(|e| ClientError::from_vfs("commit host asset path", &e))?;
+        .map_err(|e| ClientError::from_fs("commit host asset pid", &e))?;
+    let fs_path =
+        FsPath::parse(raw_path).map_err(|e| ClientError::from_fs("commit host asset path", &e))?;
     let st = caller
         .namespace
-        .stat(&vfs_path)
+        .stat(&fs_path)
         .await
-        .map_err(|e| ClientError::from_vfs("commit host asset stat", &e))?;
-    if st.kind == VfsNodeKind::Directory {
+        .map_err(|e| ClientError::from_fs("commit host asset stat", &e))?;
+    if st.kind == FsNodeKind::Directory {
         return Err(ClientError::new(
             ClientErrorCode::IsADirectory,
             "cannot use a directory as a host asset",
@@ -277,7 +277,7 @@ pub async fn commit_host_asset_from_vfs_path(
     if st.size == 0 {
         return Err(ClientError::invalid_input("host asset file is empty"));
     }
-    let file_name = sanitize_file_name(vfs_path.file_name().unwrap_or("asset"));
+    let file_name = sanitize_file_name(fs_path.file_name().unwrap_or("asset"));
 
     let _guard = write_mutex().lock().await;
     let prev = load_meta_for_mutation(fabric, &slot).await?;
@@ -293,9 +293,9 @@ pub async fn commit_host_asset_from_vfs_path(
         loop {
             let chunk = caller
                 .namespace
-                .read_range(&vfs_path, offset, HOST_ASSET_CHUNK_BYTES as u64)
+                .read_range(&fs_path, offset, HOST_ASSET_CHUNK_BYTES as u64)
                 .await
-                .map_err(|e| ClientError::from_vfs("commit host asset read", &e))?;
+                .map_err(|e| ClientError::from_fs("commit host asset read", &e))?;
             let eof = chunk.eof();
             let part = chunk.into_data();
             if header_sample.len() < 4096 && !part.is_empty() {
@@ -496,7 +496,7 @@ pub async fn read_host_asset_range(
     raw_slot: &str,
     offset: u64,
     len: u64,
-) -> Result<VfsReadChunkInfo, ClientError> {
+) -> Result<FsReadChunkInfo, ClientError> {
     read_host_asset_range_pinned(fabric, pm, caller_pid, raw_slot, None, offset, len).await
 }
 
@@ -510,7 +510,7 @@ pub async fn read_host_asset_range_pinned(
     expected_revision: Option<u64>,
     offset: u64,
     len: u64,
-) -> Result<VfsReadChunkInfo, ClientError> {
+) -> Result<FsReadChunkInfo, ClientError> {
     let slot = HostAssetSlot::parse(raw_slot)?;
     ensure_can_read_asset(pm, caller_pid)?;
     let Some(meta) = load_meta(fabric, &slot).await? else {
@@ -531,7 +531,7 @@ pub async fn read_host_asset_range_pinned(
     }
     let total = meta.size_bytes.get();
     if offset >= total {
-        return Ok(VfsReadChunkInfo {
+        return Ok(FsReadChunkInfo {
             data: Vec::new(),
             total_size: total,
             eof: true,
@@ -576,7 +576,7 @@ pub async fn read_host_asset_range_pinned(
         }
     }
 
-    Ok(VfsReadChunkInfo {
+    Ok(FsReadChunkInfo {
         data: out,
         total_size: total,
         eof: end >= total,

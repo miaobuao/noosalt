@@ -1,4 +1,4 @@
-//! Runtime Services & General `/srv` Capability Bus (`vfs`, `domains`, `pubsub`).
+//! Runtime Services & General `/srv` Capability Bus (`fs`, `domains`, `pubsub`).
 //! Zero single-app privileged services (`conversations`, `crdt.loro`, etc.).
 
 pub mod accounts;
@@ -8,6 +8,7 @@ pub mod content_type;
 pub mod driver;
 pub mod error;
 pub mod export;
+pub mod fs_watch;
 pub mod grants;
 pub mod host;
 pub mod host_assets;
@@ -27,7 +28,6 @@ pub mod space_meta;
 pub mod storage;
 pub mod streaming;
 pub mod sys_tree;
-pub mod vfs_watch;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,11 +39,11 @@ use peer_fabric::{
     FabricEvent, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
     Role, TypeId, UserId, WritePolicy,
 };
-use space_vfs::{Namespace, VfsError, VfsPath};
+use space_fs::{FsError, FsPath, Namespace};
 use tokio::sync::broadcast;
 
+use crate::fs::{SpaceFsBackend, ensure_volume_layout};
 use crate::projectors::{SpaceName, TYPE_CORE_DIR};
-use crate::vfs::{SpaceVfsBackend, ensure_volume_layout};
 
 pub use driver::{
     NetworkReconcileHook, OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver,
@@ -56,7 +56,7 @@ pub use sys_tree::{LazySysBackend, SysAssetFetcher, SysAssetFuture, SysAssetMeta
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SpaceOsError {
     Fabric(FabricError),
-    Vfs(VfsError),
+    Fs(FsError),
 }
 
 impl From<FabricError> for SpaceOsError {
@@ -65,9 +65,9 @@ impl From<FabricError> for SpaceOsError {
     }
 }
 
-impl From<VfsError> for SpaceOsError {
-    fn from(value: VfsError) -> Self {
-        Self::Vfs(value)
+impl From<FsError> for SpaceOsError {
+    fn from(value: FsError) -> Self {
+        Self::Fs(value)
     }
 }
 
@@ -84,7 +84,7 @@ pub struct SpaceHandle {
     pub domain: AccessDomainId,
     pub root_dir: ObjectId,
     pub data_dir: ObjectId,
-    pub mount_path: VfsPath,
+    pub mount_path: FsPath,
 }
 
 pub struct SpaceOs {
@@ -114,9 +114,9 @@ impl SpaceOs {
         initial_members: BTreeMap<UserId, GrantableRole>,
         creation_nonce: [u8; 32],
     ) -> Result<SpaceHandle, SpaceOsError> {
-        let mount_path = VfsPath::parse(mount_point)?;
+        let mount_path = FsPath::parse(mount_point)?;
         let parsed_name = SpaceName::parse(space_name)
-            .map_err(|_| VfsError::InvalidInput("invalid space name".into()))?;
+            .map_err(|_| FsError::InvalidInput("invalid space name".into()))?;
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain,
@@ -154,7 +154,7 @@ impl SpaceOs {
         initial_members: BTreeMap<UserId, GrantableRole>,
         creation_nonce: [u8; 32],
     ) -> Result<SpaceHandle, SpaceOsError> {
-        let mount_path = VfsPath::parse(mount_point)?;
+        let mount_path = FsPath::parse(mount_point)?;
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain: child_domain,
@@ -179,14 +179,14 @@ impl SpaceOs {
         creation_nonce: [u8; 32],
     ) -> Result<ObjectId, SpaceOsError> {
         let user = self.fabric.local_user().await?;
-        let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
+        let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| FsError::Backend(e.to_string()))?;
         let spec = ObjectGenesisV1 {
             type_id: dir_type,
             write_policy: WritePolicy::SubkeyAuthorOnly {
                 base: BaseWritePolicy::DomainEditors,
             },
             dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-                .map_err(|e| VfsError::Backend(format!("dag policy: {e:?}")))?,
+                .map_err(|e| FsError::Backend(format!("dag policy: {e:?}")))?,
             flags: ObjectFlags::NONE,
             creator_user: user,
             creation_nonce,
@@ -211,9 +211,9 @@ impl SpaceOs {
         &self,
         domain: AccessDomainId,
         root_dir: ObjectId,
-        mount_path: VfsPath,
-    ) -> Result<(), VfsError> {
-        let backend = Arc::new(SpaceVfsBackend::new(
+        mount_path: FsPath,
+    ) -> Result<(), FsError> {
+        let backend = Arc::new(SpaceFsBackend::new(
             Arc::clone(&self.fabric),
             domain,
             root_dir,
@@ -292,18 +292,18 @@ impl SpaceOs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::{LocalFsBackend, SpaceFsBackend};
     use crate::runtime_services::process::ProcessManager;
-    use crate::vfs::{LocalFsBackend, SpaceVfsBackend};
     use peer_fabric::SpaceId;
-    use space_vfs::StaticTreeBackend;
+    use space_fs::StaticTreeBackend;
 
-    /// Compile-time decoupling proof: core runtime and VFS subsystems depend strictly on
+    /// Compile-time decoupling proof: core runtime and FS subsystems depend strictly on
     /// `FabricDataPlane` and never require `FabricCeremonies` or `FabricStorageAdmin`.
     #[test]
     fn core_subsystems_construct_from_data_plane_only() {
         fn assert_constructible(dp: Arc<dyn FabricDataPlane>, sys: Arc<StaticTreeBackend>) {
             let _os = SpaceOs::new(Arc::clone(&dp));
-            let _space = SpaceVfsBackend::for_space(Arc::clone(&dp), SpaceId::from_bytes([1; 32]));
+            let _space = SpaceFsBackend::for_space(Arc::clone(&dp), SpaceId::from_bytes([1; 32]));
             let _local = LocalFsBackend::for_user_local(Arc::clone(&dp));
             let _pm = ProcessManager::new(dp, sys);
         }

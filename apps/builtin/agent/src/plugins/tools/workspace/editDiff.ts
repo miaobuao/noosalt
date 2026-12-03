@@ -56,7 +56,7 @@ export interface ResolvedFileEditSpans {
 const fileMutationQueues = new Map<string, Promise<void>>();
 
 /**
- * Serializes mutating operations targeting the same VFS path so concurrent
+ * Serializes mutating operations targeting the same FS path so concurrent
  * tool calls never race and clobber each other's writes.
  */
 export async function withFileMutationQueue<T>(

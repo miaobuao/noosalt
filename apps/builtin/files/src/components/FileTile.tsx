@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import type { VfsDirEntry } from "@spacekernel/sdk";
+import type { FsDirEntry } from "@spacekernel/sdk";
 import {
   AlertTriangleIcon,
   EllipsisIcon,
@@ -12,7 +12,7 @@ import type { FilesDict } from "../locales";
 import { FileThumbnail } from "./FileThumbnail";
 
 export interface FileTileProps {
-  item: VfsDirEntry;
+  item: FsDirEntry;
   fullPath: string;
   isAppPkg: boolean;
   canWrite: boolean;
@@ -24,11 +24,11 @@ export interface FileTileProps {
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
   onOpenDir: (fullPath: string) => void;
-  onOpenFile: (fullPath: string, forceChooser: boolean, item: VfsDirEntry) => void;
-  onResolveConflict?: (item: VfsDirEntry, fullPath: string) => void;
+  onOpenFile: (fullPath: string, forceChooser: boolean, item: FsDirEntry) => void;
+  onResolveConflict?: (item: FsDirEntry, fullPath: string) => void;
   onContextMenu: (
     e: MouseEvent,
-    item: VfsDirEntry,
+    item: FsDirEntry,
     fullPath: string,
   ) => void;
   onFolderDragOver?: (e: DragEvent, fullPath: string, name: string) => void;

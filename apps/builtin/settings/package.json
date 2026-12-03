@@ -60,7 +60,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/.meta",
               "mode": "rw"

@@ -35,11 +35,11 @@ impl ServiceBusState {
     ) -> Result<(), ClientError> {
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("srv.ready process", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.ready process", &e))?;
         let mut validated = BTreeSet::new();
         for raw in contracts {
             let cid = ContractId::parse_userland(&raw)
-                .map_err(|e| ClientError::from_vfs("srv.ready contract", &e))?;
+                .map_err(|e| ClientError::from_fs("srv.ready contract", &e))?;
             if !proc_ref.unit_provides.iter().any(|p| p == cid.as_str()) {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,
@@ -183,17 +183,17 @@ impl ServiceBusState {
         contract: &str,
     ) -> Result<Vec<ServiceInstanceInfo>, ClientError> {
         let cid = ContractId::parse_userland(contract)
-            .map_err(|e| ClientError::from_vfs("srv.listInstances contract", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.listInstances contract", &e))?;
         let _caller_proc = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("srv.listInstances process", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.listInstances process", &e))?;
         let cap_key =
             GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid.clone())))
                 .to_key();
         let perm = pm
             .permissions_query(pid, &PermissionTargetInput::Capability { key: cap_key })
             .await
-            .map_err(|e| ClientError::from_vfs("srv.listInstances permission", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.listInstances permission", &e))?;
         // `Granted` and `Prompt` may discover active instances; `Denied` is strictly rejected.
         if perm.state == PermissionStateKind::Denied {
             return Err(ClientError::new(
@@ -378,12 +378,12 @@ impl ServiceBusState {
             )));
         }
         let cid = ContractId::parse_userland(contract_raw)
-            .map_err(|e| ClientError::from_vfs("srv.connect contract", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.connect contract", &e))?;
         let contract = cid.as_str().to_owned();
 
         let caller_proc = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("srv.connect process", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.connect process", &e))?;
 
         // Enforce unified three-state `GrantStore` permission gate (`Granted` only; `Prompt`
         // NEVER silently pops UI on background `connect`).
@@ -392,7 +392,7 @@ impl ServiceBusState {
         let perm = pm
             .permissions_query(pid, &PermissionTargetInput::Capability { key: cap_key })
             .await
-            .map_err(|e| ClientError::from_vfs("srv.connect permission", &e))?;
+            .map_err(|e| ClientError::from_fs("srv.connect permission", &e))?;
         match perm.state {
             PermissionStateKind::Granted => {}
             PermissionStateKind::Prompt => {
@@ -464,7 +464,7 @@ impl ServiceBusState {
                 let provider = pm
                     .resolve_userland_contract_provider(target_space, &contract)
                     .await
-                    .map_err(|e| ClientError::from_vfs("srv.connect provider", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect provider", &e))?;
 
                 // Headless workers MUST NEVER activate a foreground Surface UI provider.
                 if provider.unit.kind == UnitKind::Surface
@@ -561,7 +561,7 @@ impl ServiceBusState {
 
                 let provider_proc = pm
                     .process(provider_pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect provider process", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect provider process", &e))?;
                 self.insert_userland_connection(fabric, pm, &caller_proc, &provider_proc, contract)
             }
         }
@@ -578,11 +578,11 @@ impl ServiceBusState {
         let _proc_ref = match kind {
             ServiceKind::Domains => pm
                 .ensure_domains_any(pid)
-                .map_err(|e| ClientError::from_vfs("srv.connect domains", &e))?,
+                .map_err(|e| ClientError::from_fs("srv.connect domains", &e))?,
             ServiceKind::DomainsGovernance => {
                 let p = pm
                     .process(pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect governance", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect governance", &e))?;
                 if !p.has_kernel_contract(KernelContract::DomainsGovernance) {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
@@ -594,7 +594,7 @@ impl ServiceBusState {
             ServiceKind::Pubsub => {
                 let p = pm
                     .process(pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect pubsub", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect pubsub", &e))?;
                 if !p.has_kernel_contract(KernelContract::Pubsub) {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
@@ -606,7 +606,7 @@ impl ServiceBusState {
             ServiceKind::Stream => {
                 let p = pm
                     .process(pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect stream", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect stream", &e))?;
                 if !p.has_kernel_contract(KernelContract::Stream) {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
@@ -618,7 +618,7 @@ impl ServiceBusState {
             ServiceKind::Pkg => {
                 let p = pm
                     .process(pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect pkg", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect pkg", &e))?;
                 let needs_manage = service_id == KernelContract::PkgManage.as_str();
                 let allowed = if needs_manage {
                     p.has_kernel_contract(KernelContract::PkgManage)
@@ -638,7 +638,7 @@ impl ServiceBusState {
             ServiceKind::Spaces => {
                 let p = pm
                     .process(pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect spaces", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect spaces", &e))?;
                 if !p.has_kernel_contract(KernelContract::SpacesRead) {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
@@ -650,7 +650,7 @@ impl ServiceBusState {
             ServiceKind::HostAssets => {
                 let p = pm
                     .process(pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect host.assets", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect host.assets", &e))?;
                 let needs_write = service_id == KernelContract::HostAssetsWrite.as_str();
                 let allowed = if needs_write {
                     p.has_kernel_contract(KernelContract::HostAssetsWrite)
@@ -668,11 +668,11 @@ impl ServiceBusState {
             }
             ServiceKind::Media => pm
                 .process(pid)
-                .map_err(|e| ClientError::from_vfs("srv.connect media", &e))?,
+                .map_err(|e| ClientError::from_fs("srv.connect media", &e))?,
             ServiceKind::Wm => {
                 let p = pm
                     .process(pid)
-                    .map_err(|e| ClientError::from_vfs("srv.connect wm", &e))?;
+                    .map_err(|e| ClientError::from_fs("srv.connect wm", &e))?;
                 if !p.has_kernel_contract(KernelContract::Wm) {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
@@ -683,10 +683,10 @@ impl ServiceBusState {
             }
             ServiceKind::PortalSecuritySpace => pm
                 .ensure_security_action(pid, KernelContract::PortalSecuritySpace)
-                .map_err(|e| ClientError::from_vfs("srv.connect portal.security.space", &e))?,
+                .map_err(|e| ClientError::from_fs("srv.connect portal.security.space", &e))?,
             ServiceKind::PortalSecurityAccount => pm
                 .ensure_security_action(pid, KernelContract::PortalSecurityAccount)
-                .map_err(|e| ClientError::from_vfs("srv.connect portal.security.account", &e))?,
+                .map_err(|e| ClientError::from_fs("srv.connect portal.security.account", &e))?,
         };
         let rec = self.insert(fabric, pid, kind)?;
         Ok(ServiceConnectionInfo {

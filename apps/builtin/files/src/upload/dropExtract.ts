@@ -66,7 +66,7 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-export function isValidVfsSegment(segment: string): boolean {
+export function isValidFsSegment(segment: string): boolean {
   if (!segment || segment === "." || segment === "..") return false;
   for (let i = 0; i < segment.length; i++) {
     const code = segment.charCodeAt(i);
@@ -209,7 +209,7 @@ export async function extractDroppedEntries(
     parentRel: string,
   ): Promise<void> {
     throwIfAborted(signal);
-    if (!isValidVfsSegment(entry.name)) {
+    if (!isValidFsSegment(entry.name)) {
       skippedCount++;
       return;
     }
@@ -256,7 +256,7 @@ export async function extractDroppedEntries(
     if (typeof relRaw === "string" && relRaw.length > 0) {
       const trimmed = relRaw.replace(/^\/+|\/+$/g, "");
       const segs = trimmed.split("/");
-      if (segs.length > 0 && segs.every((s) => isValidVfsSegment(s))) {
+      if (segs.length > 0 && segs.every((s) => isValidFsSegment(s))) {
         for (let i = 1; i < segs.length; i++) {
           dirSet.add(segs.slice(0, i).join("/"));
         }
@@ -265,7 +265,7 @@ export async function extractDroppedEntries(
       } else {
         skippedCount++;
       }
-    } else if (isValidVfsSegment(file.name)) {
+    } else if (isValidFsSegment(file.name)) {
       files.push({ relativePath: file.name, file });
       notifyProgress();
     } else {

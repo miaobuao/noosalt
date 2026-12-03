@@ -1,18 +1,18 @@
 /**
- * TanStack Query client + VFS-persisted TTL cache for `sys.agent`.
+ * TanStack Query client + FS-persisted TTL cache for `sys.agent`.
  *
  * Uses:
  * - `@opencode-ai/models` (lightweight 2.7 KB typed client; NEVER imports
  *   `@opencode-ai/models/snapshot` so there is zero 8.5 MB bundle bloat)
  * - `@tanstack/solid-query` + `@tanstack/query-persist-client-core` with a
- *   custom Space Kernel VFS persister (`/data/.cache/tanstack-query.json` or
+ *   custom Space Kernel FS persister (`/data/.cache/tanstack-query.json` or
  *   `/var/.cache/tanstack-query.json`) so caching works cleanly inside strict
  *   `sandbox="allow-scripts"` iframes with stale-while-revalidate / stale-if-error
  *   persistence (`staleTime = 24h`, persistent offline fallback — never deletes
  *   expired cache when offline or revalidation fails).
  * - Official `models.dev/logos/{provider}.svg` brand logos fetched through
  *   `api.http.fetch`, sanitized into `data:image/svg+xml` URIs (100% CSP-safe
- *   under `img-src data: blob:`), and persisted in VFS via TanStack Query.
+ *   under `img-src data: blob:`), and persisted in FS via TanStack Query.
  */
 import { Models, type ProviderMap } from "@opencode-ai/models";
 import { QueryClient } from "@tanstack/solid-query";
@@ -295,8 +295,8 @@ export async function fetchModelsDevProviderLogosStrict(
   return out;
 }
 
-export function createVfsQueryPersister(
-  vfs: SpaceKernelApi["vfs"],
+export function createFsQueryPersister(
+  fs: SpaceKernelApi["fs"],
   cacheDir: () => string,
 ): Persister {
   const cachePath = () => `${cacheDir()}/tanstack-query.json`;
@@ -304,18 +304,18 @@ export function createVfsQueryPersister(
     async persistClient(client: PersistedClient): Promise<void> {
       try {
         try {
-          await vfs.mkdir(cacheDir());
+          await fs.mkdir(cacheDir());
         } catch {
           // Directory exists
         }
-        await vfs.writeText(cachePath(), JSON.stringify(client));
+        await fs.writeText(cachePath(), JSON.stringify(client));
       } catch {
         // Ignore non-fatal cache write errors
       }
     },
     async restoreClient(): Promise<PersistedClient | undefined> {
       try {
-        const raw = await vfs.readText(cachePath());
+        const raw = await fs.readText(cachePath());
         const parsed = JSON.parse(raw) as PersistedClient;
         if (parsed && typeof parsed.timestamp === "number" && parsed.clientState) {
           return parsed;
@@ -327,7 +327,7 @@ export function createVfsQueryPersister(
     },
     async removeClient(): Promise<void> {
       try {
-        await vfs.remove(cachePath());
+        await fs.remove(cachePath());
       } catch {
         // Ignore missing cache file
       }
@@ -336,7 +336,7 @@ export function createVfsQueryPersister(
 }
 
 export function createAgentQueryClient(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   cacheDir: () => string,
 ): { queryClient: QueryClient; restorePromise: Promise<void>; unsubscribe: () => void } {
   const queryClient = new QueryClient({
@@ -349,7 +349,7 @@ export function createAgentQueryClient(
       },
     },
   });
-  const persister = createVfsQueryPersister(vfs, cacheDir);
+  const persister = createFsQueryPersister(fs, cacheDir);
   const [unsubscribe, restorePromise] = persistQueryClient({
     queryClient,
     persister,

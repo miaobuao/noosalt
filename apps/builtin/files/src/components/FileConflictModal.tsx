@@ -73,7 +73,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
     setTab("diff");
     setMergeDirty(false);
 
-    loadConflictTips(spacekernel.vfs, t.fullPath)
+    loadConflictTips(spacekernel.fs, t.fullPath)
       .then((loaded) => {
         if (cancelled) return;
         setTips(loaded);
@@ -364,7 +364,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                           const chosen = leftTip();
                           if (!chosen) return;
                           void runResolution(() =>
-                            resolveKeepVersion(spacekernel.vfs, t().fullPath, allHexes(), chosen.versionHex),
+                            resolveKeepVersion(spacekernel.fs, t().fullPath, allHexes(), chosen.versionHex),
                           );
                         }}
                       >
@@ -378,7 +378,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                           const chosen = rightTip();
                           if (!chosen) return;
                           void runResolution(() =>
-                            resolveKeepVersion(spacekernel.vfs, t().fullPath, allHexes(), chosen.versionHex),
+                            resolveKeepVersion(spacekernel.fs, t().fullPath, allHexes(), chosen.versionHex),
                           );
                         }}
                       >
@@ -394,7 +394,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                           if (!primary || !secondary || primary.versionHex === secondary.versionHex) return;
                           void runResolution(() =>
                             resolveSaveBoth(
-                              spacekernel.vfs,
+                              spacekernel.fs,
                               t().fullPath,
                               allHexes(),
                               primary.versionHex,
@@ -418,7 +418,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
                             return;
                           }
                           void runResolution(() =>
-                            resolveManualMergeText(spacekernel.vfs, t().fullPath, allHexes(), mergedText()),
+                            resolveManualMergeText(spacekernel.fs, t().fullPath, allHexes(), mergedText()),
                           );
                         }}
                       >

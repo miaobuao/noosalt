@@ -420,7 +420,7 @@ const MUTATED_WORKSPACE_OPT0_CONFIG_ARGS = [
   'node-substrate',
   'driver-storage',
   'peer-fabric',
-  'space-vfs',
+  'space-fs',
 ].flatMap((pkg) => ['--config', `profile.test.package.${pkg}.opt-level=0`]);
 
 function runCargoAsync(cargoArgs, { cwd, env }) {

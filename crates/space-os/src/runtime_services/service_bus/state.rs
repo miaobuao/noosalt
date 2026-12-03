@@ -555,7 +555,7 @@ impl ServiceBusState {
     }
 
     /// Prunes any `pubsub` subscriptions and `stream` listeners/handles on `pid` whose per-mount
-    /// `VfsPathAnchor` is no longer valid (mount unbound, replaced, downgraded, or shadowed).
+    /// `FsPathAnchor` is no longer valid (mount unbound, replaced, downgraded, or shadowed).
     pub(crate) fn prune_for_pid(&self, pid: u64, pm: &ProcessManager) -> DroppedBusResources {
         let Ok(proc_ref) = pm.process(pid) else {
             return self.remove_pids(&[pid]);
@@ -708,7 +708,7 @@ impl ServiceBusState {
                         continue;
                     }
                     let event_json =
-                        format_ephemeral_event_json(msg, &sub.sub_id, sub.anchor.vfs_path.as_str());
+                        format_ephemeral_event_json(msg, &sub.sub_id, sub.anchor.fs_path.as_str());
                     out.push(ServiceEvent {
                         pid: entry.pid,
                         connection_id: entry.connection_id.clone(),

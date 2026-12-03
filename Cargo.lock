@@ -3820,8 +3820,8 @@ dependencies = [
  "protocol-core",
  "replica-kernel",
  "serde_json",
+ "space-fs",
  "space-os",
- "space-vfs",
  "sys-apps",
  "tokio",
  "web-time",
@@ -5783,6 +5783,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "space-fs"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "space-host"
 version = "0.1.0"
 dependencies = [
@@ -5827,8 +5839,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "space-fs",
  "space-shell",
- "space-vfs",
  "tokio",
  "unicode-normalization",
  "wasm-bindgen-test",
@@ -5846,7 +5858,7 @@ dependencies = [
  "send_wrapper",
  "serde",
  "serde_json",
- "space-vfs",
+ "space-fs",
  "tokio",
  "wasm-bindgen-test",
  "web-time",
@@ -5860,22 +5872,10 @@ dependencies = [
  "send_wrapper",
  "serde",
  "serde_json",
+ "space-fs",
  "space-shell",
- "space-vfs",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-bindgen-test",
-]
-
-[[package]]
-name = "space-vfs"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.4.3",
- "proptest",
- "serde",
- "serde_json",
- "tokio",
  "wasm-bindgen-test",
 ]
 

@@ -170,7 +170,7 @@ export const en = {
   settingsTabModels: "AI Models",
   settingsTabMcp: "MCP Servers",
   refreshCatalogTooltip: "Refresh model catalog",
-  keysEncryptedVfsHint: "End-to-end encrypted",
+  keysEncryptedFsHint: "End-to-end encrypted",
   closeLabel: "Back",
   deleteLabel: "Delete",
   enabledLabel: "Enabled",

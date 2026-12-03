@@ -131,7 +131,7 @@ run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
   "cargo clippy -p node-bootstrap -p host-wasm --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,host-wasm/web-lazy-sys-apps --locked -- -D warnings",
   "bash -lc '! cargo tree -p host-wasm --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq \"\\\\b(bashkit|space-shell|loro)\\\\b\"'",
-  "node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p host-wasm -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked",
+  "node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p host-wasm -p space-os -p space-shell -p space-shell-wasm -p space-fs --lib --target wasm32-unknown-unknown --locked",
 ]
 
 [tasks.check-wasm.env]
@@ -178,7 +178,7 @@ run = "cargo check --manifest-path fuzz/Cargo.toml"
 
 [tasks.check-kani]
 description = "Run parallel Kani bounded symbolic proofs (including Dolev-Yao stubbing) across core crates"
-run = "node verification/kani/run.mjs replica-kernel:stubbing protocol-core space-vfs space-os peer-fabric node-substrate space-shell"
+run = "node verification/kani/run.mjs replica-kernel:stubbing protocol-core space-fs space-os peer-fabric node-substrate space-shell"
 
 [tasks.check-code-mutations]
 description = "Run cross-layer Rust security code-level mutation gate (proves real tests kill deleted security checks)"

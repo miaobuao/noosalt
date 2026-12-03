@@ -37,12 +37,12 @@ function targetUniqueKey(subject: SubjectPermissions, target: PermissionTarget):
   return `${base}|handle:${target.handleId}`;
 }
 
-function parseVfsMountKey(key: string): { mode: "ro" | "rw"; path: string } | null {
-  if (key.startsWith("vfs:mount:rw:")) {
-    return { mode: "rw", path: key.slice("vfs:mount:rw:".length) || "/" };
+function parseFsMountKey(key: string): { mode: "ro" | "rw"; path: string } | null {
+  if (key.startsWith("fs:mount:rw:")) {
+    return { mode: "rw", path: key.slice("fs:mount:rw:".length) || "/" };
   }
-  if (key.startsWith("vfs:mount:ro:")) {
-    return { mode: "ro", path: key.slice("vfs:mount:ro:".length) || "/" };
+  if (key.startsWith("fs:mount:ro:")) {
+    return { mode: "ro", path: key.slice("fs:mount:ro:".length) || "/" };
   }
   return null;
 }
@@ -65,7 +65,7 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
     const host = key.slice("io:http:".length);
     return host === "*" ? dict.permCapHttpAny : dict.permCapHttpHost(host);
   }
-  const mount = parseVfsMountKey(key);
+  const mount = parseFsMountKey(key);
   if (mount) {
     const rw = mount.mode === "rw";
     if (mount.path === "/") return dict.permCapMountRoot(rw);
@@ -80,7 +80,7 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
       return dict.permCapShell;
     case "io:media:microphone":
       return dict.permCapMicrophone;
-    case "vfs:local":
+    case "fs:local":
       return dict.permCapLocalStorage;
     case "srv:connect:kernel.portal.pick@1":
       return dict.permCapPortalPick;
@@ -278,7 +278,7 @@ export function PermissionsSection(props: PermissionsSectionProps) {
                             const isBusy = () => props.busyKey === key;
                             const mountInfo = () =>
                               entry.target.kind === "capability"
-                                ? parseVfsMountKey(entry.target.key)
+                                ? parseFsMountKey(entry.target.key)
                                 : null;
                             const effectiveBinding = (): SpaceBinding =>
                               entry.spaceBinding ??

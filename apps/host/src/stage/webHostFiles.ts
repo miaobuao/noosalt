@@ -1,4 +1,4 @@
-import { HostClientError, type PickedHandleInfo, type VfsMountInfo } from "../transport/types.ts";
+import { HostClientError, type PickedHandleInfo, type FsMountInfo } from "../transport/types.ts";
 
 export interface FsaWritableStream {
   write(data: Uint8Array | { type: "write"; position?: number; data: Uint8Array }): Promise<void>;
@@ -387,8 +387,8 @@ export class WebPickedFileStore {
     return out;
   }
 
-  listMountsForPid(pid: number): VfsMountInfo[] {
-    const out: VfsMountInfo[] = [];
+  listMountsForPid(pid: number): FsMountInfo[] {
+    const out: FsMountInfo[] = [];
     for (const entry of this.handles.values()) {
       if (entry.pid === pid && !entry.revoked) {
         out.push({

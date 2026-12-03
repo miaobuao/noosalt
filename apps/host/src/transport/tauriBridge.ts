@@ -10,7 +10,7 @@ import {
   type NativeSpawnedSurface,
   type NativeUiRpcRequest,
   type PickedHandleInfo,
-  type VfsMountInfo,
+  type FsMountInfo,
   type WatchBatch,
 } from "./types.ts";
 
@@ -153,7 +153,7 @@ export class TauriHostBridge implements HostBridge {
   }): Promise<{
     status: "granted" | "cancelled" | "unsupported";
     handles: PickedHandleInfo[];
-    mounts: VfsMountInfo[];
+    mounts: FsMountInfo[];
   }> {
     return tauriInvoke("host_pick_and_grant_os_handles", { req: args });
   }

@@ -20,11 +20,11 @@ use peer_fabric::{
     derive_user_blind_mailbox, derive_user_drop_bucket, select_drop_custodians,
     solve_first_write_pow,
 };
+use space_fs::FsPath;
 use space_os::{
     AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DomainControlOp, DomainGenesisSpec,
     ObjectFlags, ObjectGenesisV1, SpaceOs, TypeId,
 };
-use space_vfs::VfsPath;
 
 struct DropTestNode {
     user: UserIdentity,
@@ -328,7 +328,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     let ns_alice = alice.os.namespace();
     ns_alice
         .write(
-            &VfsPath::parse("/secret/plan.txt").expect("path"),
+            &FsPath::parse("/secret/plan.txt").expect("path"),
             b"top-secret offline payload",
         )
         .await
@@ -514,12 +514,12 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .mount_space(
             child_domain,
             child_handle.root_dir,
-            VfsPath::parse("/secret").expect("mp"),
+            FsPath::parse("/secret").expect("mp"),
         )
         .expect("mount");
     let ns_carol = carol.os.namespace();
     let content = ns_carol
-        .read(&VfsPath::parse("/secret/plan.txt").expect("p"))
+        .read(&FsPath::parse("/secret/plan.txt").expect("p"))
         .await
         .expect("carol read secret");
     assert_eq!(content, b"top-secret offline payload");
@@ -544,7 +544,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     let before_ids: BTreeSet<_> = child_records.iter().map(|r| r.record_id()).collect();
     ns_alice
         .write(
-            &VfsPath::parse("/secret/plan.txt").expect("path"),
+            &FsPath::parse("/secret/plan.txt").expect("path"),
             b"live zero-polling push update",
         )
         .await
@@ -648,7 +648,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     })
     .await;
     let updated = ns_carol
-        .read(&VfsPath::parse("/secret/plan.txt").expect("p"))
+        .read(&FsPath::parse("/secret/plan.txt").expect("p"))
         .await
         .expect("read v2");
     assert_eq!(updated, b"live zero-polling push update");
@@ -842,7 +842,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
     let ns_alice = alice.os.namespace();
     ns_alice
         .write(
-            &VfsPath::parse("/grp/msg.txt").expect("p"),
+            &FsPath::parse("/grp/msg.txt").expect("p"),
             b"for offline carol",
         )
         .await
@@ -2679,7 +2679,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
 
 #[tokio::test]
 async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_offline_update() {
-    use space_vfs::VfsBackend;
+    use space_fs::FsBackend;
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(88, 1_760_000_000_000));
@@ -2771,7 +2771,7 @@ async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_of
         .os
         .namespace()
         .write(
-            &VfsPath::parse("/priv/offline.txt").unwrap(),
+            &FsPath::parse("/priv/offline.txt").unwrap(),
             b"auto-delivered",
         )
         .await
@@ -2803,8 +2803,8 @@ async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_of
     let mut delivered = false;
     for _ in 0..40 {
         let backend =
-            space_os::vfs::SpaceVfsBackend::for_domain(Arc::clone(&carol_facade), child_domain);
-        if let Ok(bytes) = backend.read(&VfsPath::parse("/offline.txt").unwrap()).await
+            space_os::fs::SpaceFsBackend::for_domain(Arc::clone(&carol_facade), child_domain);
+        if let Ok(bytes) = backend.read(&FsPath::parse("/offline.txt").unwrap()).await
             && bytes == b"auto-delivered"
         {
             delivered = true;

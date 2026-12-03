@@ -5,7 +5,7 @@ import {
   localizeError,
   localizeSpaceKernelErrorCode,
   type SpaceKernelErrorCode,
-  type VfsMountInfo,
+  type FsMountInfo,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -13,7 +13,7 @@ import {
   detectImageMimeFromBytes,
   inferMimeType,
   prepareAttachmentsForLlm,
-  stageAttachmentToVfs,
+  stageAttachmentToFs,
   uint8ArrayToBase64,
   type AttachmentOrigin,
   type StagedAttachment,
@@ -351,7 +351,7 @@ export function useAgentState() {
   >({});
   const [isAttachingFiles, setIsAttachingFiles] = createSignal(false);
   const [isComposerDragOver, setIsComposerDragOver] = createSignal(false);
-  const [vfsPreviewUrlCache, setVfsPreviewUrlCache] = createSignal<
+  const [fsPreviewUrlCache, setFsPreviewUrlCache] = createSignal<
     Record<string, string>
   >({});
   const [lightboxImage, setLightboxImage] = createSignal<{
@@ -360,7 +360,7 @@ export function useAgentState() {
   } | null>(null);
   const [copiedMsgKey, setCopiedMsgKey] = createSignal<string | null>(null);
 
-  const loadingVfsPreviews = new Set<string>();
+  const loadingFsPreviews = new Set<string>();
   const uiPrefsStore = createJsonPrefsStore<{ sidebarOpen: boolean }>({
     path: "/var/agent-ui-prefs.json",
     defaultValue: () => ({ sidebarOpen: true }),
@@ -450,7 +450,7 @@ export function useAgentState() {
     }
   };
 
-  const ctxMounts = createMemo<VfsMountInfo[]>(() =>
+  const ctxMounts = createMemo<FsMountInfo[]>(() =>
     (meta().mounts ?? []).filter(isWorkspaceHandleMount),
   );
   const ctxMountsKey = createMemo(() =>
@@ -1066,7 +1066,7 @@ export function useAgentState() {
     const walk = async (dir: string, depth: number) => {
       if (depth > 3 || collected.length >= 160) return;
       try {
-        const items = await api.vfs.readdir(dir);
+        const items = await api.fs.readdir(dir);
         for (const item of items) {
           if (item.name.startsWith(".")) continue;
           const full = `${dir}/${item.name}`;
@@ -1846,7 +1846,7 @@ export function useAgentState() {
       }
     }
     for (const att of Object.values(currentStagedMap)) {
-      if (!seenIds.has(att.id) && text.includes(att.vfsPath)) {
+      if (!seenIds.has(att.id) && text.includes(att.fsPath)) {
         seenIds.add(att.id);
         matchedAttachments.push(att);
       }
@@ -1888,7 +1888,7 @@ export function useAgentState() {
       const attachmentRefs: AttachmentRef[] = matchedAttachments.map((a) => ({
         id: a.id,
         name: a.name,
-        vfsPath: a.vfsPath,
+        fsPath: a.fsPath,
         mimeType: a.mimeType,
         kind: a.kind,
         sizeBytes: a.sizeBytes,
@@ -2089,7 +2089,7 @@ export function useAgentState() {
     const refsToInsert = [];
     try {
       for (const item of items) {
-        const staged = await stageAttachmentToVfs(api.vfs, {
+        const staged = await stageAttachmentToFs(api.fs, {
           storageMode: mode,
           sessionId,
           name: item.name,
@@ -2100,9 +2100,9 @@ export function useAgentState() {
         const previewUrl =
           staged.kind === "image" ? staged.previewUrl : undefined;
         if (previewUrl) {
-          setVfsPreviewUrlCache((prev) => ({
+          setFsPreviewUrlCache((prev) => ({
             ...prev,
-            [staged.vfsPath]: previewUrl,
+            [staged.fsPath]: previewUrl,
           }));
         }
         setStagedAttachmentsById((prev) => ({ ...prev, [staged.id]: staged }));
@@ -2110,7 +2110,7 @@ export function useAgentState() {
           id: staged.id,
           kind: staged.kind,
           label: staged.name,
-          vfsPath: staged.vfsPath,
+          fsPath: staged.fsPath,
           previewUrl,
           sizeBytes: staged.sizeBytes,
         });
@@ -2161,7 +2161,7 @@ export function useAgentState() {
           const payloads = await Promise.all(
             picked.map(async (h) => ({
               name: h.displayName,
-              bytes: await api.vfs.readBytes(h.path),
+              bytes: await api.fs.readBytes(h.path),
             })),
           );
           await stageAndInsertFiles(payloads, insertion, "attachment");
@@ -2177,20 +2177,20 @@ export function useAgentState() {
     fileInputEl?.click();
   };
 
-  const ensureVfsImagePreviewUrl = async (vfsPath: string) => {
-    if (!vfsPath || vfsPreviewUrlCache()[vfsPath] || loadingVfsPreviews.has(vfsPath)) {
+  const ensureFsImagePreviewUrl = async (fsPath: string) => {
+    if (!fsPath || fsPreviewUrlCache()[fsPath] || loadingFsPreviews.has(fsPath)) {
       return;
     }
-    loadingVfsPreviews.add(vfsPath);
+    loadingFsPreviews.add(fsPath);
     try {
-      const bytes = await api.vfs.readBytes(vfsPath);
-      const mime = detectImageMimeFromBytes(bytes) ?? inferMimeType(vfsPath, "image/png");
+      const bytes = await api.fs.readBytes(fsPath);
+      const mime = detectImageMimeFromBytes(bytes) ?? inferMimeType(fsPath, "image/png");
       const url = `data:${mime};base64,${uint8ArrayToBase64(bytes)}`;
-      setVfsPreviewUrlCache((prev) => ({ ...prev, [vfsPath]: url }));
+      setFsPreviewUrlCache((prev) => ({ ...prev, [fsPath]: url }));
     } catch {
       // Missing preview falls back cleanly to icon placeholder
     } finally {
-      loadingVfsPreviews.delete(vfsPath);
+      loadingFsPreviews.delete(fsPath);
     }
   };
 
@@ -2569,7 +2569,7 @@ export function useAgentState() {
         }
         for (const watchPath of desired) {
           if (activeWatches.has(watchPath) || disposed) continue;
-          void api.vfs
+          void api.fs
             .watch(
               watchPath,
               () => {
@@ -2944,8 +2944,8 @@ export function useAgentState() {
     copiedMsgKey,
     handleCopyMessage,
     getTurnSpeedMetrics,
-    ensureVfsImagePreviewUrl,
-    vfsPreviewUrlCache,
+    ensureFsImagePreviewUrl,
+    fsPreviewUrlCache,
     lightboxImage,
     setLightboxImage,
     abortActiveWork,

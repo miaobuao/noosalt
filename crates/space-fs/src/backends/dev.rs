@@ -1,8 +1,8 @@
 use serde::Serialize;
 
 use crate::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsSegment, VfsStat, clamp_byte_range,
+    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
+    ScopedFuture, clamp_byte_range,
 };
 
 #[derive(Serialize)]
@@ -34,13 +34,13 @@ impl DevBackend {
     }
 }
 
-impl VfsBackend for DevBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for DevBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             match path.as_str() {
-                "/" => Ok(VfsStat {
+                "/" => Ok(FsStat {
                     path: path.clone(),
-                    kind: VfsNodeKind::Directory,
+                    kind: FsNodeKind::Directory,
                     size: 0,
                     readonly: true,
                     version_hex: None,
@@ -49,9 +49,9 @@ impl VfsBackend for DevBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 }),
-                "/null" => Ok(VfsStat {
+                "/null" => Ok(FsStat {
                     path: path.clone(),
-                    kind: VfsNodeKind::File,
+                    kind: FsNodeKind::File,
                     size: 0,
                     readonly: false,
                     version_hex: None,
@@ -60,9 +60,9 @@ impl VfsBackend for DevBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 }),
-                "/random" => Ok(VfsStat {
+                "/random" => Ok(FsStat {
                     path: path.clone(),
-                    kind: VfsNodeKind::File,
+                    kind: FsNodeKind::File,
                     size: 32,
                     readonly: true,
                     version_hex: None,
@@ -71,9 +71,9 @@ impl VfsBackend for DevBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 }),
-                "/session" => Ok(VfsStat {
+                "/session" => Ok(FsStat {
                     path: path.clone(),
-                    kind: VfsNodeKind::File,
+                    kind: FsNodeKind::File,
                     size: self.session_info_json.len() as u64,
                     readonly: true,
                     version_hex: None,
@@ -82,27 +82,27 @@ impl VfsBackend for DevBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 }),
-                _ => Err(VfsError::NotFound),
+                _ => Err(FsError::NotFound),
             }
         })
     }
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             if !path.is_root() {
                 return if matches!(path.as_str(), "/null" | "/random" | "/session") {
-                    Err(VfsError::NotADirectory)
+                    Err(FsError::NotADirectory)
                 } else {
-                    Err(VfsError::NotFound)
+                    Err(FsError::NotFound)
                 };
             }
             Ok(vec![
-                VfsDirEntry {
-                    name: VfsSegment::parse("null")?,
-                    kind: VfsNodeKind::File,
+                FsDirEntry {
+                    name: FsSegment::parse("null")?,
+                    kind: FsNodeKind::File,
                     size: 0,
                     readonly: false,
                     version_hex: None,
@@ -111,9 +111,9 @@ impl VfsBackend for DevBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 },
-                VfsDirEntry {
-                    name: VfsSegment::parse("random")?,
-                    kind: VfsNodeKind::File,
+                FsDirEntry {
+                    name: FsSegment::parse("random")?,
+                    kind: FsNodeKind::File,
                     size: 32,
                     readonly: true,
                     version_hex: None,
@@ -122,9 +122,9 @@ impl VfsBackend for DevBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 },
-                VfsDirEntry {
-                    name: VfsSegment::parse("session")?,
-                    kind: VfsNodeKind::File,
+                FsDirEntry {
+                    name: FsSegment::parse("session")?,
+                    kind: FsNodeKind::File,
                     size: self.session_info_json.len() as u64,
                     readonly: true,
                     version_hex: None,
@@ -137,67 +137,67 @@ impl VfsBackend for DevBackend {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             match path.as_str() {
-                "/" => Err(VfsError::IsADirectory),
+                "/" => Err(FsError::IsADirectory),
                 "/null" => Ok(Vec::new()),
                 "/random" => {
                     let mut bytes = [0_u8; 32];
                     getrandom::fill(&mut bytes)
-                        .map_err(|_| VfsError::Backend("entropy unavailable".into()))?;
+                        .map_err(|_| FsError::Backend("entropy unavailable".into()))?;
                     Ok(bytes.to_vec())
                 }
                 "/session" => Ok(self.session_info_json.clone()),
-                _ => Err(VfsError::NotFound),
+                _ => Err(FsError::NotFound),
             }
         })
     }
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             let bytes = self.read(path).await?;
             let total_size = bytes.len() as u64;
             let (start, end, eof) = clamp_byte_range(total_size, offset, len);
             let s = usize::try_from(start).unwrap_or(bytes.len());
             let e = usize::try_from(end).unwrap_or(bytes.len());
-            VfsReadChunk::new(bytes[s..e].to_vec(), total_size, eof)
+            FsReadChunk::new(bytes[s..e].to_vec(), total_size, eof)
         })
     }
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             match path.as_str() {
                 "/null" => Ok(()),
-                "/" => Err(VfsError::IsADirectory),
-                "/random" | "/session" => Err(VfsError::ReadOnly),
-                _ => Err(VfsError::NotFound),
+                "/" => Err(FsError::IsADirectory),
+                "/random" | "/session" => Err(FsError::ReadOnly),
+                _ => Err(FsError::NotFound),
             }
         })
     }
 
-    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
-    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn rename<'a>(
         &'a self,
-        _from: &'a VfsPath,
-        _to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _from: &'a FsPath,
+        _to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 }

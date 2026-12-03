@@ -1,7 +1,7 @@
 import {
   openCrdtBundle,
   type CrdtBundleHandle,
-  type CrdtBundleVfs,
+  type CrdtBundleFs,
   type PubsubServiceConnection,
 } from "@spacekernel/sdk";
 import type {
@@ -19,7 +19,7 @@ import {
 } from "../core/model.ts";
 
 export interface SpaceKernelBoardAdapterOptions {
-  vfs: CrdtBundleVfs;
+  fs: CrdtBundleFs;
   bundleDir: string;
   pubsub?: PubsubServiceConnection | null;
   channel: string;
@@ -97,7 +97,7 @@ export function createSpaceKernelBoardAdapter(
 
   const readyPromise: Promise<CrdtBundleHandle<BoardCrdtState, BoardCrdtDelta> | null> =
     openCrdtBundle({
-      vfs: options.vfs,
+      fs: options.fs,
       bundleDir: options.bundleDir,
       codec: boardCrdtCodec,
       pubsub: options.pubsub,

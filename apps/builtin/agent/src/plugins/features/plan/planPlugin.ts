@@ -39,7 +39,7 @@ function sanitizeId(raw: string): string {
 }
 
 export function createPlanPlugin(
-  vfs: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeText" | "readText">,
+  fs: Pick<SpaceKernelApi["fs"], "mkdir" | "writeText" | "readText">,
 ): Plugin {
   return {
     id: "feature:plan",
@@ -78,7 +78,7 @@ export function createPlanPlugin(
           name: "propose_plan",
           label: "Propose Plan",
           description:
-            "Persist a structured Markdown implementation plan to VFS and request user approval. When approved, interactionMode commits to default on the next step boundary.",
+            "Persist a structured Markdown implementation plan to FS and request user approval. When approved, interactionMode commits to default on the next step boundary.",
           parameters: proposePlanParamsSchema,
           execute: async (_callId, rawParams) => {
             const params = rawParams as { title: string; markdown: string };
@@ -97,11 +97,11 @@ export function createPlanPlugin(
             const planPath = `${threadDir}/${planId}.md`;
 
             if (baseRoot === "/var") {
-              await vfs.mkdir("/var").catch(() => {});
+              await fs.mkdir("/var").catch(() => {});
             }
-            await vfs.mkdir(rootDir).catch(() => {});
-            await vfs.mkdir(threadDir).catch(() => {});
-            await vfs.writeText(planPath, markdown);
+            await fs.mkdir(rootDir).catch(() => {});
+            await fs.mkdir(threadDir).catch(() => {});
+            await fs.writeText(planPath, markdown);
 
             const now = Date.now();
             await threads.patchMeta(ctx.threadId, {
@@ -403,7 +403,7 @@ export function createPlanPlugin(
 
         async readPlanMarkdown(path) {
           try {
-            return await vfs.readText(path);
+            return await fs.readText(path);
           } catch {
             return null;
           }

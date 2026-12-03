@@ -198,7 +198,7 @@ test("enforces one-shot hostPort guard against duplicate init messages", async (
   assert.equal(secondPort.started, false);
   assert.equal(api.info().appId, "sys.first");
 
-  const callP = api.vfs.stat("/space/a.txt");
+  const callP = api.fs.stat("/space/a.txt");
   await Promise.resolve();
   assert.equal(firstPort.sent.length, 1);
   assert.equal(secondPort.sent.length, 0);
@@ -292,7 +292,7 @@ test("collects deduplicated transferable ArrayBuffers for full views and skips s
   await api.ready();
 
   const bytes = new Uint8Array([10, 20, 30]);
-  const writeP = api.vfs.writeBytes("/space/bin.dat", bytes);
+  const writeP = api.fs.writeBytes("/space/bin.dat", bytes);
   await Promise.resolve();
   assert.equal(port.sent.length, 1);
   assert.deepEqual(port.sent[0].transferables, [bytes.buffer]);
@@ -300,7 +300,7 @@ test("collects deduplicated transferable ArrayBuffers for full views and skips s
   await writeP;
 
   const partial = new Uint8Array(10).subarray(2, 5);
-  const partialP = api.vfs.writeBytes("/space/slice.dat", partial);
+  const partialP = api.fs.writeBytes("/space/slice.dat", partial);
   await Promise.resolve();
   assert.equal(port.sent.length, 2);
   assert.equal(port.sent[1].transferables, undefined);
@@ -344,7 +344,7 @@ test("native loopback transport uses binary framing, X-SpaceKernel-Token, replac
     const ct = init.headers["Content-Type"];
     if (ct === SPACEKERNEL_FRAME_MIME) {
       const { header, payload } = decodeBinaryRpcFrame(init.body);
-      if (header.method === "vfs.write") {
+      if (header.method === "fs.write") {
         assert.deepEqual(Array.from(payload), [0, 1, 2, 255]);
         return new Response(JSON.stringify({ ok: true, result: null }), {
           status: 200,
@@ -370,7 +370,7 @@ test("native loopback transport uses binary framing, X-SpaceKernel-Token, replac
       }
     }
     const parsed = JSON.parse(init.body);
-    if (parsed.method === "vfs.read") {
+    if (parsed.method === "fs.read") {
       const replyFrame = encodeBinaryRpcFrame(
         { ok: true, binaryMode: "field", binaryKey: "bytes", result: {} },
         new Uint8Array([9, 8, 7]),
@@ -413,14 +413,14 @@ test("native loopback transport uses binary framing, X-SpaceKernel-Token, replac
         },
       );
     }
-    if (parsed.method === "vfs.mkdir") {
+    if (parsed.method === "fs.mkdir") {
       mkdirParams.push(parsed.params);
       return new Response(JSON.stringify({ ok: true, result: null }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
     }
-    if (parsed.method === "vfs.stat") {
+    if (parsed.method === "fs.stat") {
       return new Response(
         JSON.stringify({
           ok: true,
@@ -494,11 +494,11 @@ test("native loopback transport uses binary framing, X-SpaceKernel-Token, replac
   assert.equal(wmEvents[0].kind, "target-updated");
   assert.equal(wmEvents[0].pid, 77);
 
-  await api.vfs.writeBytes("/space/raw.bin", new Uint8Array([0, 1, 2, 255]));
+  await api.fs.writeBytes("/space/raw.bin", new Uint8Array([0, 1, 2, 255]));
   assert.equal(fetchCalls[0].init.headers["X-SpaceKernel-Token"], "secret-rpc-token");
   assert.equal(fetchCalls[0].init.headers["Content-Type"], SPACEKERNEL_FRAME_MIME);
 
-  const readBack = await api.vfs.readBytes("/space/raw.bin");
+  const readBack = await api.fs.readBytes("/space/raw.bin");
   assert.deepEqual(Array.from(readBack), [9, 8, 7]);
 
   const ptyRes = await api.shell.ptyWrite(1, new Uint8Array([108, 115, 10]));
@@ -513,13 +513,13 @@ test("native loopback transport uses binary framing, X-SpaceKernel-Token, replac
   assert.equal(picked[1].displayName, "b.bin");
   assert.equal(picked[1].path, "/open/hi_2/b.bin");
 
-  await api.vfs.mkdir("/space/apps", { writePolicy: "managers_only" });
-  await api.vfs.mkdir("/space/default");
+  await api.fs.mkdir("/space/apps", { writePolicy: "managers_only" });
+  await api.fs.mkdir("/space/default");
   assert.deepEqual(mkdirParams, [
     { path: "/space/apps", writePolicy: "managers_only" },
     { path: "/space/default" },
   ]);
-  const st = await api.vfs.stat("/space/apps");
+  const st = await api.fs.stat("/space/apps");
   assert.equal(st.writePolicy, "managers_only");
   assert.equal(st.creatorUserHex, "aa");
   await api.wm.setActiveWindow(77);
@@ -603,10 +603,10 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
   assert.deepEqual(metaSeen, { status: 200, contentType: "text/event-stream" });
   assert.deepEqual(chunks, ["data: hi\n\n"]);
 
-  // 2. vfs.readVersionText + portal.pick + permissions.revoke
-  const verP = api.vfs.readVersionText("/data/sessions/s1.jsonl", "ver_1");
+  // 2. fs.readVersionText + portal.pick + permissions.revoke
+  const verP = api.fs.versions.readText("/data/sessions/s1.jsonl", "ver_1");
   await Promise.resolve();
-  assert.equal(port.sent[1].payload.method, "vfs.readVersion");
+  assert.equal(port.sent[1].payload.method, "fs.readVersion");
   assert.equal(port.sent[1].payload.params.versionHex, "ver_1");
   port.respond({ id: port.sent[1].payload.id, ok: true, result: { text: "{\"v\":1}\n" } });
   assert.equal(await verP, "{\"v\":1}\n");
@@ -688,7 +688,7 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
   await shRwP;
 });
 
-test("connect() routes connectionId calls, binary frames, srv-event isolation, AppendLog VFS, and close() cleanup across Web and Native transports", async () => {
+test("connect() routes connectionId calls, binary frames, srv-event isolation, AppendLog FS, and close() cleanup across Web and Native transports", async () => {
   // 1. Web MessagePort transport
   const { api: webApi, win, parentWindow } = createMockRuntimeHarness();
   const port = createMockPort("srv-web");
@@ -739,10 +739,10 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   const childRes = await createChildP;
   assert.equal(childRes.domainHex, "11".repeat(32));
 
-  // AppendLog VFS RPCs
-  const createLogP = webApi.vfs.createLog("/space/channels/general/messages", { flags: 1 });
+  // AppendLog FS RPCs
+  const createLogP = webApi.fs.log.create("/space/channels/general/messages", { flags: 1 });
   await Promise.resolve();
-  assert.equal(port.sent[3].payload.method, "vfs.createLog");
+  assert.equal(port.sent[3].payload.method, "fs.createLog");
   assert.deepEqual(port.sent[3].payload.params, {
     path: "/space/channels/general/messages",
     flags: 1,
@@ -750,9 +750,9 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   port.respond({ id: port.sent[3].payload.id, ok: true, result: null });
   await createLogP;
 
-  const appendLogP = webApi.vfs.appendLog("/space/channels/general/messages", "hello");
+  const appendLogP = webApi.fs.log.append("/space/channels/general/messages", "hello");
   await Promise.resolve();
-  assert.equal(port.sent[4].payload.method, "vfs.appendLog");
+  assert.equal(port.sent[4].payload.method, "fs.appendLog");
   assert.deepEqual(Array.from(port.sent[4].payload.params.bytes), [104, 101, 108, 108, 111]);
   port.respond({
     id: port.sent[4].payload.id,
@@ -774,12 +774,12 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   assert.equal(appended.latestRecordHex, "33".repeat(32));
   assert.deepEqual(Array.from(appended.body), [104, 101, 108, 108, 111]);
 
-  const readLogP = webApi.vfs.readLog("/space/channels/general/messages", {
+  const readLogP = webApi.fs.log.read("/space/channels/general/messages", {
     limit: 50,
     direction: "Backward",
   });
   await Promise.resolve();
-  assert.equal(port.sent[5].payload.method, "vfs.readLog");
+  assert.equal(port.sent[5].payload.method, "fs.readLog");
   assert.deepEqual(port.sent[5].payload.params, {
     path: "/space/channels/general/messages",
     limit: 50,
@@ -819,15 +819,15 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   assert.equal(ev2[0].raw.mode, "read");
   assert.deepEqual(Array.from(ev2[0].payload), [104, 101, 108, 108, 111]);
 
-  // VFS native watch/unwatch + honest lagged notification
+  // FS native watch/unwatch + honest lagged notification
   const watchedEvents = [];
-  const watchP = webApi.vfs.watch(
+  const watchP = webApi.fs.watch(
     "/spaces/aa/data/docs",
     (ev) => watchedEvents.push(ev),
     { recursive: true },
   );
   await Promise.resolve();
-  assert.equal(port.sent[6].payload.method, "vfs.watch");
+  assert.equal(port.sent[6].payload.method, "fs.watch");
   assert.deepEqual(port.sent[6].payload.params, {
     path: "/spaces/aa/data/docs",
     recursive: true,
@@ -839,13 +839,13 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   });
   const unwatch = await watchP;
   port.respond({
-    event: "vfs-watch",
+    event: "fs-watch",
     watchId: "watch-1",
     path: "/spaces/aa/data/docs",
     lagged: false,
   });
   port.respond({
-    event: "vfs-watch",
+    event: "fs-watch",
     lagged: true,
   });
   assert.equal(watchedEvents.length, 2);
@@ -853,7 +853,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   assert.equal(watchedEvents[1].lagged, true);
   const unwatchP = unwatch();
   await Promise.resolve();
-  assert.equal(port.sent[7].payload.method, "vfs.unwatch");
+  assert.equal(port.sent[7].payload.method, "fs.unwatch");
   assert.deepEqual(port.sent[7].payload.params, { watchId: "watch-1" });
   port.respond({ id: port.sent[7].payload.id, ok: true, result: { unwatched: true } });
   await unwatchP;
@@ -1004,8 +1004,8 @@ test("extractRequestBinaryParam and decodeBinaryRpcFrame preserve binary boundar
   assert.deepEqual(Array.from(decoded.payload), [10, 20, 30]);
 });
 
-test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Native HTTP", async () => {
-  // 1. Web MessagePort streaming VFS & Save-As
+test("streaming FS and Save-As work over Web MessagePort (safe copies) and Native HTTP", async () => {
+  // 1. Web MessagePort streaming FS & Save-As
   const { api: webApi, win, parentWindow } = createMockRuntimeHarness();
   const port = createMockPort("stream-web");
   win.dispatch("message", {
@@ -1015,9 +1015,9 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   });
   await webApi.ready();
 
-  const beginP = webApi.vfs.beginWrite("/space/big.bin", { totalSize: 4 });
+  const beginP = webApi.fs.beginWrite("/space/big.bin", { totalSize: 4 });
   await Promise.resolve();
-  assert.equal(port.sent[0].payload.method, "vfs.beginWrite");
+  assert.equal(port.sent[0].payload.method, "fs.beginWrite");
   assert.deepEqual(port.sent[0].payload.params, {
     path: "/space/big.bin",
     totalSize: 4,
@@ -1025,16 +1025,16 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   port.respond({
     id: port.sent[0].payload.id,
     ok: true,
-    result: { sessionId: "vfsw-1", maxChunkBytes: 4194304, chunkBytesHint: 2097152 },
+    result: { sessionId: "fsw-1", maxChunkBytes: 4194304, chunkBytesHint: 2097152 },
   });
-  const vfsSess = await beginP;
-  assert.equal(vfsSess.sessionId, "vfsw-1");
+  const fsSess = await beginP;
+  assert.equal(fsSess.sessionId, "fsw-1");
 
   const backing = new Uint8Array([1, 2, 10, 20, 30, 40, 99]);
   const view = backing.subarray(2, 6);
-  const chunkP = webApi.vfs.writeChunk(vfsSess.sessionId, 0, view);
+  const chunkP = webApi.fs.writeChunk(fsSess.sessionId, 0, view);
   await Promise.resolve();
-  assert.equal(port.sent[1].payload.method, "vfs.writeChunk");
+  assert.equal(port.sent[1].payload.method, "fs.writeChunk");
   assert.equal(port.sent[1].transferables.length, 1);
   assert.notEqual(port.sent[1].transferables[0], backing.buffer);
   assert.equal(backing.byteLength, 7, "subarray parent buffer must never detach");
@@ -1042,22 +1042,22 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   port.respond({
     id: port.sent[1].payload.id,
     ok: true,
-    result: { sessionId: "vfsw-1", receivedBytes: 4 },
+    result: { sessionId: "fsw-1", receivedBytes: 4 },
   });
   const ack = await chunkP;
   assert.equal(ack.receivedBytes, 4);
 
-  const emptyChunkP = webApi.vfs.writeChunk(vfsSess.sessionId, 4, new Uint8Array(0));
+  const emptyChunkP = webApi.fs.writeChunk(fsSess.sessionId, 4, new Uint8Array(0));
   await Promise.resolve();
   assert.equal(port.sent[2].transferables, undefined);
   port.respond({
     id: port.sent[2].payload.id,
     ok: true,
-    result: { sessionId: "vfsw-1", receivedBytes: 4 },
+    result: { sessionId: "fsw-1", receivedBytes: 4 },
   });
   await emptyChunkP;
 
-  const commitP = webApi.vfs.commitWrite(vfsSess.sessionId);
+  const commitP = webApi.fs.commitWrite(fsSess.sessionId);
   await Promise.resolve();
   port.respond({ id: port.sent[3].payload.id, ok: true, result: "ver_1" });
   assert.equal(await commitP, "ver_1");
@@ -1070,7 +1070,7 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   port.respond({ id: port.sent[4].payload.id, ok: true, result: [] });
   assert.deepEqual(await savePickP, []);
 
-  // 2. Native HTTP streaming VFS & vfs.copyStream
+  // 2. Native HTTP streaming FS & fs.copyStream
   const seen = [];
   const { api: nativeApi } = createMockRuntimeHarness({
     nativeBoot: {
@@ -1094,19 +1094,19 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
       }
       const parsed = JSON.parse(init.body);
       seen.push({ method: parsed.method, params: parsed.params });
-      if (parsed.method === "vfs.stat") {
+      if (parsed.method === "fs.stat") {
         return new Response(
           JSON.stringify({ ok: true, result: { path: parsed.params.path, kind: "File", size: 2, readonly: true } }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-      if (parsed.method === "vfs.open") {
+      if (parsed.method === "fs.open") {
         return new Response(JSON.stringify({ ok: true, result: 42 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
       }
-      if (parsed.method === "vfs.readRange") {
+      if (parsed.method === "fs.readRange") {
         const payload = new Uint8Array([7, 8]);
         const frame = encodeBinaryRpcFrame(
           { ok: true, binaryKey: "data", result: { totalSize: 2, eof: true } },
@@ -1117,7 +1117,7 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
           headers: { "Content-Type": SPACEKERNEL_FRAME_MIME },
         });
       }
-      if (parsed.method === "vfs.beginWrite") {
+      if (parsed.method === "fs.beginWrite") {
         return new Response(
           JSON.stringify({
             ok: true,
@@ -1126,7 +1126,7 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-      if (parsed.method === "vfs.commitWrite") {
+      if (parsed.method === "fs.commitWrite") {
         return new Response(JSON.stringify({ ok: true, result: "ver_copy_1" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -1141,12 +1141,12 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   });
   await nativeApi.ready();
 
-  const vfsNat = await nativeApi.vfs.beginWrite("/space/nat.bin", { totalSize: 2 });
-  await nativeApi.vfs.writeChunk(vfsNat.sessionId, 0, new Uint8Array([5, 6]));
-  await nativeApi.vfs.abortWrite(vfsNat.sessionId);
+  const fsNat = await nativeApi.fs.beginWrite("/space/nat.bin", { totalSize: 2 });
+  await nativeApi.fs.writeChunk(fsNat.sessionId, 0, new Uint8Array([5, 6]));
+  await nativeApi.fs.abortWrite(fsNat.sessionId);
 
   const progressEvents = [];
-  const copied = await nativeApi.vfs.copyStream("/open/h1", "/open/h2", {
+  const copied = await nativeApi.fs.copyStream("/open/h1", "/open/h2", {
     onProgress: (done, total) => progressEvents.push([done, total]),
   });
   assert.deepEqual(copied, { bytesCopied: 2, versionHex: "ver_copy_1" });
@@ -1158,16 +1158,16 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   assert.deepEqual(
     seen.map((s) => s.method),
     [
-      "vfs.beginWrite",
-      "vfs.writeChunk",
-      "vfs.abortWrite",
-      "vfs.stat",
-      "vfs.open",
-      "vfs.beginWrite",
-      "vfs.readRange",
-      "vfs.writeChunk",
-      "vfs.commitWrite",
-      "vfs.close",
+      "fs.beginWrite",
+      "fs.writeChunk",
+      "fs.abortWrite",
+      "fs.stat",
+      "fs.open",
+      "fs.beginWrite",
+      "fs.readRange",
+      "fs.writeChunk",
+      "fs.commitWrite",
+      "fs.close",
     ],
   );
   assert.equal(seen[1].binaryKey, "data");
@@ -1311,7 +1311,7 @@ test("formatMemberDisplayParts always appends short fingerprint, governance/medi
   });
   await api.ready();
 
-  // Governance + safe media + host.commitAssetFromVfs + vfs.writeBytes writePolicy
+  // Governance + safe media + host.commitAssetFromFs + fs.writeBytes writePolicy
   const ac = new AbortController();
   const roleP = api.members.setRole(bobHex, "Manager", {
     spaceHex: "11".repeat(32),
@@ -1381,9 +1381,9 @@ test("formatMemberDisplayParts always appends short fingerprint, governance/medi
   assert.equal(sanitized.mime, "image/png");
   assert.equal(sanitized.creatorUserHex, null);
 
-  const commitP = api.host.commitAssetFromVfs("workbench.backdrop", "/open/h1/bg.png");
+  const commitP = api.host.commitAssetFromFs("workbench.backdrop", "/open/h1/bg.png");
   await Promise.resolve();
-  assert.equal(port.sent[4].payload.method, "host.commitAssetFromVfs");
+  assert.equal(port.sent[4].payload.method, "host.commitAssetFromFs");
   assert.deepEqual(port.sent[4].payload.params, {
     slot: "workbench.backdrop",
     path: "/open/h1/bg.png",
@@ -1395,7 +1395,7 @@ test("formatMemberDisplayParts always appends short fingerprint, governance/medi
   });
   assert.deepEqual(await commitP, { asset: null, mediaUrl: null });
 
-  const writePolP = api.vfs.writeBytes(
+  const writePolP = api.fs.writeBytes(
     `/spaces/${"aa".repeat(32)}/.meta/members/avatars/a`,
     new Uint8Array([1, 2]),
     {
@@ -1403,7 +1403,7 @@ test("formatMemberDisplayParts always appends short fingerprint, governance/medi
     },
   );
   await Promise.resolve();
-  assert.equal(port.sent[5].payload.method, "vfs.write");
+  assert.equal(port.sent[5].payload.method, "fs.write");
   assert.equal(port.sent[5].payload.params.writePolicy, "author_only");
   port.respond({ id: port.sent[5].payload.id, ok: true, result: null });
   await writePolP;
@@ -1920,7 +1920,7 @@ test("api.srv supports symmetric userland serve/connect, async* streaming, Abort
   assert.deepEqual(readyContracts, []);
 });
 
-test("vfs.getReadUrl returns handle-backed Native URL or null on Web", async () => {
+test("fs.getReadUrl returns handle-backed Native URL or null on Web", async () => {
   const harness = createMockRuntimeHarness();
   const port = createMockPort("read-url");
   harness.win.dispatch("message", {
@@ -1934,12 +1934,12 @@ test("vfs.getReadUrl returns handle-backed Native URL or null on Web", async () 
   port.postMessage = (payload, transfers) => {
     origPost(payload, transfers);
     queueMicrotask(() => {
-      if (payload.method === "vfs.getReadUrl") {
+      if (payload.method === "fs.getReadUrl") {
         const id = payload.params.handleId;
         port.respond({
           id: payload.id,
           ok: true,
-          result: id === 11 ? { url: "http://127.0.0.1:41234/_spacekernel/vfs-media/abc/11" } : null,
+          result: id === 11 ? { url: "http://127.0.0.1:41234/_spacekernel/fs-media/abc/11" } : null,
         });
       } else {
         port.respond({ id: payload.id, ok: true, result: null });
@@ -1947,8 +1947,8 @@ test("vfs.getReadUrl returns handle-backed Native URL or null on Web", async () 
     });
   };
   assert.equal(
-    await harness.api.vfs.getReadUrl(11),
-    "http://127.0.0.1:41234/_spacekernel/vfs-media/abc/11",
+    await harness.api.fs.getReadUrl(11),
+    "http://127.0.0.1:41234/_spacekernel/fs-media/abc/11",
   );
-  assert.equal(await harness.api.vfs.getReadUrl(12), null);
+  assert.equal(await harness.api.fs.getReadUrl(12), null);
 });

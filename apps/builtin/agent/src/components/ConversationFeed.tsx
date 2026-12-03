@@ -262,8 +262,8 @@ export interface ConversationFeedProps {
   onRetryTurn?: (entryUuid?: string) => void;
   getTurnSpeedMetrics?: (msg: AssistantMessage) => TurnSpeedMetrics | null;
   liveSpeedBadge?: Accessor<string | null>;
-  vfsPreviewUrlCache?: Accessor<Record<string, string>>;
-  ensureVfsImagePreviewUrl?: (path: string) => void;
+  fsPreviewUrlCache?: Accessor<Record<string, string>>;
+  ensureFsImagePreviewUrl?: (path: string) => void;
   onPreviewImage?: (img: { src: string; alt: string }) => void;
   onResolveRequest?: (
     reqId: string,
@@ -1150,9 +1150,9 @@ export function ConversationFeed(props: ConversationFeedProps) {
                           </span>
                         );
                       }
-                      const src = () => props.vfsPreviewUrlCache?.()[seg.path];
+                      const src = () => props.fsPreviewUrlCache?.()[seg.path];
                       if (!src()) {
-                        props.ensureVfsImagePreviewUrl?.(seg.path);
+                        props.ensureFsImagePreviewUrl?.(seg.path);
                       }
                       const standalone = isStandaloneImageAt(idx());
                       return standalone ? (

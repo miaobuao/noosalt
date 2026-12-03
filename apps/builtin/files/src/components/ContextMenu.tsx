@@ -1,5 +1,5 @@
 import { For, createMemo } from "solid-js";
-import type { VfsDirEntry } from "@spacekernel/sdk";
+import type { FsDirEntry } from "@spacekernel/sdk";
 import { resolveMediaSpec } from "@spacekernel/media-viewer";
 import {
   NsDropdownMenu,
@@ -18,7 +18,7 @@ import {
 
 export type ContextMenuTarget =
   | { x: number; y: number; kind: "background" }
-  | { x: number; y: number; kind: "item"; item: VfsDirEntry; fullPath: string };
+  | { x: number; y: number; kind: "item"; item: FsDirEntry; fullPath: string };
 
 export interface ClipboardItem {
   mode: TransferMode;
@@ -36,14 +36,14 @@ export interface ContextMenuProps {
   dict: FilesDict;
   onDismiss: () => void;
   onOpenDir: (fullPath: string) => void;
-  onOpenFile: (fullPath: string, forceChooser: boolean, item: VfsDirEntry) => void;
-  onExportItem: (item: VfsDirEntry, fullPath: string) => void;
+  onOpenFile: (fullPath: string, forceChooser: boolean, item: FsDirEntry) => void;
+  onExportItem: (item: FsDirEntry, fullPath: string) => void;
   onExportCurrentFolder: () => void;
   onSetWallpaper: (fullPath: string) => void;
-  onResolveConflict: (item: VfsDirEntry, fullPath: string) => void;
+  onResolveConflict: (item: FsDirEntry, fullPath: string) => void;
   onTogglePinFolder: (fullPath: string, name: string) => void;
-  onCopy: (item: VfsDirEntry, fullPath: string) => void;
-  onCut: (item: VfsDirEntry, fullPath: string) => void;
+  onCopy: (item: FsDirEntry, fullPath: string) => void;
+  onCut: (item: FsDirEntry, fullPath: string) => void;
   onPaste: () => void;
   onRename: (fullPath: string, name: string) => void;
   onDelete: (fullPath: string, name: string, isDir: boolean) => void;

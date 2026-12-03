@@ -14,9 +14,10 @@ use super::stream_builtin::handle_stream_call;
 use super::wire::*;
 use super::*;
 use crate::runtime_services::error::ClientErrorCode;
+use crate::runtime_services::fs_watch::FsWatchRegistry;
 use crate::runtime_services::instances::LaunchOrigin;
 use crate::runtime_services::manifest::{
-    CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM, GrantedCapability, KernelContract,
+    CAP_FS_MOUNT, CAP_SRV_CONNECT, CONTRACT_SURFACE_WM, GrantedCapability, KernelContract,
 };
 use crate::runtime_services::model::{
     InboundHandleScopeKind, PermissionTargetInput, ServiceEndpointKind, ServiceFrameInput,
@@ -24,17 +25,16 @@ use crate::runtime_services::model::{
 };
 use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
-use crate::runtime_services::vfs_watch::VfsWatchRegistry;
 const PKG_WORKBENCH: &str = "sys.workbench";
+use crate::fs::SpaceFsBackend;
 use crate::runtime_services::process::TargetKind;
 use crate::runtime_services::sys_tree::SysTree;
-use crate::vfs::SpaceVfsBackend;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{DeviceRef, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
-use space_vfs::{MemoryBackend, VfsBackend, VfsPath, VfsWritePolicy};
+use space_fs::{FsBackend, FsPath, FsWritePolicy, MemoryBackend};
 use std::num::NonZeroU32;
 
 const TEST_ICON_WEBP: &[u8] = &[
@@ -45,16 +45,16 @@ const TEST_ICON_WEBP: &[u8] = &[
 async fn make_workbench_pm(facade: &Arc<dyn FabricDataPlane>) -> Arc<ProcessManager> {
     let sys_mem = Arc::new(MemoryBackend::new());
     sys_mem
-        .mkdir(&VfsPath::parse("/apps").expect("p"))
+        .mkdir(&FsPath::parse("/apps").expect("p"))
         .await
         .expect("mkdir");
     sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
+        .mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
         .await
         .expect("mkdir");
     sys_mem
         .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+            &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
             serde_json::json!({
                 "name": PKG_WORKBENCH,
                 "version": "1.0.0",
@@ -75,19 +75,19 @@ async fn make_workbench_pm(facade: &Arc<dyn FabricDataPlane>) -> Arc<ProcessMana
         .await
         .expect("workbench manifest");
     sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
+        .mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
         .await
         .expect("mkdir assets");
     sys_mem
         .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+            &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
             TEST_ICON_WEBP,
         )
         .await
         .expect("workbench icon");
     sys_mem
         .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+            &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
             b"<html>workbench</html>",
         )
         .await
@@ -100,27 +100,27 @@ async fn make_workbench_pm(facade: &Arc<dyn FabricDataPlane>) -> Arc<ProcessMana
 
 async fn install_test_app(
     pm: &ProcessManager,
-    space_backend: &SpaceVfsBackend,
+    space_backend: &SpaceFsBackend,
     space: SpaceId,
     app_id: &str,
     contracts: &[KernelContract],
     mounts: &[(&str, &str)],
 ) {
-    let root = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
+    let root = FsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
     space_backend
-        .mkdir_with_policy(&root, VfsWritePolicy::ManagersOnly)
+        .mkdir_with_policy(&root, FsWritePolicy::ManagersOnly)
         .await
         .expect("mkdir app");
     space_backend
         .mkdir_with_policy(
             &root.join_segment("assets").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir assets");
     space_backend
         .write(
-            &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
+            &FsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
             TEST_ICON_WEBP,
         )
         .await
@@ -141,11 +141,11 @@ async fn install_test_app(
         .collect();
     for (path, mode) in mounts {
         cap_specs.push(serde_json::json!({
-            "id": CAP_VFS_MOUNT,
+            "id": CAP_FS_MOUNT,
             "arguments": { "path": path, "mode": mode },
             "reason": { "en": "Test mount" }
         }));
-        approved_caps.push(format!("vfs:mount:{mode}:{path}"));
+        approved_caps.push(format!("fs:mount:{mode}:{path}"));
     }
     space_backend
         .write(
@@ -232,36 +232,36 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
 
     let pm = make_workbench_pm(&facade).await;
     let space_hex = hex::encode(space.as_bytes());
-    let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+    let space_backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
     space_backend
         .mkdir_with_policy(
-            &VfsPath::parse("/data/apps").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/apps").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir apps");
     space_backend
-        .mkdir(&VfsPath::parse("/data/docs").expect("p"))
+        .mkdir(&FsPath::parse("/data/docs").expect("p"))
         .await
         .expect("mkdir docs");
     space_backend
-        .mkdir(&VfsPath::parse("/data/extra").expect("p"))
+        .mkdir(&FsPath::parse("/data/extra").expect("p"))
         .await
         .expect("mkdir extra");
     space_backend
-        .write(&VfsPath::parse("/data/docs/note.md").expect("p"), b"hello")
+        .write(&FsPath::parse("/data/docs/note.md").expect("p"), b"hello")
         .await
         .expect("write note");
     space_backend
-        .write(&VfsPath::parse("/data/extra/doc.md").expect("p"), b"extra")
+        .write(&FsPath::parse("/data/extra/doc.md").expect("p"), b"extra")
         .await
         .expect("write doc");
     let note_ref = space_backend
-        .resolve_object_ref(&VfsPath::parse("/data/docs/note.md").expect("p"))
+        .resolve_object_ref(&FsPath::parse("/data/docs/note.md").expect("p"))
         .await
         .expect("resolve note");
     let docs_ref = space_backend
-        .resolve_object_ref(&VfsPath::parse("/data/docs").expect("p"))
+        .resolve_object_ref(&FsPath::parse("/data/docs").expect("p"))
         .await
         .expect("resolve docs dir");
 
@@ -325,9 +325,9 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         .insert(facade.as_ref(), pubsub_proc.pid, ServiceKind::Pubsub)
         .expect("conn");
 
-    let note_vfs_path = format!("/spaces/{space_hex}/data/docs/note.md");
-    let docs_vfs_path = format!("/spaces/{space_hex}/data/docs");
-    let extra_vfs_path = format!("/spaces/{space_hex}/data/extra/doc.md");
+    let note_fs_path = format!("/spaces/{space_hex}/data/docs/note.md");
+    let docs_fs_path = format!("/spaces/{space_hex}/data/docs");
+    let extra_fs_path = format!("/spaces/{space_hex}/data/extra/doc.md");
 
     // 1. Process without `kernel.pubsub@1` is rejected on subscribe.
     let err = handle_pubsub_call(
@@ -336,7 +336,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         &bus,
         &denied_conn,
         "subscribe",
-        &serde_json::json!({ "path": note_vfs_path, "channel": "collab" }).to_string(),
+        &serde_json::json!({ "path": note_fs_path, "channel": "collab" }).to_string(),
         None,
     )
     .await
@@ -364,7 +364,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         &bus,
         &conn,
         "publish",
-        &serde_json::json!({ "path": note_vfs_path, "channel": "collab", "mode": "write" })
+        &serde_json::json!({ "path": note_fs_path, "channel": "collab", "mode": "write" })
             .to_string(),
         Some(b"delta".to_vec()),
     )
@@ -378,7 +378,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         &bus,
         &conn,
         "publish",
-        &serde_json::json!({ "path": note_vfs_path, "channel": "collab", "mode": "read" })
+        &serde_json::json!({ "path": note_fs_path, "channel": "collab", "mode": "read" })
             .to_string(),
         Some(b"cursor".to_vec()),
     )
@@ -391,7 +391,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         &bus,
         &conn,
         "publish",
-        &serde_json::json!({ "path": extra_vfs_path, "channel": "collab", "mode": "write" })
+        &serde_json::json!({ "path": extra_fs_path, "channel": "collab", "mode": "write" })
             .to_string(),
         Some(b"delta".to_vec()),
     )
@@ -405,7 +405,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         &bus,
         &conn,
         "subscribe",
-        &serde_json::json!({ "path": note_vfs_path, "channel": "collab" }).to_string(),
+        &serde_json::json!({ "path": note_fs_path, "channel": "collab" }).to_string(),
         None,
     )
     .await
@@ -419,13 +419,13 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         &bus,
         &conn,
         "subscribe",
-        &serde_json::json!({ "path": docs_vfs_path, "channel": "typing" }).to_string(),
+        &serde_json::json!({ "path": docs_fs_path, "channel": "typing" }).to_string(),
         None,
     )
     .await
     .expect("subscribe dir");
     let dir_sub_val: Value = serde_json::from_str(&dir_sub_resp.result_json).expect("json");
-    assert_eq!(dir_sub_val["path"], Value::String(docs_vfs_path.clone()));
+    assert_eq!(dir_sub_val["path"], Value::String(docs_fs_path.clone()));
 
     let author = DeviceRef {
         user: user.user_id(),
@@ -466,7 +466,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
     let ev_json: Value = serde_json::from_str(&delivered[0].event_json).expect("json");
     assert_eq!(ev_json["kind"], "ephemeral");
     assert_eq!(ev_json["subId"], file_sub_id);
-    assert_eq!(ev_json["path"], note_vfs_path);
+    assert_eq!(ev_json["path"], note_fs_path);
     assert_eq!(ev_json["mode"], "write");
 
     let dir_delivered = bus.dispatch_fabric_event(&dir_presence_ev, &pm);
@@ -484,7 +484,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
     pm.permissions_revoke_self(
         pubsub_proc.pid,
         &PermissionTargetInput::Capability {
-            key: "vfs:mount:rw:/data/extra".to_owned(),
+            key: "fs:mount:rw:/data/extra".to_owned(),
         },
     )
     .await
@@ -515,7 +515,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
     pm.permissions_revoke_self(
         pubsub_proc.pid,
         &PermissionTargetInput::Capability {
-            key: "vfs:mount:ro:/data/docs".to_owned(),
+            key: "fs:mount:ro:/data/docs".to_owned(),
         },
     )
     .await
@@ -527,7 +527,7 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
 }
 
 #[tokio::test]
-async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
+async fn fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(19, 1_760_000_000_000));
     let user = UserIdentity::from_seed([19; 32]);
@@ -580,36 +580,36 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
 
     let pm = make_workbench_pm(&facade).await;
     let space_hex = hex::encode(space.as_bytes());
-    let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+    let space_backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
     space_backend
         .mkdir_with_policy(
-            &VfsPath::parse("/data/apps").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/apps").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir apps");
     space_backend
-        .mkdir(&VfsPath::parse("/data/docs").expect("p"))
+        .mkdir(&FsPath::parse("/data/docs").expect("p"))
         .await
         .expect("mkdir docs");
     space_backend
-        .mkdir(&VfsPath::parse("/data/docs/sub").expect("p"))
+        .mkdir(&FsPath::parse("/data/docs/sub").expect("p"))
         .await
         .expect("mkdir sub");
     space_backend
-        .mkdir(&VfsPath::parse("/data/secret").expect("p"))
+        .mkdir(&FsPath::parse("/data/secret").expect("p"))
         .await
         .expect("mkdir secret");
     space_backend
-        .write(&VfsPath::parse("/data/docs/note.md").expect("p"), b"v1")
+        .write(&FsPath::parse("/data/docs/note.md").expect("p"), b"v1")
         .await
         .expect("write note");
     space_backend
-        .write(&VfsPath::parse("/data/docs/sub/deep.md").expect("p"), b"d1")
+        .write(&FsPath::parse("/data/docs/sub/deep.md").expect("p"), b"d1")
         .await
         .expect("write deep");
     space_backend
-        .write(&VfsPath::parse("/data/secret/top.md").expect("p"), b"s1")
+        .write(&FsPath::parse("/data/secret/top.md").expect("p"), b"s1")
         .await
         .expect("write secret");
 
@@ -641,7 +641,7 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .0
         .expect("launched");
 
-    let watches = VfsWatchRegistry::new();
+    let watches = FsWatchRegistry::new();
     let watcher_ref = pm.process(watcher_proc.pid).expect("watcher proc");
 
     // 1. Watching an unmounted path is denied.
@@ -649,7 +649,7 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .register_watch(
             &facade,
             &watcher_ref,
-            &VfsPath::parse(&format!("/spaces/{space_hex}/data/secret/top.md")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{space_hex}/data/secret/top.md")).expect("p"),
             false,
         )
         .await
@@ -661,7 +661,7 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .register_watch(
             &facade,
             &watcher_ref,
-            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs/note.md")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{space_hex}/data/docs/note.md")).expect("p"),
             false,
         )
         .await
@@ -670,7 +670,7 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .register_watch(
             &facade,
             &watcher_ref,
-            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{space_hex}/data/docs")).expect("p"),
             false,
         )
         .await
@@ -679,7 +679,7 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .register_watch(
             &facade,
             &watcher_ref,
-            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{space_hex}/data/docs")).expect("p"),
             true,
         )
         .await
@@ -688,22 +688,22 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .register_watch(
             &facade,
             &watcher_ref,
-            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs/future")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{space_hex}/data/docs/future")).expect("p"),
             true,
         )
         .await
         .expect("lazy subtree watch");
 
     let note_ref = space_backend
-        .resolve_object_ref(&VfsPath::parse("/data/docs/note.md").expect("p"))
+        .resolve_object_ref(&FsPath::parse("/data/docs/note.md").expect("p"))
         .await
         .expect("note ref");
     let deep_ref = space_backend
-        .resolve_object_ref(&VfsPath::parse("/data/docs/sub/deep.md").expect("p"))
+        .resolve_object_ref(&FsPath::parse("/data/docs/sub/deep.md").expect("p"))
         .await
         .expect("deep ref");
     let secret_ref = space_backend
-        .resolve_object_ref(&VfsPath::parse("/data/secret/top.md").expect("p"))
+        .resolve_object_ref(&FsPath::parse("/data/secret/top.md").expect("p"))
         .await
         .expect("secret ref");
 
@@ -757,18 +757,18 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
 
     // Creating `/data/docs/future/new.txt` upgrades the lazy watch on next event!
     space_backend
-        .mkdir(&VfsPath::parse("/data/docs/future").expect("p"))
+        .mkdir(&FsPath::parse("/data/docs/future").expect("p"))
         .await
         .expect("mkdir future");
     space_backend
         .write(
-            &VfsPath::parse("/data/docs/future/new.txt").expect("p"),
+            &FsPath::parse("/data/docs/future/new.txt").expect("p"),
             b"ok",
         )
         .await
         .expect("write future file");
     let future_file_ref = space_backend
-        .resolve_object_ref(&VfsPath::parse("/data/docs/future/new.txt").expect("p"))
+        .resolve_object_ref(&FsPath::parse("/data/docs/future/new.txt").expect("p"))
         .await
         .expect("future ref");
     let future_hits = watches
@@ -805,7 +805,7 @@ async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
     pm.permissions_revoke_self(
         watcher_proc.pid,
         &PermissionTargetInput::Capability {
-            key: "vfs:mount:ro:/data/docs".to_owned(),
+            key: "fs:mount:ro:/data/docs".to_owned(),
         },
     )
     .await
@@ -931,37 +931,37 @@ async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation(
         .await
         .expect("bob sync");
 
-    let alice_backend = SpaceVfsBackend::for_space(Arc::clone(&alice_facade), space);
+    let alice_backend = SpaceFsBackend::for_space(Arc::clone(&alice_facade), space);
     alice_backend
         .mkdir_with_policy(
-            &VfsPath::parse("/data/apps").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/apps").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir apps");
     alice_backend
-        .mkdir(&VfsPath::parse("/data/shared").expect("p"))
+        .mkdir(&FsPath::parse("/data/shared").expect("p"))
         .await
         .expect("mkdir shared");
     alice_backend
         .write(
-            &VfsPath::parse("/data/shared/canvas.bin").expect("p"),
+            &FsPath::parse("/data/shared/canvas.bin").expect("p"),
             b"canvas-v1",
         )
         .await
         .expect("write canvas");
     alice_backend
         .mkdir_with_policy(
-            &VfsPath::parse("/data/admin").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/admin").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir admin");
     alice_backend
         .write_with_policy(
-            &VfsPath::parse("/data/admin/policy.bin").expect("p"),
+            &FsPath::parse("/data/admin/policy.bin").expect("p"),
             b"admin-only",
-            VfsWritePolicy::ManagersOnly,
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("write admin file");
@@ -988,8 +988,8 @@ async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation(
             vec![
                 GrantedCapability::kernel_srv(KernelContract::Stream).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::Pubsub).to_key(),
-                "vfs:mount:rw:/data/shared".to_owned(),
-                "vfs:mount:rw:/data/admin".to_owned(),
+                "fs:mount:rw:/data/shared".to_owned(),
+                "fs:mount:rw:/data/admin".to_owned(),
             ],
             vec![],
             1_000,
@@ -1053,7 +1053,7 @@ async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation(
     let canvas_path = format!("/spaces/{space_hex}/data/shared/canvas.bin");
     let admin_path = format!("/spaces/{space_hex}/data/admin/policy.bin");
 
-    // 1. Editor Bob has RW VFS mount on `/data/admin`, but `policy.bin` is `ManagersOnly` ->
+    // 1. Editor Bob has RW FS mount on `/data/admin`, but `policy.bin` is `ManagersOnly` ->
     //    BOTH `pubsub.publish(mode: "write")` and `stream.open(mode: "write")` MUST fail with PermissionDenied!
     let pubsub_err = handle_pubsub_call(
         bob_facade.as_ref(),
@@ -1212,7 +1212,7 @@ async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation(
         .permissions_revoke_self(
             bob_proc.pid,
             &PermissionTargetInput::Capability {
-                key: "vfs:mount:rw:/data/shared".to_owned(),
+                key: "fs:mount:rw:/data/shared".to_owned(),
             },
         )
         .await
@@ -1247,13 +1247,13 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
 
     use crate::SpaceOs;
     use crate::runtime_services::manifest::{
-        CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM, GrantedCapability, KernelContract,
+        CAP_FS_MOUNT, CAP_SRV_CONNECT, CONTRACT_SURFACE_WM, GrantedCapability, KernelContract,
     };
     const PKG_WORKBENCH: &str = "sys.workbench";
+    use crate::fs::SpaceFsBackend;
     use crate::runtime_services::process::TargetKind;
     use crate::runtime_services::sys_tree::SysTree;
-    use crate::vfs::SpaceVfsBackend;
-    use space_vfs::{MemoryBackend, VfsBackend, VfsWritePolicy};
+    use space_fs::{FsBackend, FsWritePolicy, MemoryBackend};
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(92, 1_760_000_000_000));
@@ -1303,23 +1303,23 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     .expect("create space");
 
     let mem = Arc::new(MemoryBackend::new());
-    mem.mkdir(&VfsPath::parse("/apps").expect("p"))
+    mem.mkdir(&FsPath::parse("/apps").expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
+    mem.mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
+    mem.mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
         .await
         .expect("mkdir");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
         TEST_ICON_WEBP,
     )
     .await
     .expect("icon");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
         serde_json::json!({
             "name": PKG_WORKBENCH,
             "version": "1.0.0",
@@ -1344,7 +1344,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     .await
     .expect("workbench pkg");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
         b"<html>workbench</html>",
     )
     .await
@@ -1355,37 +1355,37 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
         Arc::new(SysTree::new(mem, BTreeMap::new())),
     ));
     let space_hex = hex::encode(space.as_bytes());
-    let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+    let space_backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
     space_backend
         .mkdir_with_policy(
-            &VfsPath::parse("/data/apps").expect("p"),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/data/apps").expect("p"),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir apps");
 
     async fn install_domain_app(
-        backend: &SpaceVfsBackend,
+        backend: &SpaceFsBackend,
         pm: &ProcessManager,
         space: SpaceId,
         app_id: &str,
         contracts: &[KernelContract],
     ) {
-        let root = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
+        let root = FsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
         backend
-            .mkdir_with_policy(&root, VfsWritePolicy::ManagersOnly)
+            .mkdir_with_policy(&root, FsWritePolicy::ManagersOnly)
             .await
             .expect("mkdir app");
         backend
             .mkdir_with_policy(
                 &root.join_segment("assets").expect("p"),
-                VfsWritePolicy::ManagersOnly,
+                FsWritePolicy::ManagersOnly,
             )
             .await
             .expect("mkdir assets");
         backend
             .write(
-                &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
+                &FsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
                 TEST_ICON_WEBP,
             )
             .await
@@ -1401,7 +1401,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
             })
             .collect();
         cap_objs.push(serde_json::json!({
-            "id": CAP_VFS_MOUNT,
+            "id": CAP_FS_MOUNT,
             "arguments": { "path": "/data", "mode": "ro" },
             "reason": { "en": "Authorize space domain" }
         }));
@@ -1435,7 +1435,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
             .iter()
             .map(|c| GrantedCapability::kernel_srv(*c).to_key())
             .collect();
-        approved_caps.push("vfs:mount:ro:/data".to_owned());
+        approved_caps.push("fs:mount:ro:/data".to_owned());
         pm.install_from_source(Some(space), app_id, approved_caps, vec![], 1_000)
             .await
             .expect("install");
@@ -1738,28 +1738,28 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
 )]
 async fn install_test_space_package(
     pm: &Arc<ProcessManager>,
-    space_backend: &SpaceVfsBackend,
+    space_backend: &SpaceFsBackend,
     space: SpaceId,
     app_id: &str,
     manifest: Value,
     extra_files: &[(&str, &[u8])],
     approved_caps: Vec<String>,
 ) {
-    let app_dir = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("app dir");
+    let app_dir = FsPath::parse(&format!("/data/apps/{app_id}")).expect("app dir");
     space_backend
-        .mkdir_with_policy(&app_dir, VfsWritePolicy::ManagersOnly)
+        .mkdir_with_policy(&app_dir, FsWritePolicy::ManagersOnly)
         .await
         .expect("mkdir app");
     space_backend
         .mkdir_with_policy(
             &app_dir.join_segment("assets").expect("assets"),
-            VfsWritePolicy::ManagersOnly,
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .expect("mkdir assets");
     space_backend
         .write(
-            &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("icon"),
+            &FsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("icon"),
             TEST_ICON_WEBP,
         )
         .await
@@ -1772,7 +1772,7 @@ async fn install_test_space_package(
         .await
         .expect("write manifest");
     for (rel, bytes) in extra_files {
-        let p = VfsPath::parse(&format!("/data/apps/{app_id}/{rel}")).expect("file path");
+        let p = FsPath::parse(&format!("/data/apps/{app_id}/{rel}")).expect("file path");
         space_backend.write(&p, bytes).await.expect("write file");
     }
     pm.install_from_source(Some(space), app_id, approved_caps, vec![], 1_000)
@@ -1787,8 +1787,8 @@ async fn setup_userland_bus_fixture() -> (
     SpaceId,
     SpaceId,
     crate::runtime_services::process::LaunchedProcess,
-    SpaceVfsBackend,
-    SpaceVfsBackend,
+    SpaceFsBackend,
+    SpaceFsBackend,
 ) {
     let user = UserIdentity::from_seed([41u8; 32]);
     let device = DeviceIdentity::from_seed(user.user_id(), [42u8; 32]);
@@ -1866,34 +1866,34 @@ async fn setup_userland_bus_fixture() -> (
 
     let sys_mem = Arc::new(MemoryBackend::new());
     sys_mem
-        .mkdir(&VfsPath::parse("/apps").expect("p"))
+        .mkdir(&FsPath::parse("/apps").expect("p"))
         .await
         .expect("mkdir");
     sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
+        .mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
         .await
         .expect("mkdir");
     sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
+        .mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
         .await
         .expect("mkdir");
     sys_mem
         .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+            &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
             TEST_ICON_WEBP,
         )
         .await
         .expect("icon");
     sys_mem
         .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+            &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
             b"<html>wb</html>",
         )
         .await
         .expect("html");
     sys_mem
         .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+            &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
             serde_json::json!({
                 "name": PKG_WORKBENCH,
                 "version": "1.0.0",
@@ -1923,17 +1923,17 @@ async fn setup_userland_bus_fixture() -> (
         .await
         .expect("spawn workbench");
     let bus = Arc::new(ServiceBusState::new());
-    let sb_a = SpaceVfsBackend::for_space(Arc::clone(&facade), space_a);
-    let sb_b = SpaceVfsBackend::for_space(Arc::clone(&facade), space_b);
+    let sb_a = SpaceFsBackend::for_space(Arc::clone(&facade), space_a);
+    let sb_b = SpaceFsBackend::for_space(Arc::clone(&facade), space_b);
     sb_a.mkdir_with_policy(
-        &VfsPath::parse("/data/apps").expect("p"),
-        VfsWritePolicy::ManagersOnly,
+        &FsPath::parse("/data/apps").expect("p"),
+        FsWritePolicy::ManagersOnly,
     )
     .await
     .expect("mkdir apps a");
     sb_b.mkdir_with_policy(
-        &VfsPath::parse("/data/apps").expect("p"),
-        VfsWritePolicy::ManagersOnly,
+        &FsPath::parse("/data/apps").expect("p"),
+        FsWritePolicy::ManagersOnly,
     )
     .await
     .expect("mkdir apps b");
@@ -2215,11 +2215,11 @@ async fn userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_i
 async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount() {
     let (facade, pm, bus, space_a, _space_b, wb, sb_a, _sb_b) = setup_userland_bus_fixture().await;
     let space_a_hex = hex::encode(space_a.as_bytes());
-    let secret_vfs_path = format!("/spaces/{space_a_hex}/data/secret.bin");
-    let thumb_vfs_path = format!("/spaces/{space_a_hex}/data/.config/ocr/thumb.txt");
+    let secret_fs_path = format!("/spaces/{space_a_hex}/data/secret.bin");
+    let thumb_fs_path = format!("/spaces/{space_a_hex}/data/.config/ocr/thumb.txt");
 
     sb_a.write(
-        &VfsPath::parse("/data/secret.bin").expect("p"),
+        &FsPath::parse("/data/secret.bin").expect("p"),
         b"super-secret-zero-copy-payload",
     )
     .await
@@ -2242,7 +2242,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
                     "exported": true,
                     "provides": [contract],
                     "capabilities": [
-                        { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/.config/ocr", "mode": "rw" }, "reason": { "en": "Store OCR output" } }
+                        { "id": CAP_FS_MOUNT, "arguments": { "path": "/data/.config/ocr", "mode": "rw" }, "reason": { "en": "Store OCR output" } }
                     ]
                 }
             ]
@@ -2258,7 +2258,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
             ("index.html", b"<html></html>"),
             ("worker.js", b"export {};"),
         ],
-        vec!["vfs:mount:rw:/data/.config/ocr".to_owned()],
+        vec!["fs:mount:rw:/data/.config/ocr".to_owned()],
     )
     .await;
 
@@ -2272,7 +2272,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
             "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read files" } },
+                { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read files" } },
                 { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [contract] }, "reason": { "en": "Call OCR" } }
             ]
         }
@@ -2285,7 +2285,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
         caller_manifest,
         &[("index.html", b"<html></html>")],
         vec![
-            "vfs:mount:ro:/data".to_owned(),
+            "fs:mount:ro:/data".to_owned(),
             format!("srv:connect:{contract}"),
         ],
     )
@@ -2297,10 +2297,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
         .expect("spawn ocr worker");
     prov_proc
         .namespace
-        .write(
-            &VfsPath::parse(&thumb_vfs_path).expect("p"),
-            b"ocr-thumb-ok",
-        )
+        .write(&FsPath::parse(&thumb_fs_path).expect("p"), b"ocr-thumb-ok")
         .await
         .expect("provider write thumb.txt");
     bus.mark_ready(&pm, prov_launched.pid, vec![contract.to_owned()])
@@ -2350,7 +2347,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
             &Map::new(),
             None,
             vec![ServiceHandleAttachmentInput {
-                path: secret_vfs_path.clone(),
+                path: secret_fs_path.clone(),
                 writable: true,
                 scope: InboundHandleScopeKind::Call,
             }],
@@ -2376,14 +2373,14 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     // Provider reads zero-copy via `/open/<handle>/secret.bin` and CANNOT write!
     let read_bytes = prov_proc
         .namespace
-        .read(&VfsPath::parse(&mounted_path).expect("p"))
+        .read(&FsPath::parse(&mounted_path).expect("p"))
         .await
         .expect("provider reads transferred handle");
     assert_eq!(read_bytes, b"super-secret-zero-copy-payload");
     assert!(
         prov_proc
             .namespace
-            .write(&VfsPath::parse(&mounted_path).expect("p"), b"tamper")
+            .write(&FsPath::parse(&mounted_path).expect("p"), b"tamper")
             .await
             .is_err(),
         "attenuated RO transferred handle MUST reject writes"
@@ -2414,7 +2411,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
             data_json: r#"{"done":true}"#.to_owned(),
             binary_payload: None,
             handles: vec![ServiceHandleAttachmentInput {
-                path: thumb_vfs_path.clone(),
+                path: thumb_fs_path.clone(),
                 writable: false,
                 scope: InboundHandleScopeKind::Call,
             }],
@@ -2427,7 +2424,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     assert!(
         prov_proc
             .namespace
-            .read(&VfsPath::parse(&mounted_path).expect("p"))
+            .read(&FsPath::parse(&mounted_path).expect("p"))
             .await
             .is_err(),
         "Call-scoped handle MUST be unmounted immediately after CallReply"
@@ -2442,7 +2439,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
         .to_owned();
     let out_bytes = caller_proc
         .namespace
-        .read(&VfsPath::parse(&out_handle_path).expect("p"))
+        .read(&FsPath::parse(&out_handle_path).expect("p"))
         .await
         .expect("caller reads outbound reply handle");
     assert_eq!(out_bytes, b"ocr-thumb-ok");
@@ -2459,7 +2456,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
             &Map::new(),
             None,
             vec![ServiceHandleAttachmentInput {
-                path: secret_vfs_path.clone(),
+                path: secret_fs_path.clone(),
                 writable: false,
                 scope: InboundHandleScopeKind::Call,
             }],
@@ -2543,7 +2540,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     assert!(
         prov_proc
             .namespace
-            .read(&VfsPath::parse(&c2_path).expect("p"))
+            .read(&FsPath::parse(&c2_path).expect("p"))
             .await
             .is_err(),
         "CallCancel MUST immediately unmount Call-scoped handle"
@@ -2562,7 +2559,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
             &Map::new(),
             None,
             vec![ServiceHandleAttachmentInput {
-                path: secret_vfs_path,
+                path: secret_fs_path,
                 writable: false,
                 scope: InboundHandleScopeKind::Connection,
             }],
@@ -2597,7 +2594,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     assert!(
         prov_proc
             .namespace
-            .read(&VfsPath::parse(&c3_path).expect("p"))
+            .read(&FsPath::parse(&c3_path).expect("p"))
             .await
             .is_ok(),
         "Connection-scoped handle MUST stay mounted until disconnect"
@@ -2607,7 +2604,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     assert!(
         prov_proc
             .namespace
-            .read(&VfsPath::parse(&c3_path).expect("p"))
+            .read(&FsPath::parse(&c3_path).expect("p"))
             .await
             .is_err(),
         "Connection-scoped handle MUST unmount on disconnect"
@@ -2615,7 +2612,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     assert_eq!(
         caller_proc
             .namespace
-            .read(&VfsPath::parse(&out_handle_path).expect("p"))
+            .read(&FsPath::parse(&out_handle_path).expect("p"))
             .await
             .expect("outbound reply handle survives disconnect"),
         b"ocr-thumb-ok"

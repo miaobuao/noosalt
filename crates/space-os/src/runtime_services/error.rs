@@ -2,7 +2,7 @@ use std::fmt;
 
 use peer_fabric::{FabricError, HalError, KernelError, NodeError, RecoveryError};
 use serde::{Deserialize, Serialize};
-use space_vfs::VfsError;
+use space_fs::FsError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ClientErrorCode {
@@ -80,8 +80,8 @@ impl ClientError {
         Self::from_node(context, &NodeError::Hal(err.clone()))
     }
 
-    pub fn from_vfs(context: &str, err: &VfsError) -> Self {
-        Self::new(map_vfs_error_code(err), format!("{context}: {err}"))
+    pub fn from_fs(context: &str, err: &FsError) -> Self {
+        Self::new(map_fs_error_code(err), format!("{context}: {err}"))
     }
 
     pub fn from_recovery(context: &str, err: &RecoveryError) -> Self {
@@ -162,21 +162,21 @@ pub fn map_fabric_error_code(err: &FabricError) -> ClientErrorCode {
     }
 }
 
-pub fn map_vfs_error_code(err: &VfsError) -> ClientErrorCode {
+pub fn map_fs_error_code(err: &FsError) -> ClientErrorCode {
     match err {
-        VfsError::NotFound => ClientErrorCode::NotFound,
-        VfsError::MissingObject => ClientErrorCode::MissingObject,
-        VfsError::PermissionDenied => ClientErrorCode::PermissionDenied,
-        VfsError::ReadOnly => ClientErrorCode::ReadOnly,
-        VfsError::SessionInvalidated => ClientErrorCode::SessionInvalidated,
-        VfsError::AlreadyExists => ClientErrorCode::AlreadyExists,
-        VfsError::Conflict => ClientErrorCode::Conflict,
-        VfsError::Cancelled => ClientErrorCode::Cancelled,
-        VfsError::Unsupported => ClientErrorCode::Unsupported,
-        VfsError::NotADirectory => ClientErrorCode::NotADirectory,
-        VfsError::IsADirectory => ClientErrorCode::IsADirectory,
-        VfsError::InvalidPath | VfsError::InvalidInput(_) => ClientErrorCode::InvalidInput,
-        VfsError::VersionTooNew { .. } => ClientErrorCode::StorageVersionTooNew,
-        VfsError::Backend(_) => ClientErrorCode::Internal,
+        FsError::NotFound => ClientErrorCode::NotFound,
+        FsError::MissingObject => ClientErrorCode::MissingObject,
+        FsError::PermissionDenied => ClientErrorCode::PermissionDenied,
+        FsError::ReadOnly => ClientErrorCode::ReadOnly,
+        FsError::SessionInvalidated => ClientErrorCode::SessionInvalidated,
+        FsError::AlreadyExists => ClientErrorCode::AlreadyExists,
+        FsError::Conflict => ClientErrorCode::Conflict,
+        FsError::Cancelled => ClientErrorCode::Cancelled,
+        FsError::Unsupported => ClientErrorCode::Unsupported,
+        FsError::NotADirectory => ClientErrorCode::NotADirectory,
+        FsError::IsADirectory => ClientErrorCode::IsADirectory,
+        FsError::InvalidPath | FsError::InvalidInput(_) => ClientErrorCode::InvalidInput,
+        FsError::VersionTooNew { .. } => ClientErrorCode::StorageVersionTooNew,
+        FsError::Backend(_) => ClientErrorCode::Internal,
     }
 }

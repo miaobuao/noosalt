@@ -2,19 +2,19 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use crate::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsLogEvent, VfsLogEventContent, VfsLogFlags,
-    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsSegment, VfsStat, VfsWritePolicy,
+    FsBackend, FsDirEntry, FsError, FsLogEvent, FsLogEventContent, FsLogFlags, FsLogMutationOp,
+    FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
+    FsWritePolicy, ScopedFuture,
 };
 
 #[derive(Clone, Debug)]
 struct MemDir {
-    write_policy: VfsWritePolicy,
-    children: BTreeMap<VfsSegment, MemNode>,
+    write_policy: FsWritePolicy,
+    children: BTreeMap<FsSegment, MemNode>,
 }
 
 impl MemDir {
-    fn new(write_policy: VfsWritePolicy) -> Self {
+    fn new(write_policy: FsWritePolicy) -> Self {
         Self {
             write_policy,
             children: BTreeMap::new(),
@@ -27,20 +27,20 @@ enum MemNode {
     Dir(MemDir),
     File {
         bytes: Vec<u8>,
-        write_policy: VfsWritePolicy,
+        write_policy: FsWritePolicy,
     },
     AppendLog {
-        events: Vec<VfsLogEvent>,
-        write_policy: VfsWritePolicy,
+        events: Vec<FsLogEvent>,
+        write_policy: FsWritePolicy,
     },
 }
 
 impl MemNode {
-    fn kind(&self) -> VfsNodeKind {
+    fn kind(&self) -> FsNodeKind {
         match self {
-            Self::Dir(_) => VfsNodeKind::Directory,
-            Self::File { .. } => VfsNodeKind::File,
-            Self::AppendLog { .. } => VfsNodeKind::AppendLog,
+            Self::Dir(_) => FsNodeKind::Directory,
+            Self::File { .. } => FsNodeKind::File,
+            Self::AppendLog { .. } => FsNodeKind::AppendLog,
         }
     }
 
@@ -52,7 +52,7 @@ impl MemNode {
         }
     }
 
-    fn write_policy(&self) -> VfsWritePolicy {
+    fn write_policy(&self) -> FsWritePolicy {
         match self {
             Self::Dir(d) => d.write_policy,
             Self::File { write_policy, .. } | Self::AppendLog { write_policy, .. } => *write_policy,
@@ -60,7 +60,7 @@ impl MemNode {
     }
 }
 
-/// Thread-safe in-memory VFS backend for `/out` sandboxed builds and tests.
+/// Thread-safe in-memory FS backend for `/out` sandboxed builds and tests.
 /// Stored as a recursive directory tree so files/logs structurally cannot own orphaned children.
 pub struct MemoryBackend {
     root: RwLock<MemDir>,
@@ -75,7 +75,7 @@ impl Default for MemoryBackend {
 impl MemoryBackend {
     pub fn new() -> Self {
         Self {
-            root: RwLock::new(MemDir::new(VfsWritePolicy::DomainEditors)),
+            root: RwLock::new(MemDir::new(FsWritePolicy::DomainEditors)),
         }
     }
 
@@ -96,94 +96,94 @@ impl MemoryBackend {
         }
     }
 
-    pub fn export_files(&self) -> Result<BTreeMap<String, Vec<u8>>, VfsError> {
+    pub fn export_files(&self) -> Result<BTreeMap<String, Vec<u8>>, FsError> {
         let root = self
             .root
             .read()
-            .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
         let mut out = BTreeMap::new();
         Self::export_dir(&root, "", &mut out);
         Ok(out)
     }
 
-    fn get_node<'a>(root: &'a MemDir, path: &VfsPath) -> Result<&'a MemNode, VfsError> {
+    fn get_node<'a>(root: &'a MemDir, path: &FsPath) -> Result<&'a MemNode, FsError> {
         let mut segments = path.segments();
         let Some(first) = segments.next() else {
-            return Err(VfsError::IsADirectory);
+            return Err(FsError::IsADirectory);
         };
-        let mut cur = root.children.get(first).ok_or(VfsError::NotFound)?;
+        let mut cur = root.children.get(first).ok_or(FsError::NotFound)?;
         for seg in segments {
             match cur {
                 MemNode::Dir(dir) => {
-                    cur = dir.children.get(seg).ok_or(VfsError::NotFound)?;
+                    cur = dir.children.get(seg).ok_or(FsError::NotFound)?;
                 }
                 MemNode::File { .. } | MemNode::AppendLog { .. } => {
-                    return Err(VfsError::NotFound);
+                    return Err(FsError::NotFound);
                 }
             }
         }
         Ok(cur)
     }
 
-    fn get_node_mut<'a>(root: &'a mut MemDir, path: &VfsPath) -> Result<&'a mut MemNode, VfsError> {
+    fn get_node_mut<'a>(root: &'a mut MemDir, path: &FsPath) -> Result<&'a mut MemNode, FsError> {
         let mut segments = path.segments();
         let Some(first) = segments.next() else {
-            return Err(VfsError::IsADirectory);
+            return Err(FsError::IsADirectory);
         };
-        let mut cur = root.children.get_mut(first).ok_or(VfsError::NotFound)?;
+        let mut cur = root.children.get_mut(first).ok_or(FsError::NotFound)?;
         for seg in segments {
             match cur {
                 MemNode::Dir(dir) => {
-                    cur = dir.children.get_mut(seg).ok_or(VfsError::NotFound)?;
+                    cur = dir.children.get_mut(seg).ok_or(FsError::NotFound)?;
                 }
                 MemNode::File { .. } | MemNode::AppendLog { .. } => {
-                    return Err(VfsError::NotFound);
+                    return Err(FsError::NotFound);
                 }
             }
         }
         Ok(cur)
     }
 
-    fn get_dir<'a>(root: &'a MemDir, path: &VfsPath) -> Result<&'a MemDir, VfsError> {
+    fn get_dir<'a>(root: &'a MemDir, path: &FsPath) -> Result<&'a MemDir, FsError> {
         if path.is_root() {
             return Ok(root);
         }
         match Self::get_node(root, path)? {
             MemNode::Dir(dir) => Ok(dir),
-            MemNode::File { .. } | MemNode::AppendLog { .. } => Err(VfsError::NotADirectory),
+            MemNode::File { .. } | MemNode::AppendLog { .. } => Err(FsError::NotADirectory),
         }
     }
 
     fn get_parent_dir_mut<'a>(
         root: &'a mut MemDir,
-        path: &VfsPath,
-    ) -> Result<(&'a mut MemDir, VfsSegment), VfsError> {
-        let leaf = path.file_segment().ok_or(VfsError::InvalidPath)?;
-        let parent_path = path.parent().ok_or(VfsError::InvalidPath)?;
+        path: &FsPath,
+    ) -> Result<(&'a mut MemDir, FsSegment), FsError> {
+        let leaf = path.file_segment().ok_or(FsError::InvalidPath)?;
+        let parent_path = path.parent().ok_or(FsError::InvalidPath)?;
         let mut cur = root;
         for seg in parent_path.segments() {
             match cur.children.get_mut(seg) {
                 Some(MemNode::Dir(sub)) => cur = sub,
                 Some(MemNode::File { .. } | MemNode::AppendLog { .. }) => {
-                    return Err(VfsError::NotADirectory);
+                    return Err(FsError::NotADirectory);
                 }
-                None => return Err(VfsError::NotFound),
+                None => return Err(FsError::NotFound),
             }
         }
         Ok((cur, leaf))
     }
 
-    fn mkdir_inner(&self, path: &VfsPath, policy: Option<VfsWritePolicy>) -> Result<(), VfsError> {
+    fn mkdir_inner(&self, path: &FsPath, policy: Option<FsWritePolicy>) -> Result<(), FsError> {
         if path.is_root() {
-            return Err(VfsError::AlreadyExists);
+            return Err(FsError::AlreadyExists);
         }
         let mut root = self
             .root
             .write()
-            .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
         let (parent, leaf) = Self::get_parent_dir_mut(&mut root, path)?;
         if parent.children.contains_key(&leaf) {
-            return Err(VfsError::AlreadyExists);
+            return Err(FsError::AlreadyExists);
         }
         let effective = policy.unwrap_or(parent.write_policy);
         parent
@@ -194,27 +194,27 @@ impl MemoryBackend {
 
     fn write_inner(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         data: &[u8],
-        policy: Option<VfsWritePolicy>,
-    ) -> Result<(), VfsError> {
+        policy: Option<FsWritePolicy>,
+    ) -> Result<(), FsError> {
         if path.is_root() {
-            return Err(VfsError::IsADirectory);
+            return Err(FsError::IsADirectory);
         }
         let mut root = self
             .root
             .write()
-            .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
         let (parent, leaf) = Self::get_parent_dir_mut(&mut root, path)?;
         let parent_policy = parent.write_policy;
         let write_policy = match parent.children.get(&leaf) {
-            Some(MemNode::Dir(_)) => return Err(VfsError::IsADirectory),
-            Some(MemNode::AppendLog { .. }) => return Err(VfsError::Unsupported),
+            Some(MemNode::Dir(_)) => return Err(FsError::IsADirectory),
+            Some(MemNode::AppendLog { .. }) => return Err(FsError::Unsupported),
             Some(MemNode::File { write_policy, .. }) => {
                 if let Some(requested) = policy
                     && requested != *write_policy
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 *write_policy
             }
@@ -231,17 +231,17 @@ impl MemoryBackend {
     }
 }
 
-impl VfsBackend for MemoryBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for MemoryBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             let root = self
                 .root
                 .read()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             if path.is_root() {
-                return Ok(VfsStat {
+                return Ok(FsStat {
                     path: path.clone(),
-                    kind: VfsNodeKind::Directory,
+                    kind: FsNodeKind::Directory,
                     size: 0,
                     readonly: false,
                     version_hex: None,
@@ -252,7 +252,7 @@ impl VfsBackend for MemoryBackend {
                 });
             }
             let node = Self::get_node(&root, path)?;
-            Ok(VfsStat {
+            Ok(FsStat {
                 path: path.clone(),
                 kind: node.kind(),
                 size: node.size(),
@@ -268,18 +268,18 @@ impl VfsBackend for MemoryBackend {
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             let root = self
                 .root
                 .read()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             let dir = Self::get_dir(&root, path)?;
             let out = dir
                 .children
                 .iter()
-                .map(|(name, child)| VfsDirEntry {
+                .map(|(name, child)| FsDirEntry {
                     name: name.clone(),
                     kind: child.kind(),
                     size: child.size(),
@@ -295,18 +295,18 @@ impl VfsBackend for MemoryBackend {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             let root = self
                 .root
                 .read()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             match Self::get_node(&root, path)? {
-                MemNode::Dir(_) => Err(VfsError::IsADirectory),
-                MemNode::AppendLog { .. } => Err(VfsError::Unsupported),
+                MemNode::Dir(_) => Err(FsError::IsADirectory),
+                MemNode::AppendLog { .. } => Err(FsError::Unsupported),
                 MemNode::File { bytes, .. } => Ok(bytes.clone()),
             }
         })
@@ -314,21 +314,21 @@ impl VfsBackend for MemoryBackend {
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             let root = self
                 .root
                 .read()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             match Self::get_node(&root, path)? {
-                MemNode::Dir(_) => Err(VfsError::IsADirectory),
-                MemNode::AppendLog { .. } => Err(VfsError::Unsupported),
+                MemNode::Dir(_) => Err(FsError::IsADirectory),
+                MemNode::AppendLog { .. } => Err(FsError::Unsupported),
                 MemNode::File { bytes, .. } => {
                     let total_size = bytes.len() as u64;
                     let start = usize::try_from(offset)
@@ -341,7 +341,7 @@ impl VfsBackend for MemoryBackend {
                             .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                             .min(bytes.len())
                     };
-                    VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
+                    FsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
                 }
             }
         })
@@ -349,50 +349,50 @@ impl VfsBackend for MemoryBackend {
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move { self.write_inner(path, data, None) })
     }
 
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move { self.mkdir_inner(path, None) })
     }
 
     fn mkdir_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move { self.mkdir_inner(path, Some(policy)) })
     }
 
     fn write_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             self.write_inner(path, data, Some(policy))?;
             Ok(None)
         })
     }
 
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             let mut root = self
                 .root
                 .write()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             let (parent, leaf) = Self::get_parent_dir_mut(&mut root, path)?;
             match parent.children.get(&leaf) {
-                None => return Err(VfsError::NotFound),
+                None => return Err(FsError::NotFound),
                 Some(MemNode::Dir(sub)) if !sub.children.is_empty() => {
-                    return Err(VfsError::InvalidInput("directory not empty".into()));
+                    return Err(FsError::InvalidInput("directory not empty".into()));
                 }
                 Some(_) => {}
             }
@@ -403,43 +403,43 @@ impl VfsBackend for MemoryBackend {
 
     fn rename<'a>(
         &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        from: &'a FsPath,
+        to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if from.is_root() || to.is_root() {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             if from == to {
                 return Ok(());
             }
             if to.strip_prefix(from).is_some() {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             let mut root = self
                 .root
                 .write()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             // Validate destination parent exists and destination is not an incompatible/non-empty dir.
-            let to_parent = to.parent().ok_or(VfsError::InvalidPath)?;
-            let to_leaf = to.file_segment().ok_or(VfsError::InvalidPath)?;
+            let to_parent = to.parent().ok_or(FsError::InvalidPath)?;
+            let to_leaf = to.file_segment().ok_or(FsError::InvalidPath)?;
             let src_is_dir = matches!(Self::get_node(&root, from)?, MemNode::Dir(_));
             let dst_parent_dir = match Self::get_dir(&root, &to_parent) {
                 Ok(d) => d,
-                Err(VfsError::NotADirectory) => return Err(VfsError::NotFound),
+                Err(FsError::NotADirectory) => return Err(FsError::NotFound),
                 Err(e) => return Err(e),
             };
             match dst_parent_dir.children.get(&to_leaf) {
                 Some(MemNode::Dir(existing_dir)) => {
                     if !src_is_dir {
-                        return Err(VfsError::IsADirectory);
+                        return Err(FsError::IsADirectory);
                     }
                     if !existing_dir.children.is_empty() {
-                        return Err(VfsError::InvalidInput("directory not empty".into()));
+                        return Err(FsError::InvalidInput("directory not empty".into()));
                     }
                 }
                 Some(MemNode::File { .. } | MemNode::AppendLog { .. }) if src_is_dir => {
-                    return Err(VfsError::NotADirectory);
+                    return Err(FsError::NotADirectory);
                 }
                 _ => {}
             }
@@ -448,7 +448,7 @@ impl VfsBackend for MemoryBackend {
             let node = from_parent
                 .children
                 .remove(&from_leaf)
-                .ok_or(VfsError::NotFound)?;
+                .ok_or(FsError::NotFound)?;
             let (to_parent_mut, to_leaf) = Self::get_parent_dir_mut(&mut root, to)?;
             to_parent_mut.children.insert(to_leaf, node);
             Ok(())
@@ -457,20 +457,20 @@ impl VfsBackend for MemoryBackend {
 
     fn create_log<'a>(
         &'a self,
-        path: &'a VfsPath,
-        _flags: VfsLogFlags,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        _flags: FsLogFlags,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::AlreadyExists);
+                return Err(FsError::AlreadyExists);
             }
             let mut root = self
                 .root
                 .write()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             let (parent, leaf) = Self::get_parent_dir_mut(&mut root, path)?;
             if parent.children.contains_key(&leaf) {
-                return Err(VfsError::AlreadyExists);
+                return Err(FsError::AlreadyExists);
             }
             let parent_policy = parent.write_policy;
             parent.children.insert(
@@ -486,21 +486,21 @@ impl VfsBackend for MemoryBackend {
 
     fn append_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         body: &'a [u8],
-    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
         Box::pin(async move {
             let mut root = self
                 .root
                 .write()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             let node = Self::get_node_mut(&mut root, path)?;
             let MemNode::AppendLog { events, .. } = node else {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             };
             let seq = events.len() as u64;
             let nonce_hex = format!("{seq:064x}");
-            let ev = VfsLogEvent {
+            let ev = FsLogEvent {
                 subkey_owner_hex: "00".repeat(32),
                 subkey_nonce_hex: nonce_hex.clone(),
                 subkey_id_hex: nonce_hex.clone(),
@@ -508,7 +508,7 @@ impl VfsBackend for MemoryBackend {
                 latest_causal_height: seq,
                 latest_record_hex: nonce_hex.clone(),
                 active_record_hexes: vec![nonce_hex],
-                content: VfsLogEventContent::Active(body.to_vec()),
+                content: FsLogEventContent::Active(body.to_vec()),
             };
             events.push(ev.clone());
             Ok(ev)
@@ -517,35 +517,35 @@ impl VfsBackend for MemoryBackend {
 
     fn mutate_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _owner_hex: &'a str,
         nonce_hex: &'a str,
         _parent_record_hexes: &'a [String],
-        op: VfsLogMutationOp,
-    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        op: FsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, FsError>> {
         Box::pin(async move {
             let mut root = self
                 .root
                 .write()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             let node = Self::get_node_mut(&mut root, path)?;
             let MemNode::AppendLog { events, .. } = node else {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             };
             let ev = events
                 .iter_mut()
                 .find(|e| e.subkey_nonce_hex == nonce_hex || e.subkey_id_hex == nonce_hex)
-                .ok_or(VfsError::NotFound)?;
+                .ok_or(FsError::NotFound)?;
             match op {
-                VfsLogMutationOp::Edit(new_body) => {
+                FsLogMutationOp::Edit(new_body) => {
                     if !ev.is_redacted() {
                         ev.latest_causal_height = ev.latest_causal_height.saturating_add(1);
-                        ev.content = VfsLogEventContent::Active(new_body);
+                        ev.content = FsLogEventContent::Active(new_body);
                     }
                 }
-                VfsLogMutationOp::Redact => {
+                FsLogMutationOp::Redact => {
                     ev.latest_causal_height = ev.latest_causal_height.saturating_add(1);
-                    ev.content = VfsLogEventContent::Redacted;
+                    ev.content = FsLogEventContent::Redacted;
                 }
             }
             Ok(ev.latest_record_hex.clone())
@@ -554,24 +554,24 @@ impl VfsBackend for MemoryBackend {
 
     fn read_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         cursor: Option<&'a str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        direction: FsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         Box::pin(async move {
             let root = self
                 .root
                 .read()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
             let node = Self::get_node(&root, path)?;
             let MemNode::AppendLog { events, .. } = node else {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             };
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
-            let mut page_events: Vec<VfsLogEvent> = Vec::with_capacity(lim.min(events.len()));
+            let mut page_events: Vec<FsLogEvent> = Vec::with_capacity(lim.min(events.len()));
             let has_more = match direction {
-                VfsLogReadDirection::Forward => {
+                FsLogReadDirection::Forward => {
                     let start = match cursor {
                         Some(c) => events
                             .iter()
@@ -585,7 +585,7 @@ impl VfsBackend for MemoryBackend {
                     }
                     iter.next().is_some()
                 }
-                VfsLogReadDirection::Backward => {
+                FsLogReadDirection::Backward => {
                     let start = match cursor {
                         Some(c) => events
                             .iter()
@@ -606,7 +606,7 @@ impl VfsBackend for MemoryBackend {
             } else {
                 None
             };
-            Ok(VfsLogReadPage {
+            Ok(FsLogReadPage {
                 events: page_events,
                 next_cursor,
             })
@@ -621,30 +621,25 @@ mod tests {
     #[tokio::test]
     async fn rename_file_onto_non_empty_dir_is_rejected_without_orphaning_children() {
         let mem = MemoryBackend::new();
-        mem.mkdir(&VfsPath::parse("/d").unwrap()).await.unwrap();
-        mem.write(&VfsPath::parse("/d/child").unwrap(), b"keep")
+        mem.mkdir(&FsPath::parse("/d").unwrap()).await.unwrap();
+        mem.write(&FsPath::parse("/d/child").unwrap(), b"keep")
             .await
             .unwrap();
-        mem.write(&VfsPath::parse("/f").unwrap(), b"file")
+        mem.write(&FsPath::parse("/f").unwrap(), b"file")
             .await
             .unwrap();
 
         assert_eq!(
-            mem.rename(
-                &VfsPath::parse("/f").unwrap(),
-                &VfsPath::parse("/d").unwrap(),
-            )
-            .await,
-            Err(VfsError::IsADirectory)
+            mem.rename(&FsPath::parse("/f").unwrap(), &FsPath::parse("/d").unwrap(),)
+                .await,
+            Err(FsError::IsADirectory)
         );
         assert_eq!(
-            mem.read(&VfsPath::parse("/d/child").unwrap())
-                .await
-                .unwrap(),
+            mem.read(&FsPath::parse("/d/child").unwrap()).await.unwrap(),
             b"keep"
         );
         assert_eq!(
-            mem.read(&VfsPath::parse("/f").unwrap()).await.unwrap(),
+            mem.read(&FsPath::parse("/f").unwrap()).await.unwrap(),
             b"file"
         );
     }

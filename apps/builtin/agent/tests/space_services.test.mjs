@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { bootstrapAgentKernel } from "../src/bootstrap.ts";
 import { TOKENS } from "../src/kernel/tokens.ts";
 
-function createMinimalVfs() {
+function createMinimalFs() {
   const files = new Map();
   const dirs = new Set(["/", "/data", "/var"]);
   return {
@@ -71,7 +71,7 @@ test("spaceServicesPlugin discovers userland contracts, enforces permission prom
   let userAllowsNextPrompt = true;
 
   const api = {
-    vfs: createMinimalVfs(),
+    fs: createMinimalFs(),
     http: {
       async fetch() {
         throw new Error("unused");

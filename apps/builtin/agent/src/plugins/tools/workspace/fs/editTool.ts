@@ -14,7 +14,7 @@ import {
   type FsObservationTracker,
 } from "./observationTracker.ts";
 
-export type EditToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "writeText">;
+export type EditToolFs = Pick<SpaceKernelApi["fs"], "readText" | "writeText">;
 
 export interface EditToolOptions {
   threadId?: string;
@@ -48,14 +48,14 @@ export const EDIT_TOOL_PARAMETERS = obj({
 });
 
 export async function previewEditDiff(
-  vfs: Pick<SpaceKernelApi["vfs"], "readText">,
+  fs: Pick<SpaceKernelApi["fs"], "readText">,
   args: Record<string, unknown>,
   defaultCwd?: string | null,
 ): Promise<UnifiedDiffResult | undefined> {
   try {
     const { path, edits } = prepareEditArguments(args);
     const target = normalizeWritablePath(path, defaultCwd);
-    const before = await vfs.readText(target);
+    const before = await fs.readText(target);
     const applied = applyFileEdits(before, edits, target);
     return generateUnifiedDiff(
       applied.baseNormalized,
@@ -68,7 +68,7 @@ export async function previewEditDiff(
 }
 
 export function createEditTool(
-  vfs: EditToolVfs,
+  fs: EditToolFs,
   options: EditToolOptions = {},
 ): AgentTool<any> {
   const observationThreadId = options.threadId ?? "default";
@@ -92,7 +92,7 @@ export function createEditTool(
             `READ_BEFORE_EDIT: Cannot edit "${target}" before reading it in this thread. Call read("${target}") first.`,
           );
         }
-        const before = await vfs.readText(target);
+        const before = await fs.readText(target);
         if (observed && computeFileDigest(before) !== observed.hash) {
           throw new Error(
             `STALE_FILE_CAS: "${target}" changed since it was last read (hash mismatch). Call read("${target}") again before editing.`,
@@ -106,7 +106,7 @@ export function createEditTool(
           target,
         );
         if (signal?.aborted) throw new Error("Operation aborted");
-        await vfs.writeText(target, applied.finalContent);
+        await fs.writeText(target, applied.finalContent);
         options.observationTracker?.recordRead(
           observationThreadId,
           target,

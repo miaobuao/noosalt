@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{VfsPath, VfsSegment};
+use crate::{FsPath, FsSegment};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type ScopedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -13,40 +13,40 @@ pub type ScopedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ScopedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum VfsNodeKind {
+pub enum FsNodeKind {
     File,
     Directory,
     AppendLog,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum VfsLogReadDirection {
+pub enum FsLogReadDirection {
     #[default]
     Forward,
     Backward,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum VfsLogMutationOp {
+pub enum FsLogMutationOp {
     Edit(Vec<u8>),
     Redact,
 }
 
-/// Validated creation flags for VFS `AppendLog` nodes (Plan 9 `QTTMP` + `NO_COMPRESS`).
+/// Validated creation flags for FS `AppendLog` nodes (Plan 9 `QTTMP` + `NO_COMPRESS`).
 /// Rejects undefined bit patterns at construction and deserialization.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize)]
 #[serde(transparent)]
-pub struct VfsLogFlags(u8);
+pub struct FsLogFlags(u8);
 
-impl VfsLogFlags {
+impl FsLogFlags {
     pub const EMPTY: Self = Self(0);
     pub const TMP: Self = Self(0x04);
     pub const NO_COMPRESS: Self = Self(0x08);
     pub const VALID_MASK: u8 = Self::TMP.0 | Self::NO_COMPRESS.0;
 
-    pub const fn from_bits(bits: u8) -> Result<Self, VfsError> {
+    pub const fn from_bits(bits: u8) -> Result<Self, FsError> {
         if (bits & !Self::VALID_MASK) != 0 {
-            return Err(VfsError::Unsupported);
+            return Err(FsError::Unsupported);
         }
         Ok(Self(bits))
     }
@@ -64,7 +64,7 @@ impl VfsLogFlags {
     }
 }
 
-impl<'de> Deserialize<'de> for VfsLogFlags {
+impl<'de> Deserialize<'de> for FsLogFlags {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -77,13 +77,13 @@ impl<'de> Deserialize<'de> for VfsLogFlags {
 /// Mutually exclusive content state for a projected `AppendLog` event.
 /// Makes redacted events carrying plaintext bodies, or active events missing bodies, unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum VfsLogEventContent {
+pub enum FsLogEventContent {
     Active(Vec<u8>),
     Redacted,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VfsLogEvent {
+pub struct FsLogEvent {
     pub subkey_owner_hex: String,
     pub subkey_nonce_hex: String,
     pub subkey_id_hex: String,
@@ -92,19 +92,19 @@ pub struct VfsLogEvent {
     pub latest_causal_height: u64,
     pub latest_record_hex: String,
     pub active_record_hexes: Vec<String>,
-    pub content: VfsLogEventContent,
+    pub content: FsLogEventContent,
 }
 
-impl VfsLogEvent {
+impl FsLogEvent {
     pub fn body(&self) -> Option<&[u8]> {
         match &self.content {
-            VfsLogEventContent::Active(bytes) => Some(bytes.as_slice()),
-            VfsLogEventContent::Redacted => None,
+            FsLogEventContent::Active(bytes) => Some(bytes.as_slice()),
+            FsLogEventContent::Redacted => None,
         }
     }
 
     pub const fn is_redacted(&self) -> bool {
-        matches!(self.content, VfsLogEventContent::Redacted)
+        matches!(self.content, FsLogEventContent::Redacted)
     }
 
     pub fn has_conflict(&self) -> bool {
@@ -113,13 +113,13 @@ impl VfsLogEvent {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VfsLogReadPage {
-    pub events: Vec<VfsLogEvent>,
+pub struct FsLogReadPage {
+    pub events: Vec<FsLogEvent>,
     pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum VfsWritePolicy {
+pub enum FsWritePolicy {
     ManagersOnly,
     AuthorOnly,
     #[default]
@@ -127,7 +127,7 @@ pub enum VfsWritePolicy {
     Group([u8; 32]),
 }
 
-impl VfsWritePolicy {
+impl FsWritePolicy {
     pub fn format_group_hex(group: &[u8; 32]) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(64);
@@ -175,13 +175,13 @@ impl VfsWritePolicy {
     }
 }
 
-impl Serialize for VfsWritePolicy {
+impl Serialize for FsWritePolicy {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_wire())
     }
 }
 
-impl<'de> Deserialize<'de> for VfsWritePolicy {
+impl<'de> Deserialize<'de> for FsWritePolicy {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::from_wire(&raw)
@@ -190,24 +190,24 @@ impl<'de> Deserialize<'de> for VfsWritePolicy {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VfsStat {
-    pub path: VfsPath,
-    pub kind: VfsNodeKind,
+pub struct FsStat {
+    pub path: FsPath,
+    pub kind: FsNodeKind,
     pub size: u64,
     pub readonly: bool,
     pub version_hex: Option<String>,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_policy: Option<VfsWritePolicy>,
+    pub write_policy: Option<FsWritePolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VfsDirEntry {
-    pub name: VfsSegment,
-    pub kind: VfsNodeKind,
+pub struct FsDirEntry {
+    pub name: FsSegment,
+    pub kind: FsNodeKind,
     pub size: u64,
     pub readonly: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,13 +215,13 @@ pub struct VfsDirEntry {
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_policy: Option<VfsWritePolicy>,
+    pub write_policy: Option<FsWritePolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VfsFileVersion {
+pub struct FsFileVersion {
     pub version_hex: String,
     pub author_user_hex: String,
     pub author_device_hex: String,
@@ -230,16 +230,16 @@ pub struct VfsFileVersion {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct VfsReadChunk {
+pub struct FsReadChunk {
     data: Vec<u8>,
     total_size: u64,
     eof: bool,
 }
 
-impl VfsReadChunk {
-    pub fn new(data: Vec<u8>, total_size: u64, eof: bool) -> Result<Self, VfsError> {
+impl FsReadChunk {
+    pub fn new(data: Vec<u8>, total_size: u64, eof: bool) -> Result<Self, FsError> {
         if (data.len() as u64) > total_size {
-            return Err(VfsError::InvalidInput(
+            return Err(FsError::InvalidInput(
                 "read chunk data length exceeds total_size".into(),
             ));
         }
@@ -267,30 +267,30 @@ impl VfsReadChunk {
     }
 }
 
-impl<'de> Deserialize<'de> for VfsReadChunk {
+impl<'de> Deserialize<'de> for FsReadChunk {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
-        struct RawVfsReadChunk {
+        struct RawFsReadChunk {
             data: Vec<u8>,
             total_size: u64,
             eof: bool,
         }
-        let raw = RawVfsReadChunk::deserialize(deserializer)?;
+        let raw = RawFsReadChunk::deserialize(deserializer)?;
         Self::new(raw.data, raw.total_size, raw.eof).map_err(serde::de::Error::custom)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VfsFileTip {
+pub struct FsFileTip {
     pub version_hex: String,
     pub size: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum VfsError {
+pub enum FsError {
     NotFound,
     PermissionDenied,
     ReadOnly,
@@ -311,7 +311,7 @@ pub enum VfsError {
     Backend(String),
 }
 
-impl fmt::Display for VfsError {
+impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => f.write_str("path not found"),
@@ -325,7 +325,7 @@ impl fmt::Display for VfsError {
             Self::IsADirectory => f.write_str("is a directory"),
             Self::InvalidPath => f.write_str("invalid virtual path"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
-            Self::SessionInvalidated => f.write_str("vfs session invalidated"),
+            Self::SessionInvalidated => f.write_str("fs session invalidated"),
             Self::MissingObject => f.write_str("encrypted file blocks are still syncing"),
             Self::VersionTooNew { found, supported } => match found {
                 Some(v) => write!(
@@ -337,28 +337,28 @@ impl fmt::Display for VfsError {
                     "storage version is newer than supported version {supported}"
                 ),
             },
-            Self::Backend(msg) => write!(f, "vfs backend error: {msg}"),
+            Self::Backend(msg) => write!(f, "fs backend error: {msg}"),
         }
     }
 }
 
-impl std::error::Error for VfsError {}
+impl std::error::Error for FsError {}
 
-/// Streaming write handle returned by [`VfsBackend::begin_write_stream`].
+/// Streaming write handle returned by [`FsBackend::begin_write_stream`].
 ///
 /// Consumes `Box<Self>` on [`Self::commit`] or [`Self::abort`] so a stream can never
 /// be double-committed or reused after abort.
-pub trait VfsWriteStream: Send + Sync {
+pub trait FsWriteStream: Send + Sync {
     fn write_chunk<'a>(
         &'a mut self,
         offset: u64,
         chunk: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>>;
-    fn commit(self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, VfsError>>;
-    fn abort(self: Box<Self>) -> ScopedFuture<'static, Result<(), VfsError>>;
+    ) -> ScopedFuture<'a, Result<(), FsError>>;
+    fn commit(self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, FsError>>;
+    fn abort(self: Box<Self>) -> ScopedFuture<'static, Result<(), FsError>>;
 }
 
-/// Pure, overflow-free `u64` byte-range clamping shared by bounded VFS readers.
+/// Pure, overflow-free `u64` byte-range clamping shared by bounded FS readers.
 ///
 /// Returns `(start, end_exclusive, eof)` satisfying:
 /// - `start <= end_exclusive <= total_size`
@@ -461,56 +461,56 @@ pub fn parse_http_byte_range(
     resolve_http_byte_range_bounds(total_size, start_opt, end_opt).map(Some)
 }
 
-pub trait VfsBackend: Send + Sync {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>>;
+pub trait FsBackend: Send + Sync {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>>;
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>>;
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>>;
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>>;
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>>;
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>>;
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>>;
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>>;
+    ) -> ScopedFuture<'a, Result<(), FsError>>;
+    fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>>;
+    fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>>;
     fn rename<'a>(
         &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>>;
+        from: &'a FsPath,
+        to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>>;
 
     /// Bounded range read (`[offset .. offset + len)`). Required on every backend so no
     /// implementation can silently fall back to loading an entire file into memory.
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>>;
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>>;
 
     /// Opens a bounded-memory streaming write session directly against the underlying backend
     /// when supported (returning `Ok(None)` for small in-memory/KV backends that use buffered
     /// single-shot writes).
     fn begin_write_stream<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         let _ = path;
         Box::pin(async { Ok(None) })
     }
 
     fn write_cas<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             if expected_version_hex.is_some() {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             }
             self.write(path, data).await?;
             Ok(None)
@@ -519,109 +519,109 @@ pub trait VfsBackend: Send + Sync {
 
     fn mkdir_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
-        _policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        _policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn write_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _data: &'a [u8],
-        _policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        _policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn file_history<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn read_tips<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn read_version<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _version_hex: &'a str,
-    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     /// Bounded range read (`[offset .. offset + len)`) pinned to a specific immutable file
     /// version (`version_hex`). Backends without versioned snapshots return `Unsupported`.
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _version_hex: &'a str,
         _offset: u64,
         _len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn merge_write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _parent_version_hexes: &'a [String],
         _data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn create_log<'a>(
         &'a self,
-        path: &'a VfsPath,
-        _flags: VfsLogFlags,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        _flags: FsLogFlags,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn append_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _body: &'a [u8],
-    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn mutate_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _owner_hex: &'a str,
         _nonce_hex: &'a str,
         _parent_record_hexes: &'a [String],
-        _op: VfsLogMutationOp,
-    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        _op: FsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     fn read_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         _cursor: Option<&'a str>,
         _limit: u32,
-        _direction: VfsLogReadDirection,
-    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        _direction: FsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         let _ = path;
-        Box::pin(async { Err(VfsError::Unsupported) })
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 }

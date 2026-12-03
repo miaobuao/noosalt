@@ -201,11 +201,8 @@ test("createSpaceKernelBoardAdapter persists immediate pre-open strokes optimist
   let seq = 0;
 
   // Simulate async latency on openCrdtBundle's initial readLog to verify zero early-stroke drops!
-  const vfs = {
+  const fs = {
     async mkdir() {},
-    async createLog(path) {
-      if (!logs.has(path)) logs.set(path, []);
-    },
     async stat(path) {
       const data = files.get(path);
       if (!data) {
@@ -225,41 +222,48 @@ test("createSpaceKernelBoardAdapter persists immediate pre-open strokes optimist
       }
       return decoder.decode(data);
     },
-    async writeCas(path, content) {
-      files.set(
-        path,
-        typeof content === "string" ? encoder.encode(content) : new Uint8Array(content),
-      );
-      return "v2";
+    versions: {
+      async writeCas(path, content) {
+        files.set(
+          path,
+          typeof content === "string" ? encoder.encode(content) : new Uint8Array(content),
+        );
+        return "v2";
+      },
     },
-    async appendLog(path, content) {
-      if (!logs.has(path)) logs.set(path, []);
-      const id = String(++seq).padStart(64, "c");
-      const body = typeof content === "string" ? encoder.encode(content) : new Uint8Array(content);
-      const ev = {
-        subkeyOwnerHex: "aa".repeat(32),
-        subkeyNonceHex: String(seq).padStart(32, "0"),
-        subkeyIdHex: id,
-        authorUserHex: "aa".repeat(32),
-        latestCausalHeight: seq,
-        latestRecordHex: id,
-        activeRecordHexes: [id],
-        body,
-        redacted: false,
-        hasConflict: false,
-      };
-      logs.get(path).push(ev);
-      return ev;
-    },
-    async readLog(path) {
-      await new Promise((r) => setTimeout(r, 15));
-      return { events: logs.get(path) ?? [], nextCursor: null };
+    log: {
+      async create(path) {
+        if (!logs.has(path)) logs.set(path, []);
+      },
+      async append(path, content) {
+        if (!logs.has(path)) logs.set(path, []);
+        const id = String(++seq).padStart(64, "c");
+        const body = typeof content === "string" ? encoder.encode(content) : new Uint8Array(content);
+        const ev = {
+          subkeyOwnerHex: "aa".repeat(32),
+          subkeyNonceHex: String(seq).padStart(32, "0"),
+          subkeyIdHex: id,
+          authorUserHex: "aa".repeat(32),
+          latestCausalHeight: seq,
+          latestRecordHex: id,
+          activeRecordHexes: [id],
+          body,
+          redacted: false,
+          hasConflict: false,
+        };
+        logs.get(path).push(ev);
+        return ev;
+      },
+      async read(path) {
+        await new Promise((r) => setTimeout(r, 15));
+        return { events: logs.get(path) ?? [], nextCursor: null };
+      },
     },
   };
 
   let mutatedCount = 0;
   const adapter1 = createSpaceKernelBoardAdapter({
-    vfs,
+    fs,
     bundleDir: "/data/channels/general/boards/2026-11/b_early",
     channel: "board.b_early",
     selfUserHex: "aa".repeat(32),
@@ -317,7 +321,7 @@ test("createSpaceKernelBoardAdapter persists immediate pre-open strokes optimist
 
   // Cold restart with a brand new adapter instance reloads both persisted objects
   const adapter2 = createSpaceKernelBoardAdapter({
-    vfs,
+    fs,
     bundleDir: "/data/channels/general/boards/2026-11/b_early",
     channel: "board.b_early",
     selfUserHex: "aa".repeat(32),

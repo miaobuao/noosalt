@@ -2,7 +2,7 @@ import { AVATAR_SAFE_IMAGE_BOUNDS } from "./avatarLoader.ts";
 import { personalConfigPath } from "./pathUtil.ts";
 import {
   compareCodeUnits,
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isPlainJsonObject,
   parseVersionedJson,
   serializeVersionedJson,
@@ -17,7 +17,7 @@ import type {
   SelfProfileInfo,
   SpaceKernelApi,
   SpaceStatusSummary,
-  VfsLogEvent,
+  FsLogEvent,
 } from "./types.ts";
 
 export const CONTRACT_MEMBERS_DIRECTORY = "std.members.directory@1" as const;
@@ -240,7 +240,7 @@ function compareRankDesc(
  * strictly by `(profileRev DESC, latestCausalHeight DESC, latestRecordHex DESC)` without wall-clock LWW.
  */
 export function reduceProfileEvents(
-  events: Iterable<VfsLogEvent>,
+  events: Iterable<FsLogEvent>,
 ): Map<string, ResolvedSpaceMemberProfile> {
   const perAuthor = new Map<string, ResolvedSpaceMemberProfile[]>();
   for (const ev of events) {
@@ -332,19 +332,16 @@ export function reduceProfileEvents(
   return out;
 }
 
-export interface ProfileVfsSubset {
-  stat: SpaceKernelApi["vfs"]["stat"];
-  readdir: SpaceKernelApi["vfs"]["readdir"];
-  readBytes: SpaceKernelApi["vfs"]["readBytes"];
-  readText: SpaceKernelApi["vfs"]["readText"];
-  writeBytes: SpaceKernelApi["vfs"]["writeBytes"];
-  writeText: SpaceKernelApi["vfs"]["writeText"];
-  remove: SpaceKernelApi["vfs"]["remove"];
-  mkdir: SpaceKernelApi["vfs"]["mkdir"];
-  createLog: SpaceKernelApi["vfs"]["createLog"];
-  appendLog: SpaceKernelApi["vfs"]["appendLog"];
-  mutateLog: SpaceKernelApi["vfs"]["mutateLog"];
-  readLog: SpaceKernelApi["vfs"]["readLog"];
+export interface ProfileFsSubset {
+  stat: SpaceKernelApi["fs"]["stat"];
+  readdir: SpaceKernelApi["fs"]["readdir"];
+  readBytes: SpaceKernelApi["fs"]["readBytes"];
+  readText: SpaceKernelApi["fs"]["readText"];
+  writeBytes: SpaceKernelApi["fs"]["writeBytes"];
+  writeText: SpaceKernelApi["fs"]["writeText"];
+  remove: SpaceKernelApi["fs"]["remove"];
+  mkdir: SpaceKernelApi["fs"]["mkdir"];
+  log: SpaceKernelApi["fs"]["log"];
 }
 
 export interface ProcessMetaSnapshot {
@@ -430,7 +427,7 @@ function toBytes(raw: unknown): Uint8Array {
   return new Uint8Array(0);
 }
 
-function normalizeLogEventFromWire(raw: VfsLogEvent): VfsLogEvent {
+function normalizeLogEventFromWire(raw: FsLogEvent): FsLogEvent {
   if (!raw.redacted && !(raw.body instanceof Uint8Array)) {
     return {
       ...raw,
@@ -441,18 +438,18 @@ function normalizeLogEventFromWire(raw: VfsLogEvent): VfsLogEvent {
   return raw;
 }
 
-export async function readSpaceProfilesFromVfs(
-  vfs: Pick<ProfileVfsSubset, "readLog">,
+export async function readSpaceProfilesFromFs(
+  fs: Pick<ProfileFsSubset, "log">,
   membersBasePath: string,
   opts?: CallOptions,
 ): Promise<Map<string, ResolvedSpaceMemberProfile>> {
   const base = membersBasePath.replace(/\/+$/, "");
   const logPath = `${base}/profiles`;
-  const allEvents: VfsLogEvent[] = [];
+  const allEvents: FsLogEvent[] = [];
   let cursor: string | undefined;
   for (let pageIdx = 0; pageIdx < MAX_PROFILE_LOG_PAGES; pageIdx++) {
     try {
-      const page = await vfs.readLog(logPath, {
+      const page = await fs.log.read(logPath, {
         cursor,
         limit: PROFILE_LOG_PAGE_LIMIT,
         direction: "Forward",
@@ -479,7 +476,7 @@ export async function readSpaceProfilesFromVfs(
 }
 
 async function writeAuthorAvatarBlob(
-  vfs: Pick<ProfileVfsSubset, "stat" | "writeBytes" | "mkdir">,
+  fs: Pick<ProfileFsSubset, "stat" | "writeBytes" | "mkdir">,
   membersBasePath: string,
   selfHex: string,
   avatar: { digest: string; sizeBytes: number; bytes: Uint8Array },
@@ -490,7 +487,7 @@ async function writeAuthorAvatarBlob(
   const fileName = memberAvatarFileName(selfHex, avatar.digest);
   const avatarPath = `${avatarsDir}/${fileName}`;
   try {
-    const st = await vfs.stat(avatarPath, opts);
+    const st = await fs.stat(avatarPath, opts);
     if (st.kind === "File" && st.size === avatar.sizeBytes) {
       return;
     }
@@ -500,20 +497,20 @@ async function writeAuthorAvatarBlob(
     }
   }
   try {
-    await vfs.mkdir(avatarsDir, opts);
+    await fs.mkdir(avatarsDir, opts);
   } catch (err) {
     if (!isErrorCode(err, "AlreadyExists")) {
       // Directory may already exist or parent is pre-provisioned.
     }
   }
-  await vfs.writeBytes(avatarPath, avatar.bytes, {
+  await fs.writeBytes(avatarPath, avatar.bytes, {
     writePolicy: "author_only",
     signal: opts?.signal,
   });
 }
 
 async function sweepOwnOrphanAvatars(
-  vfs: Pick<ProfileVfsSubset, "readdir" | "remove">,
+  fs: Pick<ProfileFsSubset, "readdir" | "remove">,
   membersBasePath: string,
   selfHex: string,
   winnerDigest: string | null,
@@ -525,7 +522,7 @@ async function sweepOwnOrphanAvatars(
   const avatarsDir = `${base}/avatars`;
   let entries;
   try {
-    entries = await vfs.readdir(avatarsDir, opts);
+    entries = await fs.readdir(avatarsDir, opts);
   } catch {
     return;
   }
@@ -538,7 +535,7 @@ async function sweepOwnOrphanAvatars(
       continue;
     }
     if (winnerName && entry.name === winnerName) continue;
-    await vfs.remove(`${avatarsDir}/${entry.name}`, opts).catch(() => {});
+    await fs.remove(`${avatarsDir}/${entry.name}`, opts).catch(() => {});
   }
 }
 
@@ -549,7 +546,7 @@ async function sweepOwnOrphanAvatars(
  * 3. Remove superseded own avatar blob and lazily sweep own orphan blobs when conflict-free.
  */
 export async function commitSelfProfileInMount(
-  vfs: ProfileVfsSubset,
+  fs: ProfileFsSubset,
   membersBasePath: string,
   selfHex: string,
   baseEntry: {
@@ -567,7 +564,7 @@ export async function commitSelfProfileInMount(
   const logPath = `${base}/profiles`;
 
   if (newAvatarImage) {
-    await writeAuthorAvatarBlob(vfs, base, normSelf, newAvatarImage, opts);
+    await writeAuthorAvatarBlob(fs, base, normSelf, newAvatarImage, opts);
   }
 
   let committed: SpaceMemberProfileEntryWire = {
@@ -582,7 +579,7 @@ export async function commitSelfProfileInMount(
   let prevAvatarDigest: string | null = null;
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const existing = await readSpaceProfilesFromVfs(vfs, base, opts);
+    const existing = await readSpaceProfilesFromFs(fs, base, opts);
     const prev = existing.get(normSelf);
     prevAvatarDigest = prev?.entry.avatarMeta?.digest ?? null;
     committed = {
@@ -598,7 +595,7 @@ export async function commitSelfProfileInMount(
 
     if (prev && prev.activeRecordHexes.length > 0) {
       try {
-        await vfs.mutateLog(
+        await fs.log.mutate(
           logPath,
           prev.subkeyOwnerHex,
           prev.subkeyNonceHex,
@@ -607,8 +604,8 @@ export async function commitSelfProfileInMount(
           opts,
         );
         for (const redundant of prev.redundantSubkeys) {
-          await vfs
-            .mutateLog(
+          await fs
+            .log.mutate(
               logPath,
               redundant.subkeyOwnerHex,
               redundant.subkeyNonceHex,
@@ -627,11 +624,11 @@ export async function commitSelfProfileInMount(
       }
     } else {
       try {
-        await vfs.appendLog(logPath, encoded, opts);
+        await fs.log.append(logPath, encoded, opts);
       } catch (err) {
         if (isErrorCode(err, "NotFound")) {
-          await vfs.createLog(logPath, opts).catch(() => {});
-          await vfs.appendLog(logPath, encoded, opts);
+          await fs.log.create(logPath, opts).catch(() => {});
+          await fs.log.append(logPath, encoded, opts);
         } else {
           throw err;
         }
@@ -642,7 +639,7 @@ export async function commitSelfProfileInMount(
 
   let hasOwnConflict = false;
   try {
-    const refreshed = await readSpaceProfilesFromVfs(vfs, base, opts);
+    const refreshed = await readSpaceProfilesFromFs(fs, base, opts);
     const cur = refreshed.get(normSelf);
     if (cur) {
       hasOwnConflict =
@@ -655,9 +652,9 @@ export async function commitSelfProfileInMount(
   const newDigest = committed.avatar?.digest ?? null;
   if (prevAvatarDigest && prevAvatarDigest !== newDigest) {
     const oldFile = memberAvatarFileName(normSelf, prevAvatarDigest);
-    await vfs.remove(`${base}/avatars/${oldFile}`, opts).catch(() => {});
+    await fs.remove(`${base}/avatars/${oldFile}`, opts).catch(() => {});
   }
-  await sweepOwnOrphanAvatars(vfs, base, normSelf, newDigest, hasOwnConflict, opts);
+  await sweepOwnOrphanAvatars(fs, base, normSelf, newDigest, hasOwnConflict, opts);
 
   return committed;
 }
@@ -665,16 +662,16 @@ export async function commitSelfProfileInMount(
 const ALIASES_KNOWN_KEYS = new Set(["aliases"]);
 
 async function readMemberAliasesEnvelope(
-  vfs: Pick<ProfileVfsSubset, "readText">,
+  fs: Pick<ProfileFsSubset, "readText">,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<{ aliases: Record<string, string>; unknownFields: Record<string, unknown> }> {
   const aliasesPath = memberAliasesPath(personalSpaceHex);
   let rawText: string;
   try {
-    rawText = await vfs.readText(aliasesPath, opts);
+    rawText = await fs.readText(aliasesPath, opts);
   } catch (err) {
-    if (isNotFoundVfsError(err)) {
+    if (isNotFoundFsError(err)) {
       return { aliases: {}, unknownFields: {} };
     }
     throw err;
@@ -708,16 +705,16 @@ async function readMemberAliasesEnvelope(
 }
 
 export async function readMemberAliasesFile(
-  vfs: Pick<ProfileVfsSubset, "readText">,
+  fs: Pick<ProfileFsSubset, "readText">,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<Record<string, string>> {
-  const { aliases } = await readMemberAliasesEnvelope(vfs, personalSpaceHex, opts);
+  const { aliases } = await readMemberAliasesEnvelope(fs, personalSpaceHex, opts);
   return aliases;
 }
 
 export async function writeMemberAliasFile(
-  vfs: Pick<ProfileVfsSubset, "readText" | "writeText">,
+  fs: Pick<ProfileFsSubset, "readText" | "writeText">,
   personalSpaceHex: string,
   selfHex: string,
   targetUserHex: string,
@@ -734,7 +731,7 @@ export async function writeMemberAliasFile(
   }
   const normalized = normalizeMemberName(alias);
   const { aliases: existing, unknownFields } = await readMemberAliasesEnvelope(
-    vfs,
+    fs,
     personalSpaceHex,
     opts,
   );
@@ -750,7 +747,7 @@ export async function writeMemberAliasFile(
       .map(([uid, val]) => [uid, { alias: val, updatedAtMs: nowMs }]),
   );
   const serialized = serializeVersionedJson({ aliases }, unknownFields, true);
-  await vfs.writeText(aliasesPath, serialized, opts);
+  await fs.writeText(aliasesPath, serialized, opts);
   return normalized;
 }
 
@@ -766,9 +763,9 @@ function safeImageToAvatarMeta(img: SafeRasterImage): MemberAvatarMetaWire {
   };
 }
 
-export async function readSelfProfileFromVfs(
+export async function readSelfProfileFromFs(
   api: ProfileRuntimeMetaProvider & {
-    vfs: Pick<ProfileVfsSubset, "readLog">;
+    fs: Pick<ProfileFsSubset, "log">;
   },
   opts?: CallOptions & { spaceHex?: string; personalSpaceHex?: string },
 ): Promise<SelfProfileInfo> {
@@ -788,8 +785,8 @@ export async function readSelfProfileFromVfs(
     .toLowerCase();
   const requestedSpace = opts?.spaceHex?.trim().toLowerCase() || "";
   const homeProfiles = personalHex
-    ? await readSpaceProfilesFromVfs(
-        api.vfs,
+    ? await readSpaceProfilesFromFs(
+        api.fs,
         spaceMembersBasePath(personalHex),
         opts,
       ).catch(() => new Map<string, ResolvedSpaceMemberProfile>())
@@ -809,8 +806,8 @@ export async function readSelfProfileFromVfs(
     };
   }
 
-  const spProfiles = await readSpaceProfilesFromVfs(
-    api.vfs,
+  const spProfiles = await readSpaceProfilesFromFs(
+    api.fs,
     spaceMembersBasePath(requestedSpace),
     opts,
   ).catch(() => new Map<string, ResolvedSpaceMemberProfile>());
@@ -836,9 +833,9 @@ export async function readSelfProfileFromVfs(
  * and independently propagates unchanged default fields to all writable collaborative Spaces
  * without wall-clock LWW.
  */
-export async function setSelfProfileAndPropagateVfs(
+export async function setSelfProfileAndPropagateFs(
   api: ProfileRuntimeMetaProvider & {
-    vfs: ProfileVfsSubset;
+    fs: ProfileFsSubset;
     media: Pick<SpaceKernelApi["media"], "sanitizeRaster" | "readSafeImage">;
     spaces: Pick<SpaceKernelApi["spaces"], "list">;
   },
@@ -867,7 +864,7 @@ export async function setSelfProfileAndPropagateVfs(
   }
   const personalBase = spaceMembersBasePath(personalHex);
 
-  const prevHome = (await readSpaceProfilesFromVfs(api.vfs, personalBase, opts)).get(selfHex);
+  const prevHome = (await readSpaceProfilesFromFs(api.fs, personalBase, opts)).get(selfHex);
 
   const nextName =
     patch.displayName === undefined
@@ -890,7 +887,7 @@ export async function setSelfProfileAndPropagateVfs(
   }
 
   const saved = await commitSelfProfileInMount(
-    api.vfs,
+    api.fs,
     personalBase,
     selfHex,
     {
@@ -937,7 +934,7 @@ export async function setSelfProfileAndPropagateVfs(
     if (sp.isPersonal || !sp.canWrite) continue;
     const spBase = spaceMembersBasePath(sp.spaceHex);
     try {
-      const existingMap = await readSpaceProfilesFromVfs(api.vfs, spBase, opts);
+      const existingMap = await readSpaceProfilesFromFs(api.fs, spBase, opts);
       const existing = existingMap.get(selfHex)?.entry;
       const customName = Boolean(existing?.customNameForSpace);
       const customAvatar = Boolean(existing?.customAvatarForSpace);
@@ -965,7 +962,7 @@ export async function setSelfProfileAndPropagateVfs(
           : desiredAvatar;
 
       await commitSelfProfileInMount(
-        api.vfs,
+        api.fs,
         spBase,
         selfHex,
         {
@@ -996,9 +993,9 @@ export async function setSelfProfileAndPropagateVfs(
 /**
  * Sets or resets the local user's Space-specific display name and/or avatar independently.
  */
-export async function setSpaceMemberProfileVfs(
+export async function setSpaceMemberProfileFs(
   api: ProfileRuntimeMetaProvider & {
-    vfs: ProfileVfsSubset;
+    fs: ProfileFsSubset;
     media: Pick<SpaceKernelApi["media"], "sanitizeRaster" | "readSafeImage">;
   },
   patch: ProfilePatch,
@@ -1017,14 +1014,14 @@ export async function setSpaceMemberProfileVfs(
   const personalBase = personalHex ? spaceMembersBasePath(personalHex) : null;
 
   const homeProfiles = personalBase
-    ? await readSpaceProfilesFromVfs(api.vfs, personalBase, opts).catch(
+    ? await readSpaceProfilesFromFs(api.fs, personalBase, opts).catch(
         () => new Map<string, ResolvedSpaceMemberProfile>(),
       )
     : new Map<string, ResolvedSpaceMemberProfile>();
   const defaultEntry = homeProfiles.get(selfHex)?.entry;
 
   const spBase = spaceMembersBasePath(targetSpaceHex);
-  const spProfiles = await readSpaceProfilesFromVfs(api.vfs, spBase, opts);
+  const spProfiles = await readSpaceProfilesFromFs(api.fs, spBase, opts);
   const prevSpace = spProfiles.get(selfHex)?.entry;
 
   let nextName: string | null;
@@ -1085,7 +1082,7 @@ export async function setSpaceMemberProfileVfs(
   }
 
   const saved = await commitSelfProfileInMount(
-    api.vfs,
+    api.fs,
     spBase,
     selfHex,
     {
@@ -1155,9 +1152,9 @@ export async function listCryptographicDomainMembers(
  * Combines the kernel's cryptographic member roster with reduced `/.meta/members/profiles`
  * entries and optional private user aliases (`alias > profileName > null`).
  */
-export async function resolveSpaceMembersFromVfs(
+export async function resolveSpaceMembersFromFs(
   api: ProfileRuntimeMetaProvider & {
-    vfs: Pick<ProfileVfsSubset, "readLog">;
+    fs: Pick<ProfileFsSubset, "log">;
     srv: Pick<SpaceKernelApi["srv"], "connect">;
   },
   opts?: CallOptions & {
@@ -1182,11 +1179,11 @@ export async function resolveSpaceMembersFromVfs(
       spaceHex: targetSpaceHex,
       signal: opts?.signal,
     }),
-    readSpaceProfilesFromVfs(api.vfs, membersBase, opts).catch(
+    readSpaceProfilesFromFs(api.fs, membersBase, opts).catch(
       () => new Map<string, ResolvedSpaceMemberProfile>(),
     ),
     personalHex && personalHex !== targetSpaceHex
-      ? readSpaceProfilesFromVfs(api.vfs, spaceMembersBasePath(personalHex), opts).catch(
+      ? readSpaceProfilesFromFs(api.fs, spaceMembersBasePath(personalHex), opts).catch(
           () => new Map<string, ResolvedSpaceMemberProfile>(),
         )
       : Promise.resolve(new Map<string, ResolvedSpaceMemberProfile>()),

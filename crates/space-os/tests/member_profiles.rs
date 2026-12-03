@@ -13,15 +13,15 @@ use peer_fabric::{
     AccessDomainId, DomainGenesisSpec, FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags,
     SpaceId, StorageClass,
 };
+use space_fs::{FsBackend, FsError, FsPath, FsWritePolicy};
+use space_os::fs::{SpaceFsBackend, ensure_meta_members_layout, ensure_volume_layout};
 use space_os::runtime_services::media::{SafeImageBounds, sanitize_raster};
 use space_os::runtime_services::member_profiles::{
     MemberAvatarMeta, SPACE_MEMBER_PROFILES_PATH, SpaceMemberProfileEntry,
-    initialize_default_display_name, member_avatar_vfs_path, read_default_display_name,
+    initialize_default_display_name, member_avatar_fs_path, read_default_display_name,
     read_space_member_profiles, read_verified_self_avatar,
 };
-use space_os::vfs::{SpaceVfsBackend, ensure_meta_members_layout, ensure_volume_layout};
 use space_os::{SpaceName, SpaceOs};
-use space_vfs::{VfsBackend, VfsError, VfsPath, VfsWritePolicy};
 
 struct NodeHarness {
     user: UserIdentity,
@@ -177,7 +177,7 @@ fn minimal_1x1_png() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_self_identity_read() {
+async fn etc_members_fs_enforces_author_only_avatars_viewer_denial_and_host_self_identity_read() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(11, 1_750_000_000_000));
     let alice = boot_node(&hub, 0x11, 0x21, 0x01, Arc::clone(&env)).await;
@@ -210,10 +210,10 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
     let safe_img = sanitize_raster(&minimal_1x1_png(), SafeImageBounds::AVATAR_DEFAULT)
         .expect("sanitize avatar");
     let personal = SpaceId::personal(alice.user.user_id());
-    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.fabric), personal);
-    let avatar_path = member_avatar_vfs_path(&alice_hex, safe_img.digest).expect("avatar path");
+    let personal_backend = SpaceFsBackend::for_space(Arc::clone(&alice.fabric), personal);
+    let avatar_path = member_avatar_fs_path(&alice_hex, safe_img.digest).expect("avatar path");
     personal_backend
-        .write_with_policy(&avatar_path, &safe_img.bytes, VfsWritePolicy::AuthorOnly)
+        .write_with_policy(&avatar_path, &safe_img.bytes, FsWritePolicy::AuthorOnly)
         .await
         .expect("write personal avatar");
     let entry = SpaceMemberProfileEntry {
@@ -234,7 +234,7 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
     };
     personal_backend
         .append_log(
-            &VfsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("profiles path"),
+            &FsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("profiles path"),
             &entry.encode_v1().expect("json"),
         )
         .await
@@ -270,18 +270,18 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
         .expect("ensure .meta/members layout");
     share_domain_to_peers(&alice, &[&bob, &viewer], domain).await;
 
-    let alice_shared = SpaceVfsBackend::for_space(Arc::clone(&alice.fabric), space);
-    let bob_shared = SpaceVfsBackend::for_space(Arc::clone(&bob.fabric), space);
-    let viewer_shared = SpaceVfsBackend::for_space(Arc::clone(&viewer.fabric), space);
+    let alice_shared = SpaceFsBackend::for_space(Arc::clone(&alice.fabric), space);
+    let bob_shared = SpaceFsBackend::for_space(Arc::clone(&bob.fabric), space);
+    let viewer_shared = SpaceFsBackend::for_space(Arc::clone(&viewer.fabric), space);
 
     // Alice writes her avatar with AuthorOnly and appends her profile entry.
     alice_shared
-        .write_with_policy(&avatar_path, &safe_img.bytes, VfsWritePolicy::AuthorOnly)
+        .write_with_policy(&avatar_path, &safe_img.bytes, FsWritePolicy::AuthorOnly)
         .await
         .expect("alice writes own avatar");
     alice_shared
         .append_log(
-            &VfsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
+            &FsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
             &entry.encode_v1().expect("json"),
         )
         .await
@@ -302,17 +302,17 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
         .write(&avatar_path, b"forged-by-bob")
         .await
         .expect_err("bob must not overwrite alice AuthorOnly avatar");
-    assert_eq!(overwrite_err, VfsError::PermissionDenied);
+    assert_eq!(overwrite_err, FsError::PermissionDenied);
 
     // Viewer MUST NOT be able to append to `/etc/members/profiles` or write avatars!
     let viewer_log_err = viewer_shared
         .append_log(
-            &VfsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
+            &FsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
             b"{}",
         )
         .await
         .expect_err("viewer cannot write profiles");
-    assert_eq!(viewer_log_err, VfsError::PermissionDenied);
+    assert_eq!(viewer_log_err, FsError::PermissionDenied);
 
     // Bob can append his own profile entry cleanly, and Alice sees both after sync.
     let bob_entry = SpaceMemberProfileEntry {
@@ -325,7 +325,7 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
     };
     bob_shared
         .append_log(
-            &VfsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
+            &FsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
             &bob_entry.encode_v1().expect("json"),
         )
         .await

@@ -1,9 +1,9 @@
 mod apps;
+mod fs_ops;
 mod identity;
 mod lifecycle;
 mod mappers;
 mod spaces;
-mod vfs_ops;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -15,6 +15,7 @@ use peer_fabric::{DeviceRef, FabricFacade};
 use crate::runtime_services::accounts::AccountBinding;
 use crate::runtime_services::driver::{NetworkReconcileHook, ShutdownHook};
 use crate::runtime_services::error::ClientError;
+use crate::runtime_services::fs_watch::FsWatchRegistry;
 use crate::runtime_services::model::NetworkPreferences;
 use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::service_bus::ServiceBusState;
@@ -22,7 +23,6 @@ use crate::runtime_services::service_bus::ServiceBusState;
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::space_meta::SpaceIconCache;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
-use crate::runtime_services::vfs_watch::VfsWatchRegistry;
 
 pub use crate::runtime_services::export::{
     SpaceExportEntry, SpaceExportEntryKind, SpaceExportManifest, export_space_content,
@@ -51,6 +51,13 @@ pub use apps::{
     proc_spawn_service_unit, proc_spawn_workbench, srv_set_contract_binding_by_host,
     sys_commit_open, sys_resolve_open,
 };
+pub use fs_ops::{
+    fs_abort_write, fs_append_log, fs_begin_write, fs_close, fs_commit_write, fs_create_log,
+    fs_file_history, fs_handle_meta, fs_list_mounts, fs_merge_write, fs_mkdir, fs_mutate_log,
+    fs_open, fs_read, fs_read_log, fs_read_range, fs_read_tips, fs_read_version, fs_readdir,
+    fs_remove, fs_rename, fs_stat, fs_unwatch, fs_watch, fs_write, fs_write_cas, fs_write_chunk,
+    fs_write_with_policy, host_asset_get_meta, host_asset_read_range,
+};
 pub use identity::{
     approve_pairing, create_node_identity, create_pairing_offer, create_recovery_assist_bundle,
     dismiss_pairing, enrollee_pairing_status, export_recovery_card, export_recovery_card_file,
@@ -62,19 +69,12 @@ pub use lifecycle::{
     close_node, latest_cursor, list_domain_sync_progress, node_status, open_node, subscribe_events,
     trigger_sync, unlock_node,
 };
-pub use space_vfs::{VfsHandleMeta, parse_http_byte_range};
+pub use space_fs::{FsHandleMeta, parse_http_byte_range};
 pub(in crate::runtime_services) use spaces::build_space_info;
 pub use spaces::{
     cancel_pending_invitation, claim_invitation, clear_space_icon, create_space,
     get_self_avatar_bytes, list_pending_invitations, list_spaces, read_sys_asset, remove_space,
     set_space_icon,
-};
-pub use vfs_ops::{
-    host_asset_get_meta, host_asset_read_range, vfs_abort_write, vfs_append_log, vfs_begin_write,
-    vfs_close, vfs_commit_write, vfs_create_log, vfs_file_history, vfs_handle_meta,
-    vfs_list_mounts, vfs_merge_write, vfs_mkdir, vfs_mutate_log, vfs_open, vfs_read, vfs_read_log,
-    vfs_read_range, vfs_read_tips, vfs_read_version, vfs_readdir, vfs_remove, vfs_rename, vfs_stat,
-    vfs_unwatch, vfs_watch, vfs_write, vfs_write_cas, vfs_write_chunk, vfs_write_with_policy,
 };
 
 type BoundFabricPair = (AccountBinding, Arc<dyn FabricFacade>);
@@ -88,10 +88,10 @@ struct NodeEntry {
     fabric: Arc<dyn FabricFacade>,
     shutdown: Mutex<Option<ShutdownHook>>,
     reconcile_network: Option<NetworkReconcileHook>,
-    vfs_apps: Arc<ProcessManager>,
+    fs_apps: Arc<ProcessManager>,
     service_bus: Arc<ServiceBusState>,
     streaming: Arc<StreamingSessionRegistry>,
-    vfs_watches: Arc<VfsWatchRegistry>,
+    fs_watches: Arc<FsWatchRegistry>,
     #[cfg(not(target_arch = "wasm32"))]
     shell_state: Arc<ShellRuntimeState>,
     space_icon_cache: Arc<SpaceIconCache>,
@@ -322,7 +322,7 @@ pub(crate) fn mark_recorded_subject(node_id: u64, subject: DeviceRef) -> Result<
     Ok(())
 }
 
-pub(crate) fn get_node_vfs(
+pub(crate) fn get_node_fs(
     node_id: u64,
 ) -> Result<(Arc<dyn FabricFacade>, Arc<ProcessManager>), ClientError> {
     let guard = nodes_map()
@@ -331,7 +331,7 @@ pub(crate) fn get_node_vfs(
     let entry = guard
         .get(&node_id)
         .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
-    Ok((Arc::clone(&entry.fabric), Arc::clone(&entry.vfs_apps)))
+    Ok((Arc::clone(&entry.fabric), Arc::clone(&entry.fs_apps)))
 }
 
 pub(crate) fn get_node_service_bus(node_id: u64) -> Result<Arc<ServiceBusState>, ClientError> {
@@ -353,26 +353,26 @@ pub(crate) fn get_node_streaming(node_id: u64) -> Result<NodeStreamingTuple, Cli
         .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
     Ok((
         Arc::clone(&entry.fabric),
-        Arc::clone(&entry.vfs_apps),
+        Arc::clone(&entry.fs_apps),
         Arc::clone(&entry.streaming),
     ))
 }
 
-pub(crate) fn get_node_vfs_watches(node_id: u64) -> Result<Arc<VfsWatchRegistry>, ClientError> {
+pub(crate) fn get_node_fs_watches(node_id: u64) -> Result<Arc<FsWatchRegistry>, ClientError> {
     let guard = nodes_map()
         .lock()
         .map_err(|_| ClientError::internal("node registry poisoned"))?;
     let entry = guard
         .get(&node_id)
         .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
-    Ok(Arc::clone(&entry.vfs_watches))
+    Ok(Arc::clone(&entry.fs_watches))
 }
 
 type NodeEventParts = (
     Arc<dyn FabricFacade>,
     Arc<ProcessManager>,
     Arc<ServiceBusState>,
-    Arc<VfsWatchRegistry>,
+    Arc<FsWatchRegistry>,
     Arc<AtomicU64>,
     tokio::sync::watch::Receiver<bool>,
 );
@@ -386,9 +386,9 @@ fn get_node_event_parts(node_id: u64) -> Result<NodeEventParts, ClientError> {
         .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
     Ok((
         Arc::clone(&entry.fabric),
-        Arc::clone(&entry.vfs_apps),
+        Arc::clone(&entry.fs_apps),
         Arc::clone(&entry.service_bus),
-        Arc::clone(&entry.vfs_watches),
+        Arc::clone(&entry.fs_watches),
         Arc::clone(&entry.event_cursor),
         entry.close_tx.subscribe(),
     ))

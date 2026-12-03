@@ -11,13 +11,15 @@ use super::mappers::{map_key_security_tier, map_sync_phase};
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
 use super::{
-    NEXT_NODE_ID, NodeEntry, get_node, get_node_event_parts, get_node_service_bus,
-    get_node_streaming, get_node_vfs_watches, has_recorded_subject, mark_recorded_subject,
+    NEXT_NODE_ID, NodeEntry, get_node, get_node_event_parts, get_node_fs_watches,
+    get_node_service_bus, get_node_streaming, has_recorded_subject, mark_recorded_subject,
     nodes_map, run_on_runtime,
 };
+use crate::fs::SpaceFsBackend;
 use crate::runtime_services::accounts::{AccountBinding, record_bound_identity};
 use crate::runtime_services::driver::{OpenNodeRequest, platform_driver};
 use crate::runtime_services::error::ClientError;
+use crate::runtime_services::fs_watch::FsWatchRegistry;
 use crate::runtime_services::manifest::{UnitActivation, UnitKind};
 use crate::runtime_services::member_profiles;
 use crate::runtime_services::model::*;
@@ -27,8 +29,6 @@ use crate::runtime_services::service_bus::ServiceBusState;
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::space_meta::SpaceIconCache;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
-use crate::runtime_services::vfs_watch::VfsWatchRegistry;
-use crate::vfs::SpaceVfsBackend;
 
 pub async fn open_node(
     data_dir: String,
@@ -78,13 +78,13 @@ pub(crate) async fn open_node_with_binding(
         guard.insert(
             id,
             NodeEntry {
-                vfs_apps: Arc::new(ProcessManager::with_sys_tree(
+                fs_apps: Arc::new(ProcessManager::with_sys_tree(
                     Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
                     sys,
                 )),
                 service_bus: Arc::new(ServiceBusState::new()),
                 streaming: Arc::new(StreamingSessionRegistry::new()),
-                vfs_watches: Arc::new(VfsWatchRegistry::new()),
+                fs_watches: Arc::new(FsWatchRegistry::new()),
                 #[cfg(not(target_arch = "wasm32"))]
                 shell_state: Arc::new(ShellRuntimeState::new()),
                 space_icon_cache: Arc::new(SpaceIconCache::default()),
@@ -122,9 +122,9 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         let _ = entry.close_tx.send(true);
         entry.pairing_poll_gen.fetch_add(1, Ordering::AcqRel);
         entry.pairing_poll_cancel.notify_waiters();
-        entry.vfs_apps.invalidate_all();
+        entry.fs_apps.invalidate_all();
         entry.service_bus.clear();
-        entry.vfs_watches.clear();
+        entry.fs_watches.clear();
         #[cfg(not(target_arch = "wasm32"))]
         entry.shell_state.try_clear();
         entry.streaming.abort_all(entry.fabric.as_ref()).await;
@@ -339,7 +339,7 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
         return;
     }
     let service_bus = get_node_service_bus(node_id).ok();
-    let vfs_watches = get_node_vfs_watches(node_id).ok();
+    let fs_watches = get_node_fs_watches(node_id).ok();
     let streaming = get_node_streaming(node_id).ok().map(|(_, _, s)| s);
     for pid in updated_pids {
         if let Some(ref sb) = service_bus {
@@ -347,13 +347,13 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
             crate::runtime_services::service_bus::release_bus_resources(fabric.as_ref(), dropped)
                 .await;
         }
-        if let Some(ref watches) = vfs_watches {
+        if let Some(ref watches) = fs_watches {
             watches.prune_for_pid(pid, pm);
         }
         if let Some(ref st) = streaming
             && let Ok(proc_ref) = pm.process(pid)
         {
-            st.abort_stale_vfs_writes_for_pid(
+            st.abort_stale_fs_writes_for_pid(
                 fabric.as_ref(),
                 pid,
                 proc_ref.namespace.mount_revocation_epoch(),
@@ -381,7 +381,7 @@ impl SpaceMetaObjectTracker {
         data_plane: &Arc<dyn FabricDataPlane>,
         domain: AccessDomainId,
     ) {
-        let backend = SpaceVfsBackend::for_domain(Arc::clone(data_plane), domain);
+        let backend = SpaceFsBackend::for_domain(Arc::clone(data_plane), domain);
         let objs = backend.space_metadata_watch_objects().await;
         self.tracked.insert(domain, objs);
     }
@@ -439,7 +439,7 @@ pub fn subscribe_events(
     _cursor: u64,
     mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
 ) -> Result<(), ClientError> {
-    let (fabric, pm, service_bus, vfs_watches, cursor_counter, mut close_rx) =
+    let (fabric, pm, service_bus, fs_watches, cursor_counter, mut close_rx) =
         get_node_event_parts(node_id)?;
     let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
     let task_fut = async move {
@@ -475,7 +475,7 @@ pub fn subscribe_events(
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives,
-                        vfs_watch_events: Vec::new(),
+                        fs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged,
                         fault: None,
@@ -489,7 +489,7 @@ pub fn subscribe_events(
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
-                        vfs_watch_events: Vec::new(),
+                        fs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,
@@ -507,7 +507,7 @@ pub fn subscribe_events(
                         events: Vec::new(),
                         service_events,
                         service_directives: Vec::new(),
-                        vfs_watch_events: Vec::new(),
+                        fs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged,
                         fault: None,
@@ -521,7 +521,7 @@ pub fn subscribe_events(
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
-                        vfs_watch_events: Vec::new(),
+                        fs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,
@@ -536,9 +536,9 @@ pub fn subscribe_events(
                         drain_broadcast_batch(&mut fabric_rx, first, 128);
                     let mut watch_events = Vec::new();
                     let mut service_events = Vec::new();
-                    let mut vfs_watch_seen: BTreeSet<(u64, String)> = BTreeSet::new();
-                    let mut vfs_watch_events = Vec::new();
-                    let mut vfs_trigger_domains = BTreeSet::new();
+                    let mut fs_watch_seen: BTreeSet<(u64, String)> = BTreeSet::new();
+                    let mut fs_watch_events = Vec::new();
+                    let mut fs_trigger_domains = BTreeSet::new();
                     for fev in &raw_events {
                         let cur = cursor_counter
                             .fetch_add(1, Ordering::Relaxed)
@@ -587,21 +587,21 @@ pub fn subscribe_events(
                         if let FabricEvent::RecordAccepted { domain, .. }
                         | FabricEvent::DomainControlUpdated { domain, .. } = fev
                         {
-                            vfs_trigger_domains.insert(*domain);
+                            fs_trigger_domains.insert(*domain);
                         }
                         service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
-                        for vwe in vfs_watches.match_fabric_event(&data_plane, &pm, fev).await {
-                            if vfs_watch_seen.insert((vwe.pid, vwe.watch_id.clone())) {
-                                vfs_watch_events.push(vwe);
+                        for vwe in fs_watches.match_fabric_event(&data_plane, &pm, fev).await {
+                            if fs_watch_seen.insert((vwe.pid, vwe.watch_id.clone())) {
+                                fs_watch_events.push(vwe);
                             }
                         }
                     }
-                    for domain in vfs_trigger_domains {
+                    for domain in fs_trigger_domains {
                         if let Ok(Some(info)) = fabric.domain_info(domain).await
                             && info.parent_domain.is_none()
                         {
                             let space = SpaceId::from_domain(domain);
-                            if let Ok(matches) = pm.resolve_matching_vfs_triggers(space, None).await
+                            if let Ok(matches) = pm.resolve_matching_fs_triggers(space, None).await
                             {
                                 for m in matches {
                                     if matches!(m.unit_kind, UnitKind::Service | UnitKind::Oneshot)
@@ -609,7 +609,7 @@ pub fn subscribe_events(
                                     {
                                         #[expect(
                                             clippy::let_underscore_must_use,
-                                            reason = "background VFS trigger activation is best-effort"
+                                            reason = "background FS trigger activation is best-effort"
                                         )]
                                         let _ = pm
                                             .ensure_service_unit_running(
@@ -626,12 +626,12 @@ pub fn subscribe_events(
                     if fabric_lagged {
                         space_meta_tracker.tracked.clear();
                         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
-                        vfs_watch_events.extend(vfs_watches.emit_lagged_for_all_valid(&pm));
+                        fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
                     }
                     if !fabric_lagged
                         && watch_events.is_empty()
                         && service_events.is_empty()
-                        && vfs_watch_events.is_empty()
+                        && fs_watch_events.is_empty()
                     {
                         continue;
                     }
@@ -639,7 +639,7 @@ pub fn subscribe_events(
                         events: watch_events,
                         service_events,
                         service_directives: Vec::new(),
-                        vfs_watch_events,
+                        fs_watch_events,
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: fabric_lagged,
                         fault: None,
@@ -651,12 +651,12 @@ pub fn subscribe_events(
                 NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                     space_meta_tracker.tracked.clear();
                     refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
-                    let vfs_watch_events = vfs_watches.emit_lagged_for_all_valid(&pm);
+                    let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     let batch = WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
-                        vfs_watch_events,
+                        fs_watch_events,
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,

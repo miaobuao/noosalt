@@ -132,7 +132,7 @@ test("Media Viewer streams moov-at-end MP4 via MSE inside opaque sandbox, plays 
         const bin = atob(dataB64);
         const u8 = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-        await window.spacekernel.vfs.writeBytes(p, u8);
+        await window.spacekernel.fs.writeBytes(p, u8);
       },
       { p: `/spaces/${spaceHex}/data/${name}`, dataB64: buf.toString("base64") },
     );
@@ -151,11 +151,11 @@ test("Media Viewer streams moov-at-end MP4 via MSE inside opaque sandbox, plays 
     const mp4Bytes = hasH264Mse ? tryGenerateMoovEndMp4(path.join(tmpDir, "moov-end.mp4")) : null;
     if (mp4Bytes) {
       expectedMediaCount = 4;
-      const mp4VfsPath = `/spaces/${spaceHex}/data/moov-end.mp4`;
+      const mp4FsPath = `/spaces/${spaceHex}/data/moov-end.mp4`;
       const sess = await filesFrame.evaluate(
         async ({ p, total }) =>
-          await window.spacekernel.vfs.beginWrite(p, { expectedTotalSize: total }),
-        { p: mp4VfsPath, total: mp4Bytes.length },
+          await window.spacekernel.fs.beginWrite(p, { expectedTotalSize: total }),
+        { p: mp4FsPath, total: mp4Bytes.length },
       );
       const CHUNK = 1024 * 1024;
       for (let off = 0; off < mp4Bytes.length; off += CHUNK) {
@@ -165,18 +165,18 @@ test("Media Viewer streams moov-at-end MP4 via MSE inside opaque sandbox, plays 
             const bin = atob(dataB64);
             const u8 = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-            await window.spacekernel.vfs.writeChunk(sid, offset, u8);
+            await window.spacekernel.fs.writeChunk(sid, offset, u8);
           },
           { sid: sess.sessionId, offset: off, dataB64: b64 },
         );
       }
       await filesFrame.evaluate(async (sid) => {
-        await window.spacekernel.vfs.commitWrite(sid);
+        await window.spacekernel.fs.commitWrite(sid);
       }, sess.sessionId);
 
       await filesFrame.evaluate(async (p) => {
         await window.spacekernel.sys.open(p, { action: "view" });
-      }, mp4VfsPath);
+      }, mp4FsPath);
 
       const mvIframe = page.locator('iframe[data-app-id="sys.media-viewer"]').last();
       await waitForSurfaceSettled(mvIframe, 20_000);

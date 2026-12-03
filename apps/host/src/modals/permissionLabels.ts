@@ -55,9 +55,9 @@ export function describeCapability(
     };
   }
 
-  if (cap.startsWith("vfs:mount:rw:") || cap.startsWith("vfs:mount:ro:")) {
-    const rw = cap.startsWith("vfs:mount:rw:");
-    const path = cap.replace(/^vfs:mount:(?:ro|rw):/, "") || "/";
+  if (cap.startsWith("fs:mount:rw:") || cap.startsWith("fs:mount:ro:")) {
+    const rw = cap.startsWith("fs:mount:rw:");
+    const path = cap.replace(/^fs:mount:(?:ro|rw):/, "") || "/";
     if (path === "/") {
       return {
         highRisk: rw,
@@ -140,7 +140,7 @@ export function describeCapability(
   const staticMap: Record<string, [string, string]> = {
     "io:shell": ["Run local shell commands", "执行本地终端命令"],
     "io:media:microphone": ["Use microphone audio input", "使用麦克风录音"],
-    "vfs:local": ["Use app-private local storage", "使用应用私有本地存储"],
+    "fs:local": ["Use app-private local storage", "使用应用私有本地存储"],
     "srv:connect:kernel.portal.pick@1": ["Pick or save files and folders", "选择或保存文件与文件夹"],
     "srv:connect:kernel.portal.open@1": ["Open files in another app", "调用其他应用打开文件"],
     "srv:connect:kernel.pkg.read@1": ["View installed applications", "查看已安装的应用列表"],

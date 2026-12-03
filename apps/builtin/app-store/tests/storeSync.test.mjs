@@ -24,7 +24,7 @@ const SPACE_A = "a".repeat(64);
 const SPACE_B = "b".repeat(64);
 const EXPECTED_SYNC_PATH = storeSyncPath(PERSONAL);
 
-function createMockSyncVfs(initialTips = []) {
+function createMockSyncFs(initialTips = []) {
   let tips = [...initialTips];
   const writes = [];
   const mergedWrites = [];
@@ -35,28 +35,30 @@ function createMockSyncVfs(initialTips = []) {
   return {
     writes,
     mergedWrites,
-    async readTips(path) {
-      assert.equal(path, EXPECTED_SYNC_PATH);
-      return tips.map(({ versionHex, authorHex, timestampMs }) => ({
-        versionHex,
-        authorHex: authorHex ?? "0".repeat(64),
-        timestampMs: timestampMs ?? 1,
-        sizeBytes: (versions.get(versionHex) ?? "").length,
-      }));
-    },
-    async readVersionText(path, versionHex) {
-      assert.equal(path, EXPECTED_SYNC_PATH);
-      if (!versions.has(versionHex)) throw new Error("missing version");
-      return versions.get(versionHex);
-    },
-    async mergeWrite(path, parentVersionHexes, content) {
-      assert.equal(path, EXPECTED_SYNC_PATH);
-      const text = typeof content === "string" ? content : new TextDecoder().decode(content);
-      const nextHex = `v-${mergedWrites.length + 1}`.padEnd(64, "0");
-      mergedWrites.push({ parentVersionHexes, text, nextHex });
-      versions.set(nextHex, text);
-      tips = [{ versionHex: nextHex, text, timestampMs: Date.now() }];
-      return nextHex;
+    versions: {
+      async tips(path) {
+        assert.equal(path, EXPECTED_SYNC_PATH);
+        return tips.map(({ versionHex, authorHex, timestampMs }) => ({
+          versionHex,
+          authorHex: authorHex ?? "0".repeat(64),
+          timestampMs: timestampMs ?? 1,
+          sizeBytes: (versions.get(versionHex) ?? "").length,
+        }));
+      },
+      async readText(path, versionHex) {
+        assert.equal(path, EXPECTED_SYNC_PATH);
+        if (!versions.has(versionHex)) throw new Error("missing version");
+        return versions.get(versionHex);
+      },
+      async merge(path, parentVersionHexes, content) {
+        assert.equal(path, EXPECTED_SYNC_PATH);
+        const text = typeof content === "string" ? content : new TextDecoder().decode(content);
+        const nextHex = `v-${mergedWrites.length + 1}`.padEnd(64, "0");
+        mergedWrites.push({ parentVersionHexes, text, nextHex });
+        versions.set(nextHex, text);
+        tips = [{ versionHex: nextHex, text, timestampMs: Date.now() }];
+        return nextHex;
+      },
     },
     async writeText(path, text) {
       assert.equal(path, EXPECTED_SYNC_PATH);
@@ -141,14 +143,14 @@ test("storeSync merges concurrent multi-device tips deterministically and strips
     mergeStoreSyncDocuments([parsedB, parsedA]),
   );
 
-  const vfs = createMockSyncVfs([
+  const fs = createMockSyncFs([
     { versionHex: "1".repeat(64), text: JSON.stringify(deviceA) },
     { versionHex: "2".repeat(64), text: JSON.stringify(tamperedB) },
   ]);
-  const res = await loadAndReconcileStoreSync(vfs, PERSONAL);
+  const res = await loadAndReconcileStoreSync(fs, PERSONAL);
   assert.equal(res.reconciled, true);
-  assert.equal(vfs.mergedWrites.length, 1);
-  assert.deepEqual(vfs.mergedWrites[0].parentVersionHexes, ["1".repeat(64), "2".repeat(64)]);
+  assert.equal(fs.mergedWrites.length, 1);
+  assert.deepEqual(fs.mergedWrites[0].parentVersionHexes, ["1".repeat(64), "2".repeat(64)]);
   assert.equal(res.doc.installed.length, 2);
   assert.equal(res.doc.defaults.length, 1);
   assert.equal(res.doc.defaults[0].matchKey, ".acme");
@@ -238,19 +240,19 @@ test("cold recovery on second device surfaces remote-installed apps without sile
 });
 
 test("re-installing after uninstall beats prior tombstone under same-ms clock skew and transient I/O errors propagate", async () => {
-  const vfs = createMockSyncVfs();
+  const fs = createMockSyncFs();
   await mutateStoreSyncDocument(
-    vfs,
+    fs,
     PERSONAL,
     (d) => recordInstalledInDoc(d, { appId: "com.acme.tool", sourceSpaceHex: SPACE_A }, 5000),
   );
   await mutateStoreSyncDocument(
-    vfs,
+    fs,
     PERSONAL,
     (d) => recordUninstalledInDoc(d, "com.acme.tool", SPACE_A, 5000),
   );
   const afterReinstall = await mutateStoreSyncDocument(
-    vfs,
+    fs,
     PERSONAL,
     (d) => recordInstalledInDoc(d, { appId: "com.acme.tool", sourceSpaceHex: SPACE_A }, 4900),
   );
@@ -262,34 +264,38 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
   assert.equal(entry.updatedAtMs, 5002);
 
   // Transient readVersionText I/O error must propagate instead of wiping synced state.
-  const failingVfs = {
-    async readTips() {
-      return [{ versionHex: "f".repeat(64), authorHex: "0".repeat(64), timestampMs: 1, sizeBytes: 10 }];
-    },
-    async readVersionText() {
-      throw new Error("transient storage busy");
-    },
-    async mergeWrite() {
-      throw new Error("must not write on read failure");
+  const failingFs = {
+    versions: {
+      async tips() {
+        return [{ versionHex: "f".repeat(64), authorHex: "0".repeat(64), timestampMs: 1, sizeBytes: 10 }];
+      },
+      async readText() {
+        throw new Error("transient storage busy");
+      },
+      async merge() {
+        throw new Error("must not write on read failure");
+      },
     },
     async writeText() {
       throw new Error("must not write on read failure");
     },
   };
-  await assert.rejects(() => loadAndReconcileStoreSync(failingVfs, PERSONAL), /transient storage busy/);
+  await assert.rejects(() => loadAndReconcileStoreSync(failingFs, PERSONAL), /transient storage busy/);
 
   // Transient readTips I/O error must ALSO propagate (only NotFound maps to empty doc!).
-  const failingTipsVfs = {
-    async readTips() {
-      const err = new Error("storage busy");
-      err.code = "StorageBusy";
-      throw err;
-    },
-    async readVersionText() {
-      throw new Error("unreachable");
-    },
-    async mergeWrite() {
-      throw new Error("must not write on readTips failure");
+  const failingTipsFs = {
+    versions: {
+      async tips() {
+        const err = new Error("storage busy");
+        err.code = "StorageBusy";
+        throw err;
+      },
+      async readText() {
+        throw new Error("unreachable");
+      },
+      async merge() {
+        throw new Error("must not write on readTips failure");
+      },
     },
     async writeText() {
       throw new Error("must not wipe synced doc on transient readTips failure");
@@ -297,37 +303,39 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
   };
   await assert.rejects(
     () =>
-      mutateStoreSyncDocument(failingTipsVfs, PERSONAL, (d) =>
+      mutateStoreSyncDocument(failingTipsFs, PERSONAL, (d) =>
         recordInstalledInDoc(d, { appId: "com.acme.tool", sourceSpaceHex: SPACE_A }, 6000),
       ),
     /storage busy/,
   );
 
   // NotFound on readTips cleanly initializes a fresh document.
-  const notFoundVfs = {
+  const notFoundFs = {
     writes: [],
-    async readTips() {
-      const err = new Error("missing");
-      err.code = "NotFound";
-      throw err;
-    },
-    async readVersionText() {
-      throw new Error("unreachable");
-    },
-    async mergeWrite() {
-      throw new Error("unreachable");
+    versions: {
+      async tips() {
+        const err = new Error("missing");
+        err.code = "NotFound";
+        throw err;
+      },
+      async readText() {
+        throw new Error("unreachable");
+      },
+      async merge() {
+        throw new Error("unreachable");
+      },
     },
     async writeText(_p, text) {
       this.writes.push(text);
     },
   };
-  await mutateStoreSyncDocument(notFoundVfs, PERSONAL, (d) =>
+  await mutateStoreSyncDocument(notFoundFs, PERSONAL, (d) =>
     recordInstalledInDoc(d, { appId: "com.acme.fresh", sourceSpaceHex: SPACE_A }, 7000),
   );
-  assert.equal(notFoundVfs.writes.length, 1);
+  assert.equal(notFoundFs.writes.length, 1);
 
   // Mutating when multiple concurrent tips exist performs ONE single mergeWrite (zero DAG fork).
-  const multiTipVfs = createMockSyncVfs([
+  const multiTipFs = createMockSyncFs([
     {
       versionHex: "1".repeat(64),
       text: JSON.stringify(
@@ -341,11 +349,11 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
       ),
     },
   ]);
-  const mutated = await mutateStoreSyncDocument(multiTipVfs, PERSONAL, (d) =>
+  const mutated = await mutateStoreSyncDocument(multiTipFs, PERSONAL, (d) =>
     recordInstalledInDoc(d, { appId: "com.acme.c", sourceSpaceHex: SPACE_A }, 102),
   );
-  assert.equal(multiTipVfs.mergedWrites.length, 1);
-  assert.deepEqual(multiTipVfs.mergedWrites[0].parentVersionHexes, ["1".repeat(64), "2".repeat(64)]);
+  assert.equal(multiTipFs.mergedWrites.length, 1);
+  assert.deepEqual(multiTipFs.mergedWrites[0].parentVersionHexes, ["1".repeat(64), "2".repeat(64)]);
   assert.equal(mutated.installed.length, 3);
 });
 
@@ -424,7 +432,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   let nextHandleId = 1;
   let nextSession = 1;
 
-  const vfs = {
+  const fs = {
     async readdir(path) {
       return dirs.get(path) ?? [];
     },
@@ -472,7 +480,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
     },
   };
 
-  const result = await publishPackageBetweenSpaces(vfs, {
+  const result = await publishPackageBetweenSpaces(fs, {
     sourceSpaceHex: SPACE_A,
     sourceDirName: "com.acme.app",
     targetSpaceHex: SPACE_B,
@@ -487,7 +495,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   // Enforce maxTotalBytes cap.
   await assert.rejects(
     () =>
-      publishPackageBetweenSpaces(vfs, {
+      publishPackageBetweenSpaces(fs, {
         sourceSpaceHex: SPACE_A,
         sourceDirName: "com.acme.app",
         targetSpaceHex: SPACE_B,
@@ -501,7 +509,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   dirs.set(`/spaces/${SPACE_B}/data/apps`, [{ name: "com.acme.app", kind: "Directory", size: 0 }]);
   await assert.rejects(
     () =>
-      publishPackageBetweenSpaces(vfs, {
+      publishPackageBetweenSpaces(fs, {
         sourceSpaceHex: SPACE_A,
         sourceDirName: "com.acme.app",
         targetSpaceHex: SPACE_B,
@@ -510,8 +518,8 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   );
 
   // Non-AlreadyExists mkdir error (e.g., PermissionDenied) must propagate.
-  const deniedMkdirVfs = {
-    ...vfs,
+  const deniedMkdirFs = {
+    ...fs,
     async readdir(path) {
       if (path === `/spaces/${SPACE_B}/data/apps`) return [];
       return dirs.get(path) ?? [];
@@ -524,7 +532,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   };
   await assert.rejects(
     () =>
-      publishPackageBetweenSpaces(deniedMkdirVfs, {
+      publishPackageBetweenSpaces(deniedMkdirFs, {
         sourceSpaceHex: SPACE_A,
         sourceDirName: "com.acme.app",
         targetSpaceHex: SPACE_B,
@@ -533,11 +541,11 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   );
 
   await assert.rejects(
-    () => publishPackageBetweenSpaces(vfs, { sourceSpaceHex: SPACE_A, sourceDirName: "../evil", targetSpaceHex: SPACE_B }),
+    () => publishPackageBetweenSpaces(fs, { sourceSpaceHex: SPACE_A, sourceDirName: "../evil", targetSpaceHex: SPACE_B }),
     /invalid package directory name/,
   );
   await assert.rejects(
-    () => publishPackageBetweenSpaces(vfs, { sourceSpaceHex: SPACE_A, sourceDirName: "com.acme.app", targetSpaceHex: SPACE_A }),
+    () => publishPackageBetweenSpaces(fs, { sourceSpaceHex: SPACE_A, sourceDirName: "com.acme.app", targetSpaceHex: SPACE_A }),
     /must differ/,
   );
 });

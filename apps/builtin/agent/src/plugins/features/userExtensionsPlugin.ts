@@ -359,7 +359,7 @@ function normalizeToolExposure(raw: unknown): ToolExposure {
 }
 
 export function createUserExtensionsPlugin(
-  vfs: Pick<SpaceKernelApi["vfs"], "readdir" | "readText">,
+  fs: Pick<SpaceKernelApi["fs"], "readdir" | "readText">,
   opts?: {
     onUpdate?: () => void;
     workerFactory?: WorkerFactory;
@@ -824,7 +824,7 @@ export function createUserExtensionsPlugin(
           const dir = `${resolveHomeBase(config.getHomeRoot())}/extensions`;
           let entries: Array<{ name: string; kind: string }> = [];
           try {
-            entries = await vfs.readdir(dir);
+            entries = await fs.readdir(dir);
           } catch {
             entries = [];
           }
@@ -836,7 +836,7 @@ export function createUserExtensionsPlugin(
             const id = `home:${fullPath}`;
             const name = file.name.replace(/\.js$/i, "");
             try {
-              const rawSource = await vfs.readText(fullPath);
+              const rawSource = await fs.readText(fullPath);
               await loadWorkerExtension({
                 id,
                 name,

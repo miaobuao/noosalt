@@ -5,7 +5,7 @@
 //! - Domain membership control chains, causal record admission, DAG rebuild, and conservative GC
 //! - Durable node substrate on real SQLite WAL disk storage (ingest, cold boot, queries, streaming blobs)
 //! - Distributed peer synchronization, state digest calculation, and blind drop intake
-//! - Deterministic projectors, capability VFS syscalls, and encrypted local filesystem
+//! - Deterministic projectors, capability FS syscalls, and encrypted local filesystem
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -61,12 +61,12 @@ mod native {
         derive_parents_digest, open_chunk, open_key_distribution_shard, seal_chunk,
         seal_manifest_branch, seal_sharded_key_distribution,
     };
-    use space_os::vfs::{LocalFsBackend, SpaceVfsBackend};
+    use space_fs::{FsBackend, FsLogFlags, FsLogReadDirection, FsPath};
+    use space_os::fs::{LocalFsBackend, SpaceFsBackend};
     use space_os::{
         DirEntryName, DirOpV1, LogPayloadV1, NodeFlags, NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE,
         TYPE_CORE_LOG, project_dir, project_file, project_log,
     };
-    use space_vfs::{VfsBackend, VfsLogFlags, VfsLogReadDirection, VfsPath};
 
     struct BenchRow {
         suite: &'static str,
@@ -1047,19 +1047,17 @@ mod native {
         }
 
         // Append 250 records on Alice, then measure full catchup sync on Bob
-        let vfs_a = SpaceVfsBackend::new(
+        let fs_a = SpaceFsBackend::new(
             Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
             domain,
             space.data_dir,
         );
-        let log_path = VfsPath::parse("/bench.log").expect("p");
-        vfs_a
-            .create_log(&log_path, VfsLogFlags::EMPTY)
+        let log_path = FsPath::parse("/bench.log").expect("p");
+        fs_a.create_log(&log_path, FsLogFlags::EMPTY)
             .await
             .expect("create log");
         for i in 0..250u64 {
-            vfs_a
-                .append_log(&log_path, format!("sync-event-{i}").as_bytes())
+            fs_a.append_log(&log_path, format!("sync-event-{i}").as_bytes())
                 .await
                 .expect("append");
         }
@@ -1380,7 +1378,7 @@ mod native {
         ));
     }
 
-    async fn bench_vfs_end_to_end(rows: &mut Vec<BenchRow>) {
+    async fn bench_fs_end_to_end(rows: &mut Vec<BenchRow>) {
         let hub = InMemoryNetHub::new();
         let env = Arc::new(DeterministicEnv::new(404, 1_700_000_000_000));
         let owner = UserIdentity::from_seed([90; 32]);
@@ -1415,79 +1413,79 @@ mod native {
         let os = space_os::SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
         let domain = AccessDomainId::from_bytes([0x71; 32]);
         let space = os
-            .create_space(domain, "VfsBench", "/", BTreeMap::new(), [0x72; 32])
+            .create_space(domain, "FsBench", "/", BTreeMap::new(), [0x72; 32])
             .await
             .expect("space");
-        let vfs = SpaceVfsBackend::new(
+        let fs = SpaceFsBackend::new(
             Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
             domain,
             space.data_dir,
         );
 
         // 1. AppendLog 200 messages + read_log page(50) x 20
-        let log_path = VfsPath::parse("/chat.log").expect("p");
-        vfs.create_log(&log_path, VfsLogFlags::EMPTY)
+        let log_path = FsPath::parse("/chat.log").expect("p");
+        fs.create_log(&log_path, FsLogFlags::EMPTY)
             .await
             .expect("create log");
         let t0 = Instant::now();
         for i in 0..200u64 {
-            vfs.append_log(&log_path, format!("hello message #{i}").as_bytes())
+            fs.append_log(&log_path, format!("hello message #{i}").as_bytes())
                 .await
                 .expect("append");
         }
         rows.push(BenchRow::from_ops(
-            "vfs",
-            "vfs_append_log_200",
+            "fs",
+            "fs_append_log_200",
             200,
             t0.elapsed().as_secs_f64(),
         ));
 
         let t0 = Instant::now();
         for _ in 0..20 {
-            let page = vfs
-                .read_log(&log_path, None, 50, VfsLogReadDirection::Backward)
+            let page = fs
+                .read_log(&log_path, None, 50, FsLogReadDirection::Backward)
                 .await
                 .expect("read log");
             assert_eq!(page.events.len(), 50);
         }
         rows.push(BenchRow::from_ops(
-            "vfs",
-            "vfs_read_log_page50_of_200",
+            "fs",
+            "fs_read_log_page50_of_200",
             20,
             t0.elapsed().as_secs_f64(),
         ));
 
         // 2. Directory with 80 files -> readdir x 10 + nested walk/stat x 50
-        let dir_path = VfsPath::parse("/docs").expect("p");
-        vfs.mkdir(&dir_path).await.expect("mkdir");
+        let dir_path = FsPath::parse("/docs").expect("p");
+        fs.mkdir(&dir_path).await.expect("mkdir");
         for i in 0..80u64 {
-            let p = VfsPath::parse(&format!("/docs/doc_{i:03}.txt")).expect("p");
-            vfs.write(&p, format!("document content #{i}").as_bytes())
+            let p = FsPath::parse(&format!("/docs/doc_{i:03}.txt")).expect("p");
+            fs.write(&p, format!("document content #{i}").as_bytes())
                 .await
                 .expect("write");
         }
 
         let t0 = Instant::now();
         for _ in 0..10 {
-            let entries = vfs.readdir(&dir_path).await.expect("readdir");
+            let entries = fs.readdir(&dir_path).await.expect("readdir");
             assert_eq!(entries.len(), 80);
         }
         rows.push(BenchRow::from_ops(
-            "vfs",
-            "vfs_readdir_80_files",
+            "fs",
+            "fs_readdir_80_files",
             10,
             t0.elapsed().as_secs_f64(),
         ));
 
-        let deep_file = VfsPath::parse("/docs/doc_042.txt").expect("p");
+        let deep_file = FsPath::parse("/docs/doc_042.txt").expect("p");
         let t0 = Instant::now();
         for _ in 0..50 {
-            let st = vfs.stat(&deep_file).await.expect("stat");
+            let st = fs.stat(&deep_file).await.expect("stat");
             std::hint::black_box(st.size);
         }
         rows.push(BenchRow::from_ops(
-            "vfs",
-            "vfs_stat_in_80_file_dir",
+            "fs",
+            "fs_stat_in_80_file_dir",
             50,
             t0.elapsed().as_secs_f64(),
         ));
@@ -1536,18 +1534,18 @@ mod native {
             Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
             "bench_local",
         );
-        let ldir = VfsPath::parse("/cache").expect("p");
+        let ldir = FsPath::parse("/cache").expect("p");
         local_fs.mkdir(&ldir).await.expect("mkdir local");
         let t0 = Instant::now();
         for i in 0..100u64 {
-            let p = VfsPath::parse(&format!("/cache/item_{i:03}.json")).expect("p");
+            let p = FsPath::parse(&format!("/cache/item_{i:03}.json")).expect("p");
             local_fs
                 .write(&p, format!("{{\"i\":{i}}}").as_bytes())
                 .await
                 .expect("write local");
         }
         rows.push(BenchRow::from_ops(
-            "vfs",
+            "fs",
             "local_fs_write_100_files",
             100,
             t0.elapsed().as_secs_f64(),
@@ -1559,7 +1557,7 @@ mod native {
             assert_eq!(entries.len(), 100);
         }
         rows.push(BenchRow::from_ops(
-            "vfs",
+            "fs",
             "local_fs_readdir_100_files",
             100,
             t0.elapsed().as_secs_f64(),
@@ -2151,7 +2149,7 @@ mod native {
         rt.block_on(async {
             Box::pin(bench_substrate_and_sqlite(&mut rows)).await;
             Box::pin(bench_fabric_sync_and_drop(&mut rows)).await;
-            Box::pin(bench_vfs_end_to_end(&mut rows)).await;
+            Box::pin(bench_fs_end_to_end(&mut rows)).await;
             Box::pin(bench_bigdata_scaling(&mut rows)).await;
         });
 

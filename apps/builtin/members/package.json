@@ -60,7 +60,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/.meta/members",
               "mode": "rw"
@@ -71,7 +71,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/data/.config/members",
               "mode": "rw"
@@ -113,7 +113,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/.meta/members",
               "mode": "ro"
@@ -124,7 +124,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/data/.config/members",
               "mode": "ro"

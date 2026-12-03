@@ -1963,10 +1963,10 @@ export const CODE_SECURITY_MUTATIONS = [
 
   // ==================== space-os ====================
   {
-    id: 'vfs-watch-anchor-revocation-bypass',
+    id: 'fs-watch-anchor-revocation-bypass',
     layer: 'space-os',
-    invariant: 'VfsWatchRegistry MUST drop and suppress watch events once the underlying VFS mount generation is revoked',
-    file: 'crates/space-os/src/runtime_services/vfs_watch.rs',
+    invariant: 'FsWatchRegistry MUST drop and suppress watch events once the underlying FS mount generation is revoked',
+    file: 'crates/space-os/src/runtime_services/fs_watch.rs',
     before: `                    if !proc_ref.is_anchor_valid(&w.anchor) {
                         stale_ids.push(w.watch_id);
                         continue;
@@ -1985,7 +1985,7 @@ export const CODE_SECURITY_MUTATIONS = [
       'space-os',
       '--locked',
       '--lib',
-      'vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals',
+      'fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals',
     ],
   },
   {
@@ -2076,27 +2076,27 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'vfs-readonly-mount-bypass',
-    layer: 'space-vfs',
+    id: 'fs-readonly-mount-bypass',
+    layer: 'space-fs',
     invariant: 'Namespace read-only mounts MUST reject writes and stay wrapped in ReadOnlyBackend',
-    file: 'crates/space-vfs/src/namespace.rs',
+    file: 'crates/space-fs/src/namespace.rs',
     before: `        self.ensure_valid()?;
-        let stored_backend: Arc<dyn VfsBackend> = if writable {`,
+        let stored_backend: Arc<dyn FsBackend> = if writable {`,
     after: `        self.ensure_valid()?;
         let writable = true;
-        let stored_backend: Arc<dyn VfsBackend> = if writable {`,
+        let stored_backend: Arc<dyn FsBackend> = if writable {`,
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--test', 'vertical_slice'],
   },
   {
-    id: 'vfs-session-invalidation-bypass',
-    layer: 'space-vfs',
+    id: 'fs-session-invalidation-bypass',
+    layer: 'space-fs',
     invariant: 'Namespace operations MUST fail closed with SessionInvalidated after invalidate()',
-    file: 'crates/space-vfs/src/namespace.rs',
+    file: 'crates/space-fs/src/namespace.rs',
     before: `        if self.is_invalidated() {
-            Err(VfsError::SessionInvalidated)
+            Err(FsError::SessionInvalidated)
         }`,
     after: `        if false && self.is_invalidated() {
-            Err(VfsError::SessionInvalidated)
+            Err(FsError::SessionInvalidated)
         }`,
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--test', 'vertical_slice'],
   },
@@ -2150,11 +2150,11 @@ export const CODE_SECURITY_MUTATIONS = [
     file: 'crates/space-os/src/runtime_services/process/mounts.rs',
     before: `        let expected_tag = proc_ref.package_ref.canonical_key();
         if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     after: `        let expected_tag = proc_ref.package_ref.canonical_key();
         if false && info.app_tag.as_deref() != Some(expected_tag.as_str()) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     cargoArgs: [
       'test',
@@ -2193,10 +2193,10 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'vfs-container-write-policy-monotonicity-bypass',
+    id: 'fs-container-write-policy-monotonicity-bypass',
     layer: 'space-os',
     invariant: 'allows_container_write_policy MUST restrict container write-policy tightening under DomainEditors parents to Owner or Manager',
-    file: 'crates/space-os/src/vfs/backends.rs',
+    file: 'crates/space-os/src/fs/backends.rs',
     before: `    if parent_policy == Some(BaseWritePolicy::DomainEditors)
         && target_policy != BaseWritePolicy::DomainEditors
     {
@@ -2219,10 +2219,10 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'vfs-container-subkey-policy-forgery-bypass',
+    id: 'fs-container-subkey-policy-forgery-bypass',
     layer: 'space-os',
     invariant: 'classify_genesis_for_entry MUST reject or quarantine Dir and AppendLog entries whose WritePolicy is not SubkeyAuthorOnly',
-    file: 'crates/space-os/src/vfs/backends.rs',
+    file: 'crates/space-os/src/fs/backends.rs',
     before: `        let is_container = matches!(entry.kind, NodeKind::Dir | NodeKind::AppendLog);
         if is_container && !matches!(genesis.write_policy, WritePolicy::SubkeyAuthorOnly { .. }) {
             return if parent_policy == Some(BaseWritePolicy::DomainEditors) {`,
@@ -2243,10 +2243,10 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'vfs-partial-replica-missing-genesis-quarantine-bypass',
+    id: 'fs-partial-replica-missing-genesis-quarantine-bypass',
     layer: 'space-os',
     invariant: 'classify_genesis_for_entry MUST fail closed and quarantine entries whose genesis record is absent on a partial replica',
-    file: 'crates/space-os/src/vfs/backends.rs',
+    file: 'crates/space-os/src/fs/backends.rs',
     before: `        let Some((genesis, genesis_phase)) = genesis_opt else {
             return Ok(EntryVerdict::Quarantined(QuarantineReason::MissingGenesis));
         };`,
@@ -2291,10 +2291,10 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-os',
     invariant: 'GrantedCapability::security_flags MUST classify /data mounts as RAW_ROOT_STORAGE to prevent privilege isolation bypass',
     file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
-    before: `            Self::Vfs(VfsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
+    before: `            Self::Fs(FsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
                 CapabilitySecurityFlags::RAW_ROOT_STORAGE
             }`,
-    after: `            Self::Vfs(VfsGrant::Space(m)) if m.path.is_root() => {
+    after: `            Self::Fs(FsGrant::Space(m)) if m.path.is_root() => {
                 CapabilitySecurityFlags::RAW_ROOT_STORAGE
             }`,
     cargoArgs: [
@@ -2351,12 +2351,12 @@ export const CODE_SECURITY_MUTATIONS = [
     invariant: 'ContractId::parse_userland MUST reject reserved kernel.* contracts so userland packages cannot spoof kernel services',
     file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
     before: `        if trimmed.starts_with("kernel.") || trimmed == "kernel" {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "contract '{raw}' uses reserved 'kernel.' namespace"
             )));
         }`,
     after: `        if false && (trimmed.starts_with("kernel.") || trimmed == "kernel") {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "contract '{raw}' uses reserved 'kernel.' namespace"
             )));
         }`,
@@ -2378,14 +2378,14 @@ export const CODE_SECURITY_MUTATIONS = [
                     && parent_dom.is_none()
                     && space_path.strip_prefix(&data_root).is_none()
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }`,
     after: `                if false
                     && source_resource.is_none()
                     && parent_dom.is_none()
                     && space_path.strip_prefix(&data_root).is_none()
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }`,
     cargoArgs: [
       'test',
@@ -2403,10 +2403,10 @@ export const CODE_SECURITY_MUTATIONS = [
     invariant: 'ensure_governable_space MUST reject processes lacking kernel.domains.governance@1',
     file: 'crates/space-os/src/runtime_services/process/permissions.rs',
     before: `        if !proc_ref.has_kernel_contract(KernelContract::DomainsGovernance) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     after: `        if false && !proc_ref.has_kernel_contract(KernelContract::DomainsGovernance) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     cargoArgs: [
       'test',
@@ -2426,13 +2426,13 @@ export const CODE_SECURITY_MUTATIONS = [
     before: `        if !(proc_ref.has_any_domain_read()
             || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage))
         {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     after: `        if !(proc_ref.has_any_domain_read()
             || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage)
             || proc_ref.has_kernel_contract(KernelContract::DomainsGovernance))
         {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     cargoArgs: [
       'test',
@@ -2450,10 +2450,10 @@ export const CODE_SECURITY_MUTATIONS = [
     invariant: 'ensure_security_action MUST enforce exact security portal contract without cross-group escalation',
     file: 'crates/space-os/src/runtime_services/process/permissions.rs',
     before: `        if !proc_ref.has_security_action(contract) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     after: `        if false && !proc_ref.has_security_action(contract) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }`,
     cargoArgs: [
       'test',
@@ -2468,7 +2468,7 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'host-assets-write-capability-bypass',
     layer: 'space-os',
-    invariant: 'ensure_can_write_asset MUST require kernel.host.assets.write@1 before committing host assets from VFS or bytes',
+    invariant: 'ensure_can_write_asset MUST require kernel.host.assets.write@1 before committing host assets from FS or bytes',
     file: 'crates/space-os/src/runtime_services/host_assets.rs',
     before: `    if proc_ref.has_capability(&GrantedCapability::kernel_srv(
         KernelContract::HostAssetsWrite,
@@ -2487,7 +2487,7 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--test',
       'abi_security_hardening',
-      'host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation',
+      'host_assets_fs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation',
     ],
   },
   {
@@ -2504,7 +2504,7 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--test',
       'abi_security_hardening',
-      'host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation',
+      'host_assets_fs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation',
     ],
   },
   {

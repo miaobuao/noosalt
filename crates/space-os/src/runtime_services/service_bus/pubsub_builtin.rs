@@ -6,7 +6,7 @@ use peer_fabric::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use space_vfs::VfsPath;
+use space_fs::FsPath;
 
 use super::wire::ServiceConnectionRecord;
 use super::{EphemeralSubscription, MAX_SUBS_PER_CONN, ServiceBusState, ServiceConnectionState};
@@ -82,15 +82,15 @@ pub(super) async fn handle_pubsub_call(
             let p: PubsubSubscribeParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_pubsub(conn.pid)
-                .map_err(|e| ClientError::from_vfs("pubsub.subscribe", &e))?;
+                .map_err(|e| ClientError::from_fs("pubsub.subscribe", &e))?;
             let channel = EphemeralChannel::new(p.channel.into_inner())
                 .map_err(|_| ClientError::invalid_input("invalid ephemeral channel name"))?;
-            let vfs_path = VfsPath::parse(p.path.as_str())
-                .map_err(|e| ClientError::from_vfs("pubsub.subscribe path", &e))?;
+            let fs_path = FsPath::parse(p.path.as_str())
+                .map_err(|e| ClientError::from_fs("pubsub.subscribe path", &e))?;
             let anchor = proc_ref
-                .resolve_path_anchor(&vfs_path, false, false)
+                .resolve_path_anchor(&fs_path, false, false)
                 .await
-                .map_err(|e| ClientError::from_vfs("pubsub.subscribe anchor", &e))?;
+                .map_err(|e| ClientError::from_fs("pubsub.subscribe anchor", &e))?;
             let domain = anchor.domain();
             let object_ids: Vec<ObjectId> = anchor.object_ids().to_vec();
             if object_ids.is_empty() {
@@ -145,7 +145,7 @@ pub(super) async fn handle_pubsub_call(
             }
 
             let sub_id = service_bus.alloc_ephemeral_id(fabric, "psub");
-            let response_path = anchor.vfs_path.as_str().to_owned();
+            let response_path = anchor.fs_path.as_str().to_owned();
             let channel_name = channel.as_str().to_owned();
             let commit_res: Result<(), ClientError> = {
                 let mut guard = service_bus
@@ -246,16 +246,16 @@ pub(super) async fn handle_pubsub_call(
             let p: PubsubPublishParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_pubsub(conn.pid)
-                .map_err(|e| ClientError::from_vfs("pubsub.publish", &e))?;
+                .map_err(|e| ClientError::from_fs("pubsub.publish", &e))?;
             let channel = EphemeralChannel::new(p.channel.into_inner())
                 .map_err(|_| ClientError::invalid_input("invalid ephemeral channel name"))?;
-            let vfs_path = VfsPath::parse(p.path.as_str())
-                .map_err(|e| ClientError::from_vfs("pubsub.publish path", &e))?;
+            let fs_path = FsPath::parse(p.path.as_str())
+                .map_err(|e| ClientError::from_fs("pubsub.publish path", &e))?;
             let require_write = matches!(p.mode, WirePubsubMode::Write);
             let anchor = proc_ref
-                .resolve_path_anchor(&vfs_path, require_write, false)
+                .resolve_path_anchor(&fs_path, require_write, false)
                 .await
-                .map_err(|e| ClientError::from_vfs("pubsub.publish anchor", &e))?;
+                .map_err(|e| ClientError::from_fs("pubsub.publish anchor", &e))?;
             let domain = anchor.domain();
             let object = anchor
                 .primary_object()

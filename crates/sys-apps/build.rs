@@ -831,13 +831,13 @@ fn main() {
     let mut per_app_files: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
     let mut asset_entries: Vec<(String, u64, [u8; 32], String)> = Vec::with_capacity(files.len());
 
-    for (vfs_path, abs_path) in &files {
+    for (fs_path, abs_path) in &files {
         println!("cargo:rerun-if-changed={}", abs_path.display());
         let bytes = fs::read(abs_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs_path.display()));
         let size = u64::try_from(bytes.len()).expect("asset size fits u64");
         let digest = *blake3::hash(&bytes).as_bytes();
-        if let Some(rest) = vfs_path.strip_prefix("/apps/")
+        if let Some(rest) = fs_path.strip_prefix("/apps/")
             && let Some((app_id, rel_in_app)) = rest.split_once('/')
         {
             per_app_files
@@ -850,7 +850,7 @@ fn main() {
             .unwrap_or_else(|_| abs_path.clone())
             .to_string_lossy()
             .into_owned();
-        asset_entries.push((vfs_path.clone(), size, digest, abs_str));
+        asset_entries.push((fs_path.clone(), size, digest, abs_str));
     }
 
     writeln!(
@@ -878,10 +878,10 @@ fn main() {
     writeln!(out).unwrap();
 
     writeln!(out, "const SYSTEM_ASSET_INDEX: &[SystemAssetMeta] = &[").unwrap();
-    for (vfs_path, size, digest, _) in &asset_entries {
+    for (fs_path, size, digest, _) in &asset_entries {
         writeln!(
             out,
-            "    SystemAssetMeta {{ path: {vfs_path:?}, size: {size}_u64, blake3: {digest:?} }},"
+            "    SystemAssetMeta {{ path: {fs_path:?}, size: {size}_u64, blake3: {digest:?} }},"
         )
         .unwrap();
     }
@@ -919,25 +919,25 @@ fn main() {
 
     writeln!(out, "#[cfg(not(feature = \"web-lazy-assets\"))]").unwrap();
     writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
-    for (vfs_path, _, _, abs_str) in &asset_entries {
-        writeln!(out, "    ({vfs_path:?}, include_bytes!({abs_str:?})),").unwrap();
+    for (fs_path, _, _, abs_str) in &asset_entries {
+        writeln!(out, "    ({fs_path:?}, include_bytes!({abs_str:?})),").unwrap();
     }
     writeln!(out, "];").unwrap();
     writeln!(out).unwrap();
 
     writeln!(out, "#[cfg(feature = \"web-lazy-assets\")]").unwrap();
     writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
-    for (vfs_path, _, _, abs_str) in &asset_entries {
-        if vfs_path.ends_with("/package.json")
-            || vfs_path.ends_with("/SKILL.md")
-            || vfs_path.ends_with("/assets/icon.svg")
-            || vfs_path.ends_with("/assets/icon.webp")
-            || vfs_path.ends_with("/assets/icon.png")
-            || vfs_path.ends_with("/assets/icon.jpg")
-            || vfs_path.ends_with("/assets/icon.jpeg")
-            || vfs_path.ends_with("/assets/icon.gif")
+    for (fs_path, _, _, abs_str) in &asset_entries {
+        if fs_path.ends_with("/package.json")
+            || fs_path.ends_with("/SKILL.md")
+            || fs_path.ends_with("/assets/icon.svg")
+            || fs_path.ends_with("/assets/icon.webp")
+            || fs_path.ends_with("/assets/icon.png")
+            || fs_path.ends_with("/assets/icon.jpg")
+            || fs_path.ends_with("/assets/icon.jpeg")
+            || fs_path.ends_with("/assets/icon.gif")
         {
-            writeln!(out, "    ({vfs_path:?}, include_bytes!({abs_str:?})),").unwrap();
+            writeln!(out, "    ({fs_path:?}, include_bytes!({abs_str:?})),").unwrap();
         }
     }
     writeln!(out, "];").unwrap();

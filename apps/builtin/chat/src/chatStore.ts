@@ -6,8 +6,8 @@ import { sanitizeImageMeta } from "@spacekernel/media-viewer";
 import {
   SpaceKernelError,
   compareCodeUnits,
-  isConflictVfsError,
-  isNotFoundVfsError,
+  isConflictFsError,
+  isNotFoundFsError,
   isVersionTooNewError,
   parseVersionedJson,
   serializeVersionedJson,
@@ -16,7 +16,7 @@ import {
   type MemberInfo,
   type SpaceKernelApi,
   type SpaceStatusSummary,
-  type VfsLogEvent,
+  type FsLogEvent,
 } from "@spacekernel/sdk";
 import { sanitizeAudioMeta } from "./audioCodec.ts";
 import {
@@ -140,18 +140,17 @@ export function resolveWireConversationAttachmentPath(
   return `${root}/attachments/${seg}`;
 }
 
-export type ChatVfs = Pick<
-  SpaceKernelApi["vfs"],
+export type ChatFs = Pick<
+  SpaceKernelApi["fs"],
   | "mkdir"
   | "readdir"
   | "readText"
   | "writeText"
-  | "createLog"
-  | "appendLog"
-  | "mutateLog"
-  | "readLog"
+  | "log"
 > &
-  Partial<Pick<SpaceKernelApi["vfs"], "stat" | "writeCas">>;
+  Partial<Pick<SpaceKernelApi["fs"], "stat">> & {
+    versions?: Partial<Pick<SpaceKernelApi["fs"]["versions"], "writeCas">>;
+  };
 
 const CHANNEL_META_KNOWN_KEYS = new Set([
   "schema_version",
@@ -216,17 +215,17 @@ interface ReceiptFileV1 {
   updatedAtMs: number;
 }
 
-async function ensureDir(vfs: Pick<ChatVfs, "mkdir">, path: string): Promise<void> {
+async function ensureDir(fs: Pick<ChatFs, "mkdir">, path: string): Promise<void> {
   try {
-    await vfs.mkdir(path);
+    await fs.mkdir(path);
   } catch {
     // Directory already exists or read-only.
   }
 }
 
-async function ensureLog(vfs: Pick<ChatVfs, "createLog">, path: string): Promise<void> {
+async function ensureLog(fs: Pick<ChatFs, "log">, path: string): Promise<void> {
   try {
-    await vfs.createLog(path, { flags: 0 });
+    await fs.log.create(path, { flags: 0 });
   } catch {
     // AppendLog already exists.
   }
@@ -298,7 +297,7 @@ function sanitizeWireContent(
 }
 
 function parseLogEventToMessage(
-  ev: VfsLogEvent,
+  ev: FsLogEvent,
   conversationRootPath: string,
   selfUserHex?: string,
   nowMs = Date.now(),
@@ -348,33 +347,33 @@ function parseChannelMetaJson(raw: string): Partial<ChannelMetaV1> {
   }).data;
 }
 
-const inflightGeneralInitByVfs = new WeakMap<object, Map<string, Promise<void>>>();
+const inflightGeneralInitByFs = new WeakMap<object, Map<string, Promise<void>>>();
 
 async function ensureGeneralChannel(
-  vfs: ChatVfs,
+  fs: ChatFs,
   canWriteSpace: boolean,
   channelsRoot = SPACE_CHANNELS_ROOT,
   defaultChannelTitle?: string,
 ): Promise<void> {
   if (!canWriteSpace) return;
-  let perRoot = inflightGeneralInitByVfs.get(vfs as object);
+  let perRoot = inflightGeneralInitByFs.get(fs as object);
   if (!perRoot) {
     perRoot = new Map();
-    inflightGeneralInitByVfs.set(vfs as object, perRoot);
+    inflightGeneralInitByFs.set(fs as object, perRoot);
   }
   const existing = perRoot.get(channelsRoot);
   if (existing) {
     return existing;
   }
   const task = (async () => {
-    await ensureDir(vfs, channelsRoot);
+    await ensureDir(fs, channelsRoot);
     const genDir = `${channelsRoot}/general`;
-    await ensureDir(vfs, genDir);
+    await ensureDir(fs, genDir);
     let shouldWriteMeta = false;
     try {
-      await vfs.readText(`${genDir}/meta.json`);
+      await fs.readText(`${genDir}/meta.json`);
     } catch (err) {
-      if (isNotFoundVfsError(err)) {
+      if (isNotFoundFsError(err)) {
         shouldWriteMeta = true;
       }
     }
@@ -386,14 +385,14 @@ async function ensureGeneralChannel(
         title: normalizeDefaultChannelTitle(defaultChannelTitle),
         createdAtMs: Date.now(),
       };
-      await vfs
+      await fs
         .writeText(
           `${genDir}/meta.json`,
           serializeVersionedJson(meta as unknown as Record<string, unknown>),
         )
         .catch(() => {});
     }
-    await ensureLog(vfs, `${genDir}/messages`);
+    await ensureLog(fs, `${genDir}/messages`);
   })().finally(() => {
     perRoot?.delete(channelsRoot);
   });
@@ -402,12 +401,12 @@ async function ensureGeneralChannel(
 }
 
 export async function listDirectMessageSpaces(params: {
-  vfs: ChatVfs;
+  fs: ChatFs;
   spaces: SpaceStatusSummary[];
   listSpaceMembers: (spaceHex: string) => Promise<MemberInfo[]>;
   defaultChannelTitle?: string;
 }): Promise<PrivateConversationSummary[]> {
-  const { vfs, spaces, listSpaceMembers } = params;
+  const { fs, spaces, listSpaceMembers } = params;
   const out: PrivateConversationSummary[] = [];
   for (const sp of spaces) {
     if (sp.isPersonal || sp.memberCount !== 2) continue;
@@ -417,7 +416,7 @@ export async function listDirectMessageSpaces(params: {
     const rootPath = `${channelsRoot}/general`;
     let createdAtMs = 0;
     try {
-      const raw = await vfs.readText(`${rootPath}/meta.json`);
+      const raw = await fs.readText(`${rootPath}/meta.json`);
       const meta = parseChannelMetaJson(raw);
       if (typeof meta.createdAtMs === "number") {
         createdAtMs = meta.createdAtMs;
@@ -446,7 +445,7 @@ export async function listDirectMessageSpaces(params: {
 }
 
 export async function listAllConversations(params: {
-  vfs: ChatVfs;
+  fs: ChatFs;
   domainsConn: DomainsServiceConnection;
   spaceHex: string;
   canWriteSpace: boolean;
@@ -456,7 +455,7 @@ export async function listAllConversations(params: {
   dmSpaces?: PrivateConversationSummary[];
 }): Promise<ConversationSummary[]> {
   const {
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     canWriteSpace,
@@ -465,14 +464,14 @@ export async function listAllConversations(params: {
     dmSpaces = [],
   } = params;
   const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
-  await ensureGeneralChannel(vfs, canWriteSpace, channelsRoot, defaultChannelTitle);
+  await ensureGeneralChannel(fs, canWriteSpace, channelsRoot, defaultChannelTitle);
 
   const memberHexes = members.map((m) => m.userHex.trim().toLowerCase());
   const out: ConversationSummary[] = [];
 
   // 1. Space Channels under <channelsRoot>/<slug>/
   try {
-    const entries = await vfs.readdir(channelsRoot);
+    const entries = await fs.readdir(channelsRoot);
     const seenChannelIds = new Set<string>();
     for (const entry of entries) {
       if (entry.kind !== "Directory") continue;
@@ -493,7 +492,7 @@ export async function listAllConversations(params: {
       let title = `#${entry.name}`;
       let createdAtMs = 0;
       try {
-        const raw = await vfs.readText(`${rootPath}/meta.json`);
+        const raw = await fs.readText(`${rootPath}/meta.json`);
         const meta = parseChannelMetaJson(raw);
         if (typeof meta.title === "string" && meta.title.trim()) {
           title = meta.title.trim();
@@ -515,7 +514,7 @@ export async function listAllConversations(params: {
       });
     }
   } catch (err) {
-    if (!isNotFoundVfsError(err)) {
+    if (!isNotFoundFsError(err)) {
       throw err;
     }
   }
@@ -559,13 +558,13 @@ export async function listAllConversations(params: {
     let title = child.label?.trim() || (kind === "Dm" ? "Direct Message" : "Private Group");
     let createdAtMs = 0;
     try {
-      const raw = await vfs.readText(`${mountPoint}/meta.json`);
+      const raw = await fs.readText(`${mountPoint}/meta.json`);
       const meta = parseChannelMetaJson(raw);
       let metaCreatorTrusted = true;
       const ownerHex = (child.ownerHex || "").trim().toLowerCase();
       if (ownerHex) {
         try {
-          const rootEntries = await vfs.readdir(mountPoint);
+          const rootEntries = await fs.readdir(mountPoint);
           const metaEntry = rootEntries.find((e) => e.name === "meta.json");
           const creator = (metaEntry?.creatorUserHex || "").trim().toLowerCase();
           if (creator && creator !== ownerHex) {
@@ -620,25 +619,25 @@ export async function listAllConversations(params: {
 }
 
 export async function createSpaceChannel(params: {
-  vfs: ChatVfs;
+  fs: ChatFs;
   spaceHex: string;
   rawTitle: string;
   members: MemberInfo[];
   channelsRoot?: string;
 }): Promise<SpaceChannelSummary> {
-  const { vfs, spaceHex, rawTitle, members } = params;
+  const { fs, spaceHex, rawTitle, members } = params;
   const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
   const slug = slugifyChannelName(rawTitle);
   const title = rawTitle.trim().startsWith("#") ? rawTitle.trim() : `#${rawTitle.trim() || slug}`;
-  await ensureDir(vfs, channelsRoot);
+  await ensureDir(fs, channelsRoot);
   const rootPath = `${channelsRoot}/${slug}`;
-  await ensureDir(vfs, rootPath);
+  await ensureDir(fs, rootPath);
   let createdAtMs = Date.now();
   const conversationId = `channel:${slug}`;
   let resolvedTitle = title;
   let existingFound = false;
   try {
-    const existingRaw = await vfs.readText(`${rootPath}/meta.json`);
+    const existingRaw = await fs.readText(`${rootPath}/meta.json`);
     const existingMeta = parseChannelMetaJson(existingRaw);
     existingFound = true;
     if (typeof existingMeta.title === "string" && existingMeta.title.trim()) {
@@ -651,7 +650,7 @@ export async function createSpaceChannel(params: {
     if (isVersionTooNewError(err)) {
       throw err;
     }
-    if (!isNotFoundVfsError(err)) {
+    if (!isNotFoundFsError(err)) {
       throw err;
     }
   }
@@ -663,12 +662,12 @@ export async function createSpaceChannel(params: {
       title: resolvedTitle,
       createdAtMs,
     };
-    await vfs.writeText(
+    await fs.writeText(
       `${rootPath}/meta.json`,
       serializeVersionedJson(meta as unknown as Record<string, unknown>),
     );
   }
-  await ensureLog(vfs, `${rootPath}/messages`);
+  await ensureLog(fs, `${rootPath}/messages`);
   return {
     conversationId,
     kind: "SpaceChannel",
@@ -681,14 +680,14 @@ export async function createSpaceChannel(params: {
 }
 
 export async function createPrivateConversation(params: {
-  vfs: ChatVfs;
+  fs: ChatFs;
   domainsConn: DomainsServiceConnection;
   spaceHex: string;
   kind: "Dm" | "PrivateGroup";
   title?: string | null;
   participantUserHexes: string[];
 }): Promise<PrivateConversationSummary> {
-  const { vfs, domainsConn, spaceHex, kind, participantUserHexes } = params;
+  const { fs, domainsConn, spaceHex, kind, participantUserHexes } = params;
   const label =
     (params.title || "").trim() ||
     (kind === "Dm" ? "Direct Message" : "Private Group");
@@ -715,11 +714,11 @@ export async function createPrivateConversation(params: {
     title: label,
     createdAtMs,
   };
-  await vfs.writeText(
+  await fs.writeText(
     `${rootPath}/meta.json`,
     serializeVersionedJson(meta as unknown as Record<string, unknown>),
   );
-  await ensureLog(vfs, `${rootPath}/messages`);
+  await ensureLog(fs, `${rootPath}/messages`);
   const participants = (snap.members || []).map((m) =>
     String(m.userHex || "").trim().toLowerCase(),
   );
@@ -747,7 +746,7 @@ export interface ConversationMessagesPage {
 const MAX_EMPTY_CURSOR_SKIPS = 5;
 
 export async function listConversationMessagesPage(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: ConversationSummary,
   opts?: {
     limit?: number;
@@ -759,7 +758,7 @@ export async function listConversationMessagesPage(
   let cursor = opts?.cursor ?? undefined;
   try {
     for (let attempt = 0; attempt <= MAX_EMPTY_CURSOR_SKIPS; attempt += 1) {
-      const page = await vfs.readLog(`${conv.rootPath}/messages`, {
+      const page = await fs.log.read(`${conv.rootPath}/messages`, {
         limit: safeLimit,
         direction: "Backward",
         ...(cursor ? { cursor } : {}),
@@ -785,7 +784,7 @@ export async function listConversationMessagesPage(
     }
     return { messages: [], nextCursor: cursor ?? null };
   } catch (err) {
-    if (isNotFoundVfsError(err)) {
+    if (isNotFoundFsError(err)) {
       return { messages: [], nextCursor: null };
     }
     throw err;
@@ -793,12 +792,12 @@ export async function listConversationMessagesPage(
 }
 
 export async function listConversationMessages(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: ConversationSummary,
   limit?: number,
   selfUserHex?: string,
 ): Promise<ConversationMessage[]> {
-  const page = await listConversationMessagesPage(vfs, conv, {
+  const page = await listConversationMessagesPage(fs, conv, {
     limit,
     selfUserHex,
   });
@@ -821,18 +820,18 @@ export type AppendMessageInput =
     };
 
 export async function appendConversationMessage(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: ConversationSummary,
   input: AppendMessageInput,
   opts?: CallOptions,
 ): Promise<ConversationMessage> {
   const cleanRoot = conv.rootPath.trim().replace(/\/+$/, "");
   if (cleanRoot.endsWith("/data/Chats/general")) {
-    await ensureDir(vfs, cleanRoot.slice(0, -"/general".length));
-    await ensureDir(vfs, cleanRoot);
+    await ensureDir(fs, cleanRoot.slice(0, -"/general".length));
+    await ensureDir(fs, cleanRoot);
   }
   const messagesPath = `${cleanRoot}/messages`;
-  await ensureLog(vfs, messagesPath);
+  await ensureLog(fs, messagesPath);
   const sentAtMs = Date.now();
 
   let wireContent: WireMessageContentV1;
@@ -847,10 +846,10 @@ export async function appendConversationMessage(
     if (!bundleDir || !wireBundlePath) {
       throw new SpaceKernelError("InvalidInput", "Invalid board bundle path");
     }
-    await ensureDir(vfs, `${root}/boards`);
-    await ensureDir(vfs, shardDir);
-    await ensureDir(vfs, bundleDir);
-    await ensureLog(vfs, `${bundleDir}/ops`);
+    await ensureDir(fs, `${root}/boards`);
+    await ensureDir(fs, shardDir);
+    await ensureDir(fs, bundleDir);
+    await ensureLog(fs, `${bundleDir}/ops`);
     const cleanTitle = input.title.trim().slice(0, 96);
     const background = sanitizeBoardBackground(input.background);
     wireContent = {
@@ -907,7 +906,7 @@ export async function appendConversationMessage(
     sentAtMs,
     content: wireContent,
   };
-  const ev = await vfs.appendLog(messagesPath, JSON.stringify(payload), opts);
+  const ev = await fs.log.append(messagesPath, JSON.stringify(payload), opts);
   return {
     messageId: payload.messageId,
     recordHex: ev.latestRecordHex,
@@ -934,17 +933,17 @@ function isReceiptAheadOrEqual(
 }
 
 export async function readConversationReceipts(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: ConversationSummary,
 ): Promise<ConversationReceiptsResult> {
   const receiptsDir = `${conv.rootPath}/receipts`;
   const read: ConversationReceiptWatermark[] = [];
   try {
-    const entries = await vfs.readdir(receiptsDir);
+    const entries = await fs.readdir(receiptsDir);
     for (const entry of entries) {
       if (entry.kind !== "File" || !entry.name.endsWith(".json")) continue;
       try {
-        const raw = await vfs.readText(`${receiptsDir}/${entry.name}`);
+        const raw = await fs.readText(`${receiptsDir}/${entry.name}`);
         const env = parseVersionedJson(raw, {
           documentName: "read receipt",
           knownKeys: RECEIPT_FILE_KNOWN_KEYS,
@@ -971,7 +970,7 @@ export async function readConversationReceipts(
       }
     }
   } catch (err) {
-    if (!isNotFoundVfsError(err)) {
+    if (!isNotFoundFsError(err)) {
       throw err;
     }
   }
@@ -979,7 +978,7 @@ export async function readConversationReceipts(
 }
 
 export async function writeConversationReadReceipt(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: PrivateConversationSummary,
   selfUserHex: string,
   upToMessageId: string,
@@ -988,7 +987,7 @@ export async function writeConversationReadReceipt(
   const cleanSelf = selfUserHex.trim().toLowerCase();
   if (!cleanSelf || conv.parentAccessBlocked) return;
   const receiptsDir = `${conv.rootPath}/receipts`;
-  await ensureDir(vfs, receiptsDir);
+  await ensureDir(fs, receiptsDir);
   const receiptPath = `${receiptsDir}/${cleanSelf}.json`;
   const cleanSentAtMs =
     Number.isFinite(upToSentAtMs) && upToSentAtMs >= 0 ? Math.floor(upToSentAtMs) : 0;
@@ -1000,11 +999,11 @@ export async function writeConversationReadReceipt(
     let fileExists = false;
 
     try {
-      if (vfs.stat) {
-        const st = await vfs.stat(receiptPath);
+      if (fs.stat) {
+        const st = await fs.stat(receiptPath);
         existingVersionHex = st.kind === "File" ? (st.versionHex ?? null) : null;
       }
-      const raw = await vfs.readText(receiptPath);
+      const raw = await fs.readText(receiptPath);
       fileExists = true;
       if (raw.trim().length > 0) {
         const env = parseVersionedJson(raw, {
@@ -1036,7 +1035,7 @@ export async function writeConversationReadReceipt(
       if (isVersionTooNewError(err)) {
         throw err;
       }
-      if (!isNotFoundVfsError(err)) {
+      if (!isNotFoundFsError(err)) {
         throw err;
       }
     }
@@ -1062,18 +1061,18 @@ export async function writeConversationReadReceipt(
 
     try {
       if (!fileExists) {
-        await vfs.writeText(receiptPath, body, { writePolicy: "author_only" });
+        await fs.writeText(receiptPath, body, { writePolicy: "author_only" });
         return;
       }
-      if (vfs.writeCas && existingVersionHex) {
-        await vfs.writeCas(receiptPath, body, existingVersionHex);
+      if (fs.versions?.writeCas && existingVersionHex) {
+        await fs.versions.writeCas(receiptPath, body, existingVersionHex);
         return;
       }
-      await vfs.writeText(receiptPath, body, { writePolicy: "author_only" });
+      await fs.writeText(receiptPath, body, { writePolicy: "author_only" });
       return;
     } catch (err) {
       if (
-        (isConflictVfsError(err) ||
+        (isConflictFsError(err) ||
           (err &&
             typeof err === "object" &&
             "code" in err &&
@@ -1088,7 +1087,7 @@ export async function writeConversationReadReceipt(
 }
 
 function parseLogEventToReaction(
-  ev: VfsLogEvent,
+  ev: FsLogEvent,
   expectedMessageId?: string,
   nowMs = Date.now(),
 ): ConversationReactionEvent | null {
@@ -1130,7 +1129,7 @@ function parseLogEventToReaction(
 }
 
 export async function readMessageReactions(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: ConversationSummary,
   message: Pick<ConversationMessage, "messageId" | "sentAtMs">,
   limit = 500,
@@ -1139,7 +1138,7 @@ export async function readMessageReactions(
   if (!shardPath) return [];
   const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
   try {
-    const page = await vfs.readLog(shardPath, {
+    const page = await fs.log.read(shardPath, {
       limit: safeLimit,
       direction: "Backward",
     });
@@ -1150,7 +1149,7 @@ export async function readMessageReactions(
     }
     return out;
   } catch (err) {
-    if (isNotFoundVfsError(err)) {
+    if (isNotFoundFsError(err)) {
       return [];
     }
     throw err;
@@ -1166,7 +1165,7 @@ export async function readMessageReactions(
  *    old messages from high-volume reactions on newer messages.
  */
 export async function listReactionsForMessages(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: ConversationSummary,
   messages: ReadonlyArray<Pick<ConversationMessage, "messageId" | "sentAtMs">>,
   perMessageLimit = 500,
@@ -1192,7 +1191,7 @@ export async function listReactionsForMessages(
   await Promise.all(
     Array.from(byBucket.entries()).map(async ([bucket, bucketMsgs]) => {
       try {
-        const entries = await vfs.readdir(`${root}/reactions/${bucket}`);
+        const entries = await fs.readdir(`${root}/reactions/${bucket}`);
         const existingNames = new Set(entries.map((e) => e.name));
         for (const msg of bucketMsgs) {
           const safeId = sanitizeReactionShardMessageId(msg.messageId);
@@ -1201,7 +1200,7 @@ export async function listReactionsForMessages(
           }
         }
       } catch (err) {
-        if (!isNotFoundVfsError(err)) {
+        if (!isNotFoundFsError(err)) {
           throw err;
         }
       }
@@ -1211,7 +1210,7 @@ export async function listReactionsForMessages(
   if (targetsToRead.length === 0) return [];
   const perMsgResults = await Promise.all(
     targetsToRead.map((msg) =>
-      readMessageReactions(vfs, conv, msg, perMessageLimit).catch(
+      readMessageReactions(fs, conv, msg, perMessageLimit).catch(
         () => [] as ConversationReactionEvent[],
       ),
     ),
@@ -1231,10 +1230,10 @@ export async function listReactionsForMessages(
  * - First reaction for `(author, targetMessage, reactionKey)` lazily creates the shard and
  *   appends a single subkey entry.
  * - Subsequent toggles (`add` <-> `remove`) mutate that exact subkey in place via
- *   `vfs.mutateLog(..., { kind: "Edit" })`, preventing unbounded log growth on repeated toggles.
+ *   `fs.log.mutate(..., { kind: "Edit" })`, preventing unbounded log growth on repeated toggles.
  */
 export async function upsertConversationReaction(
-  vfs: ChatVfs,
+  fs: ChatFs,
   conv: ConversationSummary,
   input: {
     targetMessage: Pick<ConversationMessage, "messageId" | "sentAtMs">;
@@ -1270,7 +1269,7 @@ export async function upsertConversationReaction(
   const tryMutateExisting = async (
     existing: ConversationReactionEvent,
   ): Promise<ConversationReactionEvent> => {
-    const newRecordHex = await vfs.mutateLog(
+    const newRecordHex = await fs.log.mutate(
       shardPath,
       existing.subkeyOwnerHex!,
       existing.subkeyNonceHex!,
@@ -1306,11 +1305,11 @@ export async function upsertConversationReaction(
     try {
       return await tryMutateExisting(input.existingEvent);
     } catch (err) {
-      if (!isConflictVfsError(err)) {
+      if (!isConflictFsError(err)) {
         throw err;
       }
       // Refresh this single message's shard once to merge any concurrent multi-device tip.
-      const fresh = await readMessageReactions(vfs, conv, input.targetMessage);
+      const fresh = await readMessageReactions(fs, conv, input.targetMessage);
       const latest = findOwnReactionEvent(fresh, targetMessageId, rKey, self);
       if (canMutate(latest)) {
         return await tryMutateExisting(latest);
@@ -1319,10 +1318,10 @@ export async function upsertConversationReaction(
   }
 
   const root = conv.rootPath.trim().replace(/\/+$/, "");
-  await ensureDir(vfs, `${root}/reactions`);
-  await ensureDir(vfs, reactionShardDir(conv.rootPath, input.targetMessage.sentAtMs));
-  await ensureLog(vfs, shardPath);
-  const ev = await vfs.appendLog(shardPath, bodyJson, opts);
+  await ensureDir(fs, `${root}/reactions`);
+  await ensureDir(fs, reactionShardDir(conv.rootPath, input.targetMessage.sentAtMs));
+  await ensureLog(fs, shardPath);
+  const ev = await fs.log.append(shardPath, bodyJson, opts);
   return {
     recordHex: ev.latestRecordHex,
     targetMessageId,

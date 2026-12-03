@@ -17,7 +17,7 @@ Follow these 5 non-negotiable rules so the app works identically on **Desktop, M
 2. **NEVER use classic `<script src="./...">` without `type="module"`**: Web host bundling only rewrites `<script type="module" src="...">`; classic external scripts fail to load inside opaque Web iframes.
 3. **ALWAYS load JavaScript via `<script type="module" src="./assets/main.js"></script>`** (or `./main.js`), and link styles/images using relative paths (`./assets/style.css`, `./assets/icon.svg`). Relative ES module imports (`import { x } from "./state.js"`) work on both Web and Native.
 4. **NEVER import `@spacekernel/sdk` or bare npm package names**: Static bundles do not resolve bare specifiers. Use the host-injected global **`const api = window.spacekernel;`** (or `globalThis.spacekernel` in headless `service`/`oneshot` workers), and always call **`await api.ready();`** in Surface units before reading `env()` / `mounts` / `launchTarget`.
-5. **NEVER use browser storage or direct network APIs**: `localStorage`, `sessionStorage`, `IndexedDB`, `document.cookie`, raw `fetch()`, `WebSocket`, `history.pushState()`, and external CDNs are blocked or broken in `<iframe sandbox="allow-scripts">`. Use `api.vfs`, `api.http`, and `api.connect(...)` instead.
+5. **NEVER use browser storage or direct network APIs**: `localStorage`, `sessionStorage`, `IndexedDB`, `document.cookie`, raw `fetch()`, `WebSocket`, `history.pushState()`, and external CDNs are blocked or broken in `<iframe sandbox="allow-scripts">`. Use `api.fs`, `api.http`, and `api.connect(...)` instead.
 
 ## 2. Package Directory Layout & Naming Constraints
 
@@ -85,7 +85,7 @@ Every `displayName`, `description`, and capability `reason` MUST be a non-empty 
   }
   ```
 - **On-demand `/srv` activation (on `service`)**: `{ "kind": "service_connect", "contract": "org.team.kanban@1" }`
-- **VFS watch**: `{ "kind": "vfs_change", "mount": "/space" }`
+- **FS watch**: `{ "kind": "fs_change", "mount": "/space" }`
 - **Timer**: `{ "kind": "timer", "intervalSecs": 300 }` (minimum `300`)
 - **Topic**: `{ "kind": "topic", "topic": "kanban.*" }`
 
@@ -96,12 +96,12 @@ Every capability entry in `capabilities[]` is `{ "id": "...", "arguments"?: { ..
 
 | `id` | `arguments` | Mount / Effect | Tier & `reason` |
 | --- | --- | --- | --- |
-| `vfs:mount` | `{ "path"?: "/data/...", "mode"?: "ro" \| "rw" }` | Mounts the declared subpath across user-bound Spaces at `/spaces/<spaceHex>[<path>]`. `path` defaults to `"/"`, `mode` defaults to `"ro"`. Use `"/data/.config/<app>"` for app settings, `"/data/<folder>"` for user data, `"/.meta/members"` for member profiles, or `"/"` for full volume access. | `"/.meta/members"` (`ro`): Tier-1; all other `vfs:mount`: Tier-2 (**`reason` required**) |
-| `vfs:local` | *(FORBIDDEN — omit `arguments`)* | Read-only device-local state under `/local`. | Tier-2 (**`reason` required**) |
+| `fs:mount` | `{ "path"?: "/data/...", "mode"?: "ro" \| "rw" }` | Mounts the declared subpath across user-bound Spaces at `/spaces/<spaceHex>[<path>]`. `path` defaults to `"/"`, `mode` defaults to `"ro"`. Use `"/data/.config/<app>"` for app settings, `"/data/<folder>"` for user data, `"/.meta/members"` for member profiles, or `"/"` for full volume access. | `"/.meta/members"` (`ro`): Tier-1; all other `fs:mount`: Tier-2 (**`reason` required**) |
+| `fs:local` | *(FORBIDDEN — omit `arguments`)* | Read-only device-local state under `/local`. | Tier-2 (**`reason` required**) |
 | `srv:connect` | `{ "contracts": [ ... ] }` (non-empty) | Connects to kernel services/portals or userland `/srv` contracts. | See contract tiers below |
 | `io:http` | `{ "hosts": ["api.example.com", "*.example.org"] }` (or `["*"]` for public HTTPS) | Host-proxied `api.http`. No raw IPs, no `localhost`, no scheme/port/path. | Tier-2 (**`reason` required**) |
 | `io:media` | `{ "scope": "microphone" }` (optional) | Microphone capture via `api.media`. | Tier-2 (**`reason` required**) |
-| `io:shell` | *(FORBIDDEN — omit `arguments`)* | Sandboxed VFS shell (`api.shell`). | Tier-2 (**`reason` required**) |
+| `io:shell` | *(FORBIDDEN — omit `arguments`)* | Sandboxed FS shell (`api.shell`). | Tier-2 (**`reason` required**) |
 
 ### Common `srv:connect` Contracts
 - **Tier-0 (`reason` optional)**: `"kernel.portal.open@1"`, `"kernel.portal.pick@1"`, `"kernel.portal.save_as@1"`, `"kernel.media@1"`
@@ -109,7 +109,7 @@ Every capability entry in `capabilities[]` is `{ "id": "...", "arguments"?: { ..
 - **Tier-2 (`reason` REQUIRED)**: `"kernel.spaces.read@1"`, `"kernel.domains.all.read@1"`, `"kernel.domains.governance@1"`, `"kernel.pkg.manage@1"`, `"kernel.host.prefs.read@1"`, `"kernel.host.prefs.write@1"`, `"kernel.host.assets.read@1"`, `"kernel.host.assets.write@1"`, `"kernel.wm@1"`, `"kernel.portal.security.space@1"`, `"kernel.portal.security.account@1"`, and **any userland contract** (`"org.team.svc@1"` or `"*"`).
 
 ### Hard Security Invariants (Validator Rejects Violations)
-- **Privilege Isolation Redline**: NEVER combine raw root storage (`vfs:local`, `vfs:mount("/")`, `vfs:mount("/data")`) with host control-plane contracts (`kernel.wm@1` or `kernel.domains.governance@1`).
+- **Privilege Isolation Redline**: NEVER combine raw root storage (`fs:local`, `fs:mount("/")`, `fs:mount("/data")`) with host control-plane contracts (`kernel.wm@1` or `kernel.domains.governance@1`).
 - **Headless unit restriction**: `service` / `oneshot` units cannot request UI/control-plane capabilities (`kernel.portal.*`, `kernel.wm@1`, `kernel.host.*`, `kernel.spaces.read@1`, `io:media`).
 
 ## 5. Safe SVG Icon Rules
@@ -128,7 +128,7 @@ const meta = await api.ready(); // { abiVersion, pid, appId, mounts, capabilitie
 const env = api.env();          // { locale, isDark, pointer, spaceHex, spaceName, spaceRole, canWriteSpace, userHex }
 
 const offEnv = api.onEnvChange((nextMeta) => { /* theme/locale/pointer/space updates */ });
-const offSpace = api.onSpaceChange((_ev) => { /* reload Space data when VFS changes */ });
+const offSpace = api.onSpaceChange((_ev) => { /* reload Space data when FS changes */ });
 const offTarget = api.onOpenTarget((target) => { /* new file opened in specified/singleton app */ });
 
 await api.window.setMeta({ title: "Board", subtitle: env.spaceName, dirty: false });
@@ -136,22 +136,22 @@ await api.nav.setCanGoBack(hasSubView);
 const offBack = api.nav.onBack(() => { /* handle mobile/system back */ });
 ```
 
-### Virtual Filesystem (`api.vfs`)
+### Virtual Filesystem (`api.fs`)
 Remember: each Space volume has two physical roots (`data/` for user files & app folders, `.meta/` for Space metadata & members). Authorized Space mounts appear at `/spaces/<spaceHex>[<path>]`; `/var/*` is always available for device-local scratch/cache (never synced); `/open/<handleId>` holds files/folders opened via `launchTarget` or `portal.pick`.
 
-- `await api.vfs.stat(path)` -> `{ path, kind: "File"|"Directory"|"AppendLog", size, readonly, versionHex?, writePolicy? }`
-- `await api.vfs.readdir(path)` -> `Array<{ name, kind, size, readonly, writePolicy? }>`
-- `await api.vfs.readText(path)` / `await api.vfs.readBytes(path)` -> `string` / `Uint8Array`
-- `await api.vfs.writeText(path, text)` / `await api.vfs.writeBytes(path, bytes)` -> `void`
-- `await api.vfs.writeCas(path, content, expectedVersionHex)` -> `string | null` (optimistic CAS; `expectedVersionHex: null` requires creating a new file; throws `code === "Conflict"` on concurrent edit)
-- `await api.vfs.mkdir(path)` / `await api.vfs.remove(path)` / `await api.vfs.rename(from, to)`
-- `await api.vfs.mounts()` -> `Array<{ mountPoint, writable, source }>`
-- `await api.vfs.history(path)` -> `Array<{ versionHex, authorUserHex, totalLength, parentCount }>`
+- `await api.fs.stat(path)` -> `{ path, kind: "File"|"Directory"|"AppendLog", size, readonly, versionHex?, writePolicy? }`
+- `await api.fs.readdir(path)` -> `Array<{ name, kind, size, readonly, writePolicy? }>`
+- `await api.fs.readText(path)` / `await api.fs.readBytes(path)` -> `string` / `Uint8Array`
+- `await api.fs.writeText(path, text)` / `await api.fs.writeBytes(path, bytes)` -> `void`
+- `await api.fs.versions.writeCas(path, content, expectedVersionHex)` -> `string | null` (optimistic CAS; `expectedVersionHex: null` requires creating a new file; throws `code === "Conflict"` on concurrent edit)
+- `await api.fs.mkdir(path)` / `await api.fs.remove(path)` / `await api.fs.rename(from, to)`
+- `await api.fs.mounts()` -> `Array<{ mountPoint, writable, source }>`
+- `await api.fs.versions.list(path)` -> `Array<{ versionHex, authorUserHex, totalLength, parentCount }>`
 - **Collaborative Append-Only Logs** (ideal for chat, comments, audit feeds, activity streams):
-  - `await api.vfs.createLog(path)` (catch `err?.code === "AlreadyExists"`)
-  - `await api.vfs.appendLog(path, content)` -> `VfsLogEvent`
-  - `await api.vfs.readLog(path, { cursor?, limit?, direction?: "Forward" | "Backward" })` -> `{ events, nextCursor }` (each non-redacted event has `{ subkeyOwnerHex, subkeyNonceHex, authorUserHex, latestRecordHex, activeRecordHexes, body: Uint8Array }`)
-  - `await api.vfs.mutateLog(path, ownerHex, nonceHex, parentRecordHexes, { kind: "Edit", body } | { kind: "Redact" })`
+  - `await api.fs.log.create(path)` (catch `err?.code === "AlreadyExists"`)
+  - `await api.fs.log.append(path, content)` -> `FsLogEvent`
+  - `await api.fs.log.read(path, { cursor?, limit?, direction?: "Forward" | "Backward" })` -> `{ events, nextCursor }` (each non-redacted event has `{ subkeyOwnerHex, subkeyNonceHex, authorUserHex, latestRecordHex, activeRecordHexes, body: Uint8Array }`)
+  - `await api.fs.log.mutate(path, ownerHex, nonceHex, parentRecordHexes, { kind: "Edit", body } | { kind: "Redact" })`
 
 Always handle `err?.code === "NotFound"` on initial reads and create parent directories before writing nested files (`mkdir` ignoring `err?.code === "AlreadyExists"`).
 
@@ -250,7 +250,7 @@ Streaming: `await api.http.stream(req, (chunkUint8Array) => { ... })` -> `{ stat
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": { "path": "/data/Tasks", "mode": "rw" },
             "reason": {
               "en": "Read and update shared task boards in authorized Spaces",
@@ -303,9 +303,9 @@ let lastVersionHex = null;
 
 async function loadState() {
   try {
-    const st = await api.vfs.stat(DATA_PATH);
+    const st = await api.fs.stat(DATA_PATH);
     lastVersionHex = st.versionHex ?? null;
-    const raw = await api.vfs.readText(DATA_PATH);
+    const raw = await api.fs.readText(DATA_PATH);
     const parsed = JSON.parse(raw);
     state = Array.isArray(parsed?.items) ? parsed : { items: [] };
   } catch (err) {
@@ -321,11 +321,11 @@ async function loadState() {
 async function saveState() {
   const payload = JSON.stringify({ version: 1, ...state }, null, 2);
   try {
-    lastVersionHex = await api.vfs.writeCas(DATA_PATH, payload, lastVersionHex);
+    lastVersionHex = await api.fs.versions.writeCas(DATA_PATH, payload, lastVersionHex);
   } catch (err) {
     if (err?.code === "Conflict") {
-      await api.vfs.writeText(DATA_PATH, payload);
-      const st = await api.vfs.stat(DATA_PATH);
+      await api.fs.writeText(DATA_PATH, payload);
+      const st = await api.fs.stat(DATA_PATH);
       lastVersionHex = st.versionHex ?? null;
     } else {
       throw err;
@@ -402,7 +402,7 @@ jq -e --arg id "$DIR_NAME" '
 Also verify:
 1. Every `entry` file and `spaceApp.icon` file exists and is non-empty inside `<pkgDir>`.
 2. Zero inline `<script>...</script>` blocks in HTML, zero non-module `<script src=...>`, zero `import ... from "@spacekernel/sdk"`, zero `localStorage` or raw `fetch()`, and zero `on*=` inline handlers.
-3. Every Tier-2 capability (`vfs:mount` other than `/.meta/members` ro, `io:http`, `io:media`, `io:shell`, `vfs:local`, userland `srv:connect`) has a localized `reason` object, and raw root storage (`vfs:local`, `vfs:mount("/")`, `vfs:mount("/data")`) is never combined with `kernel.wm@1` or `kernel.domains.governance@1`.
+3. Every Tier-2 capability (`fs:mount` other than `/.meta/members` ro, `io:http`, `io:media`, `io:shell`, `fs:local`, userland `srv:connect`) has a localized `reason` object, and raw root storage (`fs:local`, `fs:mount("/")`, `fs:mount("/data")`) is never combined with `kernel.wm@1` or `kernel.domains.governance@1`.
 
 ### Handing Off to the User for Installation
 Agent's workspace (`/open/*` or `/(data|var)/scratch/*`) is isolated from the Space's `/apps` partition, which requires `ManagersOnly` write policy for App Store discovery. After creating `<app-id>/` in the workspace, tell the user:

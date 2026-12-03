@@ -1,6 +1,6 @@
 //! ABI Security & Collaboration Integrity Regression Suite.
 //!
-//! Exercises the full runtime stack (`LocalNode -> FabricNode -> ProcessManager / SpaceVfsBackend`)
+//! Exercises the full runtime stack (`LocalNode -> FabricNode -> ProcessManager / SpaceFsBackend`)
 //! with deterministic in-memory HAL to verify each ABI security boundary is closed.
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -19,26 +19,26 @@ use peer_fabric::{
     FabricNode, GrantableRole, InlinePayload, ObjectId, PeerCaps, ProtocolFlags, RecordPayloadV1,
     SpaceId, StorageClass, TipsPageLimit, WireValue,
 };
+use space_fs::{FsBackend, FsError, FsPath, FsWritePolicy, MemoryBackend};
+use space_os::fs::{LocalFsBackend, SpaceFsBackend};
 use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
 use space_os::runtime_services::error::ClientErrorCode;
 use space_os::runtime_services::host_assets::{
-    HOST_ASSET_CHUNK_BYTES, clear_host_asset, commit_host_asset_from_vfs_path, get_host_asset_meta,
+    HOST_ASSET_CHUNK_BYTES, clear_host_asset, commit_host_asset_from_fs_path, get_host_asset_meta,
     read_host_asset_range, set_host_asset_bytes,
 };
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    AppManifest, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_SRV_CONNECT, CAP_VFS_LOCAL, CAP_VFS_MOUNT,
-    CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, GrantedCapability, HttpHostPattern, IoGrant,
-    KernelContract, VfsGrant, VfsMountMode, validate_capability_invariants,
+    AppManifest, CAP_FS_LOCAL, CAP_FS_MOUNT, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_SRV_CONNECT,
+    CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, FsGrant, FsMountMode, GrantedCapability,
+    HttpHostPattern, IoGrant, KernelContract, validate_capability_invariants,
 };
 use space_os::runtime_services::model::HostAssetMediaKind;
 use space_os::runtime_services::open::OpenDecision;
 use space_os::runtime_services::package::UpdateIfNotExpandedOutcome;
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
-use space_os::vfs::{LocalFsBackend, SpaceVfsBackend};
 use space_os::{SpaceOs, SpaceOsError};
-use space_vfs::{MemoryBackend, VfsBackend, VfsError, VfsPath, VfsWritePolicy};
 
 struct Harness {
     user: UserIdentity,
@@ -59,13 +59,13 @@ const TEST_ICON_WEBP: &[u8] = &[
 
 async fn make_desktop_sys_tree() -> Arc<SysTree> {
     let mem = Arc::new(MemoryBackend::new());
-    mem.mkdir(&VfsPath::parse("/apps").expect("p"))
+    mem.mkdir(&FsPath::parse("/apps").expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
+    mem.mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
         .await
         .expect("mkdir");
-    mem.mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
+    mem.mkdir(&FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
         .await
         .expect("mkdir");
     let workbench_manifest = serde_json::json!({
@@ -98,19 +98,19 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
         }
     });
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
         workbench_manifest.to_string().as_bytes(),
     )
     .await
     .expect("write workbench package.json");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
         TEST_ICON_WEBP,
     )
     .await
     .expect("write workbench icon");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+        &FsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
         b"<html><body>workbench</body></html>",
     )
     .await
@@ -191,22 +191,22 @@ async fn init_space(
 }
 
 async fn write_space_app(
-    backend: &SpaceVfsBackend,
+    backend: &SpaceFsBackend,
     app_id: &str,
     package_json: &serde_json::Value,
     files: &[(&str, &[u8])],
 ) {
-    let apps_dir = VfsPath::parse("/data/apps").expect("p");
+    let apps_dir = FsPath::parse("/data/apps").expect("p");
     if backend.stat(&apps_dir).await.is_err() {
         backend
-            .mkdir_with_policy(&apps_dir, VfsWritePolicy::ManagersOnly)
+            .mkdir_with_policy(&apps_dir, FsWritePolicy::ManagersOnly)
             .await
             .expect("mkdir /data/apps");
     }
-    let app_root = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
+    let app_root = FsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
     if backend.stat(&app_root).await.is_err() {
         backend
-            .mkdir_with_policy(&app_root, VfsWritePolicy::ManagersOnly)
+            .mkdir_with_policy(&app_root, FsWritePolicy::ManagersOnly)
             .await
             .expect("mkdir app_root");
     }
@@ -222,7 +222,7 @@ async fn write_space_app(
         let assets_dir = app_root.join_segment("assets").expect("p");
         if backend.stat(&assets_dir).await.is_err() {
             backend
-                .mkdir_with_policy(&assets_dir, VfsWritePolicy::ManagersOnly)
+                .mkdir_with_policy(&assets_dir, FsWritePolicy::ManagersOnly)
                 .await
                 .expect("mkdir assets");
         }
@@ -235,14 +235,14 @@ async fn write_space_app(
             .expect("write default icon");
     }
     for (rel, content) in files {
-        let full = VfsPath::parse(&format!("/data/apps/{app_id}/{rel}")).expect("p");
+        let full = FsPath::parse(&format!("/data/apps/{app_id}/{rel}")).expect("p");
         if let Some(parent) = full.parent() {
-            let mut cur = VfsPath::root();
+            let mut cur = FsPath::root();
             for seg in parent.segments() {
                 cur = cur.join_segment(seg).expect("seg");
                 if backend.stat(&cur).await.is_err() {
                     backend
-                        .mkdir_with_policy(&cur, VfsWritePolicy::ManagersOnly)
+                        .mkdir_with_policy(&cur, FsWritePolicy::ManagersOnly)
                         .await
                         .expect("mkdir app subdir");
                 }
@@ -278,7 +278,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         .await
         .expect("create child domain");
 
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), space);
     let app_id = "org.example.domapp";
     let other_app_id = "org.example.otherdom";
 
@@ -312,7 +312,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                         "kind": "surface",
                         "entry": "index.html",
                         "capabilities": [
-                            { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Authorize space" } },
+                            { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Authorize space" } },
                             { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsChildrenRead.as_str()] }, "reason": { "en": "Read app child domains" } }
                         ]
                     },
@@ -321,7 +321,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                         "kind": "service",
                         "entry": "worker.js",
                         "capabilities": [
-                            { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Authorize space" } },
+                            { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Authorize space" } },
                             { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsChildrenRead.as_str(), KernelContract::DomainsChildrenManage.as_str()] }, "reason": { "en": "Read and write app child domains" } }
                         ]
                     }
@@ -346,7 +346,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                 "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Authorize space" } },
+                    { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Authorize space" } },
                     { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsChildrenRead.as_str(), KernelContract::DomainsChildrenManage.as_str()] }, "reason": { "en": "Read and write app child domains" } }
                 ]
             }
@@ -366,7 +366,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         Some(space),
         app_id,
         vec![
-            "vfs:mount:ro:/data".to_owned(),
+            "fs:mount:ro:/data".to_owned(),
             GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
             GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
         ],
@@ -397,7 +397,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         Some(space),
         other_app_id,
         vec![
-            "vfs:mount:ro:/data".to_owned(),
+            "fs:mount:ro:/data".to_owned(),
             GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
             GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
         ],
@@ -425,7 +425,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         h.pm.mount_child_domain(other_proc.pid, child_domain, None, false)
             .await
             .expect_err("foreign package must not mount another package's child domain"),
-        VfsError::PermissionDenied
+        FsError::PermissionDenied
     );
 
     // Request writable=true from read-only PID -> MUST downgrade to writable=false and reject writes!
@@ -437,7 +437,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         !ro_writable,
         "domain:read(app_children)-only PID must never get a writable child domain mount"
     );
-    let ro_file = VfsPath::parse(&format!("{ro_mp}/pwn.txt")).expect("p");
+    let ro_file = FsPath::parse(&format!("{ro_mp}/pwn.txt")).expect("p");
     let err =
         h.pm.process(ro_proc.pid)
             .expect("proc")
@@ -445,7 +445,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             .write(&ro_file, b"unauthorized")
             .await
             .expect_err("write on read-only child mount must fail");
-    assert_eq!(err, VfsError::ReadOnly);
+    assert_eq!(err, FsError::ReadOnly);
 
     // Request writable=true from manage-capable PID -> MUST succeed and allow writes!
     let (rw_mp, rw_writable) =
@@ -456,7 +456,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         rw_writable,
         "domain:manage(app_children) PID should get writable mount"
     );
-    let rw_file = VfsPath::parse(&format!("{rw_mp}/ok.txt")).expect("p");
+    let rw_file = FsPath::parse(&format!("{rw_mp}/ok.txt")).expect("p");
     h.pm.process(rw_pid)
         .expect("proc")
         .namespace
@@ -467,7 +467,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         h.pm.process(ro_proc.pid)
             .expect("proc")
             .namespace
-            .read(&VfsPath::parse(&format!("{ro_mp}/ok.txt")).expect("p"))
+            .read(&FsPath::parse(&format!("{ro_mp}/ok.txt")).expect("p"))
             .await
             .expect("ro PID can still read");
     assert_eq!(read_back, b"authorized");
@@ -492,7 +492,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
         .expect("init team");
 
     let team_hex = hex::encode(team.as_bytes());
-    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), team);
+    let team_backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), team);
     let app_existing = "org.example.existing";
 
     let manifest_v1 = serde_json::json!({
@@ -507,7 +507,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
                 { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "Fetch remote API" } },
                 { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsRead.as_str()] } },
                 {
-                    "id": CAP_VFS_MOUNT,
+                    "id": CAP_FS_MOUNT,
                     "arguments": {
                         "path": "/data/docs",
                         "mode": "rw"
@@ -526,7 +526,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
     .await;
 
     // Locally install with ONLY read-only `/data/docs` approved (narrower than manifest's rw + http).
-    let narrow_cap = "vfs:mount:ro:/data/docs".to_owned();
+    let narrow_cap = "fs:mount:ro:/data/docs".to_owned();
     let installed =
         h.pm.install_from_source(
             Some(team),
@@ -592,7 +592,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
                 { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com", "exfil.example.com"] }, "reason": { "en": "Fetch remote API" } },
                 { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsRead.as_str()] } },
                 {
-                    "id": CAP_VFS_MOUNT,
+                    "id": CAP_FS_MOUNT,
                     "arguments": {
                         "path": "/data/docs",
                         "mode": "rw"
@@ -645,13 +645,13 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     let _root = init_space(&h, space, "A3 Space", vec![], [20; 32])
         .await
         .expect("init space");
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), space);
     backend
-        .mkdir(&VfsPath::parse("/data/docs").expect("p"))
+        .mkdir(&FsPath::parse("/data/docs").expect("p"))
         .await
         .expect("mkdir docs");
     backend
-        .mkdir(&VfsPath::parse("/data/secret").expect("p"))
+        .mkdir(&FsPath::parse("/data/secret").expect("p"))
         .await
         .expect("mkdir secret");
 
@@ -674,7 +674,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
                         "capabilities": [
                             { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsRead.as_str()] } },
                             {
-                                "id": CAP_VFS_MOUNT,
+                                "id": CAP_FS_MOUNT,
                                 "arguments": {
                                     "path": "/data/docs",
                                     "mode": "ro"
@@ -690,7 +690,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
                         "capabilities": [
                             { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "Sync external API" } },
                             {
-                                "id": CAP_VFS_MOUNT,
+                                "id": CAP_FS_MOUNT,
                                 "arguments": {
                                     "path": "/data/secret",
                                     "mode": "rw"
@@ -710,10 +710,10 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     .await;
 
     let files_ro_key =
-        GrantedCapability::vfs_space(VfsPath::parse("/data/docs").expect("p"), VfsMountMode::Ro)
+        GrantedCapability::fs_space(FsPath::parse("/data/docs").expect("p"), FsMountMode::Ro)
             .to_key();
     let files_rw_key =
-        GrantedCapability::vfs_space(VfsPath::parse("/data/secret").expect("p"), VfsMountMode::Rw)
+        GrantedCapability::fs_space(FsPath::parse("/data/secret").expect("p"), FsMountMode::Rw)
             .to_key();
     let domain_read_key = GrantedCapability::kernel_srv(KernelContract::DomainsRead).to_key();
     let http_api_key = GrantedCapability::Io(IoGrant::Http(
@@ -786,7 +786,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     );
 }
 
-/// A4: `SpaceVfsBackend` MUST refuse to walk or dereference a `DirOpV1::CreateEntry` pointing into
+/// A4: `SpaceFsBackend` MUST refuse to walk or dereference a `DirOpV1::CreateEntry` pointing into
 /// a foreign `AccessDomainId` (preventing cross-Space data exfiltration/overwrite via forged dir ops).
 #[tokio::test]
 async fn a4_cross_domain_dir_entry_blocked_on_walk_and_readdir() {
@@ -804,8 +804,8 @@ async fn a4_cross_domain_dir_entry_blocked_on_walk_and_readdir() {
         .expect("init B");
 
     // Create a secret file inside Space B.
-    let backend_b = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_b);
-    let secret_path = VfsPath::parse("/vault.txt").expect("p");
+    let backend_b = SpaceFsBackend::for_space(Arc::clone(&h.facade), space_b);
+    let secret_path = FsPath::parse("/vault.txt").expect("p");
     backend_b
         .write(&secret_path, b"TOP_SECRET_FROM_SPACE_B")
         .await
@@ -856,13 +856,10 @@ async fn a4_cross_domain_dir_entry_blocked_on_walk_and_readdir() {
         .await
         .expect("append forged cross-domain dir entry");
 
-    let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
+    let backend_a = SpaceFsBackend::for_space(Arc::clone(&h.facade), space_a);
 
     // 1. `readdir("/")` MUST NOT dereference Space B's object (size=0, readonly=true, version_hex=None).
-    let entries = backend_a
-        .readdir(&VfsPath::root())
-        .await
-        .expect("readdir A");
+    let entries = backend_a.readdir(&FsPath::root()).await.expect("readdir A");
     let cross = entries
         .iter()
         .find(|e| e.name == "cross")
@@ -882,21 +879,21 @@ async fn a4_cross_domain_dir_entry_blocked_on_walk_and_readdir() {
     );
 
     // 2. `stat`, `read`, `write` on `/cross` MUST all fail closed with PermissionDenied!
-    let cross_path = VfsPath::parse("/cross").expect("p");
+    let cross_path = FsPath::parse("/cross").expect("p");
     assert_eq!(
         backend_a.stat(&cross_path).await.expect_err("stat cross"),
-        VfsError::PermissionDenied
+        FsError::PermissionDenied
     );
     assert_eq!(
         backend_a.read(&cross_path).await.expect_err("read cross"),
-        VfsError::PermissionDenied
+        FsError::PermissionDenied
     );
     assert_eq!(
         backend_a
             .write(&cross_path, b"overwrite")
             .await
             .expect_err("write cross"),
-        VfsError::PermissionDenied
+        FsError::PermissionDenied
     );
 
     // Space B's secret file remains completely untouched.
@@ -907,7 +904,7 @@ async fn a4_cross_domain_dir_entry_blocked_on_walk_and_readdir() {
 }
 
 /// D4: Strict CAS (`write_cas` and `begin_streaming_write` with `expected_version_hex`) MUST reject
-/// writes with `VfsError::Conflict` whenever a file has concurrent conflicting tips (`tips.len() > 1`),
+/// writes with `FsError::Conflict` whenever a file has concurrent conflicting tips (`tips.len() > 1`),
 /// forcing callers to perform an explicit `merge_write` instead of silently clobbering sibling tips.
 #[tokio::test]
 async fn d4_strict_cas_rejects_concurrent_multi_tip_clobber_and_allows_explicit_merge() {
@@ -919,8 +916,8 @@ async fn d4_strict_cas_rejects_concurrent_multi_tip_clobber_and_allows_explicit_
     let _root = init_space(&h, space, "D4 Space", vec![], [40; 32])
         .await
         .expect("init space");
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
-    let doc = VfsPath::parse("/doc.txt").expect("p");
+    let backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), space);
+    let doc = FsPath::parse("/doc.txt").expect("p");
     backend.write(&doc, b"v0-base").await.expect("write v0");
 
     let obj_ref = backend.resolve_object_ref(&doc).await.expect("resolve doc");
@@ -968,12 +965,12 @@ async fn d4_strict_cas_rejects_concurrent_multi_tip_clobber_and_allows_explicit_
     let tip_a_hex = hex::encode(tip_a.as_bytes());
     let tip_b_hex = hex::encode(tip_b.as_bytes());
 
-    // 1. `write_cas` passing `tip_a_hex` MUST fail with `VfsError::Conflict`!
+    // 1. `write_cas` passing `tip_a_hex` MUST fail with `FsError::Conflict`!
     let cas_err = backend
         .write_cas(&doc, b"clobber", Some(&tip_a_hex))
         .await
         .expect_err("CAS on 2-tip object must fail");
-    assert_eq!(cas_err, VfsError::Conflict);
+    assert_eq!(cas_err, FsError::Conflict);
 
     // 2. `begin_streaming_write` with `expected_version_hex = Some(tip_a_hex)` MUST also fail!
     let Err(stream_err) = backend
@@ -982,7 +979,7 @@ async fn d4_strict_cas_rejects_concurrent_multi_tip_clobber_and_allows_explicit_
     else {
         panic!("streaming CAS on 2-tip object must fail");
     };
-    assert_eq!(stream_err, VfsError::Conflict);
+    assert_eq!(stream_err, FsError::Conflict);
 
     // Both concurrent tips MUST still be intact (neither was silently swallowed).
     assert_eq!(
@@ -1030,7 +1027,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     let _root = init_space(&h, space, "D5 Space", vec![], [50; 32])
         .await
         .expect("init space");
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), space);
     let app_id = "org.example.atomicpkg";
 
     let manifest_v1 = serde_json::json!({
@@ -1069,7 +1066,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         h.pm.install_from_source_checked(Some(space), app_id, vec![], vec![], 1_000, Some(&h1))
             .await
             .expect_err("TOCTOU hash mismatch must be rejected with Conflict");
-    assert_eq!(toctou_err, VfsError::Conflict);
+    assert_eq!(toctou_err, FsError::Conflict);
 
     // 2. Restore v1 and install with matching expected hash H1 -> succeeds.
     write_space_app(
@@ -1120,7 +1117,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
             .await
             .expect_err("broken v2 update must fail");
     assert!(
-        matches!(update_err, VfsError::NotFound | VfsError::InvalidInput(_)),
+        matches!(update_err, FsError::NotFound | FsError::InvalidInput(_)),
         "unexpected error: {update_err:?}"
     );
 
@@ -1183,7 +1180,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 
     // Check `/local/apps/pkg/<space_hex>/<app_id>` contains ONLY `v-<h2[..24]>` (old v1 pruned!).
     let local_fs = LocalFsBackend::for_user_local(Arc::clone(&h.facade));
-    let pkg_parent = VfsPath::parse(&format!(
+    let pkg_parent = FsPath::parse(&format!(
         "/apps/pkg/{}/{app_id}",
         hex::encode(space.as_bytes())
     ))
@@ -1207,13 +1204,13 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 }
 
 #[tokio::test]
-async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
+async fn space_fs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
     use peer_fabric::{
         AppendRecordRequest, BaseWritePolicy, DagPolicy, MAX_MERGEABLE_PARENTS, ObjectGenesisV1,
         SubkeyClaimV1, TipsQuery, TypeId, WritePolicy,
     };
+    use space_fs::Namespace;
     use space_os::projectors::TYPE_CORE_FILE;
-    use space_vfs::Namespace;
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(41, 1_760_000_000_000));
@@ -1294,8 +1291,8 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
     // Mount Space A on a Namespace with READ-ONLY access (writable = false)
     let ns = Namespace::new();
     ns.bind(
-        VfsPath::parse("/space").expect("p"),
-        Arc::new(SpaceVfsBackend::new(Arc::clone(&h.facade), dom_a, root_a)),
+        FsPath::parse("/space").expect("p"),
+        Arc::new(SpaceFsBackend::new(Arc::clone(&h.facade), dom_a, root_a)),
         false,
         "space-ro",
     )
@@ -1303,28 +1300,28 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
 
     // 1. Read-only mount must reject mkdir and write!
     let mkdir_err = ns
-        .mkdir(&VfsPath::parse("/space/sub").expect("p"))
+        .mkdir(&FsPath::parse("/space/sub").expect("p"))
         .await
         .expect_err("read-only mount must reject mkdir");
-    assert_eq!(mkdir_err, VfsError::ReadOnly);
+    assert_eq!(mkdir_err, FsError::ReadOnly);
     let write_err = ns
-        .write(&VfsPath::parse("/space/new.txt").expect("p"), b"nope")
+        .write(&FsPath::parse("/space/new.txt").expect("p"), b"nope")
         .await
         .expect_err("read-only mount must reject write");
-    assert_eq!(write_err, VfsError::ReadOnly);
+    assert_eq!(write_err, FsError::ReadOnly);
 
     // 2. Walking into a cross-domain DirEntry MUST fail with PermissionDenied!
     let escape_err = ns
-        .read(&VfsPath::parse("/space/escape").expect("p"))
+        .read(&FsPath::parse("/space/escape").expect("p"))
         .await
         .expect_err("cross-domain DirOp target must be rejected");
-    assert_eq!(escape_err, VfsError::PermissionDenied);
+    assert_eq!(escape_err, FsError::PermissionDenied);
 
     // 3. Invalidating the Namespace MUST reject every subsequent operation!
     ns.invalidate();
     assert_eq!(
-        ns.stat(&VfsPath::parse("/space").expect("p")).await,
-        Err(VfsError::SessionInvalidated)
+        ns.stat(&FsPath::parse("/space").expect("p")).await,
+        Err(FsError::SessionInvalidated)
     );
 
     let _ = (h.endpoint, &h.local, &h.fabric);
@@ -1345,7 +1342,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     let _ = init_space(&h, space_a, "SpaceA", vec![], [43; 32])
         .await
         .expect("space a");
-    let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
+    let backend_a = SpaceFsBackend::for_space(Arc::clone(&h.facade), space_a);
 
     let pkg_manage_key = GrantedCapability::kernel_srv(KernelContract::PkgManage).to_key();
     let pubsub_key = GrantedCapability::kernel_srv(KernelContract::Pubsub).to_key();
@@ -1466,7 +1463,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
             )
             .await
             .expect_err("ordinary set_binding_for_pid must reject privileged surface contracts");
-        assert_eq!(err, VfsError::PermissionDenied);
+        assert_eq!(err, FsError::PermissionDenied);
 
         let clear_err =
             h.pm.clear_binding_for_pid(
@@ -1477,7 +1474,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
             )
             .await
             .expect_err("ordinary clear_binding_for_pid must reject privileged surface contracts");
-        assert_eq!(clear_err, VfsError::PermissionDenied);
+        assert_eq!(clear_err, FsError::PermissionDenied);
     }
 
     // Non-privileged extension bindings still succeed via `set_binding_for_pid`.
@@ -1535,7 +1532,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         )
         .await
         .expect_err("stale expected hash must fail with Conflict");
-    assert_eq!(mismatch, VfsError::Conflict);
+    assert_eq!(mismatch, FsError::Conflict);
 
     let same_hash_ok =
         h.pm.install_from_source_for_pid(
@@ -1559,9 +1556,9 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
 
 #[tokio::test]
 async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compress() {
-    use space_os::vfs::SpaceResourceBackend;
+    use space_os::fs::SpaceResourceBackend;
 
-    // 1. Legacy vfs:mount fields (`scope`, `node`, `mountPoint`, `subpath`) MUST be rejected by manifest validation.
+    // 1. Legacy fs:mount fields (`scope`, `node`, `mountPoint`, `subpath`) MUST be rejected by manifest validation.
     let legacy_mount_manifest = serde_json::json!({
         "name": "org.example.conflict",
         "version": "1.0.0",
@@ -1576,7 +1573,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
                     "entry": "ui.html",
                     "capabilities": [
                         {
-                            "id": CAP_VFS_MOUNT,
+                            "id": CAP_FS_MOUNT,
                             "arguments": {
                                 "scope": "current_space",
                                 "node": "files",
@@ -1597,7 +1594,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
             "org.example.conflict",
         )
         .is_err(),
-        "legacy vfs:mount fields must be rejected"
+        "legacy fs:mount fields must be rejected"
     );
 
     // 2. derived_file_handlers collects ONLY Surface units (never Service/Oneshot)
@@ -1639,7 +1636,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
     let root_dir = init_space(&h, space, "MultiSpace", vec![], [45; 32])
         .await
         .expect("space");
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), space);
     write_space_app(
         &backend,
         "org.example.multi",
@@ -1747,7 +1744,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 
     let dup_target = backend
         .begin_streaming_write(
-            &VfsPath::parse("/dup.bin").expect("p"),
+            &FsPath::parse("/dup.bin").expect("p"),
             None,
             BlobCompressionPolicy::Off,
         )
@@ -1758,22 +1755,22 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         .await
         .expect("chunk");
     backend
-        .write(&VfsPath::parse("/dup.bin").expect("p"), b"raced")
+        .write(&FsPath::parse("/dup.bin").expect("p"), b"raced")
         .await
         .expect("concurrent create");
     let dup_err = backend
         .commit_streaming_write(dup_target)
         .await
         .expect_err("raced new-file streaming commit must fail with AlreadyExists");
-    assert_eq!(dup_err, VfsError::AlreadyExists);
+    assert_eq!(dup_err, FsError::AlreadyExists);
 
-    let path = VfsPath::parse("/secret.bin").expect("p");
+    let path = FsPath::parse("/secret.bin").expect("p");
     let obj_ref = backend.resolve_object_ref(&path).await.expect("resolve");
     let res_backend = SpaceResourceBackend::new(
         Arc::clone(&h.facade),
         obj_ref.domain,
         obj_ref.object,
-        space_vfs::VfsSegment::parse("secret.bin").expect("seg"),
+        space_fs::FsSegment::parse("secret.bin").expect("seg"),
         true,
     );
     let large_compressible = vec![b'B'; 65_536];
@@ -1816,19 +1813,19 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     use space_os::runtime_services::process::CommittedOpenOutcome;
 
     let mount_data_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/data").expect("p"), VfsMountMode::Rw);
+        GrantedCapability::fs_space(FsPath::parse("/data").expect("p"), FsMountMode::Rw);
     let mount_apps_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/data/apps").expect("p"), VfsMountMode::Rw);
+        GrantedCapability::fs_space(FsPath::parse("/data/apps").expect("p"), FsMountMode::Rw);
     let mount_chats_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/data/Chats").expect("p"), VfsMountMode::Rw);
+        GrantedCapability::fs_space(FsPath::parse("/data/Chats").expect("p"), FsMountMode::Rw);
     let mount_root_ro =
-        GrantedCapability::vfs_space(VfsPath::parse("/").expect("p"), VfsMountMode::Ro);
+        GrantedCapability::fs_space(FsPath::parse("/").expect("p"), FsMountMode::Ro);
     let http_api = GrantedCapability::Io(IoGrant::Http(
         HttpHostPattern::parse("api.example.com").expect("host"),
     ));
 
     // 1. Static manifest parser & runtime privilege-isolation redline:
-    //    - `vfs:mount("/data", rw)` + `io:http` IS ALLOWED (e.g. AI agent / sync apps)
+    //    - `fs:mount("/data", rw)` + `io:http` IS ALLOWED (e.g. AI agent / sync apps)
     //    - `RAW_ROOT_STORAGE` (`/`, `/data`, `/local`) + `HOST_CONTROL_PLANE` MUST be rejected
     //      (both single-unit and split across sibling units)!
     let agent_manifest = serde_json::json!({
@@ -1840,7 +1837,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "rw" }, "reason": { "en": "Edit workspace data" } },
+                { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "rw" }, "reason": { "en": "Edit workspace data" } },
                 { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "Call LLM endpoint" } }
             ]
         }
@@ -1848,7 +1845,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         AppManifest::parse_validated(agent_manifest.to_string().as_bytes(), "org.example.agentok")
             .is_ok(),
-        "manifest combining vfs:mount(/data, rw) and io:http MUST be allowed"
+        "manifest combining fs:mount(/data, rw) and io:http MUST be allowed"
     );
 
     let root_control_manifest = serde_json::json!({
@@ -1860,7 +1857,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_VFS_MOUNT, "arguments": { "path": "/", "mode": "ro" }, "reason": { "en": "Inspect root" } },
+                { "id": CAP_FS_MOUNT, "arguments": { "path": "/", "mode": "ro" }, "reason": { "en": "Inspect root" } },
                 { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsGovernance.as_str()] }, "reason": { "en": "Govern spaces" } }
             ]
         }
@@ -1874,7 +1871,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "manifest combining raw root storage with host control plane MUST be rejected"
     );
 
-    // Multi-unit split attempting to combine `vfs:mount("/data", ro)` in one unit with
+    // Multi-unit split attempting to combine `fs:mount("/data", ro)` in one unit with
     // `kernel.domains.governance@1` in a sibling unit MUST also be rejected!
     let split_root_ctrl_manifest = serde_json::json!({
         "name": "org.example.splitctrl",
@@ -1889,7 +1886,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                     "kind": "surface",
                     "entry": "index.html",
                     "capabilities": [
-                        { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read all data" } }
+                        { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read all data" } }
                     ]
                 },
                 {
@@ -1909,7 +1906,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "org.example.splitctrl"
         )
         .is_err(),
-        "multi-unit package splitting vfs:mount(/data) and host control plane MUST be rejected"
+        "multi-unit package splitting fs:mount(/data) and host control plane MUST be rejected"
     );
 
     let runtime_agent_ok: BTreeSet<GrantedCapability> =
@@ -1918,23 +1915,23 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
 
     for (label, caps) in [
         (
-            "vfs:mount(/) + DomainsGovernance",
+            "fs:mount(/) + DomainsGovernance",
             [
                 mount_root_ro,
                 GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
         (
-            "vfs:mount(/data) + Wm",
+            "fs:mount(/data) + Wm",
             [
                 mount_data_rw.clone(),
                 GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
-            "vfs:local + DomainsGovernance",
+            "fs:local + DomainsGovernance",
             [
-                GrantedCapability::Vfs(VfsGrant::LocalRead),
+                GrantedCapability::Fs(FsGrant::LocalRead),
                 GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
@@ -2026,20 +2023,14 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     .expect("bob ro space");
 
     // Seed files & apps in team_rw and bob_ro_space, and replicate bob_ro_space to Alice.
-    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), team_rw);
+    let team_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), team_rw);
     team_backend
-        .write(
-            &VfsPath::parse("/data/notes.md").expect("p"),
-            b"# Team Note",
-        )
+        .write(&FsPath::parse("/data/notes.md").expect("p"), b"# Team Note")
         .await
         .expect("write team note");
-    let bob_ro_backend = SpaceVfsBackend::for_space(Arc::clone(&bob.facade), bob_ro_space);
+    let bob_ro_backend = SpaceFsBackend::for_space(Arc::clone(&bob.facade), bob_ro_space);
     bob_ro_backend
-        .write(
-            &VfsPath::parse("/data/readme.md").expect("p"),
-            b"# ReadOnly",
-        )
+        .write(&FsPath::parse("/data/readme.md").expect("p"), b"# ReadOnly")
         .await
         .expect("write bob readme");
 
@@ -2062,13 +2053,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         .await
         .expect("alice claim viewer invite");
     // Wait briefly for in-memory replication to deliver domain root + readme.md to Alice.
-    let alice_ro_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), bob_ro_space);
+    let alice_ro_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), bob_ro_space);
     let mut synced = false;
     for _ in 0..50 {
         let _ = alice.facade.trigger_sync().await;
         let _ = bob.facade.trigger_sync().await;
         if alice_ro_backend
-            .read(&VfsPath::parse("/data/readme.md").expect("p"))
+            .read(&FsPath::parse("/data/readme.md").expect("p"))
             .await
             .is_ok()
         {
@@ -2080,12 +2071,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(synced, "bob_ro_space should replicate to Alice");
 
     // 3. Publish test apps in team_rw:
-    //    (a) Files app (`vfs:mount("/data", rw)` + `kernel.portal.open@1`)
-    //    (b) App Store scanner (`vfs:mount("/data/apps", rw)`)
+    //    (a) Files app (`fs:mount("/data", rw)` + `kernel.portal.open@1`)
+    //    (b) App Store scanner (`fs:mount("/data/apps", rw)`)
     //    (c) Markdown Editor (zero mounts, `.md` file handler)
     //    (d) Members manager (`kernel.domains.governance@1`) without SpacesRead
     //    (e) Global Members manager (`kernel.spaces.read@1` + `kernel.domains.governance@1`)
-    //    (f) Chat app (`vfs:mount("/data/Chats", rw)` + `kernel.spaces.read@1`)
+    //    (f) Chat app (`fs:mount("/data/Chats", rw)` + `kernel.spaces.read@1`)
     let files_app_id = "org.example.xfiles";
     write_space_app(
         &team_backend,
@@ -2099,7 +2090,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "rw" }, "reason": { "en": "Browse files across spaces" } },
+                    { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "rw" }, "reason": { "en": "Browse files across spaces" } },
                     { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalOpen.as_str()] } }
                 ]
             }
@@ -2121,7 +2112,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/apps", "mode": "rw" }, "reason": { "en": "Scan space apps folder" } }
+                    { "id": CAP_FS_MOUNT, "arguments": { "path": "/data/apps", "mode": "rw" }, "reason": { "en": "Scan space apps folder" } }
                 ]
             }
         }),
@@ -2212,7 +2203,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "entry": "index.html",
                 "capabilities": [
                     { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::SpacesRead.as_str()] }, "reason": { "en": "List Spaces in chat rail" } },
-                    { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/Chats", "mode": "rw" }, "reason": { "en": "Read and write Chats across spaces" } }
+                    { "id": CAP_FS_MOUNT, "arguments": { "path": "/data/Chats", "mode": "rw" }, "reason": { "en": "Read and write Chats across spaces" } }
                 ]
             }
         }),
@@ -2252,10 +2243,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let ro_hex = hex::encode(bob_ro_space.as_bytes());
     let personal_hex = hex::encode(alice_personal.as_bytes());
 
-    // 4. Spawn Files (`vfs:mount("/data", rw)`) and verify:
+    // 4. Spawn Files (`fs:mount("/data", rw)`) and verify:
     //    - Sees `/spaces/<team_hex>/data/notes.md` (writable) and `/spaces/<ro_hex>/data/readme.md` (read-only)
     //    - Cannot see `/.meta` under `/spaces/<team_hex>`
-    //    - Writes to read-only Viewer Space fail with `VfsError::ReadOnly`
+    //    - Writes to read-only Viewer Space fail with `FsError::ReadOnly`
     let (files_launched, _) = alice
         .pm
         .spawn_instance(
@@ -2275,7 +2266,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         files_proc
             .namespace
-            .read(&VfsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
+            .read(&FsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
             .await
             .expect("read team notes"),
         b"# Team Note"
@@ -2283,7 +2274,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     files_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!("/spaces/{team_hex}/data/created.txt")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{team_hex}/data/created.txt")).expect("p"),
             b"ok",
         )
         .await
@@ -2293,7 +2284,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         files_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/.meta/info.json")).expect("p"))
+            .stat(&FsPath::parse(&format!("/spaces/{team_hex}/.meta/info.json")).expect("p"))
             .await
             .is_err(),
         "/data mount MUST NOT expose sibling /.meta directory"
@@ -2303,7 +2294,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         files_proc
             .namespace
-            .read(&VfsPath::parse(&format!("/spaces/{ro_hex}/data/readme.md")).expect("p"))
+            .read(&FsPath::parse(&format!("/spaces/{ro_hex}/data/readme.md")).expect("p"))
             .await
             .expect("read viewer space"),
         b"# ReadOnly"
@@ -2311,12 +2302,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let ro_write_err = files_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!("/spaces/{ro_hex}/data/pwn.txt")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{ro_hex}/data/pwn.txt")).expect("p"),
             b"nope",
         )
         .await
         .expect_err("write to viewer space MUST fail");
-    assert_eq!(ro_write_err, VfsError::ReadOnly);
+    assert_eq!(ro_write_err, FsError::ReadOnly);
 
     // 5. Cross-Space `sys.open("/spaces/<team_hex>/data/notes.md")` from Files spawns MdEditor
     //    with ONLY `/open/h1/notes.md` — editor CANNOT access `/spaces/*`!
@@ -2340,7 +2331,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         editor_proc
             .namespace
-            .read(&VfsPath::parse(&committed.target.path).expect("p"))
+            .read(&FsPath::parse(&committed.target.path).expect("p"))
             .await
             .expect("editor reads open handle"),
         b"# Team Note"
@@ -2348,7 +2339,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         editor_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
+            .stat(&FsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
             .await
             .is_err(),
         "editor MUST NOT see /spaces/* mounts"
@@ -2356,13 +2347,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         editor_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{personal_hex}/data")).expect("p"))
+            .stat(&FsPath::parse(&format!("/spaces/{personal_hex}/data")).expect("p"))
             .await
             .is_err(),
         "editor MUST NOT see personal volume"
     );
 
-    // 6. Spawn App Store (`vfs:mount("/data/apps", rw)`) and verify:
+    // 6. Spawn App Store (`fs:mount("/data/apps", rw)`) and verify:
     //    - Sees `/spaces/<team_hex>/data/apps/<files_app_id>/package.json`
     //    - CANNOT see `/spaces/<team_hex>/data/notes.md`!
     //    - Viewer Space `/spaces/<ro_hex>/data/apps` is mounted read-only!
@@ -2386,7 +2377,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         store_proc
             .namespace
             .read(
-                &VfsPath::parse(&format!(
+                &FsPath::parse(&format!(
                     "/spaces/{team_hex}/data/apps/{files_app_id}/package.json"
                 ))
                 .expect("p")
@@ -2398,7 +2389,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         store_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
+            .stat(&FsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
             .await
             .is_err(),
         "/data/apps mount MUST NOT expose parent /data files"
@@ -2407,15 +2398,14 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         store_proc
             .namespace
             .mkdir(
-                &VfsPath::parse(&format!("/spaces/{ro_hex}/data/apps/org.example.evil"))
-                    .expect("p")
+                &FsPath::parse(&format!("/spaces/{ro_hex}/data/apps/org.example.evil")).expect("p")
             )
             .await
             .expect_err("viewer write in /data/apps mount MUST fail ReadOnly"),
-        VfsError::ReadOnly
+        FsError::ReadOnly
     );
 
-    // 6b. Spawn CrossChat (`vfs:mount("/data/Chats", rw)`) and verify:
+    // 6b. Spawn CrossChat (`fs:mount("/data/Chats", rw)`) and verify:
     //     - Lazily materializes `/data/Chats` on first write and isolates from `/data/notes.md` and `/data/apps`
     //     - Viewer Space `/spaces/<ro_hex>/data/Chats` rejects writes with `ReadOnly`
     let (chat_launched, _) = alice
@@ -2435,13 +2425,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let chat_proc = alice.pm.process(chat_pid).expect("chat proc");
     chat_proc
         .namespace
-        .mkdir(&VfsPath::parse(&format!("/spaces/{team_hex}/data/Chats/channels")).expect("p"))
+        .mkdir(&FsPath::parse(&format!("/spaces/{team_hex}/data/Chats/channels")).expect("p"))
         .await
         .expect("chat creates channels subdir");
     chat_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!(
+            &FsPath::parse(&format!(
                 "/spaces/{team_hex}/data/Chats/channels/general.json"
             ))
             .expect("p"),
@@ -2453,7 +2443,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         chat_proc
             .namespace
             .read(
-                &VfsPath::parse(&format!(
+                &FsPath::parse(&format!(
                     "/spaces/{team_hex}/data/Chats/channels/general.json"
                 ))
                 .expect("p")
@@ -2465,7 +2455,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         chat_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
+            .stat(&FsPath::parse(&format!("/spaces/{team_hex}/data/notes.md")).expect("p"))
             .await
             .is_err(),
         "/data/Chats mount MUST NOT expose sibling /data/notes.md"
@@ -2473,7 +2463,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         chat_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/data/apps")).expect("p"))
+            .stat(&FsPath::parse(&format!("/spaces/{team_hex}/data/apps")).expect("p"))
             .await
             .is_err(),
         "/data/Chats mount MUST NOT expose sibling /data/apps"
@@ -2482,12 +2472,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         chat_proc
             .namespace
             .write(
-                &VfsPath::parse(&format!("/spaces/{ro_hex}/data/Chats/pwn.json")).expect("p"),
+                &FsPath::parse(&format!("/spaces/{ro_hex}/data/Chats/pwn.json")).expect("p"),
                 b"nope",
             )
             .await
             .expect_err("viewer space in /data/Chats mount MUST be ReadOnly"),
-        VfsError::ReadOnly
+        FsError::ReadOnly
     );
 
     // 7. Dynamic `refresh_cross_space_mounts`: creating a new Space mounts `/spaces/<new_hex>/data*` live!
@@ -2496,9 +2486,9 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         .await
         .expect("init dynamic space");
     let new_hex = hex::encode(new_space.as_bytes());
-    let new_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), new_space);
+    let new_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), new_space);
     new_backend
-        .write(&VfsPath::parse("/data/live.txt").expect("p"), b"dynamic")
+        .write(&FsPath::parse("/data/live.txt").expect("p"), b"dynamic")
         .await
         .expect("write live");
     alice
@@ -2509,7 +2499,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         files_proc
             .namespace
-            .read(&VfsPath::parse(&format!("/spaces/{new_hex}/data/live.txt")).expect("p"))
+            .read(&FsPath::parse(&format!("/spaces/{new_hex}/data/live.txt")).expect("p"))
             .await
             .expect("files sees newly created space after refresh"),
         b"dynamic"
@@ -2517,7 +2507,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     chat_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!("/spaces/{new_hex}/data/Chats/hello.json")).expect("p"),
+            &FsPath::parse(&format!("/spaces/{new_hex}/data/Chats/hello.json")).expect("p"),
             b"\"hi\"",
         )
         .await
@@ -2546,14 +2536,14 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             .pm
             .ensure_governable_space(members_personal_pid, None, false)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         alice
             .pm
             .ensure_governable_space(members_personal_pid, Some(&team_hex), false)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
 
     let (members_global, _) = alice
@@ -2575,7 +2565,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             .pm
             .ensure_governable_space(members_global_pid, Some(&personal_hex), false)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     let (_, governed_team) = alice
         .pm
@@ -2608,10 +2598,10 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .await
         .expect("init space");
     let space_hex = hex::encode(space.as_bytes());
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
 
     let mount_data_ro =
-        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Ro).to_key();
+        GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Ro).to_key();
 
     // 1. Install four apps:
     //    - untrusted: zero host asset / preferences capabilities
@@ -2630,7 +2620,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read space files" } }
+                    { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read space files" } }
                 ]
             }]
         }
@@ -2665,7 +2655,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read space files" } }
+                    { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read space files" } }
                 ]
             }]
         }
@@ -2725,16 +2715,13 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .copy_from_slice(b"BOUNDARY");
     backend
         .write(
-            &VfsPath::parse("/data/backdrop.mp4").expect("p"),
+            &FsPath::parse("/data/backdrop.mp4").expect("p"),
             &video_bytes,
         )
         .await
         .expect("write video");
     backend
-        .write(
-            &VfsPath::parse("/data/readme.txt").expect("p"),
-            b"not media",
-        )
+        .write(&FsPath::parse("/data/readme.txt").expect("p"), b"not media")
         .await
         .expect("write txt");
 
@@ -2884,17 +2871,17 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .expect("spawn settings");
     let settings_app = settings_opt.expect("settings launched");
 
-    let video_vfs_path = format!("/spaces/{space_hex}/data/backdrop.mp4");
-    let txt_vfs_path = format!("/spaces/{space_hex}/data/readme.txt");
+    let video_fs_path = format!("/spaces/{space_hex}/data/backdrop.mp4");
+    let txt_fs_path = format!("/spaces/{space_hex}/data/readme.txt");
 
     // 2. Capability isolation checks.
     assert_eq!(
-        commit_host_asset_from_vfs_path(
+        commit_host_asset_from_fs_path(
             alice.facade.as_ref(),
             &alice.pm,
             untrusted.pid,
             SLOT_WORKBENCH_BACKDROP,
-            &video_vfs_path,
+            &video_fs_path,
         )
         .await
         .expect_err("untrusted cannot commit host asset")
@@ -2902,12 +2889,12 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         ClientErrorCode::PermissionDenied
     );
     assert_eq!(
-        commit_host_asset_from_vfs_path(
+        commit_host_asset_from_fs_path(
             alice.facade.as_ref(),
             &alice.pm,
             gallery.pid,
             SLOT_WORKBENCH_BACKDROP,
-            &video_vfs_path,
+            &video_fs_path,
         )
         .await
         .expect_err("gallery without host.assets.write cannot commit host asset directly")
@@ -2956,11 +2943,11 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     // 3. Reject unsupported file types even when transferred to a writer via /open/<handle>.
     let txt_handle = alice
         .pm
-        .mount_transient_transferred_handle(gallery.pid, settings_app.pid, &txt_vfs_path, false)
+        .mount_transient_transferred_handle(gallery.pid, settings_app.pid, &txt_fs_path, false)
         .await
         .expect("transfer txt handle");
     assert_eq!(
-        commit_host_asset_from_vfs_path(
+        commit_host_asset_from_fs_path(
             alice.facade.as_ref(),
             &alice.pm,
             settings_app.pid,
@@ -2976,13 +2963,13 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .pm
         .unmount_transferred_handles(settings_app.pid, &[txt_handle.handle_id]);
 
-    // 4. Zero-copy /open/<handle> transfer + streaming multi-chunk commit from VFS.
+    // 4. Zero-copy /open/<handle> transfer + streaming multi-chunk commit from FS.
     let video_handle = alice
         .pm
-        .mount_transient_transferred_handle(gallery.pid, settings_app.pid, &video_vfs_path, false)
+        .mount_transient_transferred_handle(gallery.pid, settings_app.pid, &video_fs_path, false)
         .await
         .expect("transfer mp4 handle");
-    let info = commit_host_asset_from_vfs_path(
+    let info = commit_host_asset_from_fs_path(
         alice.facade.as_ref(),
         &alice.pm,
         settings_app.pid,
@@ -3109,7 +3096,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     let _ = init_space(&h, space_a, "SpaceA", vec![], [92; 32])
         .await
         .expect("space a");
-    let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
+    let backend_a = SpaceFsBackend::for_space(Arc::clone(&h.facade), space_a);
 
     let custom_wb_id = "org.example.customwb";
     let custom_wb_manifest = serde_json::json!({
@@ -3238,7 +3225,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
 #[test]
 fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern() {
     let mount =
-        |path: &str, mode| GrantedCapability::vfs_space(VfsPath::parse(path).expect("path"), mode);
+        |path: &str, mode| GrantedCapability::fs_space(FsPath::parse(path).expect("path"), mode);
     let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
     let http_exact = GrantedCapability::Io(IoGrant::Http(
         HttpHostPattern::parse("evil.example.com").expect("host"),
@@ -3246,13 +3233,13 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
 
     // 1. Retired legacy partition/scope keys are unrepresentable in keys & manifests.
     for retired in [
-        "vfs:mount:all_spaces:etc:ro",
-        "vfs:mount:home_space:etc:rw",
-        "vfs:mount:home_space:etc_member_aliases:ro",
-        "vfs:mount:all_spaces:etc_members:ro",
-        "vfs:mount:all_spaces:files:ro",
-        "vfs:mount:current_space:own_data:rw",
-        "vfs:mount:local_device:local_root:ro",
+        "fs:mount:all_spaces:etc:ro",
+        "fs:mount:home_space:etc:rw",
+        "fs:mount:home_space:etc_member_aliases:ro",
+        "fs:mount:all_spaces:etc_members:ro",
+        "fs:mount:all_spaces:files:ro",
+        "fs:mount:current_space:own_data:rw",
+        "fs:mount:local_device:local_root:ro",
     ] {
         assert!(
             GrantedCapability::parse_key(retired).is_none(),
@@ -3269,7 +3256,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
                 "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": scope, "node": "etc", "mode": "ro" }, "reason": { "en": "Try legacy scope/node" } }
+                    { "id": CAP_FS_MOUNT, "arguments": { "scope": scope, "node": "etc", "mode": "ro" }, "reason": { "en": "Try legacy scope/node" } }
                 ]
             }
         });
@@ -3304,48 +3291,48 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
     );
 
     // 2. Privilege-isolation redline matrix: !(RAW_ROOT_STORAGE && HOST_CONTROL_PLANE).
-    //    RAW_ROOT_STORAGE = vfs:local | vfs:mount("/") | vfs:mount("/data").
+    //    RAW_ROOT_STORAGE = fs:local | fs:mount("/") | fs:mount("/data").
     //    HOST_CONTROL_PLANE = kernel.wm@1 | kernel.domains.governance@1.
     let forbidden_pairs: Vec<(&str, Vec<GrantedCapability>)> = vec![
         (
-            "vfs:mount(\"/\", ro) + kernel.wm@1",
+            "fs:mount(\"/\", ro) + kernel.wm@1",
             vec![
-                mount("/", VfsMountMode::Ro),
+                mount("/", FsMountMode::Ro),
                 GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
-            "vfs:mount(\"/\", rw) + kernel.domains.governance@1",
+            "fs:mount(\"/\", rw) + kernel.domains.governance@1",
             vec![
-                mount("/", VfsMountMode::Rw),
+                mount("/", FsMountMode::Rw),
                 GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
         (
-            "vfs:mount(\"/data\", ro) + kernel.wm@1",
+            "fs:mount(\"/data\", ro) + kernel.wm@1",
             vec![
-                mount("/data", VfsMountMode::Ro),
+                mount("/data", FsMountMode::Ro),
                 GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
-            "vfs:mount(\"/data\", rw) + kernel.domains.governance@1",
+            "fs:mount(\"/data\", rw) + kernel.domains.governance@1",
             vec![
-                mount("/data", VfsMountMode::Rw),
+                mount("/data", FsMountMode::Rw),
                 GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
         (
-            "vfs:local + kernel.wm@1",
+            "fs:local + kernel.wm@1",
             vec![
-                GrantedCapability::Vfs(VfsGrant::LocalRead),
+                GrantedCapability::Fs(FsGrant::LocalRead),
                 GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
-            "vfs:local + kernel.domains.governance@1",
+            "fs:local + kernel.domains.governance@1",
             vec![
-                GrantedCapability::Vfs(VfsGrant::LocalRead),
+                GrantedCapability::Fs(FsGrant::LocalRead),
                 GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
@@ -3372,7 +3359,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
                     "kind": "surface",
                     "entry": "index.html",
                     "capabilities": [
-                        { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read all data" } }
+                        { "id": CAP_FS_MOUNT, "arguments": { "path": "/data", "mode": "ro" }, "reason": { "en": "Read all data" } }
                     ]
                 },
                 {
@@ -3416,8 +3403,8 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
                     },
                     "reason": { "en": "List Spaces and manage packages" }
                 },
-                { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/.config/app-store", "mode": "rw" }, "reason": { "en": "Store App Store preferences" } },
-                { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/apps", "mode": "rw" }, "reason": { "en": "Browse and publish Space apps" } }
+                { "id": CAP_FS_MOUNT, "arguments": { "path": "/data/.config/app-store", "mode": "rw" }, "reason": { "en": "Store App Store preferences" } },
+                { "id": CAP_FS_MOUNT, "arguments": { "path": "/data/apps", "mode": "rw" }, "reason": { "en": "Browse and publish Space apps" } }
             ]
         }
     });
@@ -3429,8 +3416,8 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
         (
             "app-store pattern",
             vec![
-                mount("/data/.config/app-store", VfsMountMode::Rw),
-                mount("/data/apps", VfsMountMode::Rw),
+                mount("/data/.config/app-store", FsMountMode::Rw),
+                mount("/data/apps", FsMountMode::Rw),
                 GrantedCapability::kernel_srv(KernelContract::PkgManage),
                 GrantedCapability::kernel_srv(KernelContract::SpacesRead),
             ],
@@ -3438,38 +3425,38 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
         (
             "workbench narrow config + members ro + wm",
             vec![
-                mount("/data/.config/workbench", VfsMountMode::Rw),
-                mount("/.meta/members", VfsMountMode::Ro),
+                mount("/data/.config/workbench", FsMountMode::Rw),
+                mount("/.meta/members", FsMountMode::Ro),
                 GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
             "settings /.meta rw + governance",
             vec![
-                mount("/.meta", VfsMountMode::Rw),
+                mount("/.meta", FsMountMode::Rw),
                 GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
         (
             "files root rw + local + http",
             vec![
-                mount("/", VfsMountMode::Rw),
-                GrantedCapability::Vfs(VfsGrant::LocalRead),
+                mount("/", FsMountMode::Rw),
+                GrantedCapability::Fs(FsGrant::LocalRead),
                 http_any,
             ],
         ),
         (
             "chat + members ro + http",
             vec![
-                mount("/data/Chats", VfsMountMode::Rw),
-                mount("/.meta/members", VfsMountMode::Ro),
+                mount("/data/Chats", FsMountMode::Rw),
+                mount("/.meta/members", FsMountMode::Ro),
                 http_exact.clone(),
             ],
         ),
         (
             "data rw + io:http",
             vec![
-                mount("/data", VfsMountMode::Rw),
+                mount("/data", FsMountMode::Rw),
                 GrantedCapability::kernel_srv(KernelContract::DomainsRead),
                 http_exact,
             ],
@@ -3515,7 +3502,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
 
     let team_hex = hex::encode(team.as_bytes());
     let personal_hex = hex::encode(personal.as_bytes());
-    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), team);
+    let team_backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), team);
 
     let child_mgr_id = "org.example.childmgr";
     let gov_only_id = "org.example.govonly";
@@ -3704,17 +3691,17 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     assert!(h.pm.ensure_domains_manage_app_children(child_pid).is_ok());
     assert_eq!(
         h.pm.ensure_governable_space(child_pid, None, false).err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         h.pm.ensure_governable_space(child_pid, Some(&personal_hex), true)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         h.pm.ensure_governable_space(child_pid, Some(&team_hex), true)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert!(
         !h.pm
@@ -3731,25 +3718,25 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     assert_eq!(
         h.pm.ensure_governable_space(gov_pid, Some(&personal_hex), false)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         h.pm.ensure_domains_any(gov_pid).err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         h.pm.ensure_domains_read(gov_pid).err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         h.pm.ensure_domains_manage_app_children(gov_pid).err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         h.pm.mount_child_domain(gov_pid, child_domain, None, true)
             .await
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
 
     // Even holding `domain:read(all_spaces)` + `domain:manage(space_governance)` NEVER grants `app_children` write!
@@ -3759,7 +3746,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     );
     assert_eq!(
         h.pm.ensure_domains_manage_app_children(gov_read_pid).err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
 
     // 3. `update_if_not_expanded` MUST reject silent escalation `app_children -> space_governance`
@@ -3944,7 +3931,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
         .await
         .expect("team");
     let team_hex = hex::encode(team.as_bytes());
-    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), team);
+    let team_backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), team);
 
     let spaces_sec_id = "org.example.secspaces";
     let account_sec_id = "org.example.secaccount";
@@ -4088,7 +4075,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
     assert_eq!(
         h.pm.ensure_security_action(spaces_sec_pid, KernelContract::PortalSecurityAccount)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
 
     // `PortalSecurityAccount`-only process can invoke `PortalSecurityAccount`, MUST be denied `PortalSecuritySpaces`.
@@ -4099,19 +4086,19 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
     assert_eq!(
         h.pm.ensure_security_action(account_sec_pid, KernelContract::PortalSecuritySpace)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
 
     // Unprivileged process is denied both contracts.
     assert_eq!(
         h.pm.ensure_security_action(no_sec_pid, KernelContract::PortalSecuritySpace)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
     assert_eq!(
         h.pm.ensure_security_action(no_sec_pid, KernelContract::PortalSecurityAccount)
             .err(),
-        Some(VfsError::PermissionDenied)
+        Some(FsError::PermissionDenied)
     );
 
     // Widening from `[PortalSecuritySpaces]` to `[PortalSecuritySpaces, PortalSecurityAccount]`
@@ -4171,14 +4158,14 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
 
-/// `host.assets` fail-closed `source_pin` TOCTOU guard: mutating the VFS file between
-/// `inspect_host_asset_source` and `commit_host_asset_from_vfs`, replaying another PID's pin,
+/// `host.assets` fail-closed `source_pin` TOCTOU guard: mutating the FS file between
+/// `inspect_host_asset_source` and `commit_host_asset_from_fs`, replaying another PID's pin,
 /// Regression proof:
-/// `commit_host_asset_from_vfs_path` MUST require `kernel.host.assets.write@1`, reject non-media /
+/// `commit_host_asset_from_fs_path` MUST require `kernel.host.assets.write@1`, reject non-media /
 /// empty / directory sources while leaving the active asset intact, and `/srv` handle transfers from
 /// a read-only sender MUST NEVER escalate to writable on the receiver even when `requested_writable = true`.
 #[tokio::test]
-async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation() {
+async fn host_assets_fs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(103, 1_760_000_000_000));
     let alice = boot_harness(&hub, Arc::clone(&env), 0xB1, 0xB2, 0xB3).await;
@@ -4192,10 +4179,10 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
         .await
         .expect("init space");
     let space_hex = hex::encode(space.as_bytes());
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
 
     let mount_data_ro =
-        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Ro).to_key();
+        GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Ro).to_key();
 
     write_space_app(
         &backend,
@@ -4209,7 +4196,7 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
                 "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [{
-                    "id": CAP_VFS_MOUNT,
+                    "id": CAP_FS_MOUNT,
                     "arguments": { "path": "/data", "mode": "ro" },
                     "reason": { "en": "Read space files" }
                 }]
@@ -4321,22 +4308,19 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
 
     let candidate = b"\x89PNG\r\n\x1a\nNEW_BACKDROP_VIA_SRV_HANDLE";
     backend
-        .write(
-            &VfsPath::parse("/data/candidate.png").expect("p"),
-            candidate,
-        )
+        .write(&FsPath::parse("/data/candidate.png").expect("p"), candidate)
         .await
         .expect("write candidate");
-    let candidate_vfs_path = format!("/spaces/{space_hex}/data/candidate.png");
+    let candidate_fs_path = format!("/spaces/{space_hex}/data/candidate.png");
 
-    // 1. Reader lacking kernel.host.assets.write@1 MUST be denied commit_host_asset_from_vfs_path.
+    // 1. Reader lacking kernel.host.assets.write@1 MUST be denied commit_host_asset_from_fs_path.
     assert_eq!(
-        commit_host_asset_from_vfs_path(
+        commit_host_asset_from_fs_path(
             alice.facade.as_ref(),
             &alice.pm,
             ro_pid,
             SLOT_WORKBENCH_BACKDROP,
-            &candidate_vfs_path,
+            &candidate_fs_path,
         )
         .await
         .expect_err("caller without host.assets.write must be denied")
@@ -4347,7 +4331,7 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
     // 2. Read-only sender attempting requested_writable = true MUST stay attenuated to read-only!
     let transferred = alice
         .pm
-        .mount_transient_transferred_handle(ro_pid, writer_pid, &candidate_vfs_path, true)
+        .mount_transient_transferred_handle(ro_pid, writer_pid, &candidate_fs_path, true)
         .await
         .expect("mount transferred handle");
     assert!(
@@ -4358,14 +4342,14 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
     assert_eq!(
         writer_proc
             .namespace
-            .write(&VfsPath::parse(&transferred.path).expect("p"), b"tampered")
+            .write(&FsPath::parse(&transferred.path).expect("p"), b"tampered")
             .await
             .expect_err("attenuated handle must reject writes"),
-        VfsError::ReadOnly
+        FsError::ReadOnly
     );
 
     // 3. Writer commits from the transferred /open/<handle> cleanly -> revision 2.
-    let committed = commit_host_asset_from_vfs_path(
+    let committed = commit_host_asset_from_fs_path(
         alice.facade.as_ref(),
         &alice.pm,
         writer_pid,
@@ -4394,7 +4378,7 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
     assert!(
         writer_proc
             .namespace
-            .stat(&VfsPath::parse(&transferred.path).expect("p"))
+            .stat(&FsPath::parse(&transferred.path).expect("p"))
             .await
             .is_err()
     );
@@ -4404,12 +4388,12 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
 
 #[tokio::test]
 async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
+    use space_fs::FsWritePolicy;
+    use space_os::fs::ensure_meta_members_layout;
     use space_os::runtime_services::media::{SafeImageBounds, read_safe_image, sanitize_raster};
     use space_os::runtime_services::member_profiles::{
-        member_avatar_file_name, member_avatar_vfs_path,
+        member_avatar_file_name, member_avatar_fs_path,
     };
-    use space_os::vfs::ensure_meta_members_layout;
-    use space_vfs::VfsWritePolicy;
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(42, 1_700_000_000_000));
@@ -4452,11 +4436,11 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
     let safe_img = sanitize_raster(&tiny_png, SafeImageBounds::AVATAR_DEFAULT).expect("sanitize");
     let alice_hex = hex::encode(alice.user.user_id().as_bytes());
     let avatar_file_name = member_avatar_file_name(&alice_hex, safe_img.digest);
-    let avatar_vfs = member_avatar_vfs_path(&alice_hex, safe_img.digest).expect("avatar path");
+    let avatar_fs = member_avatar_fs_path(&alice_hex, safe_img.digest).expect("avatar path");
     let avatar_digest_str = safe_img.digest.to_canonical_string();
 
-    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
-    let shared_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), shared);
+    let personal_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), personal);
+    let shared_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), shared);
     let _ = ensure_meta_members_layout(&alice.facade, personal.default_domain())
         .await
         .expect("personal members layout");
@@ -4464,15 +4448,15 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
         .await
         .expect("shared members layout");
     personal_backend
-        .write_with_policy(&avatar_vfs, &safe_img.bytes, VfsWritePolicy::AuthorOnly)
+        .write_with_policy(&avatar_fs, &safe_img.bytes, FsWritePolicy::AuthorOnly)
         .await
         .expect("write personal avatar");
     shared_backend
-        .write_with_policy(&avatar_vfs, &safe_img.bytes, VfsWritePolicy::AuthorOnly)
+        .write_with_policy(&avatar_fs, &safe_img.bytes, FsWritePolicy::AuthorOnly)
         .await
         .expect("write shared avatar");
 
-    // Install an app with ONLY `vfs:mount("/.meta/members", rw)` (unified across all authorized Spaces).
+    // Install an app with ONLY `fs:mount("/.meta/members", rw)` (unified across all authorized Spaces).
     write_space_app(
         &personal_backend,
         "org.test.homeprofile",
@@ -4486,7 +4470,7 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": CAP_VFS_MOUNT,
+                        "id": CAP_FS_MOUNT,
                         "arguments": {
                             "path": "/.meta/members",
                             "mode": "rw"
@@ -4501,7 +4485,7 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
     .await;
 
     let members_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/.meta/members").unwrap(), VfsMountMode::Rw)
+        GrantedCapability::fs_space(FsPath::parse("/.meta/members").unwrap(), FsMountMode::Rw)
             .to_key();
     alice
         .pm
@@ -4545,7 +4529,7 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
         assert!(
             proc_ref
                 .namespace
-                .stat(&VfsPath::parse(legacy_path).expect("p"))
+                .stat(&FsPath::parse(legacy_path).expect("p"))
                 .await
                 .is_err(),
             "legacy path '{legacy_path}' MUST NOT exist"
@@ -4603,7 +4587,7 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
         .await
         .expect("create personal space");
 
-    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
+    let personal_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), personal);
     write_space_app(
         &personal_backend,
         "org.test.scratchagent",
@@ -4617,7 +4601,7 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": CAP_VFS_MOUNT,
+                        "id": CAP_FS_MOUNT,
                         "arguments": {
                             "path": "/data/.config/scratchagent",
                             "mode": "rw"
@@ -4642,9 +4626,9 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
     )
     .await;
 
-    let agent_config_rw = GrantedCapability::vfs_space(
-        VfsPath::parse("/data/.config/scratchagent").unwrap(),
-        VfsMountMode::Rw,
+    let agent_config_rw = GrantedCapability::fs_space(
+        FsPath::parse("/data/.config/scratchagent").unwrap(),
+        FsMountMode::Rw,
     )
     .to_key();
     alice
@@ -4690,16 +4674,16 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
     let scratch_root = format!("/spaces/{personal_hex}/data/.config/scratchagent/scratch");
     let scratch_thr = format!("{scratch_root}/thr_demo");
     shell_ns
-        .mkdir(&VfsPath::parse(&scratch_root).unwrap())
+        .mkdir(&FsPath::parse(&scratch_root).unwrap())
         .await
         .expect("mkdir scratch root");
     shell_ns
-        .mkdir(&VfsPath::parse(&scratch_thr).unwrap())
+        .mkdir(&FsPath::parse(&scratch_thr).unwrap())
         .await
         .expect("mkdir scratch thr_demo");
     let out = shell
         .execute_with_policy(
-            Some(&VfsPath::parse(&scratch_thr).unwrap()),
+            Some(&FsPath::parse(&scratch_thr).unwrap()),
             "printf 'hello scratch' > note.md && printf 'hello var' > /var/local.txt",
             space_shell::ShellFsPolicy::ReadWrite,
         )
@@ -4709,7 +4693,7 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
     assert_eq!(
         proc_ref
             .namespace
-            .read(&VfsPath::parse(&format!("{scratch_thr}/note.md")).unwrap())
+            .read(&FsPath::parse(&format!("{scratch_thr}/note.md")).unwrap())
             .await
             .expect("read via process scratch"),
         b"hello scratch"
@@ -4717,7 +4701,7 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
     assert_eq!(
         proc_ref
             .namespace
-            .read(&VfsPath::parse("/var/local.txt").unwrap())
+            .read(&FsPath::parse("/var/local.txt").unwrap())
             .await
             .expect("read via process /var"),
         b"hello var"
@@ -4728,10 +4712,10 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
     assert_eq!(
         shell
             .namespace()
-            .read(&VfsPath::parse(&format!("{scratch_thr}/note.md")).unwrap())
+            .read(&FsPath::parse(&format!("{scratch_thr}/note.md")).unwrap())
             .await
             .unwrap_err(),
-        VfsError::SessionInvalidated
+        FsError::SessionInvalidated
     );
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);
@@ -4766,27 +4750,24 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
         )
         .await
         .expect("create team space");
-    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), team);
+    let team_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), team);
     team_backend
-        .write(&VfsPath::parse("/data/readme.txt").unwrap(), b"team readme")
+        .write(&FsPath::parse("/data/readme.txt").unwrap(), b"team readme")
         .await
         .expect("write data/readme.txt");
     team_backend
-        .mkdir(&VfsPath::parse("/data/.config").unwrap())
+        .mkdir(&FsPath::parse("/data/.config").unwrap())
         .await
         .expect("mkdir data/.config");
     team_backend
         .write(
-            &VfsPath::parse("/data/.config/internal.json").unwrap(),
+            &FsPath::parse("/data/.config/internal.json").unwrap(),
             b"{\"secret\":true}",
         )
         .await
         .expect("write data/.config/internal.json");
     team_backend
-        .write(
-            &VfsPath::parse("/.meta/marker.txt").unwrap(),
-            b"meta marker",
-        )
+        .write(&FsPath::parse("/.meta/marker.txt").unwrap(), b"meta marker")
         .await
         .expect("write .meta/marker.txt");
 
@@ -4803,7 +4784,7 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": CAP_VFS_MOUNT,
+                        "id": CAP_FS_MOUNT,
                         "arguments": {
                             "path": "/",
                             "mode": "rw"
@@ -4811,7 +4792,7 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
                         "reason": { "en": "Inspect Space volume roots" }
                     },
                     {
-                        "id": CAP_VFS_LOCAL,
+                        "id": CAP_FS_LOCAL,
                         "reason": { "en": "Inspect read-only device local store" }
                     },
                     {
@@ -4852,8 +4833,8 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
     )
     .await;
 
-    let volume_root_rw = GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Rw).to_key();
-    let local_root_ro = GrantedCapability::Vfs(VfsGrant::LocalRead).to_key();
+    let volume_root_rw = GrantedCapability::fs_space(FsPath::root(), FsMountMode::Rw).to_key();
+    let local_root_ro = GrantedCapability::Fs(FsGrant::LocalRead).to_key();
 
     alice
         .pm
@@ -4902,7 +4883,7 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
     let team_hex = hex::encode(team.as_bytes());
     let root_entries = proc_ref
         .namespace
-        .readdir(&VfsPath::parse(&format!("/spaces/{team_hex}")).unwrap())
+        .readdir(&FsPath::parse(&format!("/spaces/{team_hex}")).unwrap())
         .await
         .expect("readdir space root");
     let entry_names: BTreeSet<String> = root_entries
@@ -4918,17 +4899,17 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
     // 2. `/local` is readable (lists `/local/apps`) and strictly rejects mutations.
     let local_entries = proc_ref
         .namespace
-        .readdir(&VfsPath::parse("/local").unwrap())
+        .readdir(&FsPath::parse("/local").unwrap())
         .await
         .expect("readdir /local");
     assert!(!local_entries.is_empty());
     assert_eq!(
         proc_ref
             .namespace
-            .write(&VfsPath::parse("/local/tamper.txt").unwrap(), b"x")
+            .write(&FsPath::parse("/local/tamper.txt").unwrap(), b"x")
             .await
             .unwrap_err(),
-        VfsError::ReadOnly
+        FsError::ReadOnly
     );
 
     // 3. `intent:open` succeeds on `/data/*` and MUST reject `/.meta/*` & `/local/*`.
@@ -4950,7 +4931,7 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
 
     LocalFsBackend::for_user_local(Arc::clone(&alice.facade))
         .write(
-            &VfsPath::parse("/sample.txt").unwrap(),
+            &FsPath::parse("/sample.txt").unwrap(),
             b"local device metadata",
         )
         .await
@@ -4971,7 +4952,7 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
             )
             .await
             .expect_err(&format!("expected PermissionDenied on {blocked_path}"));
-        assert_eq!(err, VfsError::PermissionDenied, "path: {blocked_path}");
+        assert_eq!(err, FsError::PermissionDenied, "path: {blocked_path}");
     }
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);
@@ -5012,14 +4993,14 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .await
         .expect("create project space");
 
-    let proj_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), project_space);
+    let proj_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), project_space);
     proj_backend
-        .mkdir(&VfsPath::parse("/data/repo").unwrap())
+        .mkdir(&FsPath::parse("/data/repo").unwrap())
         .await
         .expect("mkdir /data/repo");
     proj_backend
         .write(
-            &VfsPath::parse("/data/repo/main.rs").unwrap(),
+            &FsPath::parse("/data/repo/main.rs").unwrap(),
             b"fn main() {}",
         )
         .await
@@ -5027,7 +5008,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
 
     // Agent-like app: holds narrow config mount, `io:http:*`, `kernel.portal.pick@1`, `srv:connect:*`
     // (NOTE: ZERO `kernel.spaces.read@1`, ZERO broad `/data` mount!).
-    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
+    let personal_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), personal);
     write_space_app(
         &personal_backend,
         "org.test.durableagent",
@@ -5040,7 +5021,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
                 "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/.config/durableagent", "mode": "rw" }, "reason": { "en": "Store agent settings" } },
+                    { "id": CAP_FS_MOUNT, "arguments": { "path": "/data/.config/durableagent", "mode": "rw" }, "reason": { "en": "Store agent settings" } },
                     { "id": CAP_IO_HTTP, "arguments": { "hosts": ["*"] }, "reason": { "en": "Call LLM" } },
                     { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalPick.as_str(), "*"] }, "reason": { "en": "Pick folders and call services" } }
                 ]
@@ -5056,7 +5037,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
             Some(personal),
             "org.test.durableagent",
             vec![
-                "vfs:mount:rw:/data/.config/durableagent".to_owned(),
+                "fs:mount:rw:/data/.config/durableagent".to_owned(),
                 "io:http:*".to_owned(),
                 GrantedCapability::kernel_srv(KernelContract::PortalPick).to_key(),
                 "srv:connect:*".to_owned(),
@@ -5087,8 +5068,8 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .expect("spawn agent");
     let pid1 = launched.expect("agent launched").pid;
 
-    // 1. Undeclared capability (`kernel.wm@1`, `vfs:local`, broad `/data`) MUST silently return Denied with ZERO prompt!
-    for undeclared in ["srv:connect:kernel.wm@1", "vfs:local", "vfs:mount:ro:/data"] {
+    // 1. Undeclared capability (`kernel.wm@1`, `fs:local`, broad `/data`) MUST silently return Denied with ZERO prompt!
+    for undeclared in ["srv:connect:kernel.wm@1", "fs:local", "fs:mount:ro:/data"] {
         let req = alice
             .pm
             .permissions_prepare_request(
@@ -5202,7 +5183,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert_eq!(
         p1_ref
             .namespace
-            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .read(&FsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
             .await
             .expect("read via durable dir handle"),
         b"fn main() {}"
@@ -5211,8 +5192,8 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     // Rename `/data/repo` -> `/data/repo-renamed` inside the Space!
     proj_backend
         .rename(
-            &VfsPath::parse("/data/repo").unwrap(),
-            &VfsPath::parse("/data/repo-renamed").unwrap(),
+            &FsPath::parse("/data/repo").unwrap(),
+            &FsPath::parse("/data/repo-renamed").unwrap(),
         )
         .await
         .expect("rename directory");
@@ -5221,7 +5202,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert_eq!(
         p1_ref
             .namespace
-            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .read(&FsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
             .await
             .expect("handle survives rename"),
         b"fn main() {}"
@@ -5246,7 +5227,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert_eq!(
         p2_ref
             .namespace
-            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .read(&FsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
             .await
             .expect("durable handle auto-mounts across cold restart even after rename"),
         b"fn main() {}"
@@ -5287,14 +5268,14 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert_eq!(
         p2_ref
             .namespace
-            .read(&VfsPath::parse(&imported.handle.path).unwrap())
+            .read(&FsPath::parse(&imported.handle.path).unwrap())
             .await
             .expect("read imported file"),
         b"receipt-42"
     );
     let range_chunk = p2_ref
         .namespace
-        .read_range(&VfsPath::parse(&imported.handle.path).unwrap(), 8, 2)
+        .read_range(&FsPath::parse(&imported.handle.path).unwrap(), 8, 2)
         .await
         .expect("read_range on host file");
     assert_eq!(range_chunk.data(), b"42");
@@ -5304,7 +5285,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     let imported_root = format!("/open/{}", imported.handle.handle_id);
     let imported_entries = p2_ref
         .namespace
-        .readdir(&VfsPath::parse(&imported_root).unwrap())
+        .readdir(&FsPath::parse(&imported_root).unwrap())
         .await
         .expect("readdir single-file host handle");
     assert_eq!(imported_entries.len(), 1);
@@ -5312,7 +5293,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert!(
         p2_ref
             .namespace
-            .read(&VfsPath::parse(&format!("{imported_root}/secret_sibling.txt")).unwrap())
+            .read(&FsPath::parse(&format!("{imported_root}/secret_sibling.txt")).unwrap())
             .await
             .is_err(),
         "HostFileBackend single-file handle MUST block sibling access"
@@ -5320,10 +5301,10 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert_eq!(
         p2_ref
             .namespace
-            .write(&VfsPath::parse(&imported.handle.path).unwrap(), b"tamper")
+            .write(&FsPath::parse(&imported.handle.path).unwrap(), b"tamper")
             .await
             .expect_err("imported host file must be strictly read-only"),
-        VfsError::ReadOnly
+        FsError::ReadOnly
     );
 
     // Writable host save-target handle streams atomically to disk and revokes immediately on unmount.
@@ -5334,7 +5315,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .await
         .expect("grant host save target");
     let mut host_stream = p2_ref
-        .begin_streaming_write(&VfsPath::parse(&save_host.handle.path).unwrap(), None)
+        .begin_streaming_write(&FsPath::parse(&save_host.handle.path).unwrap(), None)
         .await
         .expect("begin host streaming write");
     host_stream
@@ -5355,7 +5336,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     );
     // Revoke host handle mid-stream -> subsequent chunk/commit MUST fail!
     let mut revoked_stream = p2_ref
-        .begin_streaming_write(&VfsPath::parse(&save_host.handle.path).unwrap(), None)
+        .begin_streaming_write(&FsPath::parse(&save_host.handle.path).unwrap(), None)
         .await
         .expect("begin second host stream");
     revoked_stream
@@ -5390,14 +5371,14 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert!(
         p2_ref
             .namespace
-            .readdir(&VfsPath::parse(&save_root).unwrap())
+            .readdir(&FsPath::parse(&save_root).unwrap())
             .await
             .expect("readdir brand-new space save handle")
             .is_empty(),
         "Brand-new single-file save handle must return empty readdir without leaking Space siblings"
     );
     let mut sp_stream = p2_ref
-        .begin_streaming_write(&VfsPath::parse(&space_save.handle.path).unwrap(), None)
+        .begin_streaming_write(&FsPath::parse(&space_save.handle.path).unwrap(), None)
         .await
         .expect("begin space streaming write");
     sp_stream
@@ -5411,7 +5392,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert_eq!(
         p2_ref
             .namespace
-            .read(&VfsPath::parse(&space_save.handle.path).unwrap())
+            .read(&FsPath::parse(&space_save.handle.path).unwrap())
             .await
             .expect("read saved space file"),
         b"hello-space-save"
@@ -5439,7 +5420,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert!(
         p2_ref
             .namespace
-            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .read(&FsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
             .await
             .is_err(),
         "hot-revoked handle MUST immediately become unreadable"
@@ -5472,7 +5453,7 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
         .await
         .expect("init personal space");
 
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal_space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), personal_space);
     let home_sub = "/data/.config/agent";
     for dir in [
         "/data/.config",
@@ -5483,42 +5464,42 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
         &format!("{home_sub}/scratch/work"),
         "/data/workspace",
     ] {
-        let p = VfsPath::parse(dir).unwrap();
+        let p = FsPath::parse(dir).unwrap();
         if backend.stat(&p).await.is_err() {
             backend.mkdir(&p).await.expect("mkdir");
         }
     }
     backend
         .write(
-            &VfsPath::parse(&format!("{home_sub}/config/providers.json")).unwrap(),
+            &FsPath::parse(&format!("{home_sub}/config/providers.json")).unwrap(),
             b"{\"apiKey\":\"sk-secret-provider-token\"}",
         )
         .await
         .expect("write providers.json");
     backend
         .write(
-            &VfsPath::parse(&format!("{home_sub}/config/mcp.json")).unwrap(),
+            &FsPath::parse(&format!("{home_sub}/config/mcp.json")).unwrap(),
             b"{\"authorization\":\"Bearer mcp-secret-token\"}",
         )
         .await
         .expect("write mcp.json");
     backend
         .write(
-            &VfsPath::parse(&format!("{home_sub}/sessions/thread1.jsonl")).unwrap(),
+            &FsPath::parse(&format!("{home_sub}/sessions/thread1.jsonl")).unwrap(),
             b"{\"secret\":\"private-transcript\"}",
         )
         .await
         .expect("write session");
     backend
         .write(
-            &VfsPath::parse(&format!("{home_sub}/scratch/work/note.txt")).unwrap(),
+            &FsPath::parse(&format!("{home_sub}/scratch/work/note.txt")).unwrap(),
             b"hello-from-scratch",
         )
         .await
         .expect("write scratch note");
     backend
         .write(
-            &VfsPath::parse("/data/workspace/readme.md").unwrap(),
+            &FsPath::parse("/data/workspace/readme.md").unwrap(),
             b"workspace-doc",
         )
         .await
@@ -5538,7 +5519,7 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": CAP_VFS_MOUNT,
+                        "id": CAP_FS_MOUNT,
                         "arguments": { "path": "/data/.config/agent", "mode": "rw" },
                         "reason": { "en": "Persist agent configuration and scratch" }
                     },
@@ -5559,7 +5540,7 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
     .await;
 
     let grant_caps = vec![
-        "vfs:mount:rw:/data/.config/agent".to_owned(),
+        "fs:mount:rw:/data/.config/agent".to_owned(),
         GrantedCapability::kernel_srv(KernelContract::PortalPick).to_key(),
         GrantedCapability::Io(IoGrant::Shell).to_key(),
     ];
@@ -5593,18 +5574,18 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
     // Populate `/var/config/providers.json` inside process private `/var` as well.
     proc_ref
         .namespace
-        .mkdir(&VfsPath::parse("/var/config").unwrap())
+        .mkdir(&FsPath::parse("/var/config").unwrap())
         .await
         .expect("mkdir /var/config");
     proc_ref
         .namespace
-        .mkdir(&VfsPath::parse("/var/scratch").unwrap())
+        .mkdir(&FsPath::parse("/var/scratch").unwrap())
         .await
         .expect("mkdir /var/scratch");
     proc_ref
         .namespace
         .write(
-            &VfsPath::parse("/var/config/providers.json").unwrap(),
+            &FsPath::parse("/var/config/providers.json").unwrap(),
             b"{\"apiKey\":\"sk-var-secret\"}",
         )
         .await
@@ -5612,7 +5593,7 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
     proc_ref
         .namespace
         .write(
-            &VfsPath::parse("/var/scratch/tmp.txt").unwrap(),
+            &FsPath::parse("/var/scratch/tmp.txt").unwrap(),
             b"var-scratch-ok",
         )
         .await
@@ -5639,18 +5620,18 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
     assert!(
         proc_ref
             .namespace
-            .read(&VfsPath::parse(&format!("{home_mount}/config/providers.json")).unwrap())
+            .read(&FsPath::parse(&format!("{home_mount}/config/providers.json")).unwrap())
             .await
             .is_ok()
     );
 
     // Fork strictly scoped shell namespace excluding `config/` and `sessions/`.
     let allowed_roots = vec![
-        VfsPath::parse("/open").unwrap(),
-        VfsPath::parse("/var/scratch").unwrap(),
-        VfsPath::parse(&format!("{home_mount}/scratch")).unwrap(),
-        VfsPath::parse(&format!("{home_mount}/skills")).unwrap(),
-        VfsPath::parse(&format!("{home_mount}/extensions")).unwrap(),
+        FsPath::parse("/open").unwrap(),
+        FsPath::parse("/var/scratch").unwrap(),
+        FsPath::parse(&format!("{home_mount}/scratch")).unwrap(),
+        FsPath::parse(&format!("{home_mount}/skills")).unwrap(),
+        FsPath::parse(&format!("{home_mount}/extensions")).unwrap(),
     ];
     let scoped_ns = Arc::new(
         proc_ref
@@ -5663,7 +5644,7 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
     // 1. Workspace and scratch reads/writes work inside scoped shell.
     let ok_open = shell
         .execute_with_policy(
-            Some(&VfsPath::parse(&open_root).unwrap()),
+            Some(&FsPath::parse(&open_root).unwrap()),
             "cat readme.md",
             ShellFsPolicy::ReadWrite,
         )
@@ -5671,7 +5652,7 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
     assert_eq!(ok_open.exit_code, 0, "stderr={}", ok_open.stderr);
     assert_eq!(ok_open.stdout.trim(), "workspace-doc");
 
-    let scratch_dir = VfsPath::parse(&format!("{home_mount}/scratch/work")).unwrap();
+    let scratch_dir = FsPath::parse(&format!("{home_mount}/scratch/work")).unwrap();
     let ok_scratch = shell
         .execute_with_policy(
             Some(&scratch_dir),
@@ -5774,13 +5755,13 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .await
         .expect("init shared space");
 
-    let alice_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), shared_space);
+    let alice_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), shared_space);
     alice_backend
-        .mkdir(&VfsPath::parse("/data/docs").unwrap())
+        .mkdir(&FsPath::parse("/data/docs").unwrap())
         .await
         .expect("mkdir docs");
     alice_backend
-        .write(&VfsPath::parse("/data/docs/plan.txt").unwrap(), b"v1")
+        .write(&FsPath::parse("/data/docs/plan.txt").unwrap(), b"v1")
         .await
         .expect("write doc");
 
@@ -5798,7 +5779,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": CAP_VFS_MOUNT,
+                        "id": CAP_FS_MOUNT,
                         "arguments": { "path": "/data", "mode": "ro" },
                         "reason": { "en": "Access space" }
                     },
@@ -5843,13 +5824,13 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .await
         .expect("bob claim invite");
 
-    let bob_backend = SpaceVfsBackend::for_space(Arc::clone(&bob.facade), shared_space);
+    let bob_backend = SpaceFsBackend::for_space(Arc::clone(&bob.facade), shared_space);
     let mut synced = false;
     for _ in 0..80 {
         let _ = alice.facade.trigger_sync().await;
         let _ = bob.facade.trigger_sync().await;
         if bob_backend
-            .read(&VfsPath::parse("/data/docs/plan.txt").unwrap())
+            .read(&FsPath::parse("/data/docs/plan.txt").unwrap())
             .await
             .is_ok()
         {
@@ -5922,7 +5903,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
     assert!(child_synced, "child domain must replicate to Bob");
 
     let grant_caps = vec![
-        "vfs:mount:ro:/data".to_owned(),
+        "fs:mount:ro:/data".to_owned(),
         GrantedCapability::kernel_srv(KernelContract::PortalPick).to_key(),
         GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
         GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
@@ -5962,7 +5943,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .await
         .expect("mount child RW");
     assert!(child_rw);
-    let child_file = VfsPath::parse(&format!("{child_mp}/msg.txt")).unwrap();
+    let child_file = FsPath::parse(&format!("{child_mp}/msg.txt")).unwrap();
     proc_ref
         .namespace
         .write(&child_file, b"initial-msg")
@@ -5987,7 +5968,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         )
         .await
         .expect("grant dir handle RW");
-    let dir_file = VfsPath::parse(&format!("{}/plan.txt", dir_grant.handle.path)).unwrap();
+    let dir_file = FsPath::parse(&format!("{}/plan.txt", dir_grant.handle.path)).unwrap();
     proc_ref
         .namespace
         .write(&dir_file, b"v2-from-bob")
@@ -6012,7 +5993,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         )
         .await
         .expect("grant single-file handle RW");
-    let single_file = VfsPath::parse(&file_grant.handle.path).unwrap();
+    let single_file = FsPath::parse(&file_grant.handle.path).unwrap();
     proc_ref
         .namespace
         .write(&single_file, b"v3-from-bob")
@@ -6042,14 +6023,14 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .expect("revoke manage");
     assert_eq!(
         proc_ref.namespace.write(&child_file, b"after-revoke").await,
-        Err(VfsError::ReadOnly)
+        Err(FsError::ReadOnly)
     );
     assert_eq!(
         proc_ref
             .namespace
             .write_handle(child_handle, b"stale")
             .await,
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     );
     assert_eq!(
         proc_ref
@@ -6075,7 +6056,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .expect("revoke read");
     assert_eq!(
         proc_ref.namespace.read(&child_file).await,
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     );
 
     // 5. Alice downgrades Bob from Editor -> Viewer; after sync + `refresh_cross_space_mounts`,
@@ -6116,18 +6097,18 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
     );
     assert_eq!(
         proc_ref.namespace.write(&dir_file, b"should-fail").await,
-        Err(VfsError::ReadOnly)
+        Err(FsError::ReadOnly)
     );
     assert_eq!(
         proc_ref
             .namespace
             .write_handle(dir_open_handle, b"stale")
             .await,
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     );
     assert_eq!(
         proc_ref.namespace.write(&single_file, b"should-fail").await,
-        Err(VfsError::ReadOnly)
+        Err(FsError::ReadOnly)
     );
     let dir_bytes = proc_ref
         .namespace
@@ -6184,11 +6165,11 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
     assert!(updated_after_kick.contains(&pid));
     assert_eq!(
         proc_ref.namespace.read(&dir_file).await,
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     );
     assert_eq!(
         proc_ref.namespace.read(&single_file).await,
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     );
 
     // 7. Hot-revoking an `HttpEndpoint` reports live affected processes so hosts can abort streams.
@@ -6256,7 +6237,7 @@ async fn host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_error
         .await
         .expect("init space");
     let space_hex = hex::encode(space.as_bytes());
-    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
 
     write_space_app(
         &backend,
@@ -6401,11 +6382,11 @@ async fn host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_error
     //    MUST propagate the grant-purge error AND still terminate running processes for the package.
     let local_fs = LocalFsBackend::for_user_local(Arc::clone(&alice.facade));
     let _ = local_fs
-        .mkdir(&VfsPath::parse("/grants").expect("grants dir"))
+        .mkdir(&FsPath::parse("/grants").expect("grants dir"))
         .await;
     local_fs
         .write(
-            &VfsPath::parse("/grants/v1.json").expect("grants path"),
+            &FsPath::parse("/grants/v1.json").expect("grants path"),
             br#"{"schema_version":99,"subjects":{}}"#,
         )
         .await
@@ -6416,7 +6397,7 @@ async fn host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_error
         .await
         .expect_err("uninstall_package must propagate grant purge error instead of swallowing it");
     assert!(
-        matches!(uninstall_err, VfsError::VersionTooNew { .. }),
+        matches!(uninstall_err, FsError::VersionTooNew { .. }),
         "unexpected uninstall error: {uninstall_err:?}"
     );
     assert!(
@@ -6428,7 +6409,7 @@ async fn host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_error
     //    and clear_host_asset MUST fail closed immediately with PermissionDenied from load_meta
     //    (never swallowing load_meta errors into next_rev = 1).
     local_fs
-        .remove(&VfsPath::parse("/grants/v1.json").expect("grants path"))
+        .remove(&FsPath::parse("/grants/v1.json").expect("grants path"))
         .await
         .expect("reset grants store");
     alice

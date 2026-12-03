@@ -1,24 +1,24 @@
 use std::sync::Arc;
 
 use crate::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
-    VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
-    VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy, VfsWriteStream,
+    FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogFlags,
+    FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsSegment,
+    FsStat, FsWritePolicy, FsWriteStream, ScopedFuture,
 };
 
 /// Enforces strict read-only semantics on any underlying backend.
 pub struct ReadOnlyBackend {
-    inner: Arc<dyn VfsBackend>,
+    inner: Arc<dyn FsBackend>,
 }
 
 impl ReadOnlyBackend {
-    pub fn new(inner: Arc<dyn VfsBackend>) -> Self {
+    pub fn new(inner: Arc<dyn FsBackend>) -> Self {
         Self { inner }
     }
 }
 
-impl VfsBackend for ReadOnlyBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for ReadOnlyBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             let mut st = self.inner.stat(path).await?;
             st.readonly = true;
@@ -28,8 +28,8 @@ impl VfsBackend for ReadOnlyBackend {
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             let mut items = self.inner.readdir(path).await?;
             for item in &mut items {
@@ -39,177 +39,177 @@ impl VfsBackend for ReadOnlyBackend {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         self.inner.read(path)
     }
 
     fn write<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
-    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
-    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn rename<'a>(
         &'a self,
-        _from: &'a VfsPath,
-        _to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _from: &'a FsPath,
+        _to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         self.inner.read_range(path, offset, len)
     }
 
     fn begin_write_stream<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn write_cas<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _data: &'a [u8],
         _expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn mkdir_with_policy<'a>(
         &'a self,
-        _path: &'a VfsPath,
-        _policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _path: &'a FsPath,
+        _policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn write_with_policy<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _data: &'a [u8],
-        _policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn file_history<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         self.inner.file_history(path)
     }
 
     fn read_tips<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         self.inner.read_tips(path)
     }
 
     fn read_version<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
-    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         self.inner.read_version(path, version_hex)
     }
 
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         self.inner
             .read_version_range(path, version_hex, offset, len)
     }
 
     fn merge_write<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _parent_version_hexes: &'a [String],
         _data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn create_log<'a>(
         &'a self,
-        _path: &'a VfsPath,
-        _flags: VfsLogFlags,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _path: &'a FsPath,
+        _flags: FsLogFlags,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn append_log<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _body: &'a [u8],
-    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn mutate_log<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _owner_hex: &'a str,
         _nonce_hex: &'a str,
         _parent_record_hexes: &'a [String],
-        _op: VfsLogMutationOp,
-    ) -> ScopedFuture<'a, Result<String, VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _op: FsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn read_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         cursor: Option<&'a str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        direction: FsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         self.inner.read_log(path, cursor, limit, direction)
     }
 }
 
 /// Jails all operations beneath a fixed root prefix in the wrapped backend.
-/// Because relative paths undergo `VfsPath` validation before rebase, escaping
+/// Because relative paths undergo `FsPath` validation before rebase, escaping
 /// above `root` is structurally impossible.
 pub struct SubtreeBackend {
-    inner: Arc<dyn VfsBackend>,
-    root: VfsPath,
+    inner: Arc<dyn FsBackend>,
+    root: FsPath,
 }
 
 impl SubtreeBackend {
-    pub fn new(inner: Arc<dyn VfsBackend>, root: VfsPath) -> Self {
+    pub fn new(inner: Arc<dyn FsBackend>, root: FsPath) -> Self {
         Self { inner, root }
     }
 
-    fn translate(&self, rel: &VfsPath) -> VfsPath {
+    fn translate(&self, rel: &FsPath) -> FsPath {
         self.root.join_path(rel)
     }
 }
 
-impl VfsBackend for SubtreeBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for SubtreeBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             let mut st = self.inner.stat(&full).await?;
@@ -220,15 +220,15 @@ impl VfsBackend for SubtreeBackend {
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.readdir(&full).await
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read(&full).await
@@ -237,23 +237,23 @@ impl VfsBackend for SubtreeBackend {
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.write(&full, data).await
         })
     }
 
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.mkdir(&full).await
         })
     }
 
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.remove(&full).await
@@ -262,9 +262,9 @@ impl VfsBackend for SubtreeBackend {
 
     fn rename<'a>(
         &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        from: &'a FsPath,
+        to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let full_from = self.translate(from);
             let full_to = self.translate(to);
@@ -274,10 +274,10 @@ impl VfsBackend for SubtreeBackend {
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read_range(&full, offset, len).await
@@ -286,9 +286,9 @@ impl VfsBackend for SubtreeBackend {
 
     fn begin_write_stream<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner
@@ -299,10 +299,10 @@ impl VfsBackend for SubtreeBackend {
 
     fn write_cas<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner
@@ -313,9 +313,9 @@ impl VfsBackend for SubtreeBackend {
 
     fn mkdir_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.mkdir_with_policy(&full, policy).await
@@ -324,10 +324,10 @@ impl VfsBackend for SubtreeBackend {
 
     fn write_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.write_with_policy(&full, data, policy).await
@@ -336,8 +336,8 @@ impl VfsBackend for SubtreeBackend {
 
     fn file_history<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.file_history(&full).await
@@ -346,8 +346,8 @@ impl VfsBackend for SubtreeBackend {
 
     fn read_tips<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read_tips(&full).await
@@ -356,9 +356,9 @@ impl VfsBackend for SubtreeBackend {
 
     fn read_version<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
-    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read_version(&full, version_hex).await
@@ -367,11 +367,11 @@ impl VfsBackend for SubtreeBackend {
 
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner
@@ -382,10 +382,10 @@ impl VfsBackend for SubtreeBackend {
 
     fn merge_write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         parent_version_hexes: &'a [String],
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner
@@ -396,9 +396,9 @@ impl VfsBackend for SubtreeBackend {
 
     fn create_log<'a>(
         &'a self,
-        path: &'a VfsPath,
-        flags: VfsLogFlags,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        flags: FsLogFlags,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.create_log(&full, flags).await
@@ -407,9 +407,9 @@ impl VfsBackend for SubtreeBackend {
 
     fn append_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         body: &'a [u8],
-    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.append_log(&full, body).await
@@ -418,12 +418,12 @@ impl VfsBackend for SubtreeBackend {
 
     fn mutate_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         owner_hex: &'a str,
         nonce_hex: &'a str,
         parent_record_hexes: &'a [String],
-        op: VfsLogMutationOp,
-    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        op: FsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner
@@ -434,11 +434,11 @@ impl VfsBackend for SubtreeBackend {
 
     fn read_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         cursor: Option<&'a str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        direction: FsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read_log(&full, cursor, limit, direction).await
@@ -451,23 +451,23 @@ impl VfsBackend for SubtreeBackend {
 /// process can read/write `<file_name>` using ordinary path operations without
 /// receiving directory traversal or sibling visibility in the host Space.
 pub struct SingleFileBackend {
-    inner: Arc<dyn VfsBackend>,
-    target_path: VfsPath,
-    file_name: VfsSegment,
+    inner: Arc<dyn FsBackend>,
+    target_path: FsPath,
+    file_name: FsSegment,
     writable: bool,
 }
 
 impl SingleFileBackend {
     pub fn new(
-        inner: Arc<dyn VfsBackend>,
-        target_path: VfsPath,
+        inner: Arc<dyn FsBackend>,
+        target_path: FsPath,
         file_name: impl AsRef<str>,
         writable: bool,
-    ) -> Result<Self, VfsError> {
+    ) -> Result<Self, FsError> {
         if target_path.is_root() {
-            return Err(VfsError::InvalidPath);
+            return Err(FsError::InvalidPath);
         }
-        let file_name = VfsSegment::parse(file_name.as_ref())?;
+        let file_name = FsSegment::parse(file_name.as_ref())?;
         Ok(Self {
             inner,
             target_path,
@@ -476,20 +476,20 @@ impl SingleFileBackend {
         })
     }
 
-    fn matches_file(&self, rel: &VfsPath) -> bool {
+    fn matches_file(&self, rel: &FsPath) -> bool {
         !rel.is_root()
             && rel.segments().count() == 1
             && rel.segments().next() == Some(self.file_name.as_str())
     }
 }
 
-impl VfsBackend for SingleFileBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for SingleFileBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Ok(VfsStat {
-                    path: VfsPath::root(),
-                    kind: VfsNodeKind::Directory,
+                return Ok(FsStat {
+                    path: FsPath::root(),
+                    kind: FsNodeKind::Directory,
                     size: 0,
                     readonly: true,
                     version_hex: None,
@@ -500,7 +500,7 @@ impl VfsBackend for SingleFileBackend {
                 });
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let mut st = self.inner.stat(&self.target_path).await?;
             st.path = path.clone();
@@ -513,17 +513,17 @@ impl VfsBackend for SingleFileBackend {
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             if self.matches_file(path) {
-                return Err(VfsError::NotADirectory);
+                return Err(FsError::NotADirectory);
             }
             if !path.is_root() {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let entry = match self.inner.stat(&self.target_path).await {
-                Ok(st) => VfsDirEntry {
+                Ok(st) => FsDirEntry {
                     name: self.file_name.clone(),
                     kind: st.kind,
                     size: st.size,
@@ -534,9 +534,9 @@ impl VfsBackend for SingleFileBackend {
                     write_policy: st.write_policy,
                     creator_user_hex: st.creator_user_hex,
                 },
-                Err(VfsError::MissingObject) => VfsDirEntry {
+                Err(FsError::MissingObject) => FsDirEntry {
                     name: self.file_name.clone(),
-                    kind: VfsNodeKind::File,
+                    kind: FsNodeKind::File,
                     size: 0,
                     readonly: !self.writable,
                     version_hex: None,
@@ -545,7 +545,7 @@ impl VfsBackend for SingleFileBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 },
-                Err(VfsError::NotFound) if self.writable => {
+                Err(FsError::NotFound) if self.writable => {
                     return Ok(Vec::new());
                 }
                 Err(e) => return Err(e),
@@ -554,13 +554,13 @@ impl VfsBackend for SingleFileBackend {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.inner.read(&self.target_path).await
         })
@@ -568,51 +568,51 @@ impl VfsBackend for SingleFileBackend {
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             self.inner.write(&self.target_path, data).await
         })
     }
 
-    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::PermissionDenied) })
+    fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
-    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::PermissionDenied) })
+    fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
     fn rename<'a>(
         &'a self,
-        _from: &'a VfsPath,
-        _to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::PermissionDenied) })
+        _from: &'a FsPath,
+        _to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.inner.read_range(&self.target_path, offset, len).await
         })
@@ -620,18 +620,18 @@ impl VfsBackend for SingleFileBackend {
 
     fn begin_write_stream<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             self.inner
                 .begin_write_stream(&self.target_path, expected_version_hex)
@@ -641,19 +641,19 @@ impl VfsBackend for SingleFileBackend {
 
     fn write_cas<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             self.inner
                 .write_cas(&self.target_path, data, expected_version_hex)
@@ -663,27 +663,27 @@ impl VfsBackend for SingleFileBackend {
 
     fn mkdir_with_policy<'a>(
         &'a self,
-        _path: &'a VfsPath,
-        _policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::PermissionDenied) })
+        _path: &'a FsPath,
+        _policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
     fn write_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             self.inner
                 .write_with_policy(&self.target_path, data, policy)
@@ -693,14 +693,14 @@ impl VfsBackend for SingleFileBackend {
 
     fn file_history<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.inner.file_history(&self.target_path).await
         })
@@ -708,14 +708,14 @@ impl VfsBackend for SingleFileBackend {
 
     fn read_tips<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.inner.read_tips(&self.target_path).await
         })
@@ -723,15 +723,15 @@ impl VfsBackend for SingleFileBackend {
 
     fn read_version<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
-    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.inner
                 .read_version(&self.target_path, version_hex)
@@ -741,17 +741,17 @@ impl VfsBackend for SingleFileBackend {
 
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.inner
                 .read_version_range(&self.target_path, version_hex, offset, len)
@@ -761,19 +761,19 @@ impl VfsBackend for SingleFileBackend {
 
     fn merge_write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         parent_version_hexes: &'a [String],
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             self.inner
                 .merge_write(&self.target_path, parent_version_hexes, data)
@@ -783,18 +783,18 @@ impl VfsBackend for SingleFileBackend {
 
     fn append_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         body: &'a [u8],
-    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             self.inner.append_log(&self.target_path, body).await
         })
@@ -802,21 +802,21 @@ impl VfsBackend for SingleFileBackend {
 
     fn mutate_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         owner_hex: &'a str,
         nonce_hex: &'a str,
         parent_record_hexes: &'a [String],
-        op: VfsLogMutationOp,
-    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        op: FsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             self.inner
                 .mutate_log(
@@ -832,17 +832,17 @@ impl VfsBackend for SingleFileBackend {
 
     fn read_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         cursor: Option<&'a str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        direction: FsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.inner
                 .read_log(&self.target_path, cursor, limit, direction)
@@ -855,7 +855,7 @@ impl VfsBackend for SingleFileBackend {
 mod tests {
     use std::sync::Arc;
 
-    use crate::{MemoryBackend, StaticTreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath};
+    use crate::{FsBackend, FsError, FsNodeKind, FsPath, MemoryBackend, StaticTreeBackend};
 
     use super::{SingleFileBackend, SubtreeBackend};
 
@@ -863,79 +863,78 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
     async fn single_file_backend_isolates_siblings_and_enforces_writability() {
         let mem = Arc::new(MemoryBackend::new());
-        mem.mkdir(&VfsPath::parse("/docs").unwrap()).await.unwrap();
-        mem.write(&VfsPath::parse("/docs/target.txt").unwrap(), b"hello")
+        mem.mkdir(&FsPath::parse("/docs").unwrap()).await.unwrap();
+        mem.write(&FsPath::parse("/docs/target.txt").unwrap(), b"hello")
             .await
             .unwrap();
-        mem.write(&VfsPath::parse("/docs/secret.txt").unwrap(), b"top-secret")
+        mem.write(&FsPath::parse("/docs/secret.txt").unwrap(), b"top-secret")
             .await
             .unwrap();
 
         let ro = SingleFileBackend::new(
             mem.clone(),
-            VfsPath::parse("/docs/target.txt").unwrap(),
+            FsPath::parse("/docs/target.txt").unwrap(),
             "target.txt",
             false,
         )
         .unwrap();
         assert_eq!(
-            SingleFileBackend::new(mem.clone(), VfsPath::root(), "target.txt", false).err(),
-            Some(VfsError::InvalidPath)
+            SingleFileBackend::new(mem.clone(), FsPath::root(), "target.txt", false).err(),
+            Some(FsError::InvalidPath)
         );
         assert_eq!(
             SingleFileBackend::new(
                 mem.clone(),
-                VfsPath::parse("/docs/target.txt").unwrap(),
+                FsPath::parse("/docs/target.txt").unwrap(),
                 "../escape",
                 false,
             )
             .err(),
-            Some(VfsError::InvalidPath)
+            Some(FsError::InvalidPath)
         );
-        let root_items = ro.readdir(&VfsPath::root()).await.unwrap();
+        let root_items = ro.readdir(&FsPath::root()).await.unwrap();
         assert_eq!(root_items.len(), 1);
         assert_eq!(root_items[0].name, "target.txt");
         assert!(root_items[0].readonly);
         assert_eq!(
-            ro.read(&VfsPath::parse("/target.txt").unwrap())
+            ro.read(&FsPath::parse("/target.txt").unwrap())
                 .await
                 .unwrap(),
             b"hello"
         );
         assert_eq!(
-            ro.read(&VfsPath::parse("/secret.txt").unwrap()).await,
-            Err(VfsError::NotFound)
+            ro.read(&FsPath::parse("/secret.txt").unwrap()).await,
+            Err(FsError::NotFound)
         );
         assert_eq!(
-            ro.write(&VfsPath::parse("/target.txt").unwrap(), b"x")
-                .await,
-            Err(VfsError::ReadOnly)
+            ro.write(&FsPath::parse("/target.txt").unwrap(), b"x").await,
+            Err(FsError::ReadOnly)
         );
 
         let rw = SingleFileBackend::new(
             mem.clone(),
-            VfsPath::parse("/docs/target.txt").unwrap(),
+            FsPath::parse("/docs/target.txt").unwrap(),
             "target.txt",
             true,
         )
         .unwrap();
-        rw.write(&VfsPath::parse("/target.txt").unwrap(), b"updated")
+        rw.write(&FsPath::parse("/target.txt").unwrap(), b"updated")
             .await
             .unwrap();
         assert_eq!(
-            mem.read(&VfsPath::parse("/docs/target.txt").unwrap())
+            mem.read(&FsPath::parse("/docs/target.txt").unwrap())
                 .await
                 .unwrap(),
             b"updated"
         );
         assert_eq!(
-            rw.write(&VfsPath::parse("/other.txt").unwrap(), b"nope")
+            rw.write(&FsPath::parse("/other.txt").unwrap(), b"nope")
                 .await,
-            Err(VfsError::PermissionDenied)
+            Err(FsError::PermissionDenied)
         );
         assert_eq!(
-            rw.remove(&VfsPath::parse("/target.txt").unwrap()).await,
-            Err(VfsError::PermissionDenied)
+            rw.remove(&FsPath::parse("/target.txt").unwrap()).await,
+            Err(FsError::PermissionDenied)
         );
     }
 
@@ -950,15 +949,15 @@ mod tests {
             .unwrap(),
         );
         let apps = tree
-            .readdir(&VfsPath::parse("/apps").unwrap())
+            .readdir(&FsPath::parse("/apps").unwrap())
             .await
             .unwrap();
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "demo");
-        assert_eq!(apps[0].kind, VfsNodeKind::Directory);
-        let sub = SubtreeBackend::new(tree, VfsPath::parse("/apps/demo").unwrap());
+        assert_eq!(apps[0].kind, FsNodeKind::Directory);
+        let sub = SubtreeBackend::new(tree, FsPath::parse("/apps/demo").unwrap());
         assert_eq!(
-            sub.read(&VfsPath::parse("/package.json").unwrap())
+            sub.read(&FsPath::parse("/package.json").unwrap())
                 .await
                 .unwrap(),
             b"{}"
@@ -968,147 +967,147 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
     async fn memory_and_layer_backends_preserve_and_enforce_write_policies() {
-        use crate::{Namespace, VfsWritePolicy};
+        use crate::{FsWritePolicy, Namespace};
 
         assert_eq!(
-            serde_json::to_string(&VfsWritePolicy::ManagersOnly).unwrap(),
+            serde_json::to_string(&FsWritePolicy::ManagersOnly).unwrap(),
             "\"managers_only\""
         );
         assert_eq!(
-            serde_json::from_str::<VfsWritePolicy>("\"author_only\"").unwrap(),
-            VfsWritePolicy::AuthorOnly
+            serde_json::from_str::<FsWritePolicy>("\"author_only\"").unwrap(),
+            FsWritePolicy::AuthorOnly
         );
         assert_eq!(
-            serde_json::from_str::<VfsWritePolicy>("\"domain_editors\"").unwrap(),
-            VfsWritePolicy::DomainEditors
+            serde_json::from_str::<FsWritePolicy>("\"domain_editors\"").unwrap(),
+            FsWritePolicy::DomainEditors
         );
         let group_bytes = [0xab; 32];
-        let group_policy = VfsWritePolicy::Group(group_bytes);
+        let group_policy = FsWritePolicy::Group(group_bytes);
         let wire = serde_json::to_string(&group_policy).unwrap();
         assert_eq!(wire, format!("\"group:{}\"", "ab".repeat(32)));
         assert_eq!(
-            serde_json::from_str::<VfsWritePolicy>(&wire).unwrap(),
+            serde_json::from_str::<FsWritePolicy>(&wire).unwrap(),
             group_policy
         );
-        assert!(serde_json::from_str::<VfsWritePolicy>("\"group:short\"").is_err());
-        assert!(serde_json::from_str::<VfsWritePolicy>("\"group:zzzz\"").is_err());
+        assert!(serde_json::from_str::<FsWritePolicy>("\"group:short\"").is_err());
+        assert!(serde_json::from_str::<FsWritePolicy>("\"group:zzzz\"").is_err());
 
         let mem = Arc::new(MemoryBackend::new());
         assert_eq!(
-            mem.stat(&VfsPath::root()).await.unwrap().write_policy,
-            Some(VfsWritePolicy::DomainEditors)
+            mem.stat(&FsPath::root()).await.unwrap().write_policy,
+            Some(FsWritePolicy::DomainEditors)
         );
 
         mem.mkdir_with_policy(
-            &VfsPath::parse("/apps").unwrap(),
-            VfsWritePolicy::ManagersOnly,
+            &FsPath::parse("/apps").unwrap(),
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .unwrap();
-        mem.mkdir(&VfsPath::parse("/apps/custom").unwrap())
+        mem.mkdir(&FsPath::parse("/apps/custom").unwrap())
             .await
             .unwrap();
-        mem.write(&VfsPath::parse("/apps/custom/index.html").unwrap(), b"v1")
+        mem.write(&FsPath::parse("/apps/custom/index.html").unwrap(), b"v1")
             .await
             .unwrap();
 
         assert_eq!(
-            mem.stat(&VfsPath::parse("/apps/custom/index.html").unwrap())
+            mem.stat(&FsPath::parse("/apps/custom/index.html").unwrap())
                 .await
                 .unwrap()
                 .write_policy,
-            Some(VfsWritePolicy::ManagersOnly)
+            Some(FsWritePolicy::ManagersOnly)
         );
         assert_eq!(
             mem.write_with_policy(
-                &VfsPath::parse("/apps/custom/index.html").unwrap(),
+                &FsPath::parse("/apps/custom/index.html").unwrap(),
                 b"v2",
-                VfsWritePolicy::DomainEditors,
+                FsWritePolicy::DomainEditors,
             )
             .await,
-            Err(VfsError::PermissionDenied)
+            Err(FsError::PermissionDenied)
         );
         mem.write_with_policy(
-            &VfsPath::parse("/apps/custom/index.html").unwrap(),
+            &FsPath::parse("/apps/custom/index.html").unwrap(),
             b"v2",
-            VfsWritePolicy::ManagersOnly,
+            FsWritePolicy::ManagersOnly,
         )
         .await
         .unwrap();
         assert_eq!(
-            mem.read(&VfsPath::parse("/apps/custom/index.html").unwrap())
+            mem.read(&FsPath::parse("/apps/custom/index.html").unwrap())
                 .await
                 .unwrap(),
             b"v2"
         );
 
         mem.rename(
-            &VfsPath::parse("/apps/custom").unwrap(),
-            &VfsPath::parse("/apps/moved").unwrap(),
+            &FsPath::parse("/apps/custom").unwrap(),
+            &FsPath::parse("/apps/moved").unwrap(),
         )
         .await
         .unwrap();
         assert_eq!(
-            mem.stat(&VfsPath::parse("/apps/moved/index.html").unwrap())
+            mem.stat(&FsPath::parse("/apps/moved/index.html").unwrap())
                 .await
                 .unwrap()
                 .write_policy,
-            Some(VfsWritePolicy::ManagersOnly)
+            Some(FsWritePolicy::ManagersOnly)
         );
 
-        let sub = SubtreeBackend::new(mem.clone(), VfsPath::parse("/apps").unwrap());
-        sub.mkdir(&VfsPath::parse("/sub-inherited").unwrap())
+        let sub = SubtreeBackend::new(mem.clone(), FsPath::parse("/apps").unwrap());
+        sub.mkdir(&FsPath::parse("/sub-inherited").unwrap())
             .await
             .unwrap();
         assert_eq!(
-            sub.stat(&VfsPath::parse("/sub-inherited").unwrap())
+            sub.stat(&FsPath::parse("/sub-inherited").unwrap())
                 .await
                 .unwrap()
                 .write_policy,
-            Some(VfsWritePolicy::ManagersOnly)
+            Some(FsWritePolicy::ManagersOnly)
         );
 
         let single = SingleFileBackend::new(
             mem.clone(),
-            VfsPath::parse("/apps/moved/index.html").unwrap(),
+            FsPath::parse("/apps/moved/index.html").unwrap(),
             "index.html",
             true,
         )
         .unwrap();
         assert_eq!(
             single
-                .stat(&VfsPath::parse("/index.html").unwrap())
+                .stat(&FsPath::parse("/index.html").unwrap())
                 .await
                 .unwrap()
                 .write_policy,
-            Some(VfsWritePolicy::ManagersOnly)
+            Some(FsWritePolicy::ManagersOnly)
         );
         assert_eq!(
             single
                 .write_with_policy(
-                    &VfsPath::parse("/index.html").unwrap(),
+                    &FsPath::parse("/index.html").unwrap(),
                     b"bad",
-                    VfsWritePolicy::AuthorOnly,
+                    FsWritePolicy::AuthorOnly,
                 )
                 .await,
-            Err(VfsError::PermissionDenied)
+            Err(FsError::PermissionDenied)
         );
 
         let ns = Namespace::new();
-        ns.bind(VfsPath::parse("/space").unwrap(), mem, true, "space")
+        ns.bind(FsPath::parse("/space").unwrap(), mem, true, "space")
             .unwrap();
         ns.mkdir_with_policy(
-            &VfsPath::parse("/space/author").unwrap(),
-            VfsWritePolicy::AuthorOnly,
+            &FsPath::parse("/space/author").unwrap(),
+            FsWritePolicy::AuthorOnly,
         )
         .await
         .unwrap();
         assert_eq!(
-            ns.stat(&VfsPath::parse("/space/author").unwrap())
+            ns.stat(&FsPath::parse("/space/author").unwrap())
                 .await
                 .unwrap()
                 .write_policy,
-            Some(VfsWritePolicy::AuthorOnly)
+            Some(FsWritePolicy::AuthorOnly)
         );
     }
 }

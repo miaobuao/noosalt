@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use space_vfs::{VfsError, VfsPath};
+use space_fs::{FsError, FsPath};
 
 use super::{
     AppBuildSpec, AppManifest, CAP_IO_HTTP, CAP_SRV_CONNECT, CapabilityGrantSpec, CapabilityKind,
@@ -12,7 +12,7 @@ use super::{
     validate_and_normalize_localized_text, validate_capability_invariants,
     validate_http_host_pattern, validate_package_id, validate_semver,
 };
-use crate::vfs::SchemaVersionV1;
+use crate::fs::SchemaVersionV1;
 
 #[derive(Deserialize)]
 struct RawPackageJson {
@@ -107,7 +107,7 @@ fn normalize_lowercase_list(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn detect_unit_cycles(units: &[UnitSpec]) -> Result<(), VfsError> {
+fn detect_unit_cycles(units: &[UnitSpec]) -> Result<(), FsError> {
     let unit_ids: BTreeSet<&str> = units.iter().map(|u| u.id.as_str()).collect();
     let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for u in units {
@@ -115,13 +115,13 @@ fn detect_unit_cycles(units: &[UnitSpec]) -> Result<(), VfsError> {
         for dep in u.wants.iter().chain(u.after.iter()) {
             let trimmed = dep.trim();
             if trimmed.is_empty() || !unit_ids.contains(trimmed) {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "unit '{}' references unknown dependency '{}'",
                     u.id, dep
                 )));
             }
             if trimmed == u.id {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "cyclic unit dependency on '{}'",
                     u.id
                 )));
@@ -136,9 +136,9 @@ fn detect_unit_cycles(units: &[UnitSpec]) -> Result<(), VfsError> {
         node: &'a str,
         adj: &BTreeMap<&'a str, Vec<&'a str>>,
         state: &mut BTreeMap<&'a str, u8>,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         match state.get(node).copied().unwrap_or(0) {
-            1 => return Err(VfsError::InvalidInput("cyclic unit dependency".into())),
+            1 => return Err(FsError::InvalidInput("cyclic unit dependency".into())),
             2 => return Ok(()),
             _ => {}
         }
@@ -158,14 +158,14 @@ fn detect_unit_cycles(units: &[UnitSpec]) -> Result<(), VfsError> {
     Ok(())
 }
 
-fn validate_unit_id(id: &str) -> Result<(), VfsError> {
+fn validate_unit_id(id: &str) -> Result<(), FsError> {
     if id.is_empty()
         || id.len() > 64
         || !id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
     {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid unit id '{id}' (must match [a-z0-9_-]{{1,64}})"
         )));
     }
@@ -176,7 +176,7 @@ fn validate_and_normalize_capability(
     cap: &mut CapabilityGrantSpec,
     unit_kind: UnitKind,
     unit_id: &str,
-) -> Result<Vec<GrantedCapability>, VfsError> {
+) -> Result<Vec<GrantedCapability>, FsError> {
     let cap_id = cap.id();
     cap.reason = match cap.reason.take() {
         Some(raw) => Some(validate_and_normalize_localized_text(
@@ -187,14 +187,14 @@ fn validate_and_normalize_capability(
     };
 
     match &mut cap.kind {
-        CapabilityKind::VfsMount(args) => {
-            let parsed = VfsPath::parse(&args.path)?;
+        CapabilityKind::FsMount(args) => {
+            let parsed = FsPath::parse(&args.path)?;
             args.path = parsed.as_str().to_owned();
         }
-        CapabilityKind::VfsLocal => {}
+        CapabilityKind::FsLocal => {}
         CapabilityKind::SrvConnect(args) => {
             if args.contracts.is_empty() {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "unit '{unit_id}' capability '{CAP_SRV_CONNECT}' requires a non-empty contracts array"
                 )));
             }
@@ -207,7 +207,7 @@ fn validate_and_normalize_capability(
         }
         CapabilityKind::IoHttp(args) => {
             if args.hosts.is_empty() {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "unit '{unit_id}' capability '{CAP_IO_HTTP}' requires a non-empty hosts allowlist"
                 )));
             }
@@ -223,12 +223,12 @@ fn validate_and_normalize_capability(
     let grants = cap.expanded_grants()?;
     for grant in &grants {
         if unit_kind != UnitKind::Surface && grant.is_ui_or_control_plane() {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "headless unit '{unit_id}' cannot request UI/control-plane capability '{grant}'"
             )));
         }
         if grant.tier() == CapabilityTier::Tier2 && cap.reason.is_none() {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "unit '{unit_id}' tier-2 capability '{grant}' requires a non-empty localized reason"
             )));
         }
@@ -238,9 +238,9 @@ fn validate_and_normalize_capability(
 
 impl AppManifest {
     /// Strictly parses and validates a package's single-source-of-truth `package.json`.
-    pub fn parse_validated(bytes: &[u8], expected_id: &str) -> Result<Self, VfsError> {
+    pub fn parse_validated(bytes: &[u8], expected_id: &str) -> Result<Self, FsError> {
         let raw: RawPackageJson = serde_json::from_slice(bytes)
-            .map_err(|e| VfsError::InvalidInput(format!("invalid package.json: {e}")))?;
+            .map_err(|e| FsError::InvalidInput(format!("invalid package.json: {e}")))?;
 
         let block = raw.space_app;
         let has_single_unit_fields = block.entry.is_some()
@@ -255,13 +255,13 @@ impl AppManifest {
         let units: Vec<UnitSpec> = match block.units {
             Some(raw_units) => {
                 if has_single_unit_fields {
-                    return Err(VfsError::InvalidInput(
+                    return Err(FsError::InvalidInput(
                         "package.json spaceApp block cannot combine top-level single-unit fields with 'units'"
                             .into(),
                     ));
                 }
                 if raw_units.is_empty() {
-                    return Err(VfsError::InvalidInput(
+                    return Err(FsError::InvalidInput(
                         "package.json spaceApp.units must not be empty".into(),
                     ));
                 }
@@ -302,7 +302,7 @@ impl AppManifest {
             }
             None => {
                 let entry = block.entry.ok_or_else(|| {
-                    VfsError::InvalidInput(
+                    FsError::InvalidInput(
                         "package.json spaceApp block must declare either 'units' or top-level 'entry'"
                             .into(),
                     )
@@ -346,12 +346,12 @@ impl AppManifest {
         manifest.validate_for_package(expected_id)
     }
 
-    pub fn validate_for_package(mut self, expected_id: &str) -> Result<Self, VfsError> {
+    pub fn validate_for_package(mut self, expected_id: &str) -> Result<Self, FsError> {
         validate_package_id(expected_id)?;
 
         let trimmed_id = self.id.trim();
         if trimmed_id != expected_id {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "package.json name '{trimmed_id}' must match directory name '{expected_id}'"
             )));
         }
@@ -373,11 +373,11 @@ impl AppManifest {
 
         self.icon = self.icon.trim().to_owned();
         if self.icon.is_empty() {
-            return Err(VfsError::InvalidInput(
+            return Err(FsError::InvalidInput(
                 "package.json spaceApp.icon is required and must not be empty".into(),
             ));
         }
-        let icon_path = VfsPath::parse("/app")?.join(&self.icon)?;
+        let icon_path = FsPath::parse("/app")?.join(&self.icon)?;
         let ext = crate::runtime_services::content_type::normalize_extension(
             icon_path.file_name().unwrap_or_default(),
         );
@@ -385,7 +385,7 @@ impl AppManifest {
             ext.as_str(),
             ".svg" | ".png" | ".webp" | ".jpg" | ".jpeg" | ".gif"
         ) {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "unsupported package icon extension '{}' (expected .svg, .png, .webp, .jpg, or .gif)",
                 self.icon
             )));
@@ -393,17 +393,17 @@ impl AppManifest {
 
         if let Some(ref build) = self.build {
             if build.builder.trim().is_empty() {
-                return Err(VfsError::InvalidInput(
+                return Err(FsError::InvalidInput(
                     "package.json spaceApp.build.builder must not be empty".into(),
                 ));
             }
             for entry in &build.entries {
-                let _ = VfsPath::parse("/app")?.join(entry)?;
+                let _ = FsPath::parse("/app")?.join(entry)?;
             }
         }
 
         if self.units.is_empty() {
-            return Err(VfsError::InvalidInput(
+            return Err(FsError::InvalidInput(
                 "package must define at least one unit".into(),
             ));
         }
@@ -415,24 +415,24 @@ impl AppManifest {
             unit.id = unit.id.trim().to_owned();
             validate_unit_id(&unit.id)?;
             if !seen_units.insert(unit.id.clone()) {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "duplicate unit id '{}'",
                     unit.id
                 )));
             }
             if unit.entry.trim().is_empty() {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "unit '{}' entry must not be empty",
                     unit.id
                 )));
             }
-            let _ = VfsPath::parse("/app")?.join(&unit.entry)?;
+            let _ = FsPath::parse("/app")?.join(&unit.entry)?;
 
             match unit.kind {
                 UnitKind::Surface => {}
                 UnitKind::Service => {
                     if unit.activation != UnitActivation::OnDemand {
-                        return Err(VfsError::InvalidInput(format!(
+                        return Err(FsError::InvalidInput(format!(
                             "service unit '{}' must use on_demand activation",
                             unit.id
                         )));
@@ -441,7 +441,7 @@ impl AppManifest {
                         .idle_timeout_secs
                         .unwrap_or(DEFAULT_SERVICE_IDLE_TIMEOUT_SECS);
                     if timeout == 0 || timeout > MAX_SERVICE_IDLE_TIMEOUT_SECS {
-                        return Err(VfsError::InvalidInput(format!(
+                        return Err(FsError::InvalidInput(format!(
                             "service unit '{}' idleTimeoutSecs must be within 1..={MAX_SERVICE_IDLE_TIMEOUT_SECS}",
                             unit.id
                         )));
@@ -451,7 +451,7 @@ impl AppManifest {
                 UnitKind::Oneshot => {
                     let max_dur = unit.max_duration_secs.unwrap_or(MAX_ONESHOT_DURATION_SECS);
                     if max_dur == 0 || max_dur > MAX_ONESHOT_DURATION_SECS {
-                        return Err(VfsError::InvalidInput(format!(
+                        return Err(FsError::InvalidInput(format!(
                             "oneshot unit '{}' maxDurationSecs must be within 1..={MAX_ONESHOT_DURATION_SECS}",
                             unit.id
                         )));
@@ -465,7 +465,7 @@ impl AppManifest {
                 let grants = validate_and_normalize_capability(cap, unit.kind, &unit.id)?;
                 for g in grants {
                     if !unit_grants.insert(g.clone()) {
-                        return Err(VfsError::InvalidInput(format!(
+                        return Err(FsError::InvalidInput(format!(
                             "unit '{}' declares duplicate capability '{g}'",
                             unit.id
                         )));
@@ -494,12 +494,12 @@ impl AppManifest {
                         ..
                     } => {
                         if id.trim().is_empty() {
-                            return Err(VfsError::InvalidInput(
+                            return Err(FsError::InvalidInput(
                                 "intent trigger id must not be empty".into(),
                             ));
                         }
                         if *max_files == 0 {
-                            return Err(VfsError::InvalidInput(
+                            return Err(FsError::InvalidInput(
                                 "intent trigger maxFiles must be >= 1".into(),
                             ));
                         }
@@ -511,16 +511,16 @@ impl AppManifest {
                         let parsed = ContractId::parse_userland(contract)?;
                         *contract = parsed.as_str().to_owned();
                     }
-                    UnitTrigger::VfsChange { mount } => {
+                    UnitTrigger::FsChange { mount } => {
                         if mount.trim().is_empty() {
-                            return Err(VfsError::InvalidInput(
-                                "vfs_change trigger requires mount".into(),
+                            return Err(FsError::InvalidInput(
+                                "fs_change trigger requires mount".into(),
                             ));
                         }
                     }
                     UnitTrigger::Timer { interval_secs } => {
                         if interval_secs.get() < MIN_TIMER_TRIGGER_INTERVAL_SECS {
-                            return Err(VfsError::InvalidInput(format!(
+                            return Err(FsError::InvalidInput(format!(
                                 "unit '{}' timer intervalSecs must be >= {MIN_TIMER_TRIGGER_INTERVAL_SECS}",
                                 unit.id
                             )));
@@ -649,7 +649,7 @@ impl AppManifest {
                         UnitTrigger::ServiceConnect { contract } => {
                             format!("service_connect:{contract}")
                         }
-                        UnitTrigger::VfsChange { mount } => format!("vfs_change:{mount}"),
+                        UnitTrigger::FsChange { mount } => format!("fs_change:{mount}"),
                         UnitTrigger::Timer { interval_secs } => format!("timer:{interval_secs}s"),
                     })
                     .collect();

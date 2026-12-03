@@ -16,10 +16,10 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     BindingScopeKind, ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode,
-    HandleResourceKindInfo, HttpSchemeKind, LaunchOriginKind, NetworkPreferences, OpenActionKind,
-    PermissionDecisionKind, PermissionTargetInput, SaveBindingSpec, ServiceFrameInput,
-    ServiceHandleAttachmentInput, ServiceTargetInput, SpaceBindingInfo, TargetKindInfo, UiScalePct,
-    VfsLogMutationOpInfo, VfsLogReadDirectionKind, VfsWritePolicy,
+    FsLogMutationOpInfo, FsLogReadDirectionKind, FsWritePolicy, HandleResourceKindInfo,
+    HttpSchemeKind, LaunchOriginKind, NetworkPreferences, OpenActionKind, PermissionDecisionKind,
+    PermissionTargetInput, SaveBindingSpec, ServiceFrameInput, ServiceHandleAttachmentInput,
+    ServiceTargetInput, SpaceBindingInfo, TargetKindInfo, UiScalePct,
 };
 
 #[derive(Debug)]
@@ -605,7 +605,7 @@ struct SrvSetContractBindingParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsPathParams {
+struct FsPathParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -613,38 +613,38 @@ struct VfsPathParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsWriteParams {
-    node_id: u64,
-    pid: u64,
-    path: String,
-    #[serde(default)]
-    data: Option<Vec<u8>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsWritePolicyParams {
+struct FsWriteParams {
     node_id: u64,
     pid: u64,
     path: String,
     #[serde(default)]
     data: Option<Vec<u8>>,
-    write_policy: VfsWritePolicy,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsMkdirParams {
+struct FsWritePolicyParams {
     node_id: u64,
     pid: u64,
     path: String,
     #[serde(default)]
-    write_policy: Option<VfsWritePolicy>,
+    data: Option<Vec<u8>>,
+    write_policy: FsWritePolicy,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsRenameParams {
+struct FsMkdirParams {
+    node_id: u64,
+    pid: u64,
+    path: String,
+    #[serde(default)]
+    write_policy: Option<FsWritePolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FsRenameParams {
     node_id: u64,
     pid: u64,
     from: String,
@@ -653,7 +653,7 @@ struct VfsRenameParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsOpenParams {
+struct FsOpenParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -663,7 +663,7 @@ struct VfsOpenParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsReadRangeParams {
+struct FsReadRangeParams {
     node_id: u64,
     pid: u64,
     handle_id: u64,
@@ -673,7 +673,7 @@ struct VfsReadRangeParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsCloseParams {
+struct FsCloseParams {
     node_id: u64,
     pid: u64,
     handle_id: u64,
@@ -681,7 +681,7 @@ struct VfsCloseParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsWatchParams {
+struct FsWatchParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -691,7 +691,7 @@ struct VfsWatchParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsUnwatchParams {
+struct FsUnwatchParams {
     node_id: u64,
     pid: u64,
     watch_id: String,
@@ -699,7 +699,7 @@ struct VfsUnwatchParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsWriteCasParams {
+struct FsWriteCasParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -711,7 +711,7 @@ struct VfsWriteCasParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsBeginWriteParams {
+struct FsBeginWriteParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -723,7 +723,7 @@ struct VfsBeginWriteParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsWriteChunkParams {
+struct FsWriteChunkParams {
     node_id: u64,
     pid: u64,
     session_id: String,
@@ -734,7 +734,7 @@ struct VfsWriteChunkParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsSessionParams {
+struct FsSessionParams {
     node_id: u64,
     pid: u64,
     session_id: String,
@@ -742,7 +742,7 @@ struct VfsSessionParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsReadVersionParams {
+struct FsReadVersionParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -751,7 +751,7 @@ struct VfsReadVersionParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsMergeWriteParams {
+struct FsMergeWriteParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -762,7 +762,7 @@ struct VfsMergeWriteParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsCreateLogParams {
+struct FsCreateLogParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -772,7 +772,7 @@ struct VfsCreateLogParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsAppendLogParams {
+struct FsAppendLogParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -782,19 +782,19 @@ struct VfsAppendLogParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsMutateLogParams {
+struct FsMutateLogParams {
     node_id: u64,
     pid: u64,
     path: String,
     owner_hex: String,
     nonce_hex: String,
     parent_record_hexes: Vec<String>,
-    op: VfsLogMutationOpInfo,
+    op: FsLogMutationOpInfo,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct VfsReadLogParams {
+struct FsReadLogParams {
     node_id: u64,
     pid: u64,
     path: String,
@@ -803,15 +803,15 @@ struct VfsReadLogParams {
     #[serde(default = "default_log_limit")]
     limit: u32,
     #[serde(default = "default_log_direction")]
-    direction: VfsLogReadDirectionKind,
+    direction: FsLogReadDirectionKind,
 }
 
 const fn default_log_limit() -> u32 {
     50
 }
 
-const fn default_log_direction() -> VfsLogReadDirectionKind {
-    VfsLogReadDirectionKind::Forward
+const fn default_log_direction() -> FsLogReadDirectionKind {
+    FsLogReadDirectionKind::Forward
 }
 
 #[derive(Deserialize)]
@@ -1495,66 +1495,65 @@ async fn dispatch_process_and_srv(
     }
 }
 
-async fn dispatch_vfs_and_shell(
+async fn dispatch_fs_and_shell(
     command: &str,
     params: Value,
     binary: Option<Vec<u8>>,
 ) -> Result<Option<HostDispatchResponse>, ClientError> {
     match command {
-        "vfs_stat" => {
-            let p: VfsPathParams = parse_params(params)?;
-            let out = host::vfs_stat(p.node_id, p.pid, p.path).await?;
+        "fs_stat" => {
+            let p: FsPathParams = parse_params(params)?;
+            let out = host::fs_stat(p.node_id, p.pid, p.path).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_readdir" => {
-            let p: VfsPathParams = parse_params(params)?;
-            let out = host::vfs_readdir(p.node_id, p.pid, p.path).await?;
+        "fs_readdir" => {
+            let p: FsPathParams = parse_params(params)?;
+            let out = host::fs_readdir(p.node_id, p.pid, p.path).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_read" => {
-            let p: VfsPathParams = parse_params(params)?;
-            let bytes = host::vfs_read(p.node_id, p.pid, p.path).await?;
+        "fs_read" => {
+            let p: FsPathParams = parse_params(params)?;
+            let bytes = host::fs_read(p.node_id, p.pid, p.path).await?;
             Ok(Some(HostDispatchResponse::json_with_binary(
                 json!({ "size": bytes.len() }),
                 Some(bytes),
             )?))
         }
-        "vfs_write" => {
-            let p: VfsWriteParams = parse_params(params)?;
+        "fs_write" => {
+            let p: FsWriteParams = parse_params(params)?;
             let bytes = take_bytes(binary, p.data, "data")?;
-            host::vfs_write(p.node_id, p.pid, p.path, bytes).await?;
+            host::fs_write(p.node_id, p.pid, p.path, bytes).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_write_with_policy" => {
-            let p: VfsWritePolicyParams = parse_params(params)?;
+        "fs_write_with_policy" => {
+            let p: FsWritePolicyParams = parse_params(params)?;
             let bytes = take_bytes(binary, p.data, "data")?;
-            host::vfs_write_with_policy(p.node_id, p.pid, p.path, bytes, p.write_policy).await?;
+            host::fs_write_with_policy(p.node_id, p.pid, p.path, bytes, p.write_policy).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_mkdir" => {
-            let p: VfsMkdirParams = parse_params(params)?;
-            host::vfs_mkdir(p.node_id, p.pid, p.path, p.write_policy).await?;
+        "fs_mkdir" => {
+            let p: FsMkdirParams = parse_params(params)?;
+            host::fs_mkdir(p.node_id, p.pid, p.path, p.write_policy).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_remove" => {
-            let p: VfsPathParams = parse_params(params)?;
-            host::vfs_remove(p.node_id, p.pid, p.path).await?;
+        "fs_remove" => {
+            let p: FsPathParams = parse_params(params)?;
+            host::fs_remove(p.node_id, p.pid, p.path).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_rename" => {
-            let p: VfsRenameParams = parse_params(params)?;
-            host::vfs_rename(p.node_id, p.pid, p.from, p.to).await?;
+        "fs_rename" => {
+            let p: FsRenameParams = parse_params(params)?;
+            host::fs_rename(p.node_id, p.pid, p.from, p.to).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_open" => {
-            let p: VfsOpenParams = parse_params(params)?;
-            let out = host::vfs_open(p.node_id, p.pid, p.path, p.writable).await?;
+        "fs_open" => {
+            let p: FsOpenParams = parse_params(params)?;
+            let out = host::fs_open(p.node_id, p.pid, p.path, p.writable).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_read_range" => {
-            let p: VfsReadRangeParams = parse_params(params)?;
-            let chunk =
-                host::vfs_read_range(p.node_id, p.pid, p.handle_id, p.offset, p.len).await?;
+        "fs_read_range" => {
+            let p: FsReadRangeParams = parse_params(params)?;
+            let chunk = host::fs_read_range(p.node_id, p.pid, p.handle_id, p.offset, p.len).await?;
             Ok(Some(HostDispatchResponse::json_with_binary(
                 json!({
                     "totalSize": chunk.total_size,
@@ -1563,33 +1562,33 @@ async fn dispatch_vfs_and_shell(
                 Some(chunk.data),
             )?))
         }
-        "vfs_close" => {
-            let p: VfsCloseParams = parse_params(params)?;
-            host::vfs_close(p.node_id, p.pid, p.handle_id).await?;
+        "fs_close" => {
+            let p: FsCloseParams = parse_params(params)?;
+            host::fs_close(p.node_id, p.pid, p.handle_id).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_watch" => {
-            let p: VfsWatchParams = parse_params(params)?;
-            let out = host::vfs_watch(p.node_id, p.pid, p.path, p.recursive).await?;
+        "fs_watch" => {
+            let p: FsWatchParams = parse_params(params)?;
+            let out = host::fs_watch(p.node_id, p.pid, p.path, p.recursive).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_unwatch" => {
-            let p: VfsUnwatchParams = parse_params(params)?;
-            let unwatched = host::vfs_unwatch(p.node_id, p.pid, p.watch_id).await?;
+        "fs_unwatch" => {
+            let p: FsUnwatchParams = parse_params(params)?;
+            let unwatched = host::fs_unwatch(p.node_id, p.pid, p.watch_id).await?;
             Ok(Some(HostDispatchResponse::json(
                 json!({ "unwatched": unwatched }),
             )?))
         }
-        "vfs_write_cas" => {
-            let p: VfsWriteCasParams = parse_params(params)?;
+        "fs_write_cas" => {
+            let p: FsWriteCasParams = parse_params(params)?;
             let bytes = take_bytes(binary, p.data, "data")?;
-            let out = host::vfs_write_cas(p.node_id, p.pid, p.path, bytes, p.expected_version_hex)
-                .await?;
+            let out =
+                host::fs_write_cas(p.node_id, p.pid, p.path, bytes, p.expected_version_hex).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_begin_write" => {
-            let p: VfsBeginWriteParams = parse_params(params)?;
-            let out = host::vfs_begin_write(
+        "fs_begin_write" => {
+            let p: FsBeginWriteParams = parse_params(params)?;
+            let out = host::fs_begin_write(
                 p.node_id,
                 p.pid,
                 p.path,
@@ -1599,68 +1598,66 @@ async fn dispatch_vfs_and_shell(
             .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_write_chunk" => {
-            let p: VfsWriteChunkParams = parse_params(params)?;
+        "fs_write_chunk" => {
+            let p: FsWriteChunkParams = parse_params(params)?;
             let bytes = take_bytes(binary, p.data, "data")?;
-            let out =
-                host::vfs_write_chunk(p.node_id, p.pid, p.session_id, p.offset, bytes).await?;
+            let out = host::fs_write_chunk(p.node_id, p.pid, p.session_id, p.offset, bytes).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_commit_write" => {
-            let p: VfsSessionParams = parse_params(params)?;
-            let out = host::vfs_commit_write(p.node_id, p.pid, p.session_id).await?;
+        "fs_commit_write" => {
+            let p: FsSessionParams = parse_params(params)?;
+            let out = host::fs_commit_write(p.node_id, p.pid, p.session_id).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_abort_write" => {
-            let p: VfsSessionParams = parse_params(params)?;
-            host::vfs_abort_write(p.node_id, p.pid, p.session_id).await?;
+        "fs_abort_write" => {
+            let p: FsSessionParams = parse_params(params)?;
+            host::fs_abort_write(p.node_id, p.pid, p.session_id).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_read_tips" => {
-            let p: VfsPathParams = parse_params(params)?;
-            let out = host::vfs_read_tips(p.node_id, p.pid, p.path).await?;
+        "fs_read_tips" => {
+            let p: FsPathParams = parse_params(params)?;
+            let out = host::fs_read_tips(p.node_id, p.pid, p.path).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_read_version" => {
-            let p: VfsReadVersionParams = parse_params(params)?;
-            let bytes = host::vfs_read_version(p.node_id, p.pid, p.path, p.version_hex).await?;
+        "fs_read_version" => {
+            let p: FsReadVersionParams = parse_params(params)?;
+            let bytes = host::fs_read_version(p.node_id, p.pid, p.path, p.version_hex).await?;
             Ok(Some(HostDispatchResponse::json_with_binary(
                 json!({ "size": bytes.len() }),
                 Some(bytes),
             )?))
         }
-        "vfs_merge_write" => {
-            let p: VfsMergeWriteParams = parse_params(params)?;
+        "fs_merge_write" => {
+            let p: FsMergeWriteParams = parse_params(params)?;
             let bytes = take_bytes(binary, p.data, "data")?;
-            let out =
-                host::vfs_merge_write(p.node_id, p.pid, p.path, p.parent_version_hexes, bytes)
-                    .await?;
+            let out = host::fs_merge_write(p.node_id, p.pid, p.path, p.parent_version_hexes, bytes)
+                .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_list_mounts" => {
+        "fs_list_mounts" => {
             let p: NodePidParams = parse_params(params)?;
-            let out = host::vfs_list_mounts(p.node_id, p.pid).await?;
+            let out = host::fs_list_mounts(p.node_id, p.pid).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_file_history" => {
-            let p: VfsPathParams = parse_params(params)?;
-            let out = host::vfs_file_history(p.node_id, p.pid, p.path).await?;
+        "fs_file_history" => {
+            let p: FsPathParams = parse_params(params)?;
+            let out = host::fs_file_history(p.node_id, p.pid, p.path).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_create_log" => {
-            let p: VfsCreateLogParams = parse_params(params)?;
-            host::vfs_create_log(p.node_id, p.pid, p.path, p.flags).await?;
+        "fs_create_log" => {
+            let p: FsCreateLogParams = parse_params(params)?;
+            host::fs_create_log(p.node_id, p.pid, p.path, p.flags).await?;
             Ok(Some(HostDispatchResponse::empty()))
         }
-        "vfs_append_log" => {
-            let p: VfsAppendLogParams = parse_params(params)?;
+        "fs_append_log" => {
+            let p: FsAppendLogParams = parse_params(params)?;
             let bytes = take_bytes(binary, p.body, "body")?;
-            let out = host::vfs_append_log(p.node_id, p.pid, p.path, bytes).await?;
+            let out = host::fs_append_log(p.node_id, p.pid, p.path, bytes).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_mutate_log" => {
-            let p: VfsMutateLogParams = parse_params(params)?;
-            let out = host::vfs_mutate_log(
+        "fs_mutate_log" => {
+            let p: FsMutateLogParams = parse_params(params)?;
+            let out = host::fs_mutate_log(
                 p.node_id,
                 p.pid,
                 p.path,
@@ -1672,10 +1669,10 @@ async fn dispatch_vfs_and_shell(
             .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "vfs_read_log" => {
-            let p: VfsReadLogParams = parse_params(params)?;
-            let out = host::vfs_read_log(p.node_id, p.pid, p.path, p.cursor, p.limit, p.direction)
-                .await?;
+        "fs_read_log" => {
+            let p: FsReadLogParams = parse_params(params)?;
+            let out =
+                host::fs_read_log(p.node_id, p.pid, p.path, p.cursor, p.limit, p.direction).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         "shell_exec" => {
@@ -1753,7 +1750,7 @@ pub async fn dispatch_host_command(
     {
         return Ok(resp);
     }
-    if let Some(resp) = Box::pin(dispatch_vfs_and_shell(command, params, binary)).await? {
+    if let Some(resp) = Box::pin(dispatch_fs_and_shell(command, params, binary)).await? {
         return Ok(resp);
     }
     Err(ClientError::not_found(format!(

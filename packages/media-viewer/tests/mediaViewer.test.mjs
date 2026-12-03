@@ -550,9 +550,9 @@ test("attachStreamingMedia uses Native 206 URL fast-path, Web small Blob, and fa
   // 1. Native HTTP 206 fast-path keeps handle open until dispose(), then closes it.
   const nativeEl = makeFakeEl();
   const nativeSession = await attachStreamingMedia({
-    vfs: {
+    fs: {
       open: async () => 42,
-      getReadUrl: async (id) => `http://127.0.0.1:45555/_spacekernel/vfs-media/tok/${id}`,
+      getReadUrl: async (id) => `http://127.0.0.1:45555/_spacekernel/fs-media/tok/${id}`,
       readRange: async () => ({ data: new Uint8Array([0]), totalSize: 2_500_000_000, eof: false }),
       close: async (id) => {
         closedHandles.push(id);
@@ -564,7 +564,7 @@ test("attachStreamingMedia uses Native 206 URL fast-path, Web small Blob, and fa
   });
   assert.equal(nativeSession.mode, "native-http");
   assert.equal(nativeSession.totalSize, 2_500_000_000);
-  assert.equal(nativeEl.src, "http://127.0.0.1:45555/_spacekernel/vfs-media/tok/42");
+  assert.equal(nativeEl.src, "http://127.0.0.1:45555/_spacekernel/fs-media/tok/42");
   assert.deepEqual(closedHandles, []);
   nativeSession.dispose();
   assert.deepEqual(closedHandles, [42]);
@@ -580,7 +580,7 @@ test("attachStreamingMedia uses Native 206 URL fast-path, Web small Blob, and fa
     const audioEl = makeFakeEl();
     const audioBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00]);
     const audioSession = await attachStreamingMedia({
-      vfs: {
+      fs: {
         open: async () => 7,
         getReadUrl: async () => null,
         readRange: async () => ({ data: audioBytes, totalSize: audioBytes.byteLength, eof: true }),
@@ -610,7 +610,7 @@ test("attachStreamingMedia uses Native 206 URL fast-path, Web small Blob, and fa
   await assert.rejects(
     () =>
       attachStreamingMedia({
-        vfs: {
+        fs: {
           open: async () => 99,
           getReadUrl: async () => null,
           readRange: async () => ({ data: mkvHdr, totalSize: 300 * 1024 * 1024, eof: false }),

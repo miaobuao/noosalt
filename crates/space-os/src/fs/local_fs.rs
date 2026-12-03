@@ -1,4 +1,4 @@
-//! Encrypted device-local VFS backend (`/local` and `/var`) stored via [`FabricDataPlane`]
+//! Encrypted device-local FS backend (`/local` and `/var`) stored via [`FabricDataPlane`]
 //! local AEAD-sealed KV (`NS_SEALED_LOCAL_KV`). Strictly isolated from `runtime_services`.
 
 use std::collections::BTreeMap;
@@ -8,14 +8,14 @@ use std::sync::Arc;
 use peer_fabric::{AccessDomainId, FabricDataPlane, UserId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use space_vfs::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
+use space_fs::{
+    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsStat, ScopedFuture,
 };
 use tokio::sync::Mutex;
 
-use crate::vfs::{VersionedJson, map_fabric_err};
+use crate::fs::{VersionedJson, map_fabric_err};
 
-/// Closed node metadata for local VFS entries: makes non-zero directory sizes and
+/// Closed node metadata for local FS entries: makes non-zero directory sizes and
 /// unsupported `AppendLog` entries unrepresentable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -25,10 +25,10 @@ enum LocalEntryMeta {
 }
 
 impl LocalEntryMeta {
-    const fn kind(self) -> VfsNodeKind {
+    const fn kind(self) -> FsNodeKind {
         match self {
-            Self::Directory => VfsNodeKind::Directory,
-            Self::File { .. } => VfsNodeKind::File,
+            Self::Directory => FsNodeKind::Directory,
+            Self::File { .. } => FsNodeKind::File,
         }
     }
 
@@ -46,7 +46,7 @@ impl LocalEntryMeta {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct LocalIndexDoc {
-    entries: BTreeMap<VfsPath, LocalEntryMeta>,
+    entries: BTreeMap<FsPath, LocalEntryMeta>,
 }
 
 /// Typed storage partition key preventing cross-partition `:` delimiter collisions
@@ -91,7 +91,7 @@ impl LocalFsPartition {
     }
 }
 
-/// Encrypted device-local VFS backend backing `/local` (package registry, local bindings)
+/// Encrypted device-local FS backend backing `/local` (package registry, local bindings)
 /// and per-`(Actor, PackageRef, UnitId)` `/var` partitions across Native and Web.
 pub struct LocalFsBackend {
     fabric: Arc<dyn FabricDataPlane>,
@@ -138,11 +138,11 @@ impl LocalFsBackend {
         format!("{}:index", self.key_prefix).into_bytes()
     }
 
-    fn entry_record_key(&self, path: &VfsPath) -> Vec<u8> {
+    fn entry_record_key(&self, path: &FsPath) -> Vec<u8> {
         format!("{}:entry:{}", self.key_prefix, path.as_str()).into_bytes()
     }
 
-    async fn load_index(&self) -> Result<LocalIndexDoc, VfsError> {
+    async fn load_index(&self) -> Result<LocalIndexDoc, FsError> {
         let key = self.index_record_key();
         let raw = self
             .fabric
@@ -153,15 +153,15 @@ impl LocalFsBackend {
             return Ok(LocalIndexDoc::default());
         };
         let doc: LocalIndexDoc = VersionedJson::decode_v1(&bytes, "corrupt local fs index")?;
-        if doc.entries.contains_key(&VfsPath::root()) {
-            return Err(VfsError::Backend(
+        if doc.entries.contains_key(&FsPath::root()) {
+            return Err(FsError::Backend(
                 "corrupt local fs index contains root entry".into(),
             ));
         }
         Ok(doc)
     }
 
-    async fn save_index(&self, doc: &LocalIndexDoc) -> Result<(), VfsError> {
+    async fn save_index(&self, doc: &LocalIndexDoc) -> Result<(), FsError> {
         let bytes = VersionedJson::encode_v1(doc)?;
         let key = self.index_record_key();
         self.fabric
@@ -170,16 +170,16 @@ impl LocalFsBackend {
             .map_err(map_fabric_err)
     }
 
-    /// Reads a version-gated JSON document from this local VFS, returning `T::default()` if absent
-    /// and propagating [`VfsError::VersionTooNew`] when written by a newer runtime.
+    /// Reads a version-gated JSON document from this local FS, returning `T::default()` if absent
+    /// and propagating [`FsError::VersionTooNew`] when written by a newer runtime.
     pub async fn read_versioned_json<T: DeserializeOwned + Default>(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         context: &str,
-    ) -> Result<T, VfsError> {
+    ) -> Result<T, FsError> {
         match self.read(path).await {
             Ok(bytes) => VersionedJson::decode_v1(&bytes, context),
-            Err(VfsError::NotFound) => Ok(T::default()),
+            Err(FsError::NotFound) => Ok(T::default()),
             Err(err) => Err(err),
         }
     }
@@ -188,9 +188,9 @@ impl LocalFsBackend {
     /// directories as needed.
     pub async fn write_versioned_json<T: Serialize>(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         doc: &T,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         if let Some(parent) = path.parent() {
             self.ensure_dir_all(&parent).await?;
         }
@@ -199,19 +199,19 @@ impl LocalFsBackend {
     }
 
     /// Create `dir` and any missing parent directories atomically under `write_guard`.
-    pub async fn ensure_dir_all(&self, dir: &VfsPath) -> Result<(), VfsError> {
+    pub async fn ensure_dir_all(&self, dir: &FsPath) -> Result<(), FsError> {
         if dir.is_root() {
             return Ok(());
         }
         let _guard = self.write_guard.lock().await;
         let mut index = self.load_index().await?;
-        let mut cur = VfsPath::root();
+        let mut cur = FsPath::root();
         let mut changed = false;
         for seg in dir.segments() {
             cur = cur.join_segment(seg)?;
             match index.entries.get(&cur) {
                 Some(meta) if meta.is_dir() => {}
-                Some(_) => return Err(VfsError::NotADirectory),
+                Some(_) => return Err(FsError::NotADirectory),
                 None => {
                     index.entries.insert(cur.clone(), LocalEntryMeta::Directory);
                     changed = true;
@@ -225,14 +225,14 @@ impl LocalFsBackend {
     }
 
     /// Recursively delete `path` (file or directory subtree). Succeeds if `path` does not exist.
-    pub async fn remove_tree(&self, path: &VfsPath) -> Result<(), VfsError> {
+    pub async fn remove_tree(&self, path: &FsPath) -> Result<(), FsError> {
         if path.is_root() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let _guard = self.write_guard.lock().await;
         let mut index = self.load_index().await?;
         let prefix_str = path.as_str();
-        let mut keys_to_remove: Vec<(VfsPath, LocalEntryMeta)> = Vec::new();
+        let mut keys_to_remove: Vec<(FsPath, LocalEntryMeta)> = Vec::new();
         for (kp, &meta) in index
             .entries
             .range((Bound::Included(path.clone()), Bound::Unbounded))
@@ -267,13 +267,13 @@ impl LocalFsBackend {
     }
 }
 
-impl VfsBackend for LocalFsBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for LocalFsBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Ok(VfsStat {
-                    path: VfsPath::root(),
-                    kind: VfsNodeKind::Directory,
+                return Ok(FsStat {
+                    path: FsPath::root(),
+                    kind: FsNodeKind::Directory,
                     size: 0,
                     readonly: false,
                     version_hex: None,
@@ -284,8 +284,8 @@ impl VfsBackend for LocalFsBackend {
                 });
             }
             let index = self.load_index().await?;
-            let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
-            Ok(VfsStat {
+            let meta = index.entries.get(path).copied().ok_or(FsError::NotFound)?;
+            Ok(FsStat {
                 path: path.clone(),
                 kind: meta.kind(),
                 size: meta.size(),
@@ -301,14 +301,14 @@ impl VfsBackend for LocalFsBackend {
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             let index = self.load_index().await?;
             if !path.is_root() {
-                let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
+                let meta = index.entries.get(path).copied().ok_or(FsError::NotFound)?;
                 if !meta.is_dir() {
-                    return Err(VfsError::NotADirectory);
+                    return Err(FsError::NotADirectory);
                 }
             }
             let mut out = Vec::new();
@@ -337,7 +337,7 @@ impl VfsBackend for LocalFsBackend {
                     && rel.segments().count() == 1
                     && let Some(name) = rel.file_segment()
                 {
-                    out.push(VfsDirEntry {
+                    out.push(FsDirEntry {
                         name,
                         kind: meta.kind(),
                         size: meta.size(),
@@ -354,15 +354,15 @@ impl VfsBackend for LocalFsBackend {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let index = self.load_index().await?;
-            let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
+            let meta = index.entries.get(path).copied().ok_or(FsError::NotFound)?;
             if meta.is_dir() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let key = self.entry_record_key(path);
             let raw = self
@@ -370,16 +370,16 @@ impl VfsBackend for LocalFsBackend {
                 .local_kv_get(&key)
                 .await
                 .map_err(map_fabric_err)?;
-            raw.ok_or(VfsError::NotFound)
+            raw.ok_or(FsError::NotFound)
         })
     }
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             let bytes = self.read(path).await?;
             let total_size = bytes.len() as u64;
@@ -393,18 +393,18 @@ impl VfsBackend for LocalFsBackend {
                     .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                     .min(bytes.len())
             };
-            VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
+            FsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
         })
     }
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let _guard = self.write_guard.lock().await;
             let mut index = self.load_index().await?;
@@ -413,8 +413,8 @@ impl VfsBackend for LocalFsBackend {
             {
                 match index.entries.get(&parent) {
                     Some(meta) if meta.is_dir() => {}
-                    Some(_) => return Err(VfsError::NotADirectory),
-                    None => return Err(VfsError::NotFound),
+                    Some(_) => return Err(FsError::NotADirectory),
+                    None => return Err(FsError::NotFound),
                 }
             }
             let next_meta = LocalEntryMeta::File {
@@ -424,7 +424,7 @@ impl VfsBackend for LocalFsBackend {
             if let Some(existing) = prev_meta
                 && existing.is_dir()
             {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let key = self.entry_record_key(path);
             self.fabric
@@ -439,10 +439,10 @@ impl VfsBackend for LocalFsBackend {
         })
     }
 
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::AlreadyExists);
+                return Err(FsError::AlreadyExists);
             }
             let _guard = self.write_guard.lock().await;
             let mut index = self.load_index().await?;
@@ -451,12 +451,12 @@ impl VfsBackend for LocalFsBackend {
             {
                 match index.entries.get(&parent) {
                     Some(meta) if meta.is_dir() => {}
-                    Some(_) => return Err(VfsError::NotADirectory),
-                    None => return Err(VfsError::NotFound),
+                    Some(_) => return Err(FsError::NotADirectory),
+                    None => return Err(FsError::NotFound),
                 }
             }
             if index.entries.contains_key(path) {
-                return Err(VfsError::AlreadyExists);
+                return Err(FsError::AlreadyExists);
             }
             index
                 .entries
@@ -465,21 +465,21 @@ impl VfsBackend for LocalFsBackend {
         })
     }
 
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             let _guard = self.write_guard.lock().await;
             let mut index = self.load_index().await?;
-            let meta = index.entries.get(path).copied().ok_or(VfsError::NotFound)?;
+            let meta = index.entries.get(path).copied().ok_or(FsError::NotFound)?;
             if meta.is_dir() {
                 let has_child = index
                     .entries
                     .keys()
                     .any(|kp| kp != path && kp.strip_prefix(path).is_some());
                 if has_child {
-                    return Err(VfsError::InvalidInput("directory not empty".into()));
+                    return Err(FsError::InvalidInput("directory not empty".into()));
                 }
             } else {
                 let key = self.entry_record_key(path);
@@ -495,18 +495,18 @@ impl VfsBackend for LocalFsBackend {
 
     fn rename<'a>(
         &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        from: &'a FsPath,
+        to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if from.is_root() || to.is_root() {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             if from == to {
                 return Ok(());
             }
             if to.strip_prefix(from).is_some() {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             let _guard = self.write_guard.lock().await;
             let mut index = self.load_index().await?;
@@ -515,14 +515,14 @@ impl VfsBackend for LocalFsBackend {
             {
                 match index.entries.get(&parent) {
                     Some(meta) if meta.is_dir() => {}
-                    Some(_) => return Err(VfsError::NotADirectory),
-                    None => return Err(VfsError::NotFound),
+                    Some(_) => return Err(FsError::NotADirectory),
+                    None => return Err(FsError::NotFound),
                 }
             }
             if !index.entries.contains_key(from) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
-            let moving: Vec<(VfsPath, VfsPath, LocalEntryMeta)> = index
+            let moving: Vec<(FsPath, FsPath, LocalEntryMeta)> = index
                 .entries
                 .iter()
                 .filter_map(|(old_p, &meta)| {

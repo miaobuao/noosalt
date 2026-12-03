@@ -1,6 +1,6 @@
 //! Focused Kani symbolic proof for `space-shell` `/tmp` path segment boundary isolation.
 
-use crate::vfs_adapter::is_tmp_path_bytes;
+use crate::fs_adapter::is_tmp_path_bytes;
 
 /// Proves `is_tmp_path_bytes` enforces strict segment-boundary isolation over all arbitrary
 /// 0..=6 byte virtual paths: accepts ONLY `"/tmp"` or `"/tmp/..."`, rejecting `"/tmp2"`,

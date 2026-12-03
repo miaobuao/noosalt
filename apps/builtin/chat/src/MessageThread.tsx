@@ -768,7 +768,7 @@ export function MessageThread(props: MessageThreadProps) {
                                           retryGeneration={props.syncGeneration()}
                                           loadBytes={(signal) =>
                                             streamReadAttachmentBytes(
-                                              spacekernel.vfs,
+                                              spacekernel.fs,
                                               {
                                                 path: att.path,
                                                 conversationRootPath:
@@ -803,7 +803,7 @@ export function MessageThread(props: MessageThreadProps) {
                                       initialMeta={att.audioMeta}
                                       loadBytes={() =>
                                         streamReadAttachmentBytes(
-                                          spacekernel.vfs,
+                                          spacekernel.fs,
                                           {
                                             path: att.path,
                                             conversationRootPath:

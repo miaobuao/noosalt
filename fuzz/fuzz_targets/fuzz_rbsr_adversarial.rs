@@ -188,15 +188,16 @@ fuzz_target!(|data: &[u8]| {
         u.arbitrary::<u64>(),
         u.arbitrary::<u64>(),
     ) {
-        let (t1, u1) = DropQuotaPolicy::ElasticDefault.effective_limits(avail);
+        let (t1, u1) = DropQuotaPolicy::default().effective_limits(avail);
         assert!(u1 <= t1);
-        let (t2, u2) = DropQuotaPolicy::Explicit {
+        let (t2, u2) = DropQuotaPolicy::StrictExplicit {
             max_total_bytes: max_t,
-            max_per_uploader_bytes: max_u,
+            max_per_mailbox_bytes: max_u,
             max_envelope_bytes: 1024,
+            pow_difficulty_bits: 0,
         }
         .effective_limits(avail);
-        assert!(t2 <= max_t && u2 <= max_u);
+        assert!(t2 <= max_t && u2 <= max_u && u2 <= t2);
     }
     if let (Ok(min_raw), Ok(lat_raw)) = (u.arbitrary::<u64>(), u.arbitrary::<u64>())
         && let (Some(mn), Some(lt)) = (NonZeroU64::new(min_raw), NonZeroU64::new(lat_raw))

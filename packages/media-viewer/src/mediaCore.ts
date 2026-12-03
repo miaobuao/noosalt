@@ -952,7 +952,7 @@ export function probeNaturalSize(url: string): Promise<ImageDimensions | null> {
 
 /**
  * Downsample heavy images (> 4MP or edge > 2400px) in memory for inline chat thumbnails
- * without writing any extra thumbnail file to VFS.
+ * without writing any extra thumbnail file to FS.
  */
 export async function createDisplayThumbnailUrl(
   blob: Blob,

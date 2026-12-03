@@ -3,18 +3,18 @@ import {
   SpaceKernelError,
   normalizeUserHex,
   readMemberAliasesFile,
-  readSelfProfileFromVfs,
+  readSelfProfileFromFs,
   resolvePersonalSpaceHex,
-  resolveSpaceMembersFromVfs,
+  resolveSpaceMembersFromFs,
   type ProcessMetaSnapshot,
-  type ProfileVfsSubset,
+  type ProfileFsSubset,
   type SpaceKernelApi,
   type SrvCallRequest,
 } from "@spacekernel/sdk";
 
 interface WorkerSpaceKernelApi {
   meta: ProcessMetaSnapshot;
-  vfs: ProfileVfsSubset;
+  fs: ProfileFsSubset;
   srv: SpaceKernelApi["srv"];
 }
 
@@ -93,11 +93,11 @@ async function boot(): Promise<void> {
           const spaceHex = optionalSpaceHex(req.params.spaceHex);
           const pHex = resolvePersonalSpaceHex(api);
           const aliases = pHex
-            ? await readMemberAliasesFile(api.vfs, pHex, {
+            ? await readMemberAliasesFile(api.fs, pHex, {
                 signal: req.signal,
               }).catch(() => ({} as Record<string, string>))
             : ({} as Record<string, string>);
-          const members = await resolveSpaceMembersFromVfs(api, {
+          const members = await resolveSpaceMembersFromFs(api, {
             spaceHex,
             aliases,
             signal: req.signal,
@@ -112,11 +112,11 @@ async function boot(): Promise<void> {
             : 25;
           const pHex = resolvePersonalSpaceHex(api);
           const aliases = pHex
-            ? await readMemberAliasesFile(api.vfs, pHex, {
+            ? await readMemberAliasesFile(api.fs, pHex, {
                 signal: req.signal,
               }).catch(() => ({} as Record<string, string>))
             : ({} as Record<string, string>);
-          const members = await resolveSpaceMembersFromVfs(api, {
+          const members = await resolveSpaceMembersFromFs(api, {
             spaceHex,
             aliases,
             signal: req.signal,
@@ -134,7 +134,7 @@ async function boot(): Promise<void> {
         }
         case "getSelfProfile": {
           const spaceHex = optionalSpaceHex(req.params.spaceHex);
-          const profile = await readSelfProfileFromVfs(api, {
+          const profile = await readSelfProfileFromFs(api, {
             spaceHex,
             signal: req.signal,
           });
@@ -143,7 +143,7 @@ async function boot(): Promise<void> {
         case "listAliases": {
           const pHex = resolvePersonalSpaceHex(api);
           const aliases = pHex
-            ? await readMemberAliasesFile(api.vfs, pHex, {
+            ? await readMemberAliasesFile(api.fs, pHex, {
                 signal: req.signal,
               })
             : ({} as Record<string, string>);
@@ -162,7 +162,7 @@ async function boot(): Promise<void> {
           }
           const pHex = resolvePersonalSpaceHex(api);
           const aliases = pHex
-            ? await readMemberAliasesFile(api.vfs, pHex, {
+            ? await readMemberAliasesFile(api.fs, pHex, {
                 signal: req.signal,
               })
             : ({} as Record<string, string>);

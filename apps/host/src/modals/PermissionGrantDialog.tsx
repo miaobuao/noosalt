@@ -69,7 +69,7 @@ export function PermissionGrantDialog(props: PermissionGrantDialogProps) {
 
   const isMountTarget = () =>
     props.request?.target.kind === "capability" &&
-    props.request.target.key.startsWith("vfs:mount:");
+    props.request.target.key.startsWith("fs:mount:");
 
   const toggleSpace = (hex: string) => {
     const cur = selectedSpaceHexes();

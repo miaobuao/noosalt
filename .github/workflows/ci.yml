@@ -282,7 +282,7 @@ jobs:
           cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
           cargo clippy -p node-bootstrap -p host-wasm --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,host-wasm/web-lazy-sys-apps --locked -- -D warnings
           ! cargo tree -p host-wasm --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq '\b(bashkit|space-shell|loro)\b'
-          node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p host-wasm -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked
+          node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p host-wasm -p space-os -p space-shell -p space-shell-wasm -p space-fs --lib --target wasm32-unknown-unknown --locked
 
       - name: Run real-browser Web storage (IndexedDB, OPFS Dedicated Worker, Web Locks & Keyhost) tests
         shell: bash

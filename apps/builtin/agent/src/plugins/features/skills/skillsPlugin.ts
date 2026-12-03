@@ -16,7 +16,7 @@ export interface SkillsService {
 const MAX_SKILLS_SECTION_BYTES = 6 * 1024;
 
 export function createSkillsPlugin(
-  vfs: Pick<SpaceKernelApi["vfs"], "readdir" | "readText">,
+  fs: Pick<SpaceKernelApi["fs"], "readdir" | "readText">,
   opts?: { onUpdate?: () => void },
 ): Plugin {
   return {
@@ -44,7 +44,7 @@ export function createSkillsPlugin(
             description: skill.description,
             pluginId: "feature:skills",
             handler: async (args, { threadId }) => {
-              const raw = await vfs.readText(skill.path);
+              const raw = await fs.readText(skill.path);
               const { body } = parseSkillFrontmatter(raw);
               const cleanArgs = args.trim();
               await delegation.sendUserMessage(threadId, {
@@ -65,7 +65,7 @@ export function createSkillsPlugin(
       const refresh = async () => {
         const mounts = workspace.getMounts();
         try {
-          skills = await discoverAllSkills(vfs, {
+          skills = await discoverAllSkills(fs, {
             hasHomeMount: config.hasHomeMount(),
             ctxMounts: mounts,
           });
@@ -94,7 +94,7 @@ export function createSkillsPlugin(
             return formatSkillsContextXml(skills) || null;
           }
           try {
-            const scoped = await discoverAllSkills(vfs, {
+            const scoped = await discoverAllSkills(fs, {
               hasHomeMount: config.hasHomeMount(),
               ctxMounts: workspace.getMounts(),
               workspaceRoots: resolved.mountedRoots,

@@ -24,7 +24,7 @@
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/data/.config/agent",
               "mode": "rw"

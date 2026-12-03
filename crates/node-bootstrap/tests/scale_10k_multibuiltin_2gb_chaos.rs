@@ -1,7 +1,7 @@
 //! High-Scale Multi-Builtin Chaos Battlefield & Multi-GiB Streaming Blob Stress Suite.
 //!
 //! Exercises the real production stack (`SqliteRawStore`, `LocalNode`, `FabricNode`,
-//! `SpaceOs`, `ProcessManager` with real embedded system apps, and `SpaceVfsBackend`)
+//! `SpaceOs`, `ProcessManager` with real embedded system apps, and `SpaceFsBackend`)
 //! across five simultaneous collision warzones:
 //!
 //! - **Warzone A (Chat + Board + Media Viewer)**: Concurrent channel creation, multimodal
@@ -9,7 +9,7 @@
 //!   domains, >64-tip whiteboard `Mergeable(64)` grouped tip-reduce, and ephemeral flood.
 //! - **Warzone B (Files + Text Editor + Markdown + Agent)**: Overlapping directory `mkdir`,
 //!   cycle-inducing concurrent `rename` races, `remove` vs child-write races, concurrent
-//!   same-path `File` writes asserting fail-closed `VfsError::Conflict`, plus concurrent
+//!   same-path `File` writes asserting fail-closed `FsError::Conflict`, plus concurrent
 //!   Markdown & Agent append logs.
 //! - **Warzone C (Members + Settings + App Store)**: Real `ProcessManager` spawning compiled
 //!   system apps, picked directory handles surviving renames, hot capability revocation via
@@ -63,7 +63,11 @@ use peer_fabric::{
     ProtocolFlags, SPACEKERNEL_ALPN, SessionHandshakeAckV1, SpaceId, StorageClass,
     StreamOpenHeaderV1,
 };
+use space_fs::{
+    FsBackend, FsError, FsLogEventContent, FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsPath,
+};
 use space_os::SpaceOs;
+use space_os::fs::SpaceFsBackend;
 use space_os::projectors::LogPayloadV1;
 use space_os::runtime_services::grants::HandleResourceKind;
 use space_os::runtime_services::instances::LaunchOrigin;
@@ -72,11 +76,6 @@ use space_os::runtime_services::model::{
 };
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
-use space_os::vfs::SpaceVfsBackend;
-use space_vfs::{
-    VfsBackend, VfsError, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection,
-    VfsPath,
-};
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -769,8 +768,8 @@ impl BattlefieldNode {
         self.tasks = tasks;
     }
 
-    fn backend(&self, domain: AccessDomainId) -> SpaceVfsBackend {
-        SpaceVfsBackend::for_domain(Arc::clone(&self.fabric) as Arc<dyn FabricDataPlane>, domain)
+    fn backend(&self, domain: AccessDomainId) -> SpaceFsBackend {
+        SpaceFsBackend::for_domain(Arc::clone(&self.fabric) as Arc<dyn FabricDataPlane>, domain)
     }
 
     fn shutdown(&mut self) {
@@ -794,8 +793,8 @@ struct ChaosScaleProfile {
 }
 
 async fn stream_write_deterministic_file(
-    backend: &SpaceVfsBackend,
-    path: &VfsPath,
+    backend: &SpaceFsBackend,
+    path: &FsPath,
     seed: u64,
     total_bytes: u64,
 ) -> String {
@@ -983,7 +982,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         }
     }
 
-    // 2. Owner creates the root Space with standard VFS layout (`/data`, `/apps`, `/data/Chats`, `/data/Files`).
+    // 2. Owner creates the root Space with standard FS layout (`/data`, `/apps`, `/data/Chats`, `/data/Files`).
     let space_id = SpaceId::from_bytes(seed32(0xDD, 1));
     let domain = space_id.default_domain();
     nodes[OWNER_IDX]
@@ -1016,7 +1015,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         "/data/Agent/threads",
     ] {
         owner_backend
-            .mkdir(&VfsPath::parse(dir).expect("dir path"))
+            .mkdir(&FsPath::parse(dir).expect("dir path"))
             .await
             .expect("mkdir seed");
     }
@@ -1185,10 +1184,10 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
     // 5. WARZONE E (Part 1): Launch concurrent REAL multi-hundred-MiB / dual-2GiB streaming writes
     //    on Owner's real on-disk SqliteRawStore IN PARALLEL with aborted upload + quota ceiling +
     //    Warzones A/B/C/D!
-    let large_paths: Vec<(VfsPath, u64)> = (0..profile.concurrent_large_blobs)
+    let large_paths: Vec<(FsPath, u64)> = (0..profile.concurrent_large_blobs)
         .map(|i| {
             (
-                VfsPath::parse(&format!("/data/Files/media/stream-blob-{i}.bin")).expect("p"),
+                FsPath::parse(&format!("/data/Files/media/stream-blob-{i}.bin")).expect("p"),
                 0xBEEF_0000_u64.wrapping_add(i as u64),
             )
         })
@@ -1199,7 +1198,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
     let large_stream_task = tokio::spawn(async move {
         let mut futs = Vec::new();
         for (path, seed) in large_paths_for_task {
-            let b = SpaceVfsBackend::for_domain(Arc::clone(&large_writer_fab), domain);
+            let b = SpaceFsBackend::for_domain(Arc::clone(&large_writer_fab), domain);
             futs.push(tokio::spawn(async move {
                 let rid = stream_write_deterministic_file(&b, &path, seed, large_blob_bytes).await;
                 (path, seed, rid)
@@ -1213,7 +1212,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
     });
 
     // Concurrently run an aborted streaming write + GC reclamation on Owner's SqliteRawStore!
-    let aborted_path = VfsPath::parse("/data/Files/media/aborted-upload.bin").expect("p");
+    let aborted_path = FsPath::parse("/data/Files/media/aborted-upload.bin").expect("p");
     let aborted_target = owner_backend
         .begin_streaming_write(&aborted_path, None, BlobCompressionPolicy::Off)
         .await
@@ -1242,7 +1241,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             .read(&aborted_path)
             .await
             .expect_err("aborted file must not exist"),
-        VfsError::NotFound
+        FsError::NotFound
     );
     let _ = nodes[OWNER_IDX]
         .local
@@ -1331,7 +1330,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         let pm_backend = nodes[PM_IDX].backend(domain);
         pm_backend
             .write(
-                &VfsPath::parse("/data/Files/a/handle-target.txt").expect("p"),
+                &FsPath::parse("/data/Files/a/handle-target.txt").expect("p"),
                 b"handle-survives-rename",
             )
             .await
@@ -1353,7 +1352,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             proc_ref
                 .namespace
                 .read(
-                    &VfsPath::parse(&format!("{}/handle-target.txt", picked.handle.path))
+                    &FsPath::parse(&format!("{}/handle-target.txt", picked.handle.path))
                         .expect("p"),
                 )
                 .await
@@ -1379,7 +1378,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             proc_ref
                 .namespace
                 .read(
-                    &VfsPath::parse(&format!("{}/handle-target.txt", picked.handle.path))
+                    &FsPath::parse(&format!("{}/handle-target.txt", picked.handle.path))
                         .expect("p"),
                 )
                 .await
@@ -1474,33 +1473,33 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         }
     }
 
-    let messages_log = VfsPath::parse("/data/Chats/general/messages").expect("p");
-    let exile_channel_log = VfsPath::parse("/data/Chats/exile-only/messages").expect("p");
-    let random_log = VfsPath::parse("/data/Chats/random/messages").expect("p");
-    let board_ops = VfsPath::parse("/data/Chats/general/boards/b0/ops").expect("p");
-    let hot_react_log = VfsPath::parse("/data/Chats/general/reactions/shard-0").expect("p");
-    let md_log = VfsPath::parse("/data/Markdown/spec.md.log").expect("p");
-    let agent_log = VfsPath::parse("/data/Agent/threads/t0.log").expect("p");
-    let conflict_file = VfsPath::parse("/data/Files/shared-note.txt").expect("p");
+    let messages_log = FsPath::parse("/data/Chats/general/messages").expect("p");
+    let exile_channel_log = FsPath::parse("/data/Chats/exile-only/messages").expect("p");
+    let random_log = FsPath::parse("/data/Chats/random/messages").expect("p");
+    let board_ops = FsPath::parse("/data/Chats/general/boards/b0/ops").expect("p");
+    let hot_react_log = FsPath::parse("/data/Chats/general/reactions/shard-0").expect("p");
+    let md_log = FsPath::parse("/data/Markdown/spec.md.log").expect("p");
+    let agent_log = FsPath::parse("/data/Agent/threads/t0.log").expect("p");
+    let conflict_file = FsPath::parse("/data/Files/shared-note.txt").expect("p");
 
     owner_backend
-        .create_log(&messages_log, VfsLogFlags::default())
+        .create_log(&messages_log, FsLogFlags::default())
         .await
         .expect("seed general");
     owner_backend
-        .create_log(&exile_channel_log, VfsLogFlags::default())
+        .create_log(&exile_channel_log, FsLogFlags::default())
         .await
         .expect("seed exile-only channel");
     owner_backend
-        .create_log(&board_ops, VfsLogFlags::default())
+        .create_log(&board_ops, FsLogFlags::default())
         .await
         .expect("seed board");
     owner_backend
-        .create_log(&md_log, VfsLogFlags::default())
+        .create_log(&md_log, FsLogFlags::default())
         .await
         .expect("seed md");
     owner_backend
-        .create_log(&agent_log, VfsLogFlags::default())
+        .create_log(&agent_log, FsLogFlags::default())
         .await
         .expect("seed agent");
 
@@ -1523,22 +1522,20 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
 
         // Concurrent `create_log` races across ALL 6 Builtin AppendLogs under partitioned islands!
         let _ = backend
-            .create_log(&messages_log, VfsLogFlags::default())
+            .create_log(&messages_log, FsLogFlags::default())
             .await;
+        let _ = backend.create_log(&random_log, FsLogFlags::default()).await;
         let _ = backend
-            .create_log(&random_log, VfsLogFlags::default())
+            .create_log(&hot_react_log, FsLogFlags::default())
             .await;
-        let _ = backend
-            .create_log(&hot_react_log, VfsLogFlags::default())
-            .await;
-        let _ = backend.create_log(&board_ops, VfsLogFlags::default()).await;
-        let _ = backend.create_log(&md_log, VfsLogFlags::default()).await;
-        let _ = backend.create_log(&agent_log, VfsLogFlags::default()).await;
+        let _ = backend.create_log(&board_ops, FsLogFlags::default()).await;
+        let _ = backend.create_log(&md_log, FsLogFlags::default()).await;
+        let _ = backend.create_log(&agent_log, FsLogFlags::default()).await;
 
         // Multimodal attachment (PNG / WAV / 160 KiB binary) + chat message.
         let body = match idx % 3 {
             0 => {
-                let p = VfsPath::parse(&format!("/data/Chats/general/attachments/n{idx:03}.png"))
+                let p = FsPath::parse(&format!("/data/Chats/general/attachments/n{idx:03}.png"))
                     .expect("p");
                 let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
                 bytes.resize(8 * 1024, idx_u8.wrapping_mul(19).wrapping_add(1));
@@ -1546,7 +1543,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                 format!("chat:png:n{idx:03}")
             }
             1 => {
-                let p = VfsPath::parse(&format!("/data/Chats/general/attachments/v{idx:03}.wav"))
+                let p = FsPath::parse(&format!("/data/Chats/general/attachments/v{idx:03}.wav"))
                     .expect("p");
                 let mut bytes = b"RIFF\x00\x40\x00\x00WAVEfmt ".to_vec();
                 bytes.resize(16 * 1024, idx_u8.wrapping_mul(29).wrapping_add(5));
@@ -1554,7 +1551,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                 format!("chat:wav:n{idx:03}")
             }
             _ => {
-                let p = VfsPath::parse(&format!("/data/Chats/general/attachments/b{idx:03}.bin"))
+                let p = FsPath::parse(&format!("/data/Chats/general/attachments/b{idx:03}.bin"))
                     .expect("p");
                 let mut bytes = vec![0u8; 160 * 1024];
                 fill_deterministic_range(0xA77A_0000 + idx as u64, 0, &mut bytes);
@@ -1620,7 +1617,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                     &ev.subkey_owner_hex,
                     &ev.subkey_nonce_hex,
                     &ev.active_record_hexes,
-                    VfsLogMutationOp::Edit(edited.as_bytes().to_vec()),
+                    FsLogMutationOp::Edit(edited.as_bytes().to_vec()),
                 )
                 .await
                 .expect("edit own rx");
@@ -1632,7 +1629,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                     &ev.subkey_owner_hex,
                     &ev.subkey_nonce_hex,
                     &ev.active_record_hexes,
-                    VfsLogMutationOp::Redact,
+                    FsLogMutationOp::Redact,
                 )
                 .await
                 .expect("redact own rx");
@@ -1657,22 +1654,22 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         expected_agent_ops.insert(ag_entry);
 
         // Per-editor file inside `/data/Files/a` and `/data/Files/b` plus concurrent cycle-inducing renames!
-        let f_in_a = VfsPath::parse(&format!("/data/Files/a/doc-{idx:03}.txt")).expect("p");
+        let f_in_a = FsPath::parse(&format!("/data/Files/a/doc-{idx:03}.txt")).expect("p");
         let _ = backend
             .write(&f_in_a, format!("doc-a-{idx}").as_bytes())
             .await;
         if idx == 1 {
             let _ = backend
                 .rename(
-                    &VfsPath::parse("/data/Files/a").expect("p"),
-                    &VfsPath::parse("/data/Files/b/moved-a").expect("p"),
+                    &FsPath::parse("/data/Files/a").expect("p"),
+                    &FsPath::parse("/data/Files/b/moved-a").expect("p"),
                 )
                 .await;
         } else if idx == 2 {
             let _ = backend
                 .rename(
-                    &VfsPath::parse("/data/Files/b").expect("p"),
-                    &VfsPath::parse("/data/Files/a/moved-b").expect("p"),
+                    &FsPath::parse("/data/Files/b").expect("p"),
+                    &FsPath::parse("/data/Files/a/moved-b").expect("p"),
                 )
                 .await;
         }
@@ -1871,13 +1868,13 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         rss_after_step8_sync.unwrap_or(0) as f64 / (1024.0 * 1024.0)
     ));
 
-    // Verify Text Editor concurrent regular-File write deterministically surfaces `VfsError::Conflict`!
+    // Verify Text Editor concurrent regular-File write deterministically surfaces `FsError::Conflict`!
     assert_eq!(
         owner_backend
             .read(&conflict_file)
             .await
             .expect_err("concurrent regular-file writes MUST fail closed with Conflict"),
-        VfsError::Conflict
+        FsError::Conflict
     );
 
     // 9. WARZONE C (Part 2): Mid-storm governance mutations on the FULL 300 / 10,000-member Space!
@@ -1975,7 +1972,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
     //         into the next epoch, finish & commit, AND verify FastCDC dedup + overwrite + GC!
     {
         let cross_epoch_path =
-            VfsPath::parse("/data/Files/media/cross-epoch-stream.bin").expect("p");
+            FsPath::parse("/data/Files/media/cross-epoch-stream.bin").expect("p");
         let cross_target = owner_backend
             .begin_streaming_write(&cross_epoch_path, None, BlobCompressionPolicy::Off)
             .await
@@ -2010,8 +2007,8 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         assert_eq!(got_tail.data(), exp_tail.as_slice());
 
         // FastCDC 1%-edit incremental dedup + overwrite + conservative GC reclamation!
-        let dedup_v1 = VfsPath::parse("/data/Files/media/dedup-base.bin").expect("p");
-        let dedup_v2 = VfsPath::parse("/data/Files/media/dedup-delta.bin").expect("p");
+        let dedup_v1 = FsPath::parse("/data/Files/media/dedup-base.bin").expect("p");
+        let dedup_v2 = FsPath::parse("/data/Files/media/dedup-delta.bin").expect("p");
         let mut base_bytes = vec![0u8; 6 * 1024 * 1024];
         fill_deterministic_range(0xDED0, 0, &mut base_bytes);
         owner_backend
@@ -2178,7 +2175,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         );
         let while_revoked_exile_events = nodes[REJOIN_IDX]
             .backend(domain)
-            .read_log(&exile_channel_log, None, 32, VfsLogReadDirection::Forward)
+            .read_log(&exile_channel_log, None, 32, FsLogReadDirection::Forward)
             .await
             .map(|p| p.events)
             .unwrap_or_default();
@@ -2213,13 +2210,13 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             .expect("REJOIN_IDX sync after re-admission");
         let rejoin_exile_events = nodes[REJOIN_IDX]
             .backend(domain)
-            .read_log(&exile_channel_log, None, 32, VfsLogReadDirection::Forward)
+            .read_log(&exile_channel_log, None, 32, FsLogReadDirection::Forward)
             .await
             .expect("re-admitted active member reads full domain history")
             .events;
         assert_eq!(rejoin_exile_events.len(), 1);
         let owner_exile_events = owner_backend
-            .read_log(&exile_channel_log, None, 32, VfsLogReadDirection::Forward)
+            .read_log(&exile_channel_log, None, 32, FsLogReadDirection::Forward)
             .await
             .expect("owner reads exiled-epoch secret");
         assert_eq!(owner_exile_events.events.len(), 1);
@@ -2579,7 +2576,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                     &own_hex,
                     &nonce_hex,
                     &active_hexes,
-                    VfsLogMutationOp::Edit(b"forged-by-pm".to_vec()),
+                    FsLogMutationOp::Edit(b"forged-by-pm".to_vec()),
                 )
                 .await
                 .is_err(),
@@ -2802,7 +2799,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             let chunk = reader_backend
                 .read_range(large_path, off, 4096)
                 .await
-                .expect("range-selective VFS read_range across Merkle B-tree MUST succeed");
+                .expect("range-selective FS read_range across Merkle B-tree MUST succeed");
             assert_eq!(chunk.data().len(), 4096);
             assert_eq!(
                 chunk.data(),
@@ -2898,17 +2895,17 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         let b = nodes[idx].backend(domain);
 
         let gen_events = b
-            .read_log(&messages_log, None, 2000, VfsLogReadDirection::Forward)
+            .read_log(&messages_log, None, 2000, FsLogReadDirection::Forward)
             .await
             .expect("read converged general");
         let gen_bodies: BTreeSet<String> = gen_events
             .events
             .iter()
             .filter_map(|e| match &e.content {
-                VfsLogEventContent::Active(bytes) => {
+                FsLogEventContent::Active(bytes) => {
                     Some(String::from_utf8(bytes.clone()).expect("utf8"))
                 }
-                VfsLogEventContent::Redacted => None,
+                FsLogEventContent::Redacted => None,
             })
             .collect();
         for exp in &expected_general_msgs {
@@ -2931,17 +2928,17 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         }
 
         let board_events = b
-            .read_log(&board_ops, None, 4000, VfsLogReadDirection::Forward)
+            .read_log(&board_ops, None, 4000, FsLogReadDirection::Forward)
             .await
             .expect("read converged board");
         let board_bodies: BTreeSet<String> = board_events
             .events
             .iter()
             .filter_map(|e| match &e.content {
-                VfsLogEventContent::Active(bytes) => {
+                FsLogEventContent::Active(bytes) => {
                     Some(String::from_utf8(bytes.clone()).expect("utf8"))
                 }
-                VfsLogEventContent::Redacted => None,
+                FsLogEventContent::Redacted => None,
             })
             .collect();
         for exp in &expected_board_ops {
@@ -2960,17 +2957,17 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         }
 
         let md_events = b
-            .read_log(&md_log, None, 1000, VfsLogReadDirection::Forward)
+            .read_log(&md_log, None, 1000, FsLogReadDirection::Forward)
             .await
             .expect("read converged md");
         let md_bodies: BTreeSet<String> = md_events
             .events
             .iter()
             .filter_map(|e| match &e.content {
-                VfsLogEventContent::Active(bytes) => {
+                FsLogEventContent::Active(bytes) => {
                     Some(String::from_utf8(bytes.clone()).expect("utf8"))
                 }
-                VfsLogEventContent::Redacted => None,
+                FsLogEventContent::Redacted => None,
             })
             .collect();
         assert_eq!(md_bodies, expected_md_ops);
@@ -2981,17 +2978,17 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         }
 
         let ag_events = b
-            .read_log(&agent_log, None, 1000, VfsLogReadDirection::Forward)
+            .read_log(&agent_log, None, 1000, FsLogReadDirection::Forward)
             .await
             .expect("read converged agent");
         let ag_bodies: BTreeSet<String> = ag_events
             .events
             .iter()
             .filter_map(|e| match &e.content {
-                VfsLogEventContent::Active(bytes) => {
+                FsLogEventContent::Active(bytes) => {
                     Some(String::from_utf8(bytes.clone()).expect("utf8"))
                 }
-                VfsLogEventContent::Redacted => None,
+                FsLogEventContent::Redacted => None,
             })
             .collect();
         assert_eq!(ag_bodies, expected_agent_ops);
@@ -3005,17 +3002,17 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         }
 
         let rx_events = b
-            .read_log(&hot_react_log, None, 1000, VfsLogReadDirection::Forward)
+            .read_log(&hot_react_log, None, 1000, FsLogReadDirection::Forward)
             .await
             .expect("read converged reactions");
         let mut active_rx = BTreeSet::new();
         let mut redacted_rx = 0usize;
         for e in &rx_events.events {
             match &e.content {
-                VfsLogEventContent::Active(bytes) => {
+                FsLogEventContent::Active(bytes) => {
                     active_rx.insert(String::from_utf8(bytes.clone()).expect("utf8"));
                 }
-                VfsLogEventContent::Redacted => redacted_rx += 1,
+                FsLogEventContent::Redacted => redacted_rx += 1,
             }
         }
         assert_eq!(active_rx, expected_active_reactions);
@@ -3031,7 +3028,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
 
         // Verify Files directory tree converged identically across all honest nodes (zero cycles!).
         let files_entries: Vec<(String, _)> = b
-            .readdir(&VfsPath::parse("/data/Files").expect("p"))
+            .readdir(&FsPath::parse("/data/Files").expect("p"))
             .await
             .expect("readdir /data/Files")
             .into_iter()
@@ -3050,17 +3047,17 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
     // Verify revoked traitor NEVER learned any post-rotation secret or message!
     let kicked_gen = nodes[KICKED_IDX]
         .backend(domain)
-        .read_log(&messages_log, None, 2000, VfsLogReadDirection::Forward)
+        .read_log(&messages_log, None, 2000, FsLogReadDirection::Forward)
         .await
         .expect("kicked local read");
     let kicked_bodies: BTreeSet<String> = kicked_gen
         .events
         .iter()
         .filter_map(|e| match &e.content {
-            VfsLogEventContent::Active(bytes) => {
+            FsLogEventContent::Active(bytes) => {
                 Some(String::from_utf8(bytes.clone()).expect("utf8"))
             }
-            VfsLogEventContent::Redacted => None,
+            FsLogEventContent::Redacted => None,
         })
         .collect();
     assert!(

@@ -9,9 +9,9 @@ import {
 } from "../editDiff.ts";
 import { normalizeWritablePath } from "../pathPolicy.ts";
 import type { FsObservationTracker } from "./observationTracker.ts";
-import { ensureParentDirs } from "./vfsTraversal.ts";
+import { ensureParentDirs } from "./fsTraversal.ts";
 
-export type WriteToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "writeText" | "mkdir">;
+export type WriteToolFs = Pick<SpaceKernelApi["fs"], "readText" | "writeText" | "mkdir">;
 
 export interface WriteToolOptions {
   threadId?: string;
@@ -28,7 +28,7 @@ export const WRITE_TOOL_PARAMETERS = obj({
 });
 
 export async function previewWriteDiff(
-  vfs: Pick<SpaceKernelApi["vfs"], "readText">,
+  fs: Pick<SpaceKernelApi["fs"], "readText">,
   args: Record<string, unknown>,
   defaultCwd?: string | null,
 ): Promise<UnifiedDiffResult | undefined> {
@@ -37,7 +37,7 @@ export async function previewWriteDiff(
     const target = normalizeWritablePath(args.path, defaultCwd);
     let before = "";
     try {
-      before = await vfs.readText(target);
+      before = await fs.readText(target);
     } catch {
       before = "";
     }
@@ -48,7 +48,7 @@ export async function previewWriteDiff(
 }
 
 export function createWriteTool(
-  vfs: WriteToolVfs,
+  fs: WriteToolFs,
   options: WriteToolOptions = {},
 ): AgentTool<any> {
   const observationThreadId = options.threadId ?? "default";
@@ -64,13 +64,13 @@ export function createWriteTool(
         if (signal?.aborted) throw new Error("Operation aborted");
         let before = "";
         try {
-          before = await vfs.readText(target);
+          before = await fs.readText(target);
         } catch {
           before = "";
         }
-        await ensureParentDirs(vfs, target);
+        await ensureParentDirs(fs, target);
         if (signal?.aborted) throw new Error("Operation aborted");
-        await vfs.writeText(target, params.content);
+        await fs.writeText(target, params.content);
         options.observationTracker?.recordRead(observationThreadId, target, params.content);
         const diffRes = generateUnifiedDiff(before, params.content, target);
         return {

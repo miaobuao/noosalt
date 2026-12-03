@@ -372,9 +372,9 @@ pub(super) async fn ensure_root_space_initialized(
             .await
             .map_err(|e| ClientError::from_fabric("create space domain", &e))?;
     }
-    let layout = crate::vfs::ensure_volume_layout(fabric, domain, Some(parsed_name), owner, None)
+    let layout = crate::fs::ensure_volume_layout(fabric, domain, Some(parsed_name), owner, None)
         .await
-        .map_err(|e| ClientError::from_vfs("init volume layout", &e))?;
+        .map_err(|e| ClientError::from_fs("init volume layout", &e))?;
 
     Ok(layout.domain_root)
 }

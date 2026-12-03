@@ -11,9 +11,9 @@ pub(crate) use bundle::{
     collect_tree_entries, guess_bundle_mime, load_safe_icon_data_url, require_valid_package_icon,
 };
 pub use capability_lattice::{
-    Actor, CapabilitySecurityFlags, CapabilityTier, ContractId, ContractPattern, GrantedCapability,
-    HttpHostPattern, IoGrant, KernelContract, MediaDeviceScope, PackageRef, SpaceMountGrant,
-    SrvGrant, UnitSubject, VfsGrant, VfsMountMode, capability_tier, http_host_matches_pattern,
+    Actor, CapabilitySecurityFlags, CapabilityTier, ContractId, ContractPattern, FsGrant,
+    FsMountMode, GrantedCapability, HttpHostPattern, IoGrant, KernelContract, MediaDeviceScope,
+    PackageRef, SpaceMountGrant, SrvGrant, UnitSubject, capability_tier, http_host_matches_pattern,
     parse_capability_set, validate_capability_invariants, validate_http_host_pattern,
     validate_package_id, validate_semver,
 };
@@ -35,9 +35,9 @@ pub const CONTRACT_BUILDER_STATIC: &str = "sys.builder.static@1";
 pub const CONTRACT_BUILDER_TSX: &str = "sys.builder.tsx@1";
 
 // Three-plane declarative manifest capability identifiers:
-// Plane 1 (Data / VFS):
-pub const CAP_VFS_MOUNT: &str = "vfs:mount";
-pub const CAP_VFS_LOCAL: &str = "vfs:local";
+// Plane 1 (Data / FS):
+pub const CAP_FS_MOUNT: &str = "fs:mount";
+pub const CAP_FS_LOCAL: &str = "fs:local";
 // Plane 2 (Service & Control / `/srv`):
 pub const CAP_SRV_CONNECT: &str = "srv:connect";
 // Plane 3 (External Physical Boundary I/O):

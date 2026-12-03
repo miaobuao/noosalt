@@ -2,8 +2,8 @@ import { For, Show, createEffect, createSignal } from "solid-js";
 import {
   localizeError,
   spacekernel,
-  type VfsLogEvent,
-  type VfsNodeKind,
+  type FsLogEvent,
+  type FsNodeKind,
 } from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
@@ -21,7 +21,7 @@ import type { FilesDict } from "../locales";
 export interface FileInspectorTarget {
   fullPath: string;
   name: string;
-  kind: VfsNodeKind;
+  kind: FsNodeKind;
   size?: number;
 }
 
@@ -74,7 +74,7 @@ export function FileInspectorModal(props: FileInspectorModalProps) {
   const [isBinary, setIsBinary] = createSignal(false);
   const [totalSize, setTotalSize] = createSignal<number | null>(null);
   const [truncated, setTruncated] = createSignal(false);
-  const [logEvents, setLogEvents] = createSignal<VfsLogEvent[]>([]);
+  const [logEvents, setLogEvents] = createSignal<FsLogEvent[]>([]);
   const [nextCursor, setNextCursor] = createSignal<string | null>(null);
   const [copiedPath, setCopiedPath] = createSignal(false);
 
@@ -93,7 +93,7 @@ export function FileInspectorModal(props: FileInspectorModalProps) {
 
     try {
       if (t.kind === "AppendLog") {
-        const page = await spacekernel.vfs.readLog(t.fullPath, {
+        const page = await spacekernel.fs.log.read(t.fullPath, {
           direction: "Backward",
           limit: 64,
         });
@@ -103,7 +103,7 @@ export function FileInspectorModal(props: FileInspectorModalProps) {
         return;
       }
 
-      const handleId = await spacekernel.vfs.open(t.fullPath, { writable: false });
+      const handleId = await spacekernel.fs.open(t.fullPath, { writable: false });
       try {
         const chunks: Uint8Array[] = [];
         let offset = 0;
@@ -111,7 +111,7 @@ export function FileInspectorModal(props: FileInspectorModalProps) {
         let hitLimit = false;
         while (offset < MAX_TEXT_PREVIEW_BYTES) {
           const toRead = Math.min(READ_CHUNK_BYTES, MAX_TEXT_PREVIEW_BYTES - offset);
-          const chunk = await spacekernel.vfs.readRange(handleId, offset, toRead);
+          const chunk = await spacekernel.fs.readRange(handleId, offset, toRead);
           if (typeof chunk.totalSize === "number") {
             knownTotal = chunk.totalSize;
           }
@@ -138,7 +138,7 @@ export function FileInspectorModal(props: FileInspectorModalProps) {
         setIsBinary(decoded.isBinary);
         setTextContent(decoded.isBinary ? null : decoded.text);
       } finally {
-        await spacekernel.vfs.close(handleId).catch(() => {});
+        await spacekernel.fs.close(handleId).catch(() => {});
       }
     } catch (err) {
       if (gen !== loadGen) return;
@@ -156,7 +156,7 @@ export function FileInspectorModal(props: FileInspectorModalProps) {
     if (!t || !cursor || loadingMore()) return;
     setLoadingMore(true);
     try {
-      const page = await spacekernel.vfs.readLog(t.fullPath, {
+      const page = await spacekernel.fs.log.read(t.fullPath, {
         direction: "Backward",
         limit: 64,
         cursor,

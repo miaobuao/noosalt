@@ -1,4 +1,4 @@
-import { compareCodeUnits, type SpaceKernelApi, type VfsMountInfo } from "@spacekernel/sdk";
+import { compareCodeUnits, type SpaceKernelApi, type FsMountInfo } from "@spacekernel/sdk";
 import type { ResolvedThreadWorkspace } from "../domain/types.ts";
 import { formatSize, truncateHead, utf8ByteLength } from "../utils/truncate.ts";
 
@@ -13,7 +13,7 @@ export const STATIC_SYSTEM_PROMPT = [
   "Guidelines:",
   "- Respect <runtime_context> (ThreadPolicy and mounted /open/* or /(data|var)/scratch/* roots); never mutate files in read-only/plan mode or inside RO mounts.",
   "- Use read(path) to inspect files, staged attachments, spilled outputs (/var/spill/*), and matching skills listed in <available_skills>.",
-  "- Read a file before editing it, and cite exact VFS paths when reporting findings or changes.",
+  "- Read a file before editing it, and cite exact FS paths when reporting findings or changes.",
   "- Rely on active tool declarations (use load_tools when additional tools are needed).",
 ].join("\n");
 
@@ -32,13 +32,13 @@ export interface InstructionDiscoveryRoot {
 export const MAX_PROJECT_INSTRUCTIONS_BYTES = 12 * 1024;
 export const MAX_TOTAL_PROJECT_INSTRUCTIONS_BYTES = 32 * 1024;
 
-function isVfsMountInfoArray(
-  roots: ReadonlyArray<VfsMountInfo> | ReadonlyArray<InstructionDiscoveryRoot>,
-): roots is ReadonlyArray<VfsMountInfo> {
+function isFsMountInfoArray(
+  roots: ReadonlyArray<FsMountInfo> | ReadonlyArray<InstructionDiscoveryRoot>,
+): roots is ReadonlyArray<FsMountInfo> {
   return roots.length > 0 && "mountPoint" in roots[0]!;
 }
 
-export function isWorkspaceHandleMount(m: VfsMountInfo): boolean {
+export function isWorkspaceHandleMount(m: FsMountInfo): boolean {
   return m.mountPoint.startsWith("/open/") && !m.source.startsWith("handle-import:");
 }
 
@@ -48,13 +48,13 @@ export function isWorkspaceHandleMount(m: VfsMountInfo): boolean {
  *
  * - When given `InstructionDiscoveryRoot[]`, preserves explicit workspace folder
  *   order (primary folder first, then remaining folders in configured order).
- * - When given `VfsMountInfo[]`, filters to `/open/*` workspace folder handles and sorts by `mountPoint`.
+ * - When given `FsMountInfo[]`, filters to `/open/*` workspace folder handles and sorts by `mountPoint`.
  */
 export async function discoverWorkspaceProjectInstructions(
-  api: { vfs: Pick<SpaceKernelApi["vfs"], "readdir" | "readText"> },
-  roots: ReadonlyArray<VfsMountInfo> | ReadonlyArray<InstructionDiscoveryRoot>,
+  api: { fs: Pick<SpaceKernelApi["fs"], "readdir" | "readText"> },
+  roots: ReadonlyArray<FsMountInfo> | ReadonlyArray<InstructionDiscoveryRoot>,
 ): Promise<ProjectInstructionFile[]> {
-  const orderedRoots: InstructionDiscoveryRoot[] = isVfsMountInfoArray(roots)
+  const orderedRoots: InstructionDiscoveryRoot[] = isFsMountInfoArray(roots)
     ? roots
         .filter(isWorkspaceHandleMount)
         .slice()
@@ -79,7 +79,7 @@ export async function discoverWorkspaceProjectInstructions(
   for (const root of orderedRoots) {
     let entries;
     try {
-      entries = await api.vfs.readdir(root.path);
+      entries = await api.fs.readdir(root.path);
     } catch {
       continue;
     }
@@ -89,7 +89,7 @@ export async function discoverWorkspaceProjectInstructions(
     if (!candidate) continue;
     const fullPath = `${root.path}/${candidate.name}`;
     try {
-      const raw = await api.vfs.readText(fullPath);
+      const raw = await api.fs.readText(fullPath);
       const trimmed = raw.trim();
       if (!trimmed) continue;
       const truncated = truncateHead(trimmed, {
@@ -230,7 +230,7 @@ export function formatResolvedWorkspaceSection(
  * when no WorkspaceService thread context is supplied).
  */
 export function formatWorkspaceMountsSection(
-  mounts: ReadonlyArray<VfsMountInfo>,
+  mounts: ReadonlyArray<FsMountInfo>,
   spaceNamesByHex: Readonly<Record<string, string>>,
   activeSpaceName?: string,
 ): string {

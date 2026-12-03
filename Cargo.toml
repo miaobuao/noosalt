@@ -8,7 +8,7 @@ members = [
   "crates/driver-storage",
   "crates/driver-keyhost",
   "crates/peer-fabric",
-  "crates/space-vfs",
+  "crates/space-fs",
   "crates/space-shell",
   "crates/space-shell-wasm",
   "crates/space-os",
@@ -33,7 +33,7 @@ driver-iroh = { path = "crates/driver-iroh" }
 driver-storage = { path = "crates/driver-storage" }
 driver-keyhost = { path = "crates/driver-keyhost" }
 peer-fabric = { path = "crates/peer-fabric" }
-space-vfs = { path = "crates/space-vfs" }
+space-fs = { path = "crates/space-fs" }
 space-shell = { path = "crates/space-shell" }
 space-os = { path = "crates/space-os" }
 sys-apps = { path = "crates/sys-apps" }
@@ -158,7 +158,7 @@ opt-level = 2
 opt-level = 2
 [profile.test.package.peer-fabric]
 opt-level = 2
-[profile.test.package.space-vfs]
+[profile.test.package.space-fs]
 opt-level = 2
 
 # Optimized profile with debug assertions & overflow checks preserved for

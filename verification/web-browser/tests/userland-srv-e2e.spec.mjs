@@ -54,10 +54,10 @@ api.srv.serve("org.e2e.echo@1", {
       if (!h) {
         return { data: { error: "missing handle" } };
       }
-      const content = await api.vfs.readText(h.path);
+      const content = await api.fs.readText(h.path);
       let writeBlocked = false;
       try {
-        await api.vfs.writeText(h.path, "mutated-by-provider");
+        await api.fs.writeText(h.path, "mutated-by-provider");
       } catch {
         writeBlocked = true;
       }
@@ -72,7 +72,7 @@ api.srv.serve("org.e2e.echo@1", {
     }
     if (req.method === "readRawPath") {
       try {
-        const text = await api.vfs.readText(String(req.params.path || ""));
+        const text = await api.fs.readText(String(req.params.path || ""));
         return { data: { readable: true, text } };
       } catch (err) {
         return { data: { readable: false, code: String(err && err.code || "Error") } };
@@ -159,7 +159,7 @@ function makeCallerManifest() {
             launchType: "singleton",
             capabilities: [
               {
-                id: "vfs:mount",
+                id: "fs:mount",
                 arguments: { path: "/data", mode: "rw" },
                 reason: { en: "Read and write files to share over /srv", zh: "读写文件并通过 /srv 共享句柄" },
               },
@@ -232,7 +232,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     const personal = spaces.find((s) => s.isPersonal);
     if (!shared) throw new Error("SrvSpace not found in spaces.list");
     if (!personal) throw new Error("Personal Space not found in spaces.list");
-    await globalThis.spacekernel.vfs.writeText(
+    await globalThis.spacekernel.fs.writeText(
       `/spaces/${personal.spaceHex}/data/.config/members/aliases.json`,
       JSON.stringify({ schema_version: 1, aliases: { [peer]: { alias: "Peer Private Alias", updatedAtMs: 1 } } }),
     );
@@ -245,7 +245,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   const dirCheck = await chatFrame.locator("body").evaluate(
     async (_el, { spaceHex, peer }) => {
       await globalThis.spacekernel.ready();
-      const mounts = await globalThis.spacekernel.vfs.mounts();
+      const mounts = await globalThis.spacekernel.fs.mounts();
       const hasLegacyAliasMount = mounts.some((m) =>
         String(m.mountPoint || "").includes("member_aliases"),
       );
@@ -290,7 +290,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   const backdropResult = await filesFrame.locator("body").evaluate(
     async (_el, { spaceHex, pngBytes }) => {
       const targetPath = `/spaces/${spaceHex}/data/backdrop.png`;
-      await globalThis.spacekernel.vfs.writeBytes(targetPath, new Uint8Array(pngBytes));
+      await globalThis.spacekernel.fs.writeBytes(targetPath, new Uint8Array(pngBytes));
       const conn = await globalThis.spacekernel.srv.connect({
         kind: "contract",
         contract: "std.host.backdrop@1",
@@ -313,7 +313,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     .locator('[data-testid="workbench-root"][data-has-wallpaper="true"]')
     .waitFor({ state: "visible", timeout: 15000 });
   const wbOpenMounts = await workbenchFrame.locator("body").evaluate(async () => {
-    const mounts = await globalThis.spacekernel.vfs.mounts();
+    const mounts = await globalThis.spacekernel.fs.mounts();
     return mounts.filter((m) => String(m.mountPoint || "").startsWith("/open/"));
   });
   assert.deepEqual(
@@ -326,14 +326,14 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   await filesFrame.locator("body").evaluate(
     async (_el, { spaceHex, alphaPkg, alphaWorker, betaPkg, betaWorker, callerPkg, callerHtml, iconSvg }) => {
       const writeApp = async (dir, files) => {
-        await globalThis.spacekernel.vfs.mkdir(dir).catch(() => {});
-        await globalThis.spacekernel.vfs.mkdir(`${dir}/assets`).catch(() => {});
+        await globalThis.spacekernel.fs.mkdir(dir).catch(() => {});
+        await globalThis.spacekernel.fs.mkdir(`${dir}/assets`).catch(() => {});
         for (const [rel, text] of Object.entries(files)) {
-          await globalThis.spacekernel.vfs.writeText(`${dir}/${rel}`, text);
+          await globalThis.spacekernel.fs.writeText(`${dir}/${rel}`, text);
         }
       };
       const base = `/spaces/${spaceHex}/data/apps`;
-      await globalThis.spacekernel.vfs.mkdir(base, { writePolicy: "managers_only" }).catch(() => {});
+      await globalThis.spacekernel.fs.mkdir(base, { writePolicy: "managers_only" }).catch(() => {});
       await writeApp(`${base}/org.e2e.alpha`, {
         "package.json": alphaPkg,
         "worker.js": alphaWorker,
@@ -418,7 +418,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
 
   const alphaRun = await callerFrame.locator("body").evaluate(async (_el, spaceHex) => {
     const secretPath = `/spaces/${spaceHex}/data/secret.txt`;
-    await globalThis.spacekernel.vfs.writeText(secretPath, "zero-copy-secret");
+    await globalThis.spacekernel.fs.writeText(secretPath, "zero-copy-secret");
     const conn = await globalThis.spacekernel.srv.connect({
       kind: "contract",
       contract: "org.e2e.echo@1",
@@ -566,8 +566,8 @@ test("durable /open/<handle> directory picker survives folder rename and full br
     const shared = spaces.find((s) => !s.isPersonal && s.name === "HandleSpace");
     if (!shared) throw new Error("HandleSpace not found");
     const dir = `/spaces/${shared.spaceHex}/data/notes-v1`;
-    await globalThis.spacekernel.vfs.mkdir(dir);
-    await globalThis.spacekernel.vfs.writeText(`${dir}/keep.txt`, "persisted-across-reload");
+    await globalThis.spacekernel.fs.mkdir(dir);
+    await globalThis.spacekernel.fs.writeText(`${dir}/keep.txt`, "persisted-across-reload");
     return shared.spaceHex;
   });
 
@@ -604,13 +604,13 @@ test("durable /open/<handle> directory picker survives folder rename and full br
 
   const beforeRename = await agentFrame
     .locator("body")
-    .evaluate((_el, p) => globalThis.spacekernel.vfs.readText(`${p}/keep.txt`), handlePath);
+    .evaluate((_el, p) => globalThis.spacekernel.fs.readText(`${p}/keep.txt`), handlePath);
   assert.equal(beforeRename, "persisted-across-reload");
 
   // Rename the folder in Files -> durable handle MUST keep resolving by immutable object identity!
   await launchApp(page, workbenchFrame, "sys.files");
   await filesFrame.locator("body").evaluate(async (_el, spHex) => {
-    await globalThis.spacekernel.vfs.rename(
+    await globalThis.spacekernel.fs.rename(
       `/spaces/${spHex}/data/notes-v1`,
       `/spaces/${spHex}/data/notes-renamed`,
     );
@@ -619,7 +619,7 @@ test("durable /open/<handle> directory picker survives folder rename and full br
   await launchApp(page, workbenchFrame, "sys.agent");
   const afterRename = await agentFrame
     .locator("body")
-    .evaluate((_el, p) => globalThis.spacekernel.vfs.readText(`${p}/keep.txt`), handlePath);
+    .evaluate((_el, p) => globalThis.spacekernel.fs.readText(`${p}/keep.txt`), handlePath);
   assert.equal(afterRename, "persisted-across-reload");
 
   // Reload browser completely and confirm the durable handle is auto-rehydrated in Agent!
@@ -633,7 +633,7 @@ test("durable /open/<handle> directory picker survives folder rename and full br
     .locator("body")
     .evaluate(async (_el, p) => {
       await globalThis.spacekernel.ready();
-      return globalThis.spacekernel.vfs.readText(`${p}/keep.txt`);
+      return globalThis.spacekernel.fs.readText(`${p}/keep.txt`);
     }, handlePath);
   assert.equal(afterReload, "persisted-across-reload");
 });

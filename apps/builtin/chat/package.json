@@ -36,7 +36,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/data/Chats",
               "mode": "rw"
@@ -47,7 +47,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/.meta/members",
               "mode": "ro"

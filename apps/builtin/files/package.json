@@ -48,7 +48,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/",
               "mode": "rw"
@@ -59,7 +59,7 @@
             }
           },
           {
-            "id": "vfs:local",
+            "id": "fs:local",
             "reason": {
               "en": "Inspect read-only device local configuration and package state under /local",
               "zh": "只读浏览本机 /local 系统配置与应用包状态"

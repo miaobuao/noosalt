@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::*;
-use space_vfs::VfsPath;
+use space_fs::FsPath;
 use std::collections::BTreeSet;
 
 #[test]
@@ -82,14 +82,14 @@ fn rejects_plain_string_display_name_description_and_reasons() {
 fn three_plane_lattice_privilege_isolation_and_kernel_contract_isolation() {
     // 1. Canonical key roundtrip across all 3 planes.
     let sample_caps = vec![
-        GrantedCapability::Vfs(VfsGrant::LocalRead),
-        GrantedCapability::vfs_space(
-            VfsPath::parse("/data/.config/agent").unwrap(),
-            VfsMountMode::Rw,
+        GrantedCapability::Fs(FsGrant::LocalRead),
+        GrantedCapability::fs_space(
+            FsPath::parse("/data/.config/agent").unwrap(),
+            FsMountMode::Rw,
         ),
-        GrantedCapability::vfs_space(VfsPath::parse("/data/docs/sub").unwrap(), VfsMountMode::Ro),
-        GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Rw),
-        GrantedCapability::vfs_space(VfsPath::parse("/.meta/members").unwrap(), VfsMountMode::Ro),
+        GrantedCapability::fs_space(FsPath::parse("/data/docs/sub").unwrap(), FsMountMode::Ro),
+        GrantedCapability::fs_space(FsPath::root(), FsMountMode::Rw),
+        GrantedCapability::fs_space(FsPath::parse("/.meta/members").unwrap(), FsMountMode::Ro),
         GrantedCapability::kernel_srv(KernelContract::Wm),
         GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
         GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Any)),
@@ -134,9 +134,9 @@ fn three_plane_lattice_privilege_isolation_and_kernel_contract_isolation() {
 
     // 4. Product lattice order on SpaceMountGrant (`path × mode`).
     let docs_ro =
-        GrantedCapability::vfs_space(VfsPath::parse("/data/docs").unwrap(), VfsMountMode::Ro);
-    let data_rw = GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw);
-    let root_rw = GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Rw);
+        GrantedCapability::fs_space(FsPath::parse("/data/docs").unwrap(), FsMountMode::Ro);
+    let data_rw = GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Rw);
+    let root_rw = GrantedCapability::fs_space(FsPath::root(), FsMountMode::Rw);
     assert!(docs_ro.is_covered_by(&data_rw));
     assert!(!data_rw.is_covered_by(&docs_ro));
     assert!(data_rw.is_covered_by(&root_rw));
@@ -144,11 +144,11 @@ fn three_plane_lattice_privilege_isolation_and_kernel_contract_isolation() {
 
     // 5. Privilege isolation invariant: RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE
     for raw_root in [
-        GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Ro),
-        GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Rw),
-        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Ro),
-        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw),
-        GrantedCapability::Vfs(VfsGrant::LocalRead),
+        GrantedCapability::fs_space(FsPath::root(), FsMountMode::Ro),
+        GrantedCapability::fs_space(FsPath::root(), FsMountMode::Rw),
+        GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Ro),
+        GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Rw),
+        GrantedCapability::Fs(FsGrant::LocalRead),
     ] {
         for ctrl in [
             GrantedCapability::kernel_srv(KernelContract::Wm),
@@ -162,14 +162,14 @@ fn three_plane_lattice_privilege_isolation_and_kernel_contract_isolation() {
         }
     }
 
-    // Valid combination: Agent / Sync app combining VFS mount + `io:http:*` + `srv:connect:*`.
+    // Valid combination: Agent / Sync app combining FS mount + `io:http:*` + `srv:connect:*`.
     let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
     let agent_set = BTreeSet::from([
-        GrantedCapability::vfs_space(
-            VfsPath::parse("/data/.config/agent").unwrap(),
-            VfsMountMode::Rw,
+        GrantedCapability::fs_space(
+            FsPath::parse("/data/.config/agent").unwrap(),
+            FsMountMode::Rw,
         ),
-        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw),
+        GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Rw),
         http_any,
         userland_any,
         GrantedCapability::kernel_srv(KernelContract::PkgRead),
@@ -179,16 +179,16 @@ fn three_plane_lattice_privilege_isolation_and_kernel_contract_isolation() {
 
     // Valid combination: Workbench (`/.meta/members` ro + `/data/.config/workbench` rw + `kernel.wm@1`).
     let wm_set = BTreeSet::from([
-        GrantedCapability::vfs_space(
-            VfsPath::parse("/data/.config/workbench").unwrap(),
-            VfsMountMode::Rw,
+        GrantedCapability::fs_space(
+            FsPath::parse("/data/.config/workbench").unwrap(),
+            FsMountMode::Rw,
         ),
-        GrantedCapability::vfs_space(VfsPath::parse("/.meta/members").unwrap(), VfsMountMode::Ro),
+        GrantedCapability::fs_space(FsPath::parse("/.meta/members").unwrap(), FsMountMode::Ro),
         GrantedCapability::kernel_srv(KernelContract::Wm),
     ]);
     assert!(validate_capability_invariants(&wm_set).is_ok());
 
-    // Legacy `scope` / `actions` fields and legacy vfs:mount args are strictly rejected.
+    // Legacy `scope` / `actions` fields and legacy fs:mount args are strictly rejected.
     for legacy in [
         serde_json::json!({
             "name": "org.example.legacy",
@@ -222,7 +222,7 @@ fn three_plane_lattice_privilege_isolation_and_kernel_contract_isolation() {
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": "vfs:mount",
+                        "id": "fs:mount",
                         "arguments": { "scope": "all_spaces", "node": "files", "mode": "ro" },
                         "reason": { "en": "Old schema" }
                     }

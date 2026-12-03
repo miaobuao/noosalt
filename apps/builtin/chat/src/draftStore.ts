@@ -1,6 +1,6 @@
 import {
   compareCodeUnits,
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isVersionTooNewError,
   parseVersionedJson,
   serializeVersionedJson,
@@ -35,7 +35,7 @@ const FAILED_DRAFT_KNOWN_KEYS = new Set([
   "updatedAtMs",
 ]);
 
-export interface DraftVfsAdapter {
+export interface DraftFsAdapter {
   mkdir(path: string): Promise<void>;
   readdir(path: string): Promise<Array<{ name: string; kind: string }>>;
   readText(path: string): Promise<string>;
@@ -150,31 +150,31 @@ function chunkPath(prefix: string, generation: string, index: number): string {
   return `${DRAFTS_DIR}/${prefix}.g_${generation}.part.${index}`;
 }
 
-async function ensureDraftsDir(vfs: DraftVfsAdapter): Promise<void> {
+async function ensureDraftsDir(fs: DraftFsAdapter): Promise<void> {
   try {
-    await vfs.mkdir(DRAFTS_DIR);
+    await fs.mkdir(DRAFTS_DIR);
   } catch {
     // Directory already exists or will be verified by subsequent operations.
   }
 }
 
-async function removeQuietly(vfs: DraftVfsAdapter, path: string): Promise<void> {
+async function removeQuietly(fs: DraftFsAdapter, path: string): Promise<void> {
   try {
-    await vfs.remove(path);
+    await fs.remove(path);
   } catch {
     // Ignore NotFound when pruning absent draft/part files.
   }
 }
 
 async function cleanupSupersededParts(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   prefix: string,
   activeGeneration: string | null,
   activeCount: number,
 ): Promise<void> {
   let entries: Array<{ name: string; kind: string }> = [];
   try {
-    entries = await vfs.readdir(DRAFTS_DIR);
+    entries = await fs.readdir(DRAFTS_DIR);
   } catch {
     return;
   }
@@ -185,7 +185,7 @@ async function cleanupSupersededParts(
 
   for (const entry of entries) {
     if (entry.name.startsWith(legacyPrefix)) {
-      await removeQuietly(vfs, `${DRAFTS_DIR}/${entry.name}`);
+      await removeQuietly(fs, `${DRAFTS_DIR}/${entry.name}`);
       continue;
     }
     if (!entry.name.startsWith(genPrefix)) continue;
@@ -196,23 +196,23 @@ async function cleanupSupersededParts(
         continue;
       }
     }
-    await removeQuietly(vfs, `${DRAFTS_DIR}/${entry.name}`);
+    await removeQuietly(fs, `${DRAFTS_DIR}/${entry.name}`);
   }
 }
 
 async function cleanupGenerationParts(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   prefix: string,
   meta: AttachmentMetaV1 | null,
 ): Promise<void> {
   if (!meta) return;
   for (let i = 0; i < meta.chunkCount; i += 1) {
-    await removeQuietly(vfs, chunkPath(prefix, meta.generation, i));
+    await removeQuietly(fs, chunkPath(prefix, meta.generation, i));
   }
 }
 
 async function writeImmutableAttachmentChunks(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   prefix: string,
   attachment: ChatAttachmentFile | null,
   chunkBytes: number,
@@ -230,14 +230,14 @@ async function writeImmutableAttachmentChunks(
       const end = Math.min(total, start + safeChunkSize);
       // Always slice into an independent copy so MessagePort/postMessage
       // Transferable collection never detaches the caller's live Uint8Array.
-      await vfs.writeBytes(
+      await fs.writeBytes(
         chunkPath(prefix, generation, i),
         attachment.bytes.slice(start, end),
       );
     }
   } catch (err) {
     for (let i = 0; i < chunkCount; i += 1) {
-      await removeQuietly(vfs, chunkPath(prefix, generation, i));
+      await removeQuietly(fs, chunkPath(prefix, generation, i));
     }
     throw err;
   }
@@ -250,7 +250,7 @@ async function writeImmutableAttachmentChunks(
 }
 
 async function readAttachmentChunks(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   prefix: string,
   meta: AttachmentMetaV1 | null,
 ): Promise<DraftAttachment> {
@@ -288,7 +288,7 @@ async function readAttachmentChunks(
   for (let i = 0; i < chunkCount; i += 1) {
     let chunk: Uint8Array;
     try {
-      chunk = await vfs.readBytes(chunkPath(prefix, meta.generation, i));
+      chunk = await fs.readBytes(chunkPath(prefix, meta.generation, i));
     } catch {
       return { kind: "corrupt", name: fallbackName };
     }
@@ -308,16 +308,16 @@ async function readAttachmentChunks(
 }
 
 async function readExistingDraftUnknownFields(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   path: string,
   knownKeys: ReadonlySet<string>,
   documentName: string,
 ): Promise<{ unknownFields: Record<string, unknown>; attachment: AttachmentMetaV1 | null }> {
   let raw: string;
   try {
-    raw = await vfs.readText(path);
+    raw = await fs.readText(path);
   } catch (err) {
-    if (isNotFoundVfsError(err)) {
+    if (isNotFoundFsError(err)) {
       return { unknownFields: {}, attachment: null };
     }
     throw err;
@@ -344,14 +344,14 @@ async function readExistingDraftUnknownFields(
 }
 
 async function readComposerDraftNonce(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   conversationId: string,
 ): Promise<string | undefined> {
   const cleanId = conversationId.trim();
   if (!cleanId) return undefined;
   const prefix = composerBasePrefix(cleanId);
   try {
-    const raw = await vfs.readText(metaPath(prefix));
+    const raw = await fs.readText(metaPath(prefix));
     const env = parseVersionedJson(raw, {
       documentName: "composer draft",
       knownKeys: COMPOSER_DRAFT_KNOWN_KEYS,
@@ -371,7 +371,7 @@ async function readComposerDraftNonce(
 }
 
 export async function saveComposerDraft(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   conversationId: string,
   draft: ConversationDraft,
   chunkBytes = DEFAULT_DRAFT_CHUNK_BYTES,
@@ -380,12 +380,12 @@ export async function saveComposerDraft(
   if (!cleanId) return;
   const prefix = composerBasePrefix(cleanId);
   if (draft.text.length === 0 && draft.attachment.kind === "none") {
-    await deleteComposerDraft(vfs, cleanId);
+    await deleteComposerDraft(fs, cleanId);
     return;
   }
-  await ensureDraftsDir(vfs);
+  await ensureDraftsDir(fs);
   const existing = await readExistingDraftUnknownFields(
-    vfs,
+    fs,
     metaPath(prefix),
     COMPOSER_DRAFT_KNOWN_KEYS,
     "composer draft",
@@ -401,7 +401,7 @@ export async function saveComposerDraft(
     };
   } else {
     attMeta = await writeImmutableAttachmentChunks(
-      vfs,
+      fs,
       prefix,
       draft.attachment.kind === "ready" ? draft.attachment.file : null,
       chunkBytes,
@@ -416,7 +416,7 @@ export async function saveComposerDraft(
     updatedAtMs: Date.now(),
   };
   try {
-    await vfs.writeText(
+    await fs.writeText(
       metaPath(prefix),
       serializeVersionedJson(
         record as unknown as Record<string, unknown>,
@@ -425,13 +425,13 @@ export async function saveComposerDraft(
     );
   } catch (err) {
     if (!preserveCorruptAttachment) {
-      await cleanupGenerationParts(vfs, prefix, attMeta);
+      await cleanupGenerationParts(fs, prefix, attMeta);
     }
     throw err;
   }
   if (!preserveCorruptAttachment) {
     await cleanupSupersededParts(
-      vfs,
+      fs,
       prefix,
       attMeta?.generation ?? null,
       attMeta?.chunkCount ?? 0,
@@ -440,18 +440,18 @@ export async function saveComposerDraft(
 }
 
 export async function deleteComposerDraft(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   conversationId: string,
 ): Promise<void> {
   const cleanId = conversationId.trim();
   if (!cleanId) return;
   const prefix = composerBasePrefix(cleanId);
-  await removeQuietly(vfs, metaPath(prefix));
-  await cleanupSupersededParts(vfs, prefix, null, 0);
+  await removeQuietly(fs, metaPath(prefix));
+  await cleanupSupersededParts(fs, prefix, null, 0);
 }
 
 export async function saveFailedDraft(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   draft: FailedOutgoingDraft,
   chunkBytes = DEFAULT_DRAFT_CHUNK_BYTES,
   supersedesComposerNonce?: string,
@@ -459,15 +459,15 @@ export async function saveFailedDraft(
   const cleanMsgId = draft.clientMessageId.trim();
   if (!cleanMsgId) return;
   const prefix = failedBasePrefix(cleanMsgId);
-  await ensureDraftsDir(vfs);
+  await ensureDraftsDir(fs);
   const existing = await readExistingDraftUnknownFields(
-    vfs,
+    fs,
     metaPath(prefix),
     FAILED_DRAFT_KNOWN_KEYS,
     "failed draft",
   );
   const attMeta = await writeImmutableAttachmentChunks(
-    vfs,
+    fs,
     prefix,
     draft.attachment.kind === "ready" ? draft.attachment.file : null,
     chunkBytes,
@@ -483,7 +483,7 @@ export async function saveFailedDraft(
     updatedAtMs: Date.now(),
   };
   try {
-    await vfs.writeText(
+    await fs.writeText(
       metaPath(prefix),
       serializeVersionedJson(
         record as unknown as Record<string, unknown>,
@@ -491,11 +491,11 @@ export async function saveFailedDraft(
       ),
     );
   } catch (err) {
-    await cleanupGenerationParts(vfs, prefix, attMeta);
+    await cleanupGenerationParts(fs, prefix, attMeta);
     throw err;
   }
   await cleanupSupersededParts(
-    vfs,
+    fs,
     prefix,
     attMeta?.generation ?? null,
     attMeta?.chunkCount ?? 0,
@@ -503,14 +503,14 @@ export async function saveFailedDraft(
 }
 
 export async function deleteFailedDraft(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   clientMessageId: string,
 ): Promise<void> {
   const cleanMsgId = clientMessageId.trim();
   if (!cleanMsgId) return;
   const prefix = failedBasePrefix(cleanMsgId);
-  await removeQuietly(vfs, metaPath(prefix));
-  await cleanupSupersededParts(vfs, prefix, null, 0);
+  await removeQuietly(fs, metaPath(prefix));
+  await cleanupSupersededParts(fs, prefix, null, 0);
 }
 
 /**
@@ -521,21 +521,21 @@ export async function deleteFailedDraft(
  * on reload via `supersedesComposerNonce`.
  */
 export async function commitOutgoingSendIntent(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
   intent: FailedOutgoingDraft,
   chunkBytes = DEFAULT_DRAFT_CHUNK_BYTES,
 ): Promise<void> {
-  const existingNonce = await readComposerDraftNonce(vfs, intent.conversationId);
-  await saveFailedDraft(vfs, intent, chunkBytes, existingNonce);
-  await deleteComposerDraft(vfs, intent.conversationId);
+  const existingNonce = await readComposerDraftNonce(fs, intent.conversationId);
+  await saveFailedDraft(fs, intent, chunkBytes, existingNonce);
+  await deleteComposerDraft(fs, intent.conversationId);
 }
 
 export async function loadAllPersistedDrafts(
-  vfs: DraftVfsAdapter,
+  fs: DraftFsAdapter,
 ): Promise<PersistedDraftsState> {
   let entries: Array<{ name: string; kind: string }> = [];
   try {
-    entries = await vfs.readdir(DRAFTS_DIR);
+    entries = await fs.readdir(DRAFTS_DIR);
   } catch {
     return { composerByConv: {}, failedDrafts: [] };
   }
@@ -553,7 +553,7 @@ export async function loadAllPersistedDrafts(
     const prefix = entry.name.slice(0, -".json".length);
     let rawText: string;
     try {
-      rawText = await vfs.readText(`${DRAFTS_DIR}/${entry.name}`);
+      rawText = await fs.readText(`${DRAFTS_DIR}/${entry.name}`);
     } catch {
       continue;
     }
@@ -575,7 +575,7 @@ export async function loadAllPersistedDrafts(
         obj.attachment && typeof obj.attachment === "object"
           ? (obj.attachment as AttachmentMetaV1)
           : null;
-      const attachment = await readAttachmentChunks(vfs, prefix, attMeta);
+      const attachment = await readAttachmentChunks(fs, prefix, attMeta);
       const draftNonce =
         typeof obj.draftNonce === "string" && obj.draftNonce.length > 0
           ? obj.draftNonce
@@ -613,7 +613,7 @@ export async function loadAllPersistedDrafts(
         obj.attachment && typeof obj.attachment === "object"
           ? (obj.attachment as AttachmentMetaV1)
           : null;
-      const attachment = await readAttachmentChunks(vfs, prefix, attMeta);
+      const attachment = await readAttachmentChunks(fs, prefix, attMeta);
       if (attachment.kind === "none" && body.length === 0) continue;
       const updatedAtMs =
         typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs)
@@ -636,7 +636,7 @@ export async function loadAllPersistedDrafts(
   for (const item of composerEntries) {
     const superseded = supersededNoncesByConv.get(item.convId);
     if (item.draftNonce && superseded?.has(item.draftNonce)) {
-      await deleteComposerDraft(vfs, item.convId);
+      await deleteComposerDraft(fs, item.convId);
       continue;
     }
     composerByConv[item.convId] = item.draft;

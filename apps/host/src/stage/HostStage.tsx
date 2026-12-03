@@ -1766,8 +1766,8 @@ export function HostStage(props: HostStageProps) {
       void broadcastSpacesChanged();
     }
 
-    for (const wev of batch.vfsWatchEvents ?? []) {
-      pushEventToPid(wev.pid, "vfs-watch", {
+    for (const wev of batch.fsWatchEvents ?? []) {
+      pushEventToPid(wev.pid, "fs-watch", {
         watchId: wev.watchId,
         path: wev.path,
         lagged: wev.lagged,

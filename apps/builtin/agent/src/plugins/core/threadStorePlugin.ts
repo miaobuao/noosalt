@@ -36,10 +36,12 @@ import { readMergedSpaceFile, writeMergedSpaceFile } from "../../storage/spaceSy
 import { generateUuid } from "../../utils/id.ts";
 export { generateUuid } from "../../utils/id.ts";
 
-export type SessionVfs = Pick<
-  SpaceKernelApi["vfs"],
-  "mkdir" | "readdir" | "readText" | "writeText" | "remove" | "readTips" | "readVersionText" | "mergeWrite"
->;
+export type SessionFs = Pick<
+  SpaceKernelApi["fs"],
+  "mkdir" | "readdir" | "readText" | "writeText" | "remove"
+> & {
+  versions: Pick<SpaceKernelApi["fs"]["versions"], "tips" | "readText" | "merge">;
+};
 
 export function sessionDirForMode(mode: SessionStorageMode, homeRoot?: string | null): string {
   return mode === "local" ? "/var/sessions" : `${resolveHomeBase(homeRoot)}/sessions`;
@@ -1424,7 +1426,7 @@ function materializeEvent(newEvent: NewThreadEvent, minTs = 0): ThreadEvent {
 }
 
 export function createThreadStorePlugin(
-  vfs: SessionVfs,
+  fs: SessionFs,
   initialMode: SessionStorageMode = "local",
 ): Plugin {
   return {
@@ -1475,7 +1477,7 @@ export function createThreadStorePlugin(
         const path = sessionPathForMode(mode, threadId);
         const tipKey = `${mode}:${threadId}`;
         const res = await readMergedSpaceFile<ThreadEvent[]>({
-          vfs,
+          fs,
           path,
           useTips: mode === "home",
           parse: parseThreadEventsJsonl,
@@ -1500,7 +1502,7 @@ export function createThreadStorePlugin(
         const tipKey = `${mode}:${threadId}`;
         const sorted = sortEventsDeterministic(events);
         const writeRes = await writeMergedSpaceFile<ThreadEvent[]>({
-          vfs,
+          fs,
           dir,
           path,
           useTips: mode === "home",
@@ -1544,7 +1546,7 @@ export function createThreadStorePlugin(
         if (allLoadedMode !== storageMode) {
           const dir = sessionDirForMode(storageMode);
           try {
-            const items = await vfs.readdir(dir);
+            const items = await fs.readdir(dir);
             await Promise.all(
               items
                 .filter((item) => item.name.endsWith(".jsonl") && item.kind !== "Directory")
@@ -1592,7 +1594,7 @@ export function createThreadStorePlugin(
           const dir = sessionDirForMode(mode);
           const candidateIds = new Set<string>(committedStates.keys());
           try {
-            const items = await vfs.readdir(dir);
+            const items = await fs.readdir(dir);
             for (const item of items) {
               if (item.name.endsWith(".jsonl") && item.kind !== "Directory") {
                 candidateIds.add(item.name.slice(0, -".jsonl".length));
@@ -1868,7 +1870,7 @@ export function createThreadStorePlugin(
             knownTips.delete(`${storage}:${threadId}`);
             const hadState = committedStates.delete(threadId);
             try {
-              await vfs.remove(sessionPathForMode(storage, threadId));
+              await fs.remove(sessionPathForMode(storage, threadId));
             } catch {
               // Draft-only or already removed
             }

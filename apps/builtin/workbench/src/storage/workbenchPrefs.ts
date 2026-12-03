@@ -1,6 +1,6 @@
 import {
   compareCodeUnits,
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isVersionTooNewError,
   mergeUnknownJsonFields,
   parseVersionedJson,
@@ -9,7 +9,7 @@ import {
   serializeVersionedJson,
   type CallOptions,
   type SpaceStatusSummary,
-  type VfsFileTip,
+  type FsFileTip,
 } from "@spacekernel/sdk";
 
 export function workbenchPrefsPath(personalSpaceHex: string): string {
@@ -68,19 +68,21 @@ export interface WorkbenchPrefsDocument {
   groups: SpaceGroupEntry[];
 }
 
-export interface WorkbenchPrefsVfsAdapter {
-  readTips(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;
-  readVersionText(
-    path: string,
-    versionHex: string,
-    opts?: CallOptions,
-  ): Promise<string>;
-  mergeWrite(
-    path: string,
-    parentVersionHexes: string[],
-    content: Uint8Array | string,
-    opts?: CallOptions,
-  ): Promise<string | null>;
+export interface WorkbenchPrefsFsAdapter {
+  versions: {
+    tips(path: string, opts?: CallOptions): Promise<FsFileTip[]>;
+    readText(
+      path: string,
+      versionHex: string,
+      opts?: CallOptions,
+    ): Promise<string>;
+    merge(
+      path: string,
+      parentVersionHexes: string[],
+      content: Uint8Array | string,
+      opts?: CallOptions,
+    ): Promise<string | null>;
+  };
   writeText(path: string, text: string, opts?: CallOptions): Promise<void>;
 }
 
@@ -536,26 +538,26 @@ export function moveSpaceInOrder(
 
 export interface LoadWorkbenchPrefsResult {
   doc: WorkbenchPrefsDocument;
-  tips: VfsFileTip[];
+  tips: FsFileTip[];
   reconciled: boolean;
 }
 
 async function readAndMergePrefsTips(
-  vfs: WorkbenchPrefsVfsAdapter,
+  fs: WorkbenchPrefsFsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<{
   doc: WorkbenchPrefsDocument;
-  tips: VfsFileTip[];
+  tips: FsFileTip[];
   path: string;
   unknownFields: Record<string, unknown>;
 }> {
   const path = workbenchPrefsPath(personalSpaceHex);
-  let tips: VfsFileTip[];
+  let tips: FsFileTip[];
   try {
-    tips = await vfs.readTips(path, opts);
+    tips = await fs.versions.tips(path, opts);
   } catch (err) {
-    if (isNotFoundVfsError(err)) {
+    if (isNotFoundFsError(err)) {
       return { doc: emptyWorkbenchPrefsDocument(), tips: [], path, unknownFields: {} };
     }
     throw err;
@@ -570,7 +572,7 @@ async function readAndMergePrefsTips(
   const docs: WorkbenchPrefsDocument[] = [];
   const unknownSources: Array<Record<string, unknown>> = [];
   for (const tip of orderedTips) {
-    const rawText = await vfs.readVersionText(path, tip.versionHex, opts);
+    const rawText = await fs.versions.readText(path, tip.versionHex, opts);
     try {
       const env = parseVersionedJson(rawText, {
         documentName: "workbench prefs",
@@ -596,17 +598,17 @@ async function readAndMergePrefsTips(
 }
 
 export async function loadAndReconcileWorkbenchPrefs(
-  vfs: WorkbenchPrefsVfsAdapter,
+  fs: WorkbenchPrefsFsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadWorkbenchPrefsResult> {
   const { doc: merged, tips, path, unknownFields } = await readAndMergePrefsTips(
-    vfs,
+    fs,
     personalSpaceHex,
     opts,
   );
   if (tips.length > 1) {
-    const mergedHex = await vfs.mergeWrite(
+    const mergedHex = await fs.versions.merge(
       path,
       tips.map((t) => t.versionHex),
       serializeVersionedJson(
@@ -625,13 +627,13 @@ export async function loadAndReconcileWorkbenchPrefs(
 }
 
 export async function mutateWorkbenchPrefsDocument(
-  vfs: WorkbenchPrefsVfsAdapter,
+  fs: WorkbenchPrefsFsAdapter,
   personalSpaceHex: string,
   mutator: (current: WorkbenchPrefsDocument) => WorkbenchPrefsDocument,
   opts?: CallOptions,
 ): Promise<WorkbenchPrefsDocument> {
   const { doc: current, tips, path, unknownFields } = await readAndMergePrefsTips(
-    vfs,
+    fs,
     personalSpaceHex,
     opts,
   );
@@ -642,14 +644,14 @@ export async function mutateWorkbenchPrefsDocument(
     true,
   );
   if (tips.length > 0) {
-    await vfs.mergeWrite(
+    await fs.versions.merge(
       path,
       tips.map((t) => t.versionHex),
       serialized,
       opts,
     );
   } else {
-    await vfs.writeText(path, serialized, opts);
+    await fs.writeText(path, serialized, opts);
   }
   return next;
 }

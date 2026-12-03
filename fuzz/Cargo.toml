@@ -13,7 +13,7 @@ arbitrary = { version = "=1.5.0", features = ["derive"] }
 protocol-core = { path = "../crates/protocol-core" }
 replica-kernel = { path = "../crates/replica-kernel" }
 peer-fabric = { path = "../crates/peer-fabric" }
-space-vfs = { path = "../crates/space-vfs" }
+space-fs = { path = "../crates/space-fs" }
 space-os = { path = "../crates/space-os" }
 space-shell = { path = "../crates/space-shell" }
 tokio = { version = "=1.54.1", features = ["rt", "macros"] }
@@ -40,8 +40,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_vfs_shell"
-path = "fuzz_targets/fuzz_vfs_shell.rs"
+name = "fuzz_fs_shell"
+path = "fuzz_targets/fuzz_fs_shell.rs"
 test = false
 doc = false
 bench = false

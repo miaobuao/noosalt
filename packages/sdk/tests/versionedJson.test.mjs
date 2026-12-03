@@ -100,7 +100,7 @@ test("createJsonPrefsStore preserves unknown v1 fields and refuses overwrite on 
   let writes = 0;
   let readErr = null;
   const api = {
-    vfs: {
+    fs: {
       async readText(path) {
         if (readErr) throw readErr;
         if (!files.has(path)) {

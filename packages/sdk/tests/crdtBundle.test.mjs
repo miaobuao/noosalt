@@ -5,7 +5,7 @@ import {
   openCrdtBundle,
 } from "../src/crdtBundle.ts";
 
-function createMemoryBundleVfs() {
+function createMemoryBundleFs() {
   const dirs = new Set(["/space"]);
   const files = new Map();
   const logs = new Map();
@@ -38,57 +38,61 @@ function createMemoryBundleVfs() {
       if (!f) throw new Error(`NotFound: ${path}`);
       return f.text;
     },
-    async writeCas(path, content, expectedVersionHex) {
-      const cur = files.get(path);
-      const curVer = cur?.versionHex ?? null;
-      if (expectedVersionHex !== curVer) {
-        throw new Error(`Conflict: expected ${expectedVersionHex}, got ${curVer}`);
-      }
-      const nextVer = `ver_${++seq}`;
-      const text =
-        typeof content === "string" ? content : new TextDecoder().decode(content);
-      files.set(path, { text, versionHex: nextVer });
-      return nextVer;
+    versions: {
+      async writeCas(path, content, expectedVersionHex) {
+        const cur = files.get(path);
+        const curVer = cur?.versionHex ?? null;
+        if (expectedVersionHex !== curVer) {
+          throw new Error(`Conflict: expected ${expectedVersionHex}, got ${curVer}`);
+        }
+        const nextVer = `ver_${++seq}`;
+        const text =
+          typeof content === "string" ? content : new TextDecoder().decode(content);
+        files.set(path, { text, versionHex: nextVer });
+        return nextVer;
+      },
     },
-    async createLog(path) {
-      if (!logs.has(path)) logs.set(path, []);
-    },
-    async appendLog(path, content) {
-      const list = logs.get(path);
-      if (!list) throw new Error(`NotFound: ${path}`);
-      const id = `rec_${String(++seq).padStart(6, "0")}`;
-      const body =
-        typeof content === "string"
-          ? new TextEncoder().encode(content)
-          : new Uint8Array(content);
-      const ev = {
-        subkeyOwnerHex: "aa".repeat(32),
-        subkeyNonceHex: String(seq).padStart(32, "0"),
-        subkeyIdHex: id,
-        authorUserHex: "aa".repeat(32),
-        latestCausalHeight: seq,
-        latestRecordHex: id,
-        activeRecordHexes: [id],
-        body,
-        redacted: false,
-        hasConflict: false,
-      };
-      list.push(ev);
-      return ev;
-    },
-    async readLog(path, opts = {}) {
-      const list = logs.get(path) ?? [];
-      const start = opts.cursor ? Number(opts.cursor) : 0;
-      const limit = opts.limit ?? 200;
-      const slice = list.slice(start, start + limit);
-      const next = start + slice.length < list.length ? String(start + slice.length) : null;
-      return { events: slice, nextCursor: next };
+    log: {
+      async create(path) {
+        if (!logs.has(path)) logs.set(path, []);
+      },
+      async append(path, content) {
+        const list = logs.get(path);
+        if (!list) throw new Error(`NotFound: ${path}`);
+        const id = `rec_${String(++seq).padStart(6, "0")}`;
+        const body =
+          typeof content === "string"
+            ? new TextEncoder().encode(content)
+            : new Uint8Array(content);
+        const ev = {
+          subkeyOwnerHex: "aa".repeat(32),
+          subkeyNonceHex: String(seq).padStart(32, "0"),
+          subkeyIdHex: id,
+          authorUserHex: "aa".repeat(32),
+          latestCausalHeight: seq,
+          latestRecordHex: id,
+          activeRecordHexes: [id],
+          body,
+          redacted: false,
+          hasConflict: false,
+        };
+        list.push(ev);
+        return ev;
+      },
+      async read(path, opts = {}) {
+        const list = logs.get(path) ?? [];
+        const start = opts.cursor ? Number(opts.cursor) : 0;
+        const limit = opts.limit ?? 200;
+        const slice = list.slice(start, start + limit);
+        const next = start + slice.length < list.length ? String(start + slice.length) : null;
+        return { events: slice, nextCursor: next };
+      },
     },
   };
 }
 
 test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFrontierV1 snapshots, and relays ephemeral pubsub", async () => {
-  const vfs = createMemoryBundleVfs();
+  const fs = createMemoryBundleFs();
   const listeners = new Set();
   const published = [];
   const pubsub = {
@@ -109,7 +113,7 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
   };
 
   const docA = await openCrdtBundle({
-    vfs,
+    fs,
     bundleDir: "/space/docs/roadmap.crdt",
     codec: lwwMapCrdtCodec,
     pubsub,
@@ -133,7 +137,7 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
   await docA.applyDelta({ key: "status", value: "stale", hlc: 15 });
 
   const docB = await openCrdtBundle({
-    vfs,
+    fs,
     bundleDir: "/space/docs/roadmap.crdt",
     codec: lwwMapCrdtCodec,
   });
@@ -202,15 +206,15 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
 });
 
 test("CRDT Bundle skips corrupt AppendLog delta records and serializes concurrent applyDelta/compact calls", async () => {
-  const vfs = createMemoryBundleVfs();
+  const fs = createMemoryBundleFs();
   const doc = await openCrdtBundle({
-    vfs,
+    fs,
     bundleDir: "/space/docs/resilient.crdt",
     codec: lwwMapCrdtCodec,
   });
 
   // Inject a malformed record directly into the AppendLog alongside valid deltas
-  await vfs.appendLog(doc.opsPath, "{corrupt-not-json");
+  await fs.log.append(doc.opsPath, "{corrupt-not-json");
   await Promise.all([
     doc.applyDelta({ key: "a", value: 1, hlc: 1 }),
     doc.applyDelta({ key: "b", value: 2, hlc: 2 }),
@@ -219,7 +223,7 @@ test("CRDT Bundle skips corrupt AppendLog delta records and serializes concurren
   ]);
 
   const reopened = await openCrdtBundle({
-    vfs,
+    fs,
     bundleDir: "/space/docs/resilient.crdt",
     codec: lwwMapCrdtCodec,
   });
@@ -249,34 +253,34 @@ test("lwwMapCrdtCodec rejects prototype pollution keys, NaN HLC, and malformed s
 });
 
 test("CRDT Bundle refuses to overwrite schema_version > 1 snapshots, preserves unknown v1 fields, and fails closed on I/O errors", async () => {
-  const vfs = createMemoryBundleVfs();
+  const fs = createMemoryBundleFs();
   const bundleDir = "/space/docs/versioned.crdt";
   const snapshotPath = `${bundleDir}/snapshot`;
 
   // 1. Unknown additive v1 fields in snapshot survive compaction
   const doc = await openCrdtBundle({
-    vfs,
+    fs,
     bundleDir,
     codec: lwwMapCrdtCodec,
   });
   await doc.applyDelta({ key: "k1", value: "v1", hlc: 1 });
   await doc.compact();
 
-  const rawSnap = JSON.parse(await vfs.readText(snapshotPath));
+  const rawSnap = JSON.parse(await fs.readText(snapshotPath));
   assert.equal(rawSnap.schema_version, 1);
   rawSnap.future_v1_metadata = { authorHint: "peer-x" };
-  const snapStat = await vfs.stat(snapshotPath);
-  await vfs.writeCas(snapshotPath, JSON.stringify(rawSnap), snapStat.versionHex);
+  const snapStat = await fs.stat(snapshotPath);
+  await fs.versions.writeCas(snapshotPath, JSON.stringify(rawSnap), snapStat.versionHex);
   doc.dispose();
 
   const doc2 = await openCrdtBundle({
-    vfs,
+    fs,
     bundleDir,
     codec: lwwMapCrdtCodec,
   });
   await doc2.applyDelta({ key: "k2", value: "v2", hlc: 2 });
   await doc2.compact();
-  const afterCompact = JSON.parse(await vfs.readText(snapshotPath));
+  const afterCompact = JSON.parse(await fs.readText(snapshotPath));
   assert.equal(afterCompact.schema_version, 1);
   assert.deepEqual(afterCompact.future_v1_metadata, { authorHint: "peer-x" });
   assert.equal(afterCompact.snapshot.entries.k2.value, "v2");
@@ -289,35 +293,35 @@ test("CRDT Bundle refuses to overwrite schema_version > 1 snapshots, preserves u
     state: { entries: {} },
   });
   let writeCasCalls = 0;
-  const v2Vfs = createMemoryBundleVfs();
-  const origWriteCas = v2Vfs.writeCas.bind(v2Vfs);
+  const v2Fs = createMemoryBundleFs();
+  const origWriteCas = v2Fs.versions.writeCas.bind(v2Fs.versions);
   await origWriteCas(snapshotPath, v2Snap, null);
-  v2Vfs.writeCas = async (...args) => {
+  v2Fs.versions.writeCas = async (...args) => {
     writeCasCalls += 1;
     return origWriteCas(...args);
   };
   await assert.rejects(
-    () => openCrdtBundle({ vfs: v2Vfs, bundleDir, codec: lwwMapCrdtCodec }),
+    () => openCrdtBundle({ fs: v2Fs, bundleDir, codec: lwwMapCrdtCodec }),
     (err) => err && err.code === "StorageVersionTooNew",
   );
   assert.equal(writeCasCalls, 0, "must never overwrite v2 snapshot");
-  assert.equal(await v2Vfs.readText(snapshotPath), v2Snap);
+  assert.equal(await v2Fs.readText(snapshotPath), v2Snap);
 
   // 3. Non-NotFound read error on snapshot MUST fail closed and NEVER overwrite
-  const ioErrVfs = createMemoryBundleVfs();
-  await ioErrVfs.writeCas(snapshotPath, JSON.stringify(afterCompact), null);
+  const ioErrFs = createMemoryBundleFs();
+  await ioErrFs.versions.writeCas(snapshotPath, JSON.stringify(afterCompact), null);
   let ioWriteCasCalls = 0;
-  ioErrVfs.readText = async () => {
+  ioErrFs.readText = async () => {
     const err = new Error("StorageBusy");
     err.code = "StorageBusy";
     throw err;
   };
-  ioErrVfs.writeCas = async () => {
+  ioErrFs.versions.writeCas = async () => {
     ioWriteCasCalls += 1;
     return "never";
   };
   await assert.rejects(
-    () => openCrdtBundle({ vfs: ioErrVfs, bundleDir, codec: lwwMapCrdtCodec }),
+    () => openCrdtBundle({ fs: ioErrFs, bundleDir, codec: lwwMapCrdtCodec }),
     /StorageBusy/,
   );
   assert.equal(ioWriteCasCalls, 0, "must never overwrite snapshot after non-NotFound I/O error");

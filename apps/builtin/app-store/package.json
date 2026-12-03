@@ -36,7 +36,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/data/.config/app-store",
               "mode": "rw"
@@ -47,7 +47,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/data/apps",
               "mode": "rw"

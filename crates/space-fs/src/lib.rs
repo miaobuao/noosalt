@@ -17,12 +17,12 @@ pub mod namespace;
 pub mod path;
 
 pub use backend::{
-    HttpByteRangeError, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip,
-    VfsFileVersion, VfsLogEvent, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp,
-    VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsReadChunk, VfsStat, VfsWritePolicy,
-    VfsWriteStream, clamp_byte_range, parse_http_byte_range, resolve_http_byte_range_bounds,
+    FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogEventContent,
+    FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsReadChunk,
+    FsStat, FsWritePolicy, FsWriteStream, HttpByteRangeError, ScopedFuture, clamp_byte_range,
+    parse_http_byte_range, resolve_http_byte_range_bounds,
 };
 pub use backends::{DevBackend, MemoryBackend, StaticTreeBackend};
 pub use layers::{ReadOnlyBackend, SingleFileBackend, SubtreeBackend};
-pub use namespace::{HandleId, MountInfo, Namespace, VfsHandleMeta, verify_mount_generation_state};
-pub use path::{VfsPath, VfsSegment};
+pub use namespace::{FsHandleMeta, HandleId, MountInfo, Namespace, verify_mount_generation_state};
+pub use path::{FsPath, FsSegment};

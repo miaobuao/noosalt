@@ -3,25 +3,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use peer_fabric::{AccessDomainId, SpaceId};
-use space_vfs::{
-    HandleId, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend, SubtreeBackend,
-    VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent, VfsLogFlags,
-    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsStat, VfsWritePolicy,
+use space_fs::{
+    FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogFlags,
+    FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsStat,
+    FsWritePolicy, HandleId, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
+    SubtreeBackend,
 };
 
 use super::{
     BindFileSource, BindSingleFileParams, BoundOpenFile, BoundOpenSource, BoundSpaceMount,
-    NamespaceReadBridge, OpenTargetInfo, ProcessKind, ProcessStreamingWriteTarget,
-    ResolvedCallerSource, ResolvedSpaceMountWithEpoch, VfsAnchorTarget, VfsPathAnchor,
+    FsAnchorTarget, FsPathAnchor, NamespaceReadBridge, OpenTargetInfo, ProcessKind,
+    ProcessStreamingWriteTarget, ResolvedCallerSource, ResolvedSpaceMountWithEpoch,
 };
+use crate::fs::SpaceFsBackend;
 use crate::projectors::NodeKind;
 use crate::runtime_services::grants::{HandleGrant, SpaceBinding, SubjectKey};
 use crate::runtime_services::manifest::{
-    Actor, GrantedCapability, IoGrant, KernelContract, PackageRef, SpaceMountGrant, UnitKind,
-    UnitSubject, VfsGrant, VfsMountMode,
+    Actor, FsGrant, FsMountMode, GrantedCapability, IoGrant, KernelContract, PackageRef,
+    SpaceMountGrant, UnitKind, UnitSubject,
 };
-use crate::vfs::SpaceVfsBackend;
 
 pub struct AppProcess {
     pub pid: u64,
@@ -110,13 +110,13 @@ impl AppProcess {
             .any(|c| matches!(c, GrantedCapability::Io(IoGrant::Http(_))))
     }
 
-    pub fn has_vfs_mount(&self, path: &VfsPath, require_writable: bool) -> bool {
+    pub fn has_fs_mount(&self, path: &FsPath, require_writable: bool) -> bool {
         let mode = if require_writable {
-            VfsMountMode::Rw
+            FsMountMode::Rw
         } else {
-            VfsMountMode::Ro
+            FsMountMode::Ro
         };
-        self.has_capability(&GrantedCapability::vfs_space(path.clone(), mode))
+        self.has_capability(&GrantedCapability::fs_space(path.clone(), mode))
     }
 
     pub fn space_mount_grants(&self) -> Vec<(SpaceMountGrant, SpaceBinding)> {
@@ -196,22 +196,22 @@ impl AppProcess {
 
     fn resolve_space_mount_with_epoch(
         &self,
-        vfs_path: &VfsPath,
+        fs_path: &FsPath,
         require_writable: bool,
-    ) -> Result<ResolvedSpaceMountWithEpoch, VfsError> {
+    ) -> Result<ResolvedSpaceMountWithEpoch, FsError> {
         if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
+            return Err(FsError::SessionInvalidated);
         }
         {
             let handles = self
                 .open_handles
                 .read()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             let epoch = self.namespace.mount_revocation_epoch();
             for h in handles.iter() {
-                if &h.file_vfs_path == vfs_path {
+                if &h.file_fs_path == fs_path {
                     if require_writable && !h.target_info.writable {
-                        return Err(VfsError::ReadOnly);
+                        return Err(FsError::ReadOnly);
                     }
                     return match &h.source {
                         BoundOpenSource::Space {
@@ -219,7 +219,7 @@ impl AppProcess {
                             space_backend,
                             ..
                         } => Ok((Arc::clone(space_backend), space_path.clone(), epoch)),
-                        BoundOpenSource::NonSpace => Err(VfsError::NotFound),
+                        BoundOpenSource::NonSpace => Err(FsError::NotFound),
                     };
                 }
             }
@@ -228,23 +228,23 @@ impl AppProcess {
         let mounts = self
             .space_mounts
             .read()
-            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
         let epoch = self.namespace.mount_revocation_epoch();
-        let mut best: Option<(usize, &BoundSpaceMount, VfsPath)> = None;
+        let mut best: Option<(usize, &BoundSpaceMount, FsPath)> = None;
         for m in mounts.iter() {
-            let mp = VfsPath::parse(&m.mount_point)?;
-            if let Some(rel) = vfs_path.strip_prefix(&mp) {
+            let mp = FsPath::parse(&m.mount_point)?;
+            if let Some(rel) = fs_path.strip_prefix(&mp) {
                 let depth = mp.as_str().len();
                 if best.as_ref().is_none_or(|(d, _, _)| depth >= *d) {
                     best = Some((depth, m, rel));
                 }
             }
         }
-        let (_, matched, rel) = best.ok_or(VfsError::NotFound)?;
+        let (_, matched, rel) = best.ok_or(FsError::NotFound)?;
         if require_writable && !matched.writable {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
-        let sub = VfsPath::parse(&matched.space_subpath)?;
+        let sub = FsPath::parse(&matched.space_subpath)?;
         let resolved_path = if rel.is_root() {
             sub
         } else {
@@ -255,35 +255,35 @@ impl AppProcess {
 
     pub fn resolve_space_mount(
         &self,
-        vfs_path: &VfsPath,
+        fs_path: &FsPath,
         require_writable: bool,
-    ) -> Result<(Arc<SpaceVfsBackend>, VfsPath), VfsError> {
-        self.resolve_space_mount_with_epoch(vfs_path, require_writable)
+    ) -> Result<(Arc<SpaceFsBackend>, FsPath), FsError> {
+        self.resolve_space_mount_with_epoch(fs_path, require_writable)
             .map(|(backend, path, _)| (backend, path))
     }
 
-    /// Resolves any authorized Space VFS path — mounted Space files/dirs/logs, mounted child
+    /// Resolves any authorized Space FS path — mounted Space files/dirs/logs, mounted child
     /// domains, `/open/<fileHandle>`, or `/open/<dirHandle>[/subpath]` — into a unified
-    /// [`VfsPathAnchor`] bound to its exact per-mount `(mount_point, mount_generation)`.
+    /// [`FsPathAnchor`] bound to its exact per-mount `(mount_point, mount_generation)`.
     ///
-    /// When `allow_missing_subtree` is `true` (used by `vfs.watch`), paths inside a valid Space
+    /// When `allow_missing_subtree` is `true` (used by `fs.watch`), paths inside a valid Space
     /// mount that do not yet exist locally or await lazy subtree sync resolve to
-    /// `VfsAnchorTarget::SpaceSubtree`.
+    /// `FsAnchorTarget::SpaceSubtree`.
     pub async fn resolve_path_anchor(
         &self,
-        vfs_path: &VfsPath,
+        fs_path: &FsPath,
         require_writable: bool,
         allow_missing_subtree: bool,
-    ) -> Result<VfsPathAnchor, VfsError> {
+    ) -> Result<FsPathAnchor, FsError> {
         if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
+            return Err(FsError::SessionInvalidated);
         }
         let (mount_point, mount_generation, mount_writable) = self
             .namespace
-            .mount_generation_at(vfs_path)
-            .ok_or(VfsError::NotFound)?;
+            .mount_generation_at(fs_path)
+            .ok_or(FsError::NotFound)?;
         if require_writable && !mount_writable {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
 
         // 1. Check single-file open handles (`/open/<handle_id>/<name>`, or `/open/<handle_id>` for RO watches).
@@ -291,16 +291,16 @@ impl AppProcess {
             let handles = self
                 .open_handles
                 .read()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             let mut found = None;
             for h in handles.iter() {
-                let exact_file = &h.file_vfs_path == vfs_path;
+                let exact_file = &h.file_fs_path == fs_path;
                 let handle_root_watch = !require_writable
                     && allow_missing_subtree
-                    && h.file_vfs_path.parent().as_ref() == Some(vfs_path);
+                    && h.file_fs_path.parent().as_ref() == Some(fs_path);
                 if exact_file || handle_root_watch {
                     if require_writable && !h.target_info.writable {
-                        return Err(VfsError::ReadOnly);
+                        return Err(FsError::ReadOnly);
                     }
                     found = Some(match &h.source {
                         BoundOpenSource::Space {
@@ -312,7 +312,7 @@ impl AppProcess {
                             Arc::clone(space_backend),
                             resource.as_ref().map(Arc::clone),
                         )),
-                        BoundOpenSource::NonSpace => Err(VfsError::PermissionDenied),
+                        BoundOpenSource::NonSpace => Err(FsError::PermissionDenied),
                     });
                     break;
                 }
@@ -323,12 +323,12 @@ impl AppProcess {
             let (space_path, space_backend, resource) = res?;
             let anchor = if let Some(resource) = resource {
                 let obj = resource.object();
-                VfsPathAnchor {
-                    vfs_path: vfs_path.clone(),
+                FsPathAnchor {
+                    fs_path: fs_path.clone(),
                     mount_point,
                     mount_generation,
                     require_writable,
-                    target: VfsAnchorTarget::SpaceObject {
+                    target: FsAnchorTarget::SpaceObject {
                         domain: resource.domain(),
                         object: obj,
                         siblings: vec![obj],
@@ -340,25 +340,25 @@ impl AppProcess {
                     .resolve_object_refs_with_siblings(&space_path)
                     .await
                 {
-                    Ok((primary, siblings)) => VfsPathAnchor {
-                        vfs_path: vfs_path.clone(),
+                    Ok((primary, siblings)) => FsPathAnchor {
+                        fs_path: fs_path.clone(),
                         mount_point,
                         mount_generation,
                         require_writable,
-                        target: VfsAnchorTarget::SpaceObject {
+                        target: FsAnchorTarget::SpaceObject {
                             domain: primary.domain,
                             object: primary.object,
                             siblings,
                             kind: primary.kind,
                         },
                     },
-                    Err(VfsError::NotFound | VfsError::MissingObject) if allow_missing_subtree => {
-                        VfsPathAnchor {
-                            vfs_path: vfs_path.clone(),
+                    Err(FsError::NotFound | FsError::MissingObject) if allow_missing_subtree => {
+                        FsPathAnchor {
+                            fs_path: fs_path.clone(),
                             mount_point,
                             mount_generation,
                             require_writable,
-                            target: VfsAnchorTarget::SpaceSubtree {
+                            target: FsAnchorTarget::SpaceSubtree {
                                 domain: space_backend.domain(),
                                 space_path,
                             },
@@ -368,36 +368,36 @@ impl AppProcess {
                 }
             };
             if !self.is_anchor_valid(&anchor) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             return Ok(anchor);
         }
 
         // 2. Resolve any mounted Space path (`/spaces/*`, `/domains/*`, `/open/<dirHandle>/*`).
-        let (space_backend, space_path) = self.resolve_space_mount(vfs_path, require_writable)?;
+        let (space_backend, space_path) = self.resolve_space_mount(fs_path, require_writable)?;
         let anchor = match space_backend
             .resolve_object_refs_with_siblings(&space_path)
             .await
         {
-            Ok((primary, siblings)) => VfsPathAnchor {
-                vfs_path: vfs_path.clone(),
+            Ok((primary, siblings)) => FsPathAnchor {
+                fs_path: fs_path.clone(),
                 mount_point,
                 mount_generation,
                 require_writable,
-                target: VfsAnchorTarget::SpaceObject {
+                target: FsAnchorTarget::SpaceObject {
                     domain: primary.domain,
                     object: primary.object,
                     siblings,
                     kind: primary.kind,
                 },
             },
-            Err(VfsError::NotFound | VfsError::MissingObject) if allow_missing_subtree => {
-                VfsPathAnchor {
-                    vfs_path: vfs_path.clone(),
+            Err(FsError::NotFound | FsError::MissingObject) if allow_missing_subtree => {
+                FsPathAnchor {
+                    fs_path: fs_path.clone(),
                     mount_point,
                     mount_generation,
                     require_writable,
-                    target: VfsAnchorTarget::SpaceSubtree {
+                    target: FsAnchorTarget::SpaceSubtree {
                         domain: space_backend.domain(),
                         space_path,
                     },
@@ -406,20 +406,20 @@ impl AppProcess {
             Err(err) => return Err(err),
         };
         if !self.is_anchor_valid(&anchor) {
-            return Err(VfsError::NotFound);
+            return Err(FsError::NotFound);
         }
         Ok(anchor)
     }
 
     /// O(1) per-mount liveness check: returns `true` iff this process's namespace is still valid
-    /// and `anchor.vfs_path` still resolves to the exact same `(mount_point, mount_generation)`
+    /// and `anchor.fs_path` still resolves to the exact same `(mount_point, mount_generation)`
     /// with sufficient writability.
-    pub fn is_anchor_valid(&self, anchor: &VfsPathAnchor) -> bool {
+    pub fn is_anchor_valid(&self, anchor: &FsPathAnchor) -> bool {
         if self.namespace.is_invalidated() {
             return false;
         }
         let Some((cur_mp, cur_gen, cur_writable)) =
-            self.namespace.mount_generation_at(&anchor.vfs_path)
+            self.namespace.mount_generation_at(&anchor.fs_path)
         else {
             return false;
         };
@@ -430,18 +430,18 @@ impl AppProcess {
 
     pub(super) fn resolve_caller_source(
         &self,
-        vfs_path: &VfsPath,
-    ) -> Result<ResolvedCallerSource, VfsError> {
+        fs_path: &FsPath,
+    ) -> Result<ResolvedCallerSource, FsError> {
         if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
+            return Err(FsError::SessionInvalidated);
         }
         {
             let handles = self
                 .open_handles
                 .read()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             for h in handles.iter() {
-                if &h.file_vfs_path == vfs_path
+                if &h.file_fs_path == fs_path
                     && let BoundOpenSource::Space {
                         space_path,
                         space_backend,
@@ -462,11 +462,11 @@ impl AppProcess {
         let mounts = self
             .space_mounts
             .read()
-            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-        let mut best: Option<(usize, &BoundSpaceMount, VfsPath)> = None;
+            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
+        let mut best: Option<(usize, &BoundSpaceMount, FsPath)> = None;
         for m in mounts.iter() {
-            let mp = VfsPath::parse(&m.mount_point)?;
-            if let Some(rel) = vfs_path.strip_prefix(&mp) {
+            let mp = FsPath::parse(&m.mount_point)?;
+            if let Some(rel) = fs_path.strip_prefix(&mp) {
                 let depth = mp.as_str().len();
                 if best.as_ref().is_none_or(|(d, _, _)| depth >= *d) {
                     best = Some((depth, m, rel));
@@ -474,7 +474,7 @@ impl AppProcess {
             }
         }
         if let Some((_, matched, rel)) = best {
-            let sub = VfsPath::parse(&matched.space_subpath)?;
+            let sub = FsPath::parse(&matched.space_subpath)?;
             let space_path = if rel.is_root() {
                 sub
             } else {
@@ -496,66 +496,66 @@ impl AppProcess {
 
         Ok(ResolvedCallerSource::NonSpace {
             backend: Arc::new(NamespaceReadBridge(Arc::clone(&self.namespace))),
-            backend_path: vfs_path.clone(),
-            display_path: vfs_path.as_str().to_owned(),
+            backend_path: fs_path.clone(),
+            display_path: fs_path.as_str().to_owned(),
             writable: false,
         })
     }
 
-    pub async fn vfs_open_handle(&self, path: &VfsPath, writable: bool) -> Result<u64, VfsError> {
+    pub async fn fs_open_handle(&self, path: &FsPath, writable: bool) -> Result<u64, FsError> {
         self.namespace.open(path, writable).await.map(HandleId::get)
     }
 
-    pub async fn vfs_read_handle_range(
+    pub async fn fs_read_handle_range(
         &self,
         handle_id: u64,
         offset: u64,
         len: u64,
-    ) -> Result<VfsReadChunk, VfsError> {
+    ) -> Result<FsReadChunk, FsError> {
         let handle = HandleId::new(handle_id)
-            .ok_or_else(|| VfsError::InvalidInput("handle_id must be non-zero".into()))?;
+            .ok_or_else(|| FsError::InvalidInput("handle_id must be non-zero".into()))?;
         self.namespace.read_handle_range(handle, offset, len).await
     }
 
-    pub async fn vfs_write_cas(
+    pub async fn fs_write_cas(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         data: &[u8],
         expected_version_hex: Option<&str>,
-    ) -> Result<Option<String>, VfsError> {
+    ) -> Result<Option<String>, FsError> {
         self.namespace
             .write_cas(path, data, expected_version_hex)
             .await
     }
 
-    pub fn vfs_close_handle(&self, handle_id: u64) -> Result<(), VfsError> {
+    pub fn fs_close_handle(&self, handle_id: u64) -> Result<(), FsError> {
         let handle = HandleId::new(handle_id)
-            .ok_or_else(|| VfsError::InvalidInput("handle_id must be non-zero".into()))?;
+            .ok_or_else(|| FsError::InvalidInput("handle_id must be non-zero".into()))?;
         self.namespace.close_handle(handle)
     }
 
-    pub fn verify_streaming_epoch(&self, expected_epoch: u64) -> Result<(), VfsError> {
+    pub fn verify_streaming_epoch(&self, expected_epoch: u64) -> Result<(), FsError> {
         if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
+            return Err(FsError::SessionInvalidated);
         }
         if self.namespace.mount_revocation_epoch() != expected_epoch {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(())
     }
 
     pub async fn begin_streaming_write(
         &self,
-        vfs_path: &VfsPath,
+        fs_path: &FsPath,
         expected_version_hex: Option<&str>,
-    ) -> Result<ProcessStreamingWriteTarget, VfsError> {
+    ) -> Result<ProcessStreamingWriteTarget, FsError> {
         if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
+            return Err(FsError::SessionInvalidated);
         }
         let epoch = self.namespace.mount_revocation_epoch();
         if let Some(stream) = self
             .namespace
-            .begin_write_stream(vfs_path, expected_version_hex)
+            .begin_write_stream(fs_path, expected_version_hex)
             .await?
         {
             return Ok(ProcessStreamingWriteTarget::Stream {
@@ -564,12 +564,12 @@ impl AppProcess {
             });
         }
         if expected_version_hex.is_some() {
-            return Err(VfsError::Unsupported);
+            return Err(FsError::Unsupported);
         }
-        match self.namespace.stat(vfs_path).await {
-            Ok(st) if st.kind == VfsNodeKind::Directory => Err(VfsError::IsADirectory),
-            Ok(_) | Err(VfsError::NotFound) => Ok(ProcessStreamingWriteTarget::SmallBuffered {
-                vfs_path: vfs_path.clone(),
+        match self.namespace.stat(fs_path).await {
+            Ok(st) if st.kind == FsNodeKind::Directory => Err(FsError::IsADirectory),
+            Ok(_) | Err(FsError::NotFound) => Ok(ProcessStreamingWriteTarget::SmallBuffered {
+                fs_path: fs_path.clone(),
                 mount_revocation_epoch: epoch,
                 buffer: Vec::new(),
             }),
@@ -577,65 +577,61 @@ impl AppProcess {
         }
     }
 
-    pub async fn file_history(&self, vfs_path: &VfsPath) -> Result<Vec<VfsFileVersion>, VfsError> {
-        self.namespace.file_history(vfs_path).await
+    pub async fn file_history(&self, fs_path: &FsPath) -> Result<Vec<FsFileVersion>, FsError> {
+        self.namespace.file_history(fs_path).await
     }
 
-    pub async fn read_tips(&self, vfs_path: &VfsPath) -> Result<Vec<VfsFileTip>, VfsError> {
-        self.namespace.read_tips(vfs_path).await
+    pub async fn read_tips(&self, fs_path: &FsPath) -> Result<Vec<FsFileTip>, FsError> {
+        self.namespace.read_tips(fs_path).await
     }
 
     pub async fn read_version(
         &self,
-        vfs_path: &VfsPath,
+        fs_path: &FsPath,
         version_hex: &str,
-    ) -> Result<Vec<u8>, VfsError> {
-        self.namespace.read_version(vfs_path, version_hex).await
+    ) -> Result<Vec<u8>, FsError> {
+        self.namespace.read_version(fs_path, version_hex).await
     }
 
     pub async fn merge_write(
         &self,
-        vfs_path: &VfsPath,
+        fs_path: &FsPath,
         parent_version_hexes: &[String],
         data: &[u8],
-    ) -> Result<Option<String>, VfsError> {
+    ) -> Result<Option<String>, FsError> {
         self.namespace
-            .merge_write(vfs_path, parent_version_hexes, data)
+            .merge_write(fs_path, parent_version_hexes, data)
             .await
     }
 
-    pub async fn vfs_create_log(&self, path: &VfsPath, flags: VfsLogFlags) -> Result<(), VfsError> {
+    pub async fn fs_create_log(&self, path: &FsPath, flags: FsLogFlags) -> Result<(), FsError> {
         self.namespace.create_log(path, flags).await
     }
 
-    pub async fn vfs_append_log(
-        &self,
-        path: &VfsPath,
-        body: &[u8],
-    ) -> Result<VfsLogEvent, VfsError> {
+    pub async fn fs_append_log(&self, path: &FsPath, body: &[u8]) -> Result<FsLogEvent, FsError> {
         self.namespace.append_log(path, body).await
     }
 
-    pub async fn vfs_mutate_log(
+    pub async fn fs_mutate_log(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         owner_hex: &str,
         nonce_hex: &str,
         parent_record_hexes: &[String],
-        op: VfsLogMutationOp,
-    ) -> Result<String, VfsError> {
+        op: FsLogMutationOp,
+    ) -> Result<String, FsError> {
         self.namespace
             .mutate_log(path, owner_hex, nonce_hex, parent_record_hexes, op)
             .await
     }
 
-    pub async fn vfs_read_log(
+    pub async fn fs_read_log(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         cursor: Option<&str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> Result<VfsLogReadPage, VfsError> {
+        direction: FsLogReadDirection,
+    ) -> Result<FsLogReadPage, FsError> {
         self.namespace
             .read_log(path, cursor, limit, direction)
             .await
@@ -644,23 +640,23 @@ impl AppProcess {
     pub(super) fn bind_single_file_handle(
         &self,
         params: BindSingleFileParams<'_>,
-    ) -> Result<OpenTargetInfo, VfsError> {
+    ) -> Result<OpenTargetInfo, FsError> {
         let seq = self.next_handle_seq.fetch_add(1, Ordering::Relaxed);
         let handle_id = format!("h{seq}");
-        let mount_point = VfsPath::parse(&format!("/open/{handle_id}"))?;
-        let file_vfs_path = mount_point.join_validated_segment(params.file_name);
+        let mount_point = FsPath::parse(&format!("/open/{handle_id}"))?;
+        let file_fs_path = mount_point.join_validated_segment(params.file_name);
         // `SpaceResourceBackend` already presents a root directory containing `file_name`!
-        let (mount_backend, bound_source): (Arc<dyn VfsBackend>, BoundOpenSource) =
+        let (mount_backend, bound_source): (Arc<dyn FsBackend>, BoundOpenSource) =
             match params.source {
                 BindFileSource::Space {
                     space_path,
                     space_backend,
                     resource,
                 } => {
-                    let backend: Arc<dyn VfsBackend> = match &resource {
-                        Some(res) => Arc::clone(res) as Arc<dyn VfsBackend>,
+                    let backend: Arc<dyn FsBackend> = match &resource {
+                        Some(res) => Arc::clone(res) as Arc<dyn FsBackend>,
                         None => Arc::new(SingleFileBackend::new(
-                            Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+                            Arc::clone(&space_backend) as Arc<dyn FsBackend>,
                             space_path.clone(),
                             params.file_name.as_str(),
                             params.writable,
@@ -696,7 +692,7 @@ impl AppProcess {
         )?;
         let target_info = OpenTargetInfo {
             handle_id,
-            path: file_vfs_path.as_str().to_owned(),
+            path: file_fs_path.as_str().to_owned(),
             display_path: params.display_path,
             name: params.file_name.as_str().to_owned(),
             mime: params.mime,
@@ -706,9 +702,9 @@ impl AppProcess {
         let mut handles = self
             .open_handles
             .write()
-            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
         handles.push(BoundOpenFile {
-            file_vfs_path,
+            file_fs_path,
             source: bound_source,
             target_info: target_info.clone(),
         });
@@ -722,7 +718,7 @@ pub(super) fn space_mount_grants_in(
 ) -> Vec<(SpaceMountGrant, SpaceBinding)> {
     let mut out = Vec::new();
     for cap in caps {
-        if let GrantedCapability::Vfs(VfsGrant::Space(grant)) = cap {
+        if let GrantedCapability::Fs(FsGrant::Space(grant)) = cap {
             let binding = bindings.get(grant).cloned().unwrap_or(SpaceBinding::All);
             out.push((grant.clone(), binding));
         }
@@ -730,7 +726,7 @@ pub(super) fn space_mount_grants_in(
     out
 }
 
-pub(super) fn space_mount_point(space: SpaceId, path: &VfsPath) -> String {
+pub(super) fn space_mount_point(space: SpaceId, path: &FsPath) -> String {
     let sp_hex = hex::encode(space.as_bytes());
     if path.is_root() {
         format!("/spaces/{sp_hex}")
@@ -743,31 +739,31 @@ pub(super) fn space_mount_point(space: SpaceId, path: &VfsPath) -> String {
 /// Returns `Ok(true)` if at least one directory was materialized, `Ok(false)` if the path is not
 /// a descendant of `/data` or already existed.
 pub(super) async fn ensure_data_mount_root(
-    backend: &dyn VfsBackend,
-    mount_root: &VfsPath,
-) -> Result<bool, VfsError> {
+    backend: &dyn FsBackend,
+    mount_root: &FsPath,
+) -> Result<bool, FsError> {
     let segs: Vec<&str> = mount_root.segments().collect();
-    if segs.len() < 2 || segs[0] != crate::vfs::DATA_DIR_NAME {
+    if segs.len() < 2 || segs[0] != crate::fs::DATA_DIR_NAME {
         return Ok(false);
     }
-    let mut current = VfsPath::parse("/data")?;
+    let mut current = FsPath::parse("/data")?;
     let mut created_any = false;
     for (idx, &seg) in segs.iter().skip(1).enumerate() {
         current = current.join_segment(seg)?;
         match backend.stat(&current).await {
-            Ok(st) if st.kind == VfsNodeKind::Directory => continue,
-            Ok(_) => return Err(VfsError::NotADirectory),
-            Err(VfsError::NotFound) => {
+            Ok(st) if st.kind == FsNodeKind::Directory => continue,
+            Ok(_) => return Err(FsError::NotADirectory),
+            Err(FsError::NotFound) => {
                 let res = if idx == 0 && seg == "apps" {
                     backend
-                        .mkdir_with_policy(&current, VfsWritePolicy::ManagersOnly)
+                        .mkdir_with_policy(&current, FsWritePolicy::ManagersOnly)
                         .await
                 } else {
                     backend.mkdir(&current).await
                 };
                 match res {
                     Ok(()) => created_any = true,
-                    Err(VfsError::AlreadyExists) => {}
+                    Err(FsError::AlreadyExists) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -780,13 +776,13 @@ pub(super) async fn ensure_data_mount_root(
 /// Writable subtree adapter for `/data/<...>` mounts that lazily materializes missing mount-root
 /// directories on the first write/mkdir/create_log without polluting untouched Spaces on mount.
 struct LazyDataSubtreeBackend {
-    inner: Arc<dyn VfsBackend>,
-    root: VfsPath,
+    inner: Arc<dyn FsBackend>,
+    root: FsPath,
     subtree: SubtreeBackend,
 }
 
 impl LazyDataSubtreeBackend {
-    fn new(inner: Arc<dyn VfsBackend>, root: VfsPath) -> Self {
+    fn new(inner: Arc<dyn FsBackend>, root: FsPath) -> Self {
         let subtree = SubtreeBackend::new(Arc::clone(&inner), root.clone());
         Self {
             inner,
@@ -796,30 +792,30 @@ impl LazyDataSubtreeBackend {
     }
 }
 
-impl VfsBackend for LazyDataSubtreeBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for LazyDataSubtreeBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         self.subtree.stat(path)
     }
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         self.subtree.readdir(path)
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         self.subtree.read(path)
     }
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             match self.subtree.write(path, data).await {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree.write(path, data).await
@@ -829,10 +825,10 @@ impl VfsBackend for LazyDataSubtreeBackend {
         })
     }
 
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             match self.subtree.mkdir(path).await {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree.mkdir(path).await
@@ -842,18 +838,18 @@ impl VfsBackend for LazyDataSubtreeBackend {
         })
     }
 
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         self.subtree.remove(path)
     }
 
     fn rename<'a>(
         &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        from: &'a FsPath,
+        to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             match self.subtree.rename(from, to).await {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree.rename(from, to).await
@@ -865,25 +861,25 @@ impl VfsBackend for LazyDataSubtreeBackend {
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         self.subtree.read_range(path, offset, len)
     }
 
     fn begin_write_stream<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn space_vfs::VfsWriteStream>>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn space_fs::FsWriteStream>>, FsError>> {
         Box::pin(async move {
             match self
                 .subtree
                 .begin_write_stream(path, expected_version_hex)
                 .await
             {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree
@@ -897,17 +893,17 @@ impl VfsBackend for LazyDataSubtreeBackend {
 
     fn write_cas<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             match self
                 .subtree
                 .write_cas(path, data, expected_version_hex)
                 .await
             {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree
@@ -921,12 +917,12 @@ impl VfsBackend for LazyDataSubtreeBackend {
 
     fn mkdir_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             match self.subtree.mkdir_with_policy(path, policy).await {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree.mkdir_with_policy(path, policy).await
@@ -938,13 +934,13 @@ impl VfsBackend for LazyDataSubtreeBackend {
 
     fn write_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             match self.subtree.write_with_policy(path, data, policy).await {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree.write_with_policy(path, data, policy).await
@@ -956,54 +952,54 @@ impl VfsBackend for LazyDataSubtreeBackend {
 
     fn file_history<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         self.subtree.file_history(path)
     }
 
     fn read_tips<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         self.subtree.read_tips(path)
     }
 
     fn read_version<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
-    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         self.subtree.read_version(path, version_hex)
     }
 
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         self.subtree
             .read_version_range(path, version_hex, offset, len)
     }
 
     fn merge_write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         parent_version_hexes: &'a [String],
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         self.subtree.merge_write(path, parent_version_hexes, data)
     }
 
     fn create_log<'a>(
         &'a self,
-        path: &'a VfsPath,
-        flags: VfsLogFlags,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        flags: FsLogFlags,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             match self.subtree.create_log(path, flags).await {
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
                     if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
                 {
                     self.subtree.create_log(path, flags).await
@@ -1015,48 +1011,48 @@ impl VfsBackend for LazyDataSubtreeBackend {
 
     fn append_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         body: &'a [u8],
-    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
         self.subtree.append_log(path, body)
     }
 
     fn mutate_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         owner_hex: &'a str,
         nonce_hex: &'a str,
         parent_record_hexes: &'a [String],
-        op: VfsLogMutationOp,
-    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        op: FsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, FsError>> {
         self.subtree
             .mutate_log(path, owner_hex, nonce_hex, parent_record_hexes, op)
     }
 
     fn read_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         cursor: Option<&'a str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        direction: FsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         self.subtree.read_log(path, cursor, limit, direction)
     }
 }
 
 /// Unified root-slicing helper: all Space volume mounts derive from the same
-/// domain-root backend (`SpaceVfsBackend::for_space`) by slicing an optional
+/// domain-root backend (`SpaceFsBackend::for_space`) by slicing an optional
 /// path subtree and optionally sealing it read-only.
 pub(super) fn slice_backend_subtree(
-    root_backend: Arc<dyn VfsBackend>,
-    subpath: Option<VfsPath>,
+    root_backend: Arc<dyn FsBackend>,
+    subpath: Option<FsPath>,
     writable: bool,
-) -> Arc<dyn VfsBackend> {
-    let sliced: Arc<dyn VfsBackend> = match subpath {
+) -> Arc<dyn FsBackend> {
+    let sliced: Arc<dyn FsBackend> = match subpath {
         Some(sub) if !sub.is_root() => {
             let is_data_subdir = {
                 let mut segs = sub.segments();
-                segs.next() == Some(crate::vfs::DATA_DIR_NAME) && segs.next().is_some()
+                segs.next() == Some(crate::fs::DATA_DIR_NAME) && segs.next().is_some()
             };
             if writable && is_data_subdir {
                 Arc::new(LazyDataSubtreeBackend::new(root_backend, sub))

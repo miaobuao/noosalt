@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use peer_fabric::SpaceId;
-use space_vfs::{
-    MemoryBackend, ReadOnlyBackend, SingleFileBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
-    VfsSegment,
+use space_fs::{
+    FsBackend, FsError, FsNodeKind, FsPath, FsSegment, MemoryBackend, ReadOnlyBackend,
+    SingleFileBackend,
 };
 
 use super::lifecycle::SpawnProcessOptions;
@@ -12,8 +12,9 @@ use super::mounts::narrow_package_to_surface_unit;
 use super::{
     AppProcess, BoundOpenFile, BoundOpenSource, CommittedOpen, CommittedOpenOutcome,
     OpenTargetInfo, ProcessKind, ProcessManager, ResolvedCallerSource, ResolvedTransferTarget,
-    TransferredHandleMount, bind_source_to_process, picked_handle_info_from, vfs_mount_info_from,
+    TransferredHandleMount, bind_source_to_process, fs_mount_info_from, picked_handle_info_from,
 };
+use crate::fs::{SpaceFsBackend, anchor_data_subpath, map_fabric_err};
 use crate::runtime_services::bindings::{
     BindingMatchKind, BindingScope, list_bindings, set_binding,
 };
@@ -24,43 +25,42 @@ use crate::runtime_services::grants::{
 };
 use crate::runtime_services::instances::{LaunchOrigin, SpecifiedTargetMeta};
 use crate::runtime_services::manifest::{
-    CONTRACT_SURFACE_WM, KernelContract, LaunchType, UnitKind, UnitTrigger, VfsMountMode,
+    CONTRACT_SURFACE_WM, FsMountMode, KernelContract, LaunchType, UnitKind, UnitTrigger,
 };
 use crate::runtime_services::model::{
-    HandleResourceKindInfo, PickedHandleInfo, PickedHandleOutcomeInfo, SpacePickerEntryInfo,
-    VfsMountInfo,
+    FsMountInfo, HandleResourceKindInfo, PickedHandleInfo, PickedHandleOutcomeInfo,
+    SpacePickerEntryInfo,
 };
 use crate::runtime_services::open::{
     OpenAction, OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
     resolve_open_candidates,
 };
 use crate::runtime_services::package::resolve_runnable_package;
-use crate::vfs::{SpaceVfsBackend, anchor_data_subpath, map_fabric_err};
 
 impl ProcessManager {
     async fn resolve_transfer_source(
         &self,
         sender_proc: &AppProcess,
-        source_vfs_path: &str,
+        source_fs_path: &str,
         requested_writable: bool,
-    ) -> Result<ResolvedTransferTarget, VfsError> {
-        let vfs_path = VfsPath::parse(source_vfs_path)?;
-        let st = sender_proc.namespace.stat(&vfs_path).await?;
+    ) -> Result<ResolvedTransferTarget, FsError> {
+        let fs_path = FsPath::parse(source_fs_path)?;
+        let st = sender_proc.namespace.stat(&fs_path).await?;
         let handle_kind = match st.kind {
-            VfsNodeKind::File => HandleResourceKind::File,
-            VfsNodeKind::Directory => HandleResourceKind::Directory,
-            VfsNodeKind::AppendLog => {
-                return Err(VfsError::InvalidInput(
+            FsNodeKind::File => HandleResourceKind::File,
+            FsNodeKind::Directory => HandleResourceKind::Directory,
+            FsNodeKind::AppendLog => {
+                return Err(FsError::InvalidInput(
                     "append-log objects cannot be passed as file/directory handles".into(),
                 ));
             }
         };
-        let raw_name = vfs_path.segments().last().unwrap_or(match handle_kind {
+        let raw_name = fs_path.segments().last().unwrap_or(match handle_kind {
             HandleResourceKind::File => "file",
             HandleResourceKind::Directory => "folder",
         });
         let display_name = sanitize_handle_display_name(raw_name, handle_kind);
-        let source = sender_proc.resolve_caller_source(&vfs_path)?;
+        let source = sender_proc.resolve_caller_source(&fs_path)?;
         match source {
             ResolvedCallerSource::Space {
                 space_path,
@@ -81,13 +81,13 @@ impl ProcessManager {
                     .domain_info(domain)
                     .await
                     .map_err(map_fabric_err)?
-                    .ok_or(VfsError::NotFound)?;
+                    .ok_or(FsError::NotFound)?;
                 if !info.crypto_ready
                     || info.domain_roots.is_empty()
                     || info.local_role.is_none()
                     || info.parent_access_blocked
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 let domain_writable = matches!(info.local_role, Some(role) if role.can_edit());
                 let attenuated_writable = effective_writable && domain_writable;
@@ -106,11 +106,11 @@ impl ProcessManager {
             }
             ResolvedCallerSource::NonSpace { .. } => {
                 if handle_kind != HandleResourceKind::File {
-                    return Err(VfsError::InvalidInput(
+                    return Err(FsError::InvalidInput(
                         "non-space directory handles cannot be transferred across services".into(),
                     ));
                 }
-                let bytes = sender_proc.namespace.read(&vfs_path).await?;
+                let bytes = sender_proc.namespace.read(&fs_path).await?;
                 Ok(ResolvedTransferTarget::SnapshotFile {
                     display_name,
                     bytes,
@@ -124,7 +124,7 @@ impl ProcessManager {
         receiver_proc: &AppProcess,
         target: ResolvedTransferTarget,
         register_receiver_owned: bool,
-    ) -> Result<TransferredHandleMount, VfsError> {
+    ) -> Result<TransferredHandleMount, FsError> {
         match target {
             ResolvedTransferTarget::Space {
                 resource,
@@ -145,9 +145,9 @@ impl ProcessManager {
                     handle_id: handle_id.clone(),
                     resource: resource.clone(),
                     mode: if writable {
-                        VfsMountMode::Rw
+                        FsMountMode::Rw
                     } else {
-                        VfsMountMode::Ro
+                        FsMountMode::Ro
                     },
                     display_name: display_name.clone(),
                 };
@@ -164,7 +164,7 @@ impl ProcessManager {
                 let (mounted, sm_entry, oh_entry) = self
                     .mount_handle_grant_on_ns_inner(&receiver_proc.namespace, &grant, true)
                     .await?
-                    .ok_or(VfsError::PermissionDenied)?;
+                    .ok_or(FsError::PermissionDenied)?;
                 Self::record_mounted_handle_on_process(
                     receiver_proc,
                     &mounted,
@@ -175,7 +175,7 @@ impl ProcessManager {
                     .namespace
                     .mounts()?
                     .into_iter()
-                    .map(vfs_mount_info_from)
+                    .map(fs_mount_info_from)
                     .collect();
                 Ok(TransferredHandleMount {
                     handle_id: mounted.handle_id.clone(),
@@ -197,18 +197,18 @@ impl ProcessManager {
                 self.fabric.fill_random(&mut raw);
                 let handle_id = format!("sh_{seq}_{}", hex::encode(raw));
                 let mem = Arc::new(MemoryBackend::new());
-                let rel_file = VfsPath::parse(&format!("/{display_name}"))?;
+                let rel_file = FsPath::parse(&format!("/{display_name}"))?;
                 mem.write(&rel_file, &bytes).await?;
-                let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
+                let mount_root = FsPath::parse(&format!("/open/{handle_id}"))?;
                 receiver_proc.namespace.bind(
                     mount_root,
-                    Arc::new(ReadOnlyBackend::new(mem as Arc<dyn VfsBackend>)),
+                    Arc::new(ReadOnlyBackend::new(mem as Arc<dyn FsBackend>)),
                     false,
                     format!("srv-handle:{handle_id}"),
                 )?;
-                let full_path = VfsPath::parse(&format!("/open/{handle_id}/{display_name}"))?;
+                let full_path = FsPath::parse(&format!("/open/{handle_id}/{display_name}"))?;
                 let oh_entry = BoundOpenFile {
-                    file_vfs_path: full_path.clone(),
+                    file_fs_path: full_path.clone(),
                     source: BoundOpenSource::NonSpace,
                     target_info: OpenTargetInfo {
                         handle_id: handle_id.clone(),
@@ -228,7 +228,7 @@ impl ProcessManager {
                     .namespace
                     .mounts()?
                     .into_iter()
-                    .map(vfs_mount_info_from)
+                    .map(fs_mount_info_from)
                     .collect();
                 Ok(TransferredHandleMount {
                     handle_id,
@@ -248,13 +248,13 @@ impl ProcessManager {
         &self,
         caller_pid: u64,
         provider_pid: u64,
-        source_vfs_path: &str,
+        source_fs_path: &str,
         requested_writable: bool,
-    ) -> Result<TransferredHandleMount, VfsError> {
+    ) -> Result<TransferredHandleMount, FsError> {
         let caller_proc = self.process(caller_pid)?;
         let provider_proc = self.process(provider_pid)?;
         let target = self
-            .resolve_transfer_source(&caller_proc, source_vfs_path, requested_writable)
+            .resolve_transfer_source(&caller_proc, source_fs_path, requested_writable)
             .await?;
         self.mount_transfer_target(&provider_proc, target, false)
             .await
@@ -266,24 +266,20 @@ impl ProcessManager {
         &self,
         provider_pid: u64,
         caller_pid: u64,
-        source_vfs_path: &str,
+        source_fs_path: &str,
         requested_writable: bool,
-    ) -> Result<TransferredHandleMount, VfsError> {
+    ) -> Result<TransferredHandleMount, FsError> {
         let provider_proc = self.process(provider_pid)?;
         let caller_proc = self.process(caller_pid)?;
         let target = self
-            .resolve_transfer_source(&provider_proc, source_vfs_path, requested_writable)
+            .resolve_transfer_source(&provider_proc, source_fs_path, requested_writable)
             .await?;
         self.mount_transfer_target(&caller_proc, target, true).await
     }
 
     /// Immediately unmounts transferred `/open/<handle>` entries on `pid`, bumping
     /// `mount_revocation_epoch` so any stale open file handles or in-flight writes fail closed.
-    pub fn unmount_transferred_handles(
-        &self,
-        pid: u64,
-        handle_ids: &[String],
-    ) -> Vec<VfsMountInfo> {
+    pub fn unmount_transferred_handles(&self, pid: u64, handle_ids: &[String]) -> Vec<FsMountInfo> {
         if handle_ids.is_empty() {
             return Vec::new();
         }
@@ -302,7 +298,7 @@ impl ProcessManager {
             .mounts()
             .unwrap_or_default()
             .into_iter()
-            .map(vfs_mount_info_from)
+            .map(fs_mount_info_from)
             .collect()
     }
 
@@ -312,32 +308,32 @@ impl ProcessManager {
         &self,
         target_space: SpaceId,
         subpath: &str,
-    ) -> Result<Vec<SpacePickerEntryInfo>, VfsError> {
+    ) -> Result<Vec<SpacePickerEntryInfo>, FsError> {
         let info = self
             .fabric
             .domain_info(target_space.default_domain())
             .await
             .map_err(map_fabric_err)?
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         if info.parent_domain.is_some()
             || !info.crypto_ready
             || info.domain_roots.is_empty()
             || info.local_role.is_none()
             || info.parent_access_blocked
         {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let clean_sub = if subpath.trim().is_empty() {
-            VfsPath::root()
+            FsPath::root()
         } else {
-            VfsPath::parse(subpath)?
+            FsPath::parse(subpath)?
         };
         let anchored = anchor_data_subpath(&clean_sub)?;
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&self.fabric), target_space);
+        let backend = SpaceFsBackend::for_space(Arc::clone(&self.fabric), target_space);
         let mut entries = backend.readdir(&anchored).await?;
         entries.sort_by(|a, b| {
-            (b.kind == VfsNodeKind::Directory)
-                .cmp(&(a.kind == VfsNodeKind::Directory))
+            (b.kind == FsNodeKind::Directory)
+                .cmp(&(a.kind == FsNodeKind::Directory))
                 .then_with(|| a.name.as_str().cmp(b.name.as_str()))
         });
         let mut out = Vec::with_capacity(entries.len());
@@ -346,7 +342,7 @@ impl ProcessManager {
             out.push(SpacePickerEntryInfo {
                 name: entry.name.as_str().to_owned(),
                 path: child_rel.as_str().to_owned(),
-                is_dir: entry.kind == VfsNodeKind::Directory,
+                is_dir: entry.kind == FsNodeKind::Directory,
                 size: entry.size,
             });
         }
@@ -368,41 +364,41 @@ impl ProcessManager {
         writable: bool,
         persistent: bool,
         display_name_override: Option<&str>,
-    ) -> Result<PickedHandleOutcomeInfo, VfsError> {
+    ) -> Result<PickedHandleOutcomeInfo, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::PortalPick) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let info = self
             .fabric
             .domain_info(target_space.default_domain())
             .await
             .map_err(map_fabric_err)?
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         if info.parent_domain.is_some()
             || !info.crypto_ready
             || info.domain_roots.is_empty()
             || info.local_role.is_none()
             || info.parent_access_blocked
         {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let can_write = matches!(info.local_role, Some(role) if role.can_edit());
         let effective_writable = writable && can_write;
         let clean_sub = if space_files_subpath.trim().is_empty() {
-            VfsPath::root()
+            FsPath::root()
         } else {
-            VfsPath::parse(space_files_subpath)?
+            FsPath::parse(space_files_subpath)?
         };
         let anchored = anchor_data_subpath(&clean_sub)?;
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&self.fabric), target_space);
+        let backend = SpaceFsBackend::for_space(Arc::clone(&self.fabric), target_space);
         let st = backend.stat(&anchored).await?;
         let expected_kind = match kind {
-            HandleResourceKind::Directory => VfsNodeKind::Directory,
-            HandleResourceKind::File => VfsNodeKind::File,
+            HandleResourceKind::Directory => FsNodeKind::Directory,
+            HandleResourceKind::File => FsNodeKind::File,
         };
         if st.kind != expected_kind {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "picked target '{}' is not a {}",
                 clean_sub.as_str(),
                 kind.as_str()
@@ -430,9 +426,9 @@ impl ProcessManager {
             handle_id: handle_id.clone(),
             resource,
             mode: if effective_writable {
-                VfsMountMode::Rw
+                FsMountMode::Rw
             } else {
-                VfsMountMode::Ro
+                FsMountMode::Ro
             },
             display_name,
         };
@@ -448,13 +444,13 @@ impl ProcessManager {
         let (mounted, sm_entry, oh_entry) = self
             .mount_handle_grant_on_ns(&proc_ref.namespace, &grant)
             .await?
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         Self::record_mounted_handle_on_process(&proc_ref, &mounted, sm_entry, oh_entry)?;
         let mounts = proc_ref
             .namespace
             .mounts()?
             .into_iter()
-            .map(vfs_mount_info_from)
+            .map(fs_mount_info_from)
             .collect();
         Ok(PickedHandleOutcomeInfo {
             handle: picked_handle_info_from(&mounted, persistent, Some(st.size)),
@@ -471,63 +467,63 @@ impl ProcessManager {
         target_space: SpaceId,
         dir_subpath: &str,
         file_name: &str,
-    ) -> Result<PickedHandleOutcomeInfo, VfsError> {
+    ) -> Result<PickedHandleOutcomeInfo, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::PortalPick) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let info = self
             .fabric
             .domain_info(target_space.default_domain())
             .await
             .map_err(map_fabric_err)?
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         if info.parent_domain.is_some()
             || !info.crypto_ready
             || info.domain_roots.is_empty()
             || info.local_role.is_none()
             || info.parent_access_blocked
         {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let can_write = matches!(info.local_role, Some(role) if role.can_edit());
         if !can_write {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
-        let space_backend = Arc::new(SpaceVfsBackend::for_space(
+        let space_backend = Arc::new(SpaceFsBackend::for_space(
             Arc::clone(&self.fabric),
             target_space,
         ));
         let requested_dir = if dir_subpath.trim().is_empty() {
-            VfsPath::root()
+            FsPath::root()
         } else {
-            VfsPath::parse(dir_subpath)?
+            FsPath::parse(dir_subpath)?
         };
         let dir_path = anchor_data_subpath(&requested_dir)?;
         let dir_stat = space_backend.stat(&dir_path).await?;
-        if dir_stat.kind != VfsNodeKind::Directory {
-            return Err(VfsError::NotADirectory);
+        if dir_stat.kind != FsNodeKind::Directory {
+            return Err(FsError::NotADirectory);
         }
-        let file_seg = VfsSegment::parse(file_name)?;
+        let file_seg = FsSegment::parse(file_name)?;
         let target_space_path = dir_path.join_validated_segment(&file_seg);
         let existing_size = match space_backend.stat(&target_space_path).await {
-            Ok(st) if st.kind == VfsNodeKind::File => Some(st.size),
-            Ok(st) if st.kind == VfsNodeKind::Directory => return Err(VfsError::IsADirectory),
+            Ok(st) if st.kind == FsNodeKind::File => Some(st.size),
+            Ok(st) if st.kind == FsNodeKind::Directory => return Err(FsError::IsADirectory),
             Ok(_) => {
-                return Err(VfsError::InvalidInput(
+                return Err(FsError::InvalidInput(
                     "save destination cannot overwrite a non-file object".into(),
                 ));
             }
-            Err(VfsError::NotFound) => None,
+            Err(FsError::NotFound) => None,
             Err(err) => return Err(err),
         };
 
         let handle_id = self.grants.allocate_ephemeral_handle_id();
-        let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
+        let mount_root = FsPath::parse(&format!("/open/{handle_id}"))?;
         let full_path = format!("/open/{handle_id}/{}", file_seg.as_str());
-        let full_vfs_path = VfsPath::parse(&full_path)?;
+        let full_fs_path = FsPath::parse(&full_path)?;
         let single_backend = Arc::new(SingleFileBackend::new(
-            Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+            Arc::clone(&space_backend) as Arc<dyn FsBackend>,
             target_space_path.clone(),
             file_seg.as_str(),
             true,
@@ -545,7 +541,7 @@ impl ProcessManager {
         let content = sniff_content_type(file_seg.as_str(), &[]);
         if let Ok(mut oh) = proc_ref.open_handles.write() {
             oh.push(BoundOpenFile {
-                file_vfs_path: full_vfs_path,
+                file_fs_path: full_fs_path,
                 source: BoundOpenSource::Space {
                     space_path: target_space_path,
                     space_backend,
@@ -566,7 +562,7 @@ impl ProcessManager {
             .namespace
             .mounts()?
             .into_iter()
-            .map(vfs_mount_info_from)
+            .map(fs_mount_info_from)
             .collect();
         Ok(PickedHandleOutcomeInfo {
             handle: PickedHandleInfo {
@@ -597,24 +593,24 @@ impl ProcessManager {
         kind: HandleResourceKind,
         writable: bool,
         allow_create: bool,
-    ) -> Result<PickedHandleOutcomeInfo, VfsError> {
+    ) -> Result<PickedHandleOutcomeInfo, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::PortalPick) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let handle_id = self.grants.allocate_ephemeral_handle_id();
-        let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
+        let mount_root = FsPath::parse(&format!("/open/{handle_id}"))?;
 
         match kind {
             HandleResourceKind::File => {
                 let (backend, file_seg) =
-                    crate::vfs::HostFileBackend::open_single_file(os_path, writable, allow_create)?;
-                let rel_file = VfsPath::parse(&format!("/{}", file_seg.as_str()))?;
+                    crate::fs::HostFileBackend::open_single_file(os_path, writable, allow_create)?;
+                let rel_file = FsPath::parse(&format!("/{}", file_seg.as_str()))?;
                 let size = backend.stat(&rel_file).await.ok().map(|s| s.size);
                 let rev_flag = backend.revocation_flag();
                 let full_path = format!("/open/{handle_id}/{}", file_seg.as_str());
-                let full_vfs_path = VfsPath::parse(&full_path)?;
-                let backend_arc: Arc<dyn VfsBackend> = if writable {
+                let full_fs_path = FsPath::parse(&full_path)?;
+                let backend_arc: Arc<dyn FsBackend> = if writable {
                     Arc::new(backend)
                 } else {
                     Arc::new(ReadOnlyBackend::new(Arc::new(backend)))
@@ -631,7 +627,7 @@ impl ProcessManager {
                 let content = sniff_content_type(file_seg.as_str(), &[]);
                 if let Ok(mut oh) = proc_ref.open_handles.write() {
                     oh.push(BoundOpenFile {
-                        file_vfs_path: full_vfs_path,
+                        file_fs_path: full_fs_path,
                         source: BoundOpenSource::NonSpace,
                         target_info: OpenTargetInfo {
                             handle_id: handle_id.clone(),
@@ -652,7 +648,7 @@ impl ProcessManager {
                     .namespace
                     .mounts()?
                     .into_iter()
-                    .map(vfs_mount_info_from)
+                    .map(fs_mount_info_from)
                     .collect();
                 Ok(PickedHandleOutcomeInfo {
                     handle: PickedHandleInfo {
@@ -669,7 +665,7 @@ impl ProcessManager {
                 })
             }
             HandleResourceKind::Directory => {
-                let backend = crate::vfs::HostFileBackend::open_directory(os_path, writable)?;
+                let backend = crate::fs::HostFileBackend::open_directory(os_path, writable)?;
                 let rev_flag = backend.revocation_flag();
                 let raw_name = os_path
                     .file_name()
@@ -678,7 +674,7 @@ impl ProcessManager {
                 let display_name =
                     sanitize_handle_display_name(raw_name, HandleResourceKind::Directory);
                 let full_path = mount_root.as_str().to_owned();
-                let backend_arc: Arc<dyn VfsBackend> = if writable {
+                let backend_arc: Arc<dyn FsBackend> = if writable {
                     Arc::new(backend)
                 } else {
                     Arc::new(ReadOnlyBackend::new(Arc::new(backend)))
@@ -696,7 +692,7 @@ impl ProcessManager {
                     .namespace
                     .mounts()?
                     .into_iter()
-                    .map(vfs_mount_info_from)
+                    .map(fs_mount_info_from)
                     .collect();
                 Ok(PickedHandleOutcomeInfo {
                     handle: PickedHandleInfo {
@@ -721,20 +717,20 @@ impl ProcessManager {
         raw_path: &str,
         action: OpenAction,
         force_chooser: bool,
-    ) -> Result<(OpenResolution, VfsPath, ResolvedCallerSource, SpaceId, bool), VfsError> {
+    ) -> Result<(OpenResolution, FsPath, ResolvedCallerSource, SpaceId, bool), FsError> {
         if !caller.has_kernel_contract(KernelContract::PortalOpen) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
 
-        let vfs_path = VfsPath::parse(raw_path)?;
-        let st = caller.namespace.stat(&vfs_path).await?;
-        if st.kind == VfsNodeKind::Directory {
-            return Err(VfsError::IsADirectory);
+        let fs_path = FsPath::parse(raw_path)?;
+        let st = caller.namespace.stat(&fs_path).await?;
+        if st.kind == FsNodeKind::Directory {
+            return Err(FsError::IsADirectory);
         }
-        let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
-        let source = caller.resolve_caller_source(&vfs_path)?;
-        let data_root = VfsPath::parse("/data")?;
-        let local_root = VfsPath::parse("/local")?;
+        let file_name = fs_path.file_name().ok_or(FsError::InvalidPath)?;
+        let source = caller.resolve_caller_source(&fs_path)?;
+        let data_root = FsPath::parse("/data")?;
+        let local_root = FsPath::parse("/local")?;
         let target_space = match &source {
             ResolvedCallerSource::Space {
                 space_path,
@@ -757,7 +753,7 @@ impl ProcessManager {
                     && parent_dom.is_none()
                     && space_path.strip_prefix(&data_root).is_none()
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 match parent_dom {
                     Some(parent) => SpaceId::from_domain(parent),
@@ -766,7 +762,7 @@ impl ProcessManager {
             }
             ResolvedCallerSource::NonSpace { backend_path, .. } => {
                 if backend_path == &local_root || backend_path.strip_prefix(&local_root).is_some() {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 caller.personal_space
             }
@@ -781,9 +777,9 @@ impl ProcessManager {
         let content = if crate::runtime_services::content_type::has_known_extension(file_name) {
             sniff_content_type(file_name, &[])
         } else {
-            let prefix_bytes = match caller.namespace.read_range(&vfs_path, 0, 4096).await {
+            let prefix_bytes = match caller.namespace.read_range(&fs_path, 0, 4096).await {
                 Ok(chunk) => chunk.into_data(),
-                Err(VfsError::MissingObject) => Vec::new(),
+                Err(FsError::MissingObject) => Vec::new(),
                 Err(e) => return Err(e),
             };
             sniff_content_type(file_name, &prefix_bytes)
@@ -803,7 +799,7 @@ impl ProcessManager {
                 force_chooser,
             },
         );
-        Ok((resolution, vfs_path, source, target_space, space_writable))
+        Ok((resolution, fs_path, source, target_space, space_writable))
     }
 
     pub async fn resolve_open(
@@ -812,7 +808,7 @@ impl ProcessManager {
         raw_path: &str,
         action: OpenAction,
         force_chooser: bool,
-    ) -> Result<OpenResolution, VfsError> {
+    ) -> Result<OpenResolution, FsError> {
         let caller = self.process(caller_pid)?;
         let _guard = self.registry_lock.lock().await;
         let (resolution, _, _, _, _) = self
@@ -834,23 +830,23 @@ impl ProcessManager {
         target_app_id: &str,
         target_source_space_hex: Option<&str>,
         save_binding: Option<(BindingScope, BindingMatchKind)>,
-    ) -> Result<CommittedOpen, VfsError> {
+    ) -> Result<CommittedOpen, FsError> {
         let caller = self.process(caller_pid)?;
         let desktop = self.process(desktop_pid)?;
         if !caller.has_kernel_contract(KernelContract::PortalOpen)
             || !desktop.has_kernel_contract(KernelContract::Wm)
         {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         if save_binding.is_some() && !(desktop.has_pkg_manage() || caller.has_pkg_manage()) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
 
         let _guard = self.registry_lock.lock().await;
-        let (resolution, vfs_path, source, target_space, _can_write) =
+        let (resolution, fs_path, source, target_space, _can_write) =
             Box::pin(self.resolve_open_inner(&caller, raw_path, action, true)).await?;
         if matches!(resolution.decision, OpenDecision::NoHandler) {
-            return Err(VfsError::NotFound);
+            return Err(FsError::NotFound);
         }
         let req_src = target_source_space_hex
             .map(str::trim)
@@ -864,7 +860,7 @@ impl ProcessManager {
             })
             .collect();
         let chosen_cand = if matching_cands.is_empty() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         } else if req_src.is_some() || matching_cands.len() == 1 {
             matching_cands[0].clone()
         } else {
@@ -875,7 +871,7 @@ impl ProcessManager {
             {
                 (*pref).clone()
             } else {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "ambiguous handler '{target_app_id}' across multiple source spaces; specify target_source_space_hex"
                 )));
             }
@@ -902,7 +898,7 @@ impl ProcessManager {
                         .unwrap_or_else(|| resolution.mime.clone()),
                 ),
                 BindingMatchKind::Contract => {
-                    return Err(VfsError::InvalidInput(
+                    return Err(FsError::InvalidInput(
                         "sys.open cannot save a contract binding".into(),
                     ));
                 }
@@ -920,7 +916,7 @@ impl ProcessManager {
             .await?;
         }
 
-        let file_name = vfs_path.file_segment().ok_or(VfsError::InvalidPath)?;
+        let file_name = fs_path.file_segment().ok_or(FsError::InvalidPath)?;
 
         let mut resolved_pkg = Box::pin(resolve_runnable_package(
             &self.sys,
@@ -932,7 +928,7 @@ impl ProcessManager {
         .await?;
         drop(_guard);
         if resolved_pkg.manifest.provides_contract(CONTRACT_SURFACE_WM) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let matched_unit_id = resolved_pkg
             .manifest

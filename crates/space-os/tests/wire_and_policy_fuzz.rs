@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use peer_fabric::WireValue;
 use proptest::prelude::*;
+use space_fs::FsPath;
 use space_os::runtime_services::manifest::{
-    AppManifest, ContractId, ContractPattern, GrantedCapability, HttpHostPattern, IoGrant,
-    KernelContract, SrvGrant, VfsGrant, VfsMountMode, http_host_matches_pattern,
+    AppManifest, ContractId, ContractPattern, FsGrant, FsMountMode, GrantedCapability,
+    HttpHostPattern, IoGrant, KernelContract, SrvGrant, http_host_matches_pattern,
     validate_capability_invariants, validate_http_host_pattern, validate_package_id,
     validate_semver,
 };
@@ -23,7 +24,6 @@ use space_os::{
     AccessDomainId, DirEntryName, DirOpV1, LogPayloadV1, NodeFlags, NodeKind, ObjectId,
     SubkeyClaimV1, UserId,
 };
-use space_vfs::VfsPath;
 
 struct SplitMix64(u64);
 
@@ -191,21 +191,19 @@ fn projector_and_preferences_wire_malleability_fuzz() {
 fn capability_mutual_exclusion_exhaustive_subset_matrix() {
     let cap_http = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
     let cap_domain_all = GrantedCapability::kernel_srv(KernelContract::DomainsAllRead);
-    let cap_root_ro = GrantedCapability::vfs_space(VfsPath::parse("/").unwrap(), VfsMountMode::Ro);
-    let cap_root_rw = GrantedCapability::vfs_space(VfsPath::parse("/").unwrap(), VfsMountMode::Rw);
-    let cap_data_ro =
-        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Ro);
-    let cap_data_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw);
+    let cap_root_ro = GrantedCapability::fs_space(FsPath::parse("/").unwrap(), FsMountMode::Ro);
+    let cap_root_rw = GrantedCapability::fs_space(FsPath::parse("/").unwrap(), FsMountMode::Rw);
+    let cap_data_ro = GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Ro);
+    let cap_data_rw = GrantedCapability::fs_space(FsPath::parse("/data").unwrap(), FsMountMode::Rw);
     let cap_chats_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/data/Chats").unwrap(), VfsMountMode::Rw);
+        GrantedCapability::fs_space(FsPath::parse("/data/Chats").unwrap(), FsMountMode::Rw);
     let cap_apps_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/data/apps").unwrap(), VfsMountMode::Rw);
+        GrantedCapability::fs_space(FsPath::parse("/data/apps").unwrap(), FsMountMode::Rw);
     let cap_members_ro =
-        GrantedCapability::vfs_space(VfsPath::parse("/.meta/members").unwrap(), VfsMountMode::Ro);
+        GrantedCapability::fs_space(FsPath::parse("/.meta/members").unwrap(), FsMountMode::Ro);
     let cap_meta_rw =
-        GrantedCapability::vfs_space(VfsPath::parse("/.meta").unwrap(), VfsMountMode::Rw);
-    let cap_local_read = GrantedCapability::Vfs(VfsGrant::LocalRead);
+        GrantedCapability::fs_space(FsPath::parse("/.meta").unwrap(), FsMountMode::Rw);
+    let cap_local_read = GrantedCapability::Fs(FsGrant::LocalRead);
     let cap_wm = GrantedCapability::kernel_srv(KernelContract::Wm);
     let cap_space_gov = GrantedCapability::kernel_srv(KernelContract::DomainsGovernance);
     let cap_userland_any = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Any));

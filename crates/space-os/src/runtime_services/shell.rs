@@ -6,16 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
+use space_fs::{FsNodeKind as CoreFsNodeKind, FsPath};
+#[cfg(not(target_arch = "wasm32"))]
 use space_shell::{
     ShellFsPolicy, ShellSession, TerminalDimensions, TerminalSession, TerminalSessionStatus,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use space_vfs::{VfsNodeKind as CoreVfsNodeKind, VfsPath};
 
 use super::error::{ClientError, ClientErrorCode};
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::get_node_shell_state;
-use super::host::{get_node_vfs, run_on_runtime};
+use super::host::{get_node_fs, run_on_runtime};
 use super::manifest::{GrantedCapability, IoGrant};
 #[cfg(not(target_arch = "wasm32"))]
 use super::model::ShellPtyStatusInfo;
@@ -88,10 +88,10 @@ pub async fn shell_exec(
     allowed_roots: Option<Vec<String>>,
 ) -> Result<ShellExecInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("shell pid", &e))?;
+            .map_err(|e| ClientError::from_fs("shell pid", &e))?;
         if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
@@ -109,9 +109,9 @@ pub async fn shell_exec(
         #[cfg(not(target_arch = "wasm32"))]
         {
             if proc_ref.namespace.is_invalidated() {
-                return Err(ClientError::from_vfs(
+                return Err(ClientError::from_fs(
                     "shell namespace",
-                    &space_vfs::VfsError::SessionInvalidated,
+                    &space_fs::FsError::SessionInvalidated,
                 ));
             }
             let policy = if read_only {
@@ -123,8 +123,8 @@ pub async fn shell_exec(
             if let Some(raw_roots) = allowed_roots {
                 let mut parsed_roots = Vec::with_capacity(raw_roots.len());
                 for raw in raw_roots {
-                    let parsed = VfsPath::parse(&raw)
-                        .map_err(|e| ClientError::from_vfs("shell allowed_root", &e))?;
+                    let parsed = FsPath::parse(&raw)
+                        .map_err(|e| ClientError::from_fs("shell allowed_root", &e))?;
                     if parsed.is_root() {
                         return Err(ClientError::invalid_input(
                             "shell allowed_roots cannot contain '/'",
@@ -136,17 +136,17 @@ pub async fn shell_exec(
                     proc_ref
                         .namespace
                         .fork_scoped(&parsed_roots)
-                        .map_err(|e| ClientError::from_vfs("shell fork_scoped", &e))?,
+                        .map_err(|e| ClientError::from_fs("shell fork_scoped", &e))?,
                 );
                 let cwd_path = match cwd {
                     Some(raw_cwd) => {
-                        let p = VfsPath::parse(&raw_cwd)
-                            .map_err(|e| ClientError::from_vfs("shell cwd", &e))?;
+                        let p = FsPath::parse(&raw_cwd)
+                            .map_err(|e| ClientError::from_fs("shell cwd", &e))?;
                         let stat = scoped_ns
                             .stat(&p)
                             .await
-                            .map_err(|e| ClientError::from_vfs("shell cwd", &e))?;
-                        if stat.kind != CoreVfsNodeKind::Directory {
+                            .map_err(|e| ClientError::from_fs("shell cwd", &e))?;
+                        if stat.kind != CoreFsNodeKind::Directory {
                             return Err(ClientError::new(
                                 ClientErrorCode::NotADirectory,
                                 "cwd is not a directory",
@@ -182,14 +182,14 @@ pub async fn shell_exec(
             };
             let cwd_path = match cwd {
                 Some(raw_cwd) => {
-                    let p = VfsPath::parse(&raw_cwd)
-                        .map_err(|e| ClientError::from_vfs("shell cwd", &e))?;
+                    let p = FsPath::parse(&raw_cwd)
+                        .map_err(|e| ClientError::from_fs("shell cwd", &e))?;
                     let stat = {
                         let shell = shell_arc.lock().await;
                         shell.namespace().stat(&p).await
                     }
-                    .map_err(|e| ClientError::from_vfs("shell cwd", &e))?;
-                    if stat.kind != CoreVfsNodeKind::Directory {
+                    .map_err(|e| ClientError::from_fs("shell cwd", &e))?;
+                    if stat.kind != CoreFsNodeKind::Directory {
                         return Err(ClientError::new(
                             ClientErrorCode::NotADirectory,
                             "cwd is not a directory",
@@ -224,10 +224,10 @@ pub async fn shell_pty_open(
     cols: u16,
 ) -> Result<ShellPtyOpenInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("shell pty open pid", &e))?;
+            .map_err(|e| ClientError::from_fs("shell pty open pid", &e))?;
         if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
@@ -246,21 +246,21 @@ pub async fn shell_pty_open(
         {
             let shell_state = get_node_shell_state(node_id)?;
             if proc_ref.namespace.is_invalidated() {
-                return Err(ClientError::from_vfs(
+                return Err(ClientError::from_fs(
                     "shell pty namespace",
-                    &space_vfs::VfsError::SessionInvalidated,
+                    &space_fs::FsError::SessionInvalidated,
                 ));
             }
             let shell_ns = Arc::clone(&proc_ref.namespace);
             let cwd_path = match initial_cwd {
                 Some(raw_cwd) => {
-                    let p = VfsPath::parse(&raw_cwd)
-                        .map_err(|e| ClientError::from_vfs("shell pty cwd", &e))?;
+                    let p = FsPath::parse(&raw_cwd)
+                        .map_err(|e| ClientError::from_fs("shell pty cwd", &e))?;
                     let stat = shell_ns
                         .stat(&p)
                         .await
-                        .map_err(|e| ClientError::from_vfs("shell pty cwd", &e))?;
-                    if stat.kind != CoreVfsNodeKind::Directory {
+                        .map_err(|e| ClientError::from_fs("shell pty cwd", &e))?;
+                    if stat.kind != CoreFsNodeKind::Directory {
                         return Err(ClientError::new(
                             ClientErrorCode::NotADirectory,
                             "initial_cwd is not a directory",
@@ -297,10 +297,10 @@ pub async fn shell_pty_write(
     input: Vec<u8>,
 ) -> Result<ShellPtyPollInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("shell pty write pid", &e))?;
+            .map_err(|e| ClientError::from_fs("shell pty write pid", &e))?;
         if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
@@ -355,10 +355,10 @@ pub async fn shell_pty_resize(
     cols: u16,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("shell pty resize pid", &e))?;
+            .map_err(|e| ClientError::from_fs("shell pty resize pid", &e))?;
         if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
@@ -405,10 +405,10 @@ pub async fn shell_pty_transcript(
     pty_id: u64,
 ) -> Result<Vec<ShellCommandRecordInfo>, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("shell pty transcript pid", &e))?;
+            .map_err(|e| ClientError::from_fs("shell pty transcript pid", &e))?;
         if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
@@ -457,10 +457,10 @@ pub async fn shell_pty_transcript(
 
 pub async fn shell_pty_close(node_id: u64, pid: u64, pty_id: u64) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("shell pty close pid", &e))?;
+            .map_err(|e| ClientError::from_fs("shell pty close pid", &e))?;
         if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
@@ -497,10 +497,10 @@ pub async fn shell_pty_close(node_id: u64, pid: u64, pty_id: u64) -> Result<(), 
 
 pub async fn shell_reset(node_id: u64, pid: u64) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let proc_ref = pm
             .process(pid)
-            .map_err(|e| ClientError::from_vfs("shell reset pid", &e))?;
+            .map_err(|e| ClientError::from_fs("shell reset pid", &e))?;
         if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,

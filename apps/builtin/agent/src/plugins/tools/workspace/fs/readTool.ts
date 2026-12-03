@@ -20,7 +20,7 @@ import {
 import { normalizeReadablePath } from "../pathPolicy.ts";
 import type { FsObservationTracker } from "./observationTracker.ts";
 
-export type ReadToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "readBytes">;
+export type ReadToolFs = Pick<SpaceKernelApi["fs"], "readText" | "readBytes">;
 
 export interface ReadToolOptions {
   threadId?: string;
@@ -41,7 +41,7 @@ export const READ_TOOL_PARAMETERS = obj({
 });
 
 export function createReadTool(
-  vfs: ReadToolVfs,
+  fs: ReadToolFs,
   options: ReadToolOptions = {},
 ): AgentTool<any> {
   const observationThreadId = options.threadId ?? "default";
@@ -55,7 +55,7 @@ export function createReadTool(
       const target = normalizeReadablePath(params.path, options.defaultCwd);
       const inferredMime = inferMimeType(target);
       if (isSupportedVisionImageMime(inferredMime)) {
-        const bytes = await vfs.readBytes(target);
+        const bytes = await fs.readBytes(target);
         const effectiveMime = detectImageMimeFromBytes(bytes) ?? inferredMime;
         const resized = await resizeImageForModel(bytes, effectiveMime, {
           decoder: options.imageDecoder,
@@ -106,7 +106,7 @@ export function createReadTool(
           },
         };
       }
-      const raw = await vfs.readText(target);
+      const raw = await fs.readText(target);
       options.observationTracker?.recordRead(observationThreadId, target, raw);
       const allLines = raw.split("\n");
       const totalFileLines = allLines.length;

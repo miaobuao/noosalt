@@ -9,7 +9,7 @@ import type {
   ServiceProviderCandidateInfo,
   SpaceBindingInfo,
   SpaceMountBindingInput,
-  VfsMountInfo,
+  FsMountInfo,
 } from "../transport/types.ts";
 
 export interface PermissionPromptRequest {
@@ -81,7 +81,7 @@ export type PortalPickResult =
   | {
       kind: "deviceNative";
       handles: PickedHandleInfo[];
-      mounts: VfsMountInfo[];
+      mounts: FsMountInfo[];
     };
 
 export interface OpenWithChoice {

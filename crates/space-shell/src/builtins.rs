@@ -9,7 +9,7 @@ use bashkit::{
     Builtin, BuiltinContext, ExecResult, FileSystem, Result as BashResult, normalize_path,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use space_vfs::{Namespace, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
+use space_fs::{FsError, FsNodeKind, FsPath, FsWritePolicy, Namespace};
 
 use crate::permission_fs::{FsOperation, FsPermissionHook, ShellFsPolicyHandle};
 
@@ -155,29 +155,29 @@ fn copy_dir_recursive<'a>(
     })
 }
 
-fn vfs_to_bash_err(err: VfsError) -> bashkit::Error {
+fn fs_to_bash_err(err: FsError) -> bashkit::Error {
     let kind = match err {
-        VfsError::NotFound => std::io::ErrorKind::NotFound,
-        VfsError::PermissionDenied | VfsError::ReadOnly => std::io::ErrorKind::PermissionDenied,
-        VfsError::AlreadyExists => std::io::ErrorKind::AlreadyExists,
-        VfsError::NotADirectory => std::io::ErrorKind::NotADirectory,
-        VfsError::IsADirectory => std::io::ErrorKind::IsADirectory,
-        VfsError::InvalidPath | VfsError::InvalidInput(_) => std::io::ErrorKind::InvalidInput,
+        FsError::NotFound => std::io::ErrorKind::NotFound,
+        FsError::PermissionDenied | FsError::ReadOnly => std::io::ErrorKind::PermissionDenied,
+        FsError::AlreadyExists => std::io::ErrorKind::AlreadyExists,
+        FsError::NotADirectory => std::io::ErrorKind::NotADirectory,
+        FsError::IsADirectory => std::io::ErrorKind::IsADirectory,
+        FsError::InvalidPath | FsError::InvalidInput(_) => std::io::ErrorKind::InvalidInput,
         _ => std::io::ErrorKind::Other,
     };
     std::io::Error::new(kind, err.to_string()).into()
 }
 
 /// Resolves the `ManagersOnly` ancestor root when `dst` targets a space apps directory
-/// (either an existing ancestor carrying `VfsWritePolicy::ManagersOnly`, a mount point
+/// (either an existing ancestor carrying `FsWritePolicy::ManagersOnly`, a mount point
 /// ending in `/apps`, or an `apps` parent directory such as `/space/apps` / `/spaces/<hex>/apps`).
 async fn resolve_managers_only_apps_root(
     ns: &Arc<Namespace>,
     dst: &Path,
-) -> Option<(VfsPath, VfsPath)> {
+) -> Option<(FsPath, FsPath)> {
     let raw = dst.to_str()?;
-    let dst_vfs = VfsPath::parse(raw).ok()?;
-    let parent = dst_vfs.parent()?;
+    let dst_fs = FsPath::parse(raw).ok()?;
+    let parent = dst_fs.parent()?;
 
     // 1. Check nearest existing ancestor for `ManagersOnly` write policy.
     let mut probe = Some(parent.clone());
@@ -185,10 +185,10 @@ async fn resolve_managers_only_apps_root(
         let ns_clone = Arc::clone(ns);
         let cur_clone = cur.clone();
         if let Ok(st) =
-            crate::vfs_adapter::drive(async move { ns_clone.stat(&cur_clone).await }).await
+            crate::fs_adapter::drive(async move { ns_clone.stat(&cur_clone).await }).await
         {
-            if st.write_policy == Some(VfsWritePolicy::ManagersOnly) {
-                return Some((cur, dst_vfs));
+            if st.write_policy == Some(FsWritePolicy::ManagersOnly) {
+                return Some((cur, dst_fs));
             }
             break;
         }
@@ -199,7 +199,7 @@ async fn resolve_managers_only_apps_root(
     let mut cursor = Some(parent);
     while let Some(cur) = cursor {
         if cur.file_name() == Some("apps") {
-            return Some((cur, dst_vfs));
+            return Some((cur, dst_fs));
         }
         cursor = cur.parent();
     }
@@ -208,34 +208,34 @@ async fn resolve_managers_only_apps_root(
 
 async fn ns_write_managers_only(
     ns: &Arc<Namespace>,
-    path: &VfsPath,
+    path: &FsPath,
     bytes: Vec<u8>,
 ) -> BashResult<()> {
     let ns = Arc::clone(ns);
     let path = path.clone();
-    crate::vfs_adapter::drive(async move {
-        ns.write_with_policy(&path, &bytes, VfsWritePolicy::ManagersOnly)
+    crate::fs_adapter::drive(async move {
+        ns.write_with_policy(&path, &bytes, FsWritePolicy::ManagersOnly)
             .await
     })
     .await
     .map(|_| ())
-    .map_err(vfs_to_bash_err)
+    .map_err(fs_to_bash_err)
 }
 
-async fn ensure_managers_only_dir(ns: &Arc<Namespace>, dir: &VfsPath) -> BashResult<()> {
+async fn ensure_managers_only_dir(ns: &Arc<Namespace>, dir: &FsPath) -> BashResult<()> {
     let ns_clone = Arc::clone(ns);
     let dir_clone = dir.clone();
-    let stat_res = crate::vfs_adapter::drive(async move { ns_clone.stat(&dir_clone).await }).await;
+    let stat_res = crate::fs_adapter::drive(async move { ns_clone.stat(&dir_clone).await }).await;
     match stat_res {
         Ok(st) => {
-            if st.kind != VfsNodeKind::Directory {
+            if st.kind != FsNodeKind::Directory {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotADirectory,
                     format!("{} is not a directory", dir.as_str()),
                 )
                 .into());
             }
-            if st.write_policy != Some(VfsWritePolicy::ManagersOnly) {
+            if st.write_policy != Some(FsWritePolicy::ManagersOnly) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("{} must have managers_only write policy", dir.as_str()),
@@ -244,33 +244,33 @@ async fn ensure_managers_only_dir(ns: &Arc<Namespace>, dir: &VfsPath) -> BashRes
             }
             Ok(())
         }
-        Err(VfsError::NotFound) => {
+        Err(FsError::NotFound) => {
             let ns_clone = Arc::clone(ns);
             let dir_clone = dir.clone();
-            crate::vfs_adapter::drive(async move {
+            crate::fs_adapter::drive(async move {
                 ns_clone
-                    .mkdir_with_policy(&dir_clone, VfsWritePolicy::ManagersOnly)
+                    .mkdir_with_policy(&dir_clone, FsWritePolicy::ManagersOnly)
                     .await
             })
             .await
-            .map_err(vfs_to_bash_err)
+            .map_err(fs_to_bash_err)
         }
-        Err(e) => Err(vfs_to_bash_err(e)),
+        Err(e) => Err(fs_to_bash_err(e)),
     }
 }
 
 async fn ensure_managers_only_ancestors(
     ns: &Arc<Namespace>,
-    apps_root: &VfsPath,
-    dst_vfs: &VfsPath,
+    apps_root: &FsPath,
+    dst_fs: &FsPath,
 ) -> BashResult<()> {
     ensure_managers_only_dir(ns, apps_root).await?;
-    if let Some(parent) = dst_vfs.parent()
+    if let Some(parent) = dst_fs.parent()
         && let Some(rel) = parent.strip_prefix(apps_root)
     {
         let mut cursor = apps_root.clone();
         for seg in rel.segments() {
-            cursor = cursor.join_segment(seg).map_err(vfs_to_bash_err)?;
+            cursor = cursor.join_segment(seg).map_err(fs_to_bash_err)?;
             ensure_managers_only_dir(ns, &cursor).await?;
         }
     }
@@ -281,14 +281,14 @@ struct ManagersOnlyCopyCtx<'a> {
     fs: &'a dyn FileSystem,
     ns: &'a Arc<Namespace>,
     hook: Option<&'a Arc<dyn FsPermissionHook>>,
-    apps_root: &'a VfsPath,
+    apps_root: &'a FsPath,
 }
 
 fn copy_dir_recursive_managers_only<'a>(
     c: &'a ManagersOnlyCopyCtx<'a>,
     src: &'a Path,
     dst: &'a Path,
-    dst_vfs: &'a VfsPath,
+    dst_fs: &'a FsPath,
     mkdir_root: bool,
 ) -> CopyFuture<'a> {
     Box::pin(async move {
@@ -307,17 +307,17 @@ fn copy_dir_recursive_managers_only<'a>(
                 )
                 .into());
             }
-            ensure_managers_only_ancestors(c.ns, c.apps_root, dst_vfs).await?;
+            ensure_managers_only_ancestors(c.ns, c.apps_root, dst_fs).await?;
             if mkdir_root {
-                ensure_managers_only_dir(c.ns, dst_vfs).await?;
+                ensure_managers_only_dir(c.ns, dst_fs).await?;
             }
             let entries = c.fs.read_dir(src).await?;
             for entry in entries {
                 let s_child = src.join(&entry.name);
                 let d_child = dst.join(&entry.name);
-                let d_child_vfs = dst_vfs.join_segment(&entry.name).map_err(vfs_to_bash_err)?;
+                let d_child_fs = dst_fs.join_segment(&entry.name).map_err(fs_to_bash_err)?;
                 if entry.metadata.file_type.is_dir() {
-                    copy_dir_recursive_managers_only(c, &s_child, &d_child, &d_child_vfs, true)
+                    copy_dir_recursive_managers_only(c, &s_child, &d_child, &d_child_fs, true)
                         .await?;
                 } else {
                     if let Some(h) = c.hook {
@@ -329,14 +329,14 @@ fn copy_dir_recursive_managers_only<'a>(
                         })?;
                     }
                     let bytes = c.fs.read_file(&s_child).await?;
-                    ns_write_managers_only(c.ns, &d_child_vfs, bytes).await?;
+                    ns_write_managers_only(c.ns, &d_child_fs, bytes).await?;
                 }
             }
             Ok(())
         } else {
-            ensure_managers_only_ancestors(c.ns, c.apps_root, dst_vfs).await?;
+            ensure_managers_only_ancestors(c.ns, c.apps_root, dst_fs).await?;
             let bytes = c.fs.read_file(src).await?;
-            ns_write_managers_only(c.ns, dst_vfs, bytes).await?;
+            ns_write_managers_only(c.ns, dst_fs, bytes).await?;
             Ok(())
         }
     })
@@ -472,7 +472,7 @@ impl Builtin for AppCopyBuiltin {
         };
 
         let managers_only_dst = resolve_managers_only_apps_root(&self.ns, &dst).await;
-        if let Some((ref apps_root, ref dst_vfs)) = managers_only_dst {
+        if let Some((ref apps_root, ref dst_fs)) = managers_only_dst {
             let copy_ctx = ManagersOnlyCopyCtx {
                 fs: &*ctx.fs,
                 ns: &self.ns,
@@ -480,7 +480,7 @@ impl Builtin for AppCopyBuiltin {
                 apps_root,
             };
             if let Err(e) =
-                copy_dir_recursive_managers_only(&copy_ctx, &src, &dst, dst_vfs, true).await
+                copy_dir_recursive_managers_only(&copy_ctx, &src, &dst, dst_fs, true).await
             {
                 return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
             }
@@ -489,8 +489,8 @@ impl Builtin for AppCopyBuiltin {
         }
 
         let manifest_path = dst.join("package.json");
-        if let Some((_, ref dst_vfs)) = managers_only_dst {
-            let manifest_vfs = match dst_vfs.join_segment("package.json") {
+        if let Some((_, ref dst_fs)) = managers_only_dst {
+            let manifest_fs = match dst_fs.join_segment("package.json") {
                 Ok(p) => p,
                 Err(e) => {
                     return Ok(ExecResult::err(
@@ -499,7 +499,7 @@ impl Builtin for AppCopyBuiltin {
                     ));
                 }
             };
-            if let Err(e) = ns_write_managers_only(&self.ns, &manifest_vfs, updated).await {
+            if let Err(e) = ns_write_managers_only(&self.ns, &manifest_fs, updated).await {
                 return Ok(ExecResult::err(
                     format!("app-copy: failed to write package.json: {e}\n"),
                     1,

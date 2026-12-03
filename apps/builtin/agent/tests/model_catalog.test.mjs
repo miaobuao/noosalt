@@ -417,12 +417,12 @@ test("supportsVisionInput and buildPiModel honor catalog modalities.input with c
   });
 });
 
-test("stale-while-revalidate: >24h expired VFS cache is never deleted on offline failure and recovers when online", async () => {
+test("stale-while-revalidate: >24h expired FS cache is never deleted on offline failure and recovers when online", async () => {
   const files = new Map();
   const removedPaths = [];
   const writeWaiters = [];
 
-  const vfs = {
+  const fs = {
     async mkdir() {},
     async readText(path) {
       if (!files.has(path)) throw new Error(`ENOENT: ${path}`);
@@ -497,14 +497,14 @@ test("stale-while-revalidate: >24h expired VFS cache is never deleted on offline
 
   // 1) Seed initial cache online via ConfigPlugin
   const k1 = new Kernel();
-  await k1.use(createConfigPlugin({ vfs, http }));
+  await k1.use(createConfigPlugin({ fs, http }));
   const writePromise1 = waitForNextCacheWrite();
   await k1.require(TOKENS.config).refreshCatalogAndLogos(false);
   await writePromise1;
   await k1.dispose();
 
   const cachePath = "/var/.cache/tanstack-query.json";
-  assert.ok(files.has(cachePath), "initial cache should be written to VFS");
+  assert.ok(files.has(cachePath), "initial cache should be written to FS");
 
   // Strict fetcher rejects when offline instead of returning {}
   online = false;
@@ -523,13 +523,13 @@ test("stale-while-revalidate: >24h expired VFS cache is never deleted on offline
   setActiveModelsDevCatalog({});
   fetchCount = 0;
   const k2 = new Kernel();
-  await k2.use(createConfigPlugin({ vfs, http }));
+  await k2.use(createConfigPlugin({ fs, http }));
   const cfg2 = k2.require(TOKENS.config);
 
   await cfg2.refreshCatalogAndLogos(false);
   assert.ok(fetchCount >= 1, "expired cache should trigger background revalidation attempt");
   assert.equal(removedPaths.length, 0, "expired cache file must NOT be deleted on offline failure");
-  assert.ok(files.has(cachePath), "VFS cache file must still exist");
+  assert.ok(files.has(cachePath), "FS cache file must still exist");
   assert.equal(cfg2.getCatalog()["openai/gpt-4.1"]?.costInput, 2.0);
   assert.equal(
     resolveModelSpecs(
@@ -547,14 +547,14 @@ test("stale-while-revalidate: >24h expired VFS cache is never deleted on offline
   assert.equal(cfg2.getCatalog()["openai/gpt-4.1"]?.costInput, 2.0);
   assert.ok(cfg2.getProviderLogos().openai?.startsWith("data:image/svg+xml"));
 
-  // Persisted JSON on VFS still holds the cached catalog entry (not wiped by error save)
+  // Persisted JSON on FS still holds the cached catalog entry (not wiped by error save)
   const afterOfflineJson = JSON.parse(files.get(cachePath));
   const persistedCatalogQuery = afterOfflineJson.clientState.queries.find(
     (q) => Array.isArray(q.queryKey) && q.queryKey[1] === "catalog",
   );
   assert.equal(persistedCatalogQuery?.state?.data?.["openai/gpt-4.1"]?.costInput, 2.0);
 
-  // 3) Bring network back online with updated price -> updates catalog and VFS persistence
+  // 3) Bring network back online with updated price -> updates catalog and FS persistence
   online = true;
   priceInput = 1.5;
   const writePromise3 = waitForNextCacheWrite();
@@ -574,7 +574,7 @@ test("stale-while-revalidate: >24h expired VFS cache is never deleted on offline
   online = false;
   setActiveModelsDevCatalog({});
   const k3 = new Kernel();
-  await k3.use(createConfigPlugin({ vfs, http }));
+  await k3.use(createConfigPlugin({ fs, http }));
   await k3.require(TOKENS.config).refreshCatalogAndLogos(true);
   assert.equal(k3.require(TOKENS.config).getCatalog()["openai/gpt-4.1"]?.costInput, 1.5);
   assert.equal(removedPaths.length, 0);

@@ -768,7 +768,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
       return;
     }
 
-    // No Key (or Optional Key direct quick-add): save directly to E2EE VFS & hot-reload immediately!
+    // No Key (or Optional Key direct quick-add): save directly to E2EE FS & hot-reload immediately!
     await props.onSaveMcpServer({
       id: item.id,
       name: item.name,
@@ -1379,7 +1379,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
               <div class="mx-auto flex w-full max-w-[46rem] items-center justify-between gap-2">
                 <span class="inline-flex min-w-0 items-center gap-[5px] truncate text-[0.75rem] text-ui-muted">
                   <LockIcon size={12} />
-                  <span class="truncate">{props.t().keysEncryptedVfsHint}</span>
+                  <span class="truncate">{props.t().keysEncryptedFsHint}</span>
                 </span>
                 <div class="flex shrink-0 items-center gap-2">
                   <Show when={savedNotice() && !dirty()}>

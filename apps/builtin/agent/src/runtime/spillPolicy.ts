@@ -61,7 +61,7 @@ function splitTextAndImages(
  * conversation transcript.
  */
 export async function applyToolOutputSpillPolicy(opts: {
-  vfs?: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeText">;
+  fs?: Pick<SpaceKernelApi["fs"], "mkdir" | "writeText">;
   threadId: string;
   toolCallId: string;
   toolName: string;
@@ -84,14 +84,14 @@ export async function applyToolOutputSpillPolicy(opts: {
   }
 
   let spilledPath: string | undefined;
-  if (opts.vfs) {
+  if (opts.fs) {
     const dirThread = `/var/spill/${sanitizePathSegment(opts.threadId)}`;
     const candidate = `${dirThread}/${sanitizePathSegment(opts.toolCallId)}.txt`;
     try {
-      await opts.vfs.mkdir("/var").catch(() => {});
-      await opts.vfs.mkdir("/var/spill").catch(() => {});
-      await opts.vfs.mkdir(dirThread).catch(() => {});
-      await opts.vfs.writeText(candidate, joinedText);
+      await opts.fs.mkdir("/var").catch(() => {});
+      await opts.fs.mkdir("/var/spill").catch(() => {});
+      await opts.fs.mkdir(dirThread).catch(() => {});
+      await opts.fs.writeText(candidate, joinedText);
       spilledPath = candidate;
     } catch {
       spilledPath = undefined;

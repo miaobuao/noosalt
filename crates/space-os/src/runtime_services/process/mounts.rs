@@ -2,33 +2,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, SpaceId};
-use space_vfs::{
-    Namespace, ReadOnlyBackend, SingleFileBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
-    VfsSegment,
+use space_fs::{
+    FsBackend, FsError, FsNodeKind, FsPath, FsSegment, Namespace, ReadOnlyBackend,
+    SingleFileBackend,
 };
 
 use super::app_process::{slice_backend_subtree, space_mount_point};
 use super::{
     AppProcess, BoundOpenFile, BoundOpenSource, BoundSpaceMount, OpenTargetInfo, ProcessManager,
 };
+use crate::fs::{SpaceFsBackend, SpaceResourceBackend, ensure_meta_members_layout, map_fabric_err};
 use crate::runtime_services::grants::{
     HandleGrant, HandleResourceKind, SpaceBinding, validate_handle_id,
 };
 use crate::runtime_services::manifest::{
-    KernelContract, SpaceMountGrant, UnitKind, UnitSpec, VfsMountMode,
+    FsMountMode, KernelContract, SpaceMountGrant, UnitKind, UnitSpec,
 };
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::ResolvedRunnablePackage;
-use crate::vfs::{
-    SpaceResourceBackend, SpaceVfsBackend, ensure_meta_members_layout, map_fabric_err,
-};
 
 /// Narrow a package strictly to the specified `UnitSpec` so each unit runs with only its own
 /// declared capabilities and entrypoint.
 pub(super) fn narrow_package_to_unit(
     pkg: &mut ResolvedRunnablePackage,
     unit: UnitSpec,
-) -> Result<UnitSpec, VfsError> {
+) -> Result<UnitSpec, FsError> {
     let unit_caps = unit.capability_keys();
     let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
     pkg.approved_capabilities
@@ -44,32 +42,32 @@ pub(super) fn narrow_package_to_unit(
 pub(super) fn narrow_package_to_surface_unit(
     pkg: &mut ResolvedRunnablePackage,
     target_unit_id: Option<&str>,
-) -> Result<UnitSpec, VfsError> {
+) -> Result<UnitSpec, FsError> {
     let unit = match target_unit_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(uid) => pkg
             .manifest
             .unit(uid)
             .filter(|u| u.kind == UnitKind::Surface)
             .cloned()
-            .ok_or(VfsError::PermissionDenied)?,
+            .ok_or(FsError::PermissionDenied)?,
         None => pkg
             .manifest
             .units
             .iter()
             .find(|u| u.kind == UnitKind::Surface)
             .cloned()
-            .ok_or(VfsError::PermissionDenied)?,
+            .ok_or(FsError::PermissionDenied)?,
     };
     narrow_package_to_unit(pkg, unit)
 }
 
 /// Computes the canonical desired `/spaces/<hex>[<path>]` mount table from a process's
-/// granted `vfs:mount` entries, their `SpaceBinding`s, and the current ready root Spaces.
+/// granted `fs:mount` entries, their `SpaceBinding`s, and the current ready root Spaces.
 pub(super) fn compute_desired_space_mounts(
     grants: &[(SpaceMountGrant, SpaceBinding)],
     ready_spaces: &[(SpaceId, bool)],
-) -> BTreeMap<String, (SpaceId, VfsPath, bool)> {
-    let mut desired: BTreeMap<String, (SpaceId, VfsPath, bool)> = BTreeMap::new();
+) -> BTreeMap<String, (SpaceId, FsPath, bool)> {
+    let mut desired: BTreeMap<String, (SpaceId, FsPath, bool)> = BTreeMap::new();
     for (grant, binding) in grants {
         for &(sp, can_edit) in ready_spaces {
             if !binding.allows(sp) {
@@ -90,16 +88,16 @@ impl ProcessManager {
     pub(super) async fn prepare_space_path_mount(
         &self,
         sp: SpaceId,
-        subpath: &VfsPath,
+        subpath: &FsPath,
         writable: bool,
-    ) -> Result<(VfsPath, Arc<dyn VfsBackend>, bool, String, BoundSpaceMount), VfsError> {
+    ) -> Result<(FsPath, Arc<dyn FsBackend>, bool, String, BoundSpaceMount), FsError> {
         let mp_str = space_mount_point(sp, subpath);
-        let mp = VfsPath::parse(&mp_str)?;
+        let mp = FsPath::parse(&mp_str)?;
         let sp_hex = hex::encode(sp.as_bytes());
         let label = format!("space:{sp_hex}:{}", subpath.as_str());
 
         if writable
-            && let Ok(meta_members) = VfsPath::parse("/.meta/members")
+            && let Ok(meta_members) = FsPath::parse("/.meta/members")
             && subpath.strip_prefix(&meta_members).is_some()
         {
             #[expect(
@@ -109,9 +107,9 @@ impl ProcessManager {
             let _ = ensure_meta_members_layout(&self.fabric, sp.default_domain()).await;
         }
 
-        let space_backend = Arc::new(SpaceVfsBackend::for_space(Arc::clone(&self.fabric), sp));
+        let space_backend = Arc::new(SpaceFsBackend::for_space(Arc::clone(&self.fabric), sp));
         let mount_backend = slice_backend_subtree(
-            Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+            Arc::clone(&space_backend) as Arc<dyn FsBackend>,
             (!subpath.is_root()).then(|| subpath.clone()),
             writable,
         );
@@ -134,9 +132,9 @@ impl ProcessManager {
         ns: &Namespace,
         sm: &mut Vec<BoundSpaceMount>,
         sp: SpaceId,
-        subpath: &VfsPath,
+        subpath: &FsPath,
         writable: bool,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         let (mp, mount_backend, eff_writable, label, bound) =
             self.prepare_space_path_mount(sp, subpath, writable).await?;
         ns.bind(mp, mount_backend, eff_writable, label)?;
@@ -145,12 +143,12 @@ impl ProcessManager {
     }
 
     /// Reconciles all `/spaces/<spaceHex>[<path>]` mounts on a single live process against its
-    /// current `vfs:mount` grants and `SpaceBinding`s. Returns `true` if any mount changed.
+    /// current `fs:mount` grants and `SpaceBinding`s. Returns `true` if any mount changed.
     pub(super) async fn reconcile_process_space_mounts(
         &self,
         proc_ref: &AppProcess,
         ready_spaces: &[(SpaceId, bool)],
-    ) -> Result<bool, VfsError> {
+    ) -> Result<bool, FsError> {
         if proc_ref.namespace.is_invalidated() {
             return Ok(false);
         }
@@ -163,7 +161,7 @@ impl ProcessManager {
             let mut sm = proc_ref
                 .space_mounts
                 .write()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
 
             let existing_spaces: Vec<(String, bool)> = sm
                 .iter()
@@ -177,13 +175,13 @@ impl ProcessManager {
                         unchanged.insert(mp_str);
                     }
                     _ => {
-                        let mp = VfsPath::parse(&mp_str)?;
+                        let mp = FsPath::parse(&mp_str)?;
                         match proc_ref.namespace.unbind(&mp) {
                             Ok(_) => {
                                 sm.retain(|m| m.mount_point != mp_str);
                                 changed = true;
                             }
-                            Err(VfsError::SessionInvalidated) => return Ok(false),
+                            Err(FsError::SessionInvalidated) => return Ok(false),
                             Err(e) => return Err(e),
                         }
                     }
@@ -206,7 +204,7 @@ impl ProcessManager {
             let mut sm = proc_ref
                 .space_mounts
                 .write()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             for (mp, mount_backend, eff_writable, label, bound) in to_bind {
                 match proc_ref
                     .namespace
@@ -216,7 +214,7 @@ impl ProcessManager {
                         sm.push(bound);
                         changed = true;
                     }
-                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(FsError::SessionInvalidated) => return Ok(false),
                     Err(e) => return Err(e),
                 }
             }
@@ -237,15 +235,15 @@ impl ProcessManager {
     async fn reconcile_process_child_domain_mounts(
         &self,
         proc_ref: &AppProcess,
-    ) -> Result<bool, VfsError> {
+    ) -> Result<bool, FsError> {
         if proc_ref.namespace.is_invalidated() {
             return Ok(false);
         }
-        let existing_domains: Vec<(String, AccessDomainId, bool, Arc<SpaceVfsBackend>)> = {
+        let existing_domains: Vec<(String, AccessDomainId, bool, Arc<SpaceFsBackend>)> = {
             let sm = proc_ref
                 .space_mounts
                 .read()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             sm.iter()
                 .filter(|m| m.mount_point.starts_with("/domains/"))
                 .map(|m| {
@@ -267,7 +265,7 @@ impl ProcessManager {
         let mut changed = false;
 
         for (mp_str, child_domain, cur_writable, child_backend) in existing_domains {
-            let mp = VfsPath::parse(&mp_str)?;
+            let mp = FsPath::parse(&mp_str)?;
             let mut allow_read = false;
             let mut allow_write = false;
 
@@ -303,13 +301,13 @@ impl ProcessManager {
                         }
                         changed = true;
                     }
-                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(FsError::SessionInvalidated) => return Ok(false),
                     Err(e) => return Err(e),
                 }
             } else if cur_writable && !allow_write {
                 let child_hex = hex::encode(child_domain.as_bytes());
-                let ro_backend: Arc<dyn VfsBackend> =
-                    Arc::new(ReadOnlyBackend::new(child_backend as Arc<dyn VfsBackend>));
+                let ro_backend: Arc<dyn FsBackend> =
+                    Arc::new(ReadOnlyBackend::new(child_backend as Arc<dyn FsBackend>));
                 match proc_ref
                     .namespace
                     .bind(mp, ro_backend, false, format!("domain:{child_hex}"))
@@ -324,7 +322,7 @@ impl ProcessManager {
                         }
                         changed = true;
                     }
-                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(FsError::SessionInvalidated) => return Ok(false),
                     Err(e) => return Err(e),
                 }
             }
@@ -335,18 +333,18 @@ impl ProcessManager {
     async fn reconcile_process_open_handle_mounts(
         &self,
         proc_ref: &AppProcess,
-    ) -> Result<bool, VfsError> {
+    ) -> Result<bool, FsError> {
         if proc_ref.namespace.is_invalidated() {
             return Ok(false);
         }
         let mut changed = false;
 
         // 1. Directory handles mounted at `/open/<handle_id>`.
-        let dir_handles: Vec<(String, String, AccessDomainId, bool, Arc<SpaceVfsBackend>)> = {
+        let dir_handles: Vec<(String, String, AccessDomainId, bool, Arc<SpaceFsBackend>)> = {
             let sm = proc_ref
                 .space_mounts
                 .read()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             sm.iter()
                 .filter_map(|m| {
                     let handle_id = m.mount_point.strip_prefix("/open/")?;
@@ -386,9 +384,9 @@ impl ProcessManager {
             }
             let can_write = info.local_role.is_some_and(|r| r.can_edit());
             if cur_writable && !can_write {
-                let mp = VfsPath::parse(&mp_str)?;
-                let ro_backend: Arc<dyn VfsBackend> =
-                    Arc::new(ReadOnlyBackend::new(dir_backend as Arc<dyn VfsBackend>));
+                let mp = FsPath::parse(&mp_str)?;
+                let ro_backend: Arc<dyn FsBackend> =
+                    Arc::new(ReadOnlyBackend::new(dir_backend as Arc<dyn FsBackend>));
                 match proc_ref
                     .namespace
                     .bind(mp, ro_backend, false, format!("handle:{handle_id}"))
@@ -404,11 +402,11 @@ impl ProcessManager {
                         if let Ok(mut dh) = proc_ref.durable_handles.write()
                             && let Some(g) = dh.get_mut(&handle_id)
                         {
-                            g.mode = VfsMountMode::Ro;
+                            g.mode = FsMountMode::Ro;
                         }
                         changed = true;
                     }
-                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(FsError::SessionInvalidated) => return Ok(false),
                     Err(e) => return Err(e),
                 }
             }
@@ -420,15 +418,15 @@ impl ProcessManager {
             String,
             AccessDomainId,
             bool,
-            VfsPath,
-            Arc<SpaceVfsBackend>,
+            FsPath,
+            Arc<SpaceFsBackend>,
             Option<Arc<SpaceResourceBackend>>,
         );
         let file_handles: Vec<ReconciledFileHandle> = {
             let oh = proc_ref
                 .open_handles
                 .read()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             oh.iter()
                 .filter_map(|h| {
                     let BoundOpenSource::Space {
@@ -479,10 +477,10 @@ impl ProcessManager {
             }
             let can_write = info.local_role.is_some_and(|r| r.can_edit());
             if cur_writable && !can_write {
-                let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
-                let seg = VfsSegment::parse(&file_name)?;
+                let mount_root = FsPath::parse(&format!("/open/{handle_id}"))?;
+                let seg = FsSegment::parse(&file_name)?;
                 let (ro_backend, ro_res_opt): (
-                    Arc<dyn VfsBackend>,
+                    Arc<dyn FsBackend>,
                     Option<Arc<SpaceResourceBackend>>,
                 ) = match resource {
                     Some(res) => {
@@ -493,11 +491,11 @@ impl ProcessManager {
                             seg,
                             false,
                         ));
-                        (Arc::clone(&ro_res) as Arc<dyn VfsBackend>, Some(ro_res))
+                        (Arc::clone(&ro_res) as Arc<dyn FsBackend>, Some(ro_res))
                     }
                     None => (
                         Arc::new(SingleFileBackend::new(
-                            space_backend as Arc<dyn VfsBackend>,
+                            space_backend as Arc<dyn FsBackend>,
                             space_path,
                             seg.as_str(),
                             false,
@@ -528,11 +526,11 @@ impl ProcessManager {
                         if let Ok(mut dh) = proc_ref.durable_handles.write()
                             && let Some(g) = dh.get_mut(&handle_id)
                         {
-                            g.mode = VfsMountMode::Ro;
+                            g.mode = FsMountMode::Ro;
                         }
                         changed = true;
                     }
-                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(FsError::SessionInvalidated) => return Ok(false),
                     Err(e) => return Err(e),
                 }
             }
@@ -542,14 +540,14 @@ impl ProcessManager {
     }
 
     /// Synchronizes `/spaces/<spaceHex>[<path>]` mounts on all active processes holding
-    /// `vfs:mount` grants. Returns the PIDs whose mount table changed so callers can prune
+    /// `fs:mount` grants. Returns the PIDs whose mount table changed so callers can prune
     /// ephemeral/streaming state.
-    pub async fn refresh_cross_space_mounts(&self) -> Result<Vec<u64>, VfsError> {
+    pub async fn refresh_cross_space_mounts(&self) -> Result<Vec<u64>, FsError> {
         let targets: Vec<Arc<AppProcess>> = {
             let map = self
                 .processes
                 .read()
-                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
             map.values()
                 .filter(|p| !p.namespace.is_invalidated())
                 .cloned()
@@ -575,7 +573,7 @@ impl ProcessManager {
         &self,
         ns: &Arc<Namespace>,
         grant: &HandleGrant,
-    ) -> Result<Option<(HandleGrant, Option<BoundSpaceMount>, Option<BoundOpenFile>)>, VfsError>
+    ) -> Result<Option<(HandleGrant, Option<BoundSpaceMount>, Option<BoundOpenFile>)>, FsError>
     {
         self.mount_handle_grant_on_ns_inner(ns, grant, false).await
     }
@@ -585,7 +583,7 @@ impl ProcessManager {
         ns: &Arc<Namespace>,
         grant: &HandleGrant,
         allow_child_domain: bool,
-    ) -> Result<Option<(HandleGrant, Option<BoundSpaceMount>, Option<BoundOpenFile>)>, VfsError>
+    ) -> Result<Option<(HandleGrant, Option<BoundSpaceMount>, Option<BoundOpenFile>)>, FsError>
     {
         let info = self
             .fabric
@@ -606,33 +604,33 @@ impl ProcessManager {
         let can_write = matches!(info.local_role, Some(role) if role.can_edit());
         let effective_writable = grant.mode.is_writable() && can_write;
         let effective_mode = if effective_writable {
-            VfsMountMode::Rw
+            FsMountMode::Rw
         } else {
-            VfsMountMode::Ro
+            FsMountMode::Ro
         };
-        let mount_root = VfsPath::parse(&grant.mount_root())?;
+        let mount_root = FsPath::parse(&grant.mount_root())?;
         let mount_root_str = mount_root.as_str().to_owned();
         let mut sm_entry = None;
         let mut oh_entry = None;
 
         match grant.resource.kind {
             HandleResourceKind::Directory => {
-                let dir_backend = Arc::new(SpaceVfsBackend::new(
+                let dir_backend = Arc::new(SpaceFsBackend::new(
                     Arc::clone(&self.fabric),
                     grant.resource.domain,
                     grant.resource.object,
                 ));
-                let Ok(st) = dir_backend.stat(&VfsPath::root()).await else {
+                let Ok(st) = dir_backend.stat(&FsPath::root()).await else {
                     return Ok(None);
                 };
-                if st.kind != VfsNodeKind::Directory {
+                if st.kind != FsNodeKind::Directory {
                     return Ok(None);
                 }
-                let backend: Arc<dyn VfsBackend> = if effective_writable {
-                    Arc::clone(&dir_backend) as Arc<dyn VfsBackend>
+                let backend: Arc<dyn FsBackend> = if effective_writable {
+                    Arc::clone(&dir_backend) as Arc<dyn FsBackend>
                 } else {
                     Arc::new(ReadOnlyBackend::new(
-                        Arc::clone(&dir_backend) as Arc<dyn VfsBackend>
+                        Arc::clone(&dir_backend) as Arc<dyn FsBackend>
                     ))
                 };
                 #[expect(
@@ -654,7 +652,7 @@ impl ProcessManager {
                 });
             }
             HandleResourceKind::File => {
-                let seg = VfsSegment::parse(&grant.display_name)?;
+                let seg = FsSegment::parse(&grant.display_name)?;
                 let res_backend = Arc::new(SpaceResourceBackend::new(
                     Arc::clone(&self.fabric),
                     grant.resource.domain,
@@ -662,12 +660,12 @@ impl ProcessManager {
                     seg,
                     effective_writable,
                 ));
-                let rel_file = VfsPath::parse(&format!("/{}", grant.display_name))?;
+                let rel_file = FsPath::parse(&format!("/{}", grant.display_name))?;
                 if res_backend.stat(&rel_file).await.is_err() {
                     return Ok(None);
                 }
-                let full_vfs_path = VfsPath::parse(&grant.accessible_path())?;
-                let space_backend = Arc::new(SpaceVfsBackend::for_space(
+                let full_fs_path = FsPath::parse(&grant.accessible_path())?;
+                let space_backend = Arc::new(SpaceFsBackend::for_space(
                     Arc::clone(&self.fabric),
                     grant.resource.space,
                 ));
@@ -678,20 +676,20 @@ impl ProcessManager {
                 let _ = ns.unbind(&mount_root);
                 ns.bind(
                     mount_root,
-                    Arc::clone(&res_backend) as Arc<dyn VfsBackend>,
+                    Arc::clone(&res_backend) as Arc<dyn FsBackend>,
                     effective_writable,
                     format!("handle:{}", grant.handle_id),
                 )?;
                 oh_entry = Some(BoundOpenFile {
-                    file_vfs_path: full_vfs_path.clone(),
+                    file_fs_path: full_fs_path.clone(),
                     source: BoundOpenSource::Space {
-                        space_path: VfsPath::parse(&format!("/data/{}", grant.display_name))?,
+                        space_path: FsPath::parse(&format!("/data/{}", grant.display_name))?,
                         space_backend,
                         resource: Some(res_backend),
                     },
                     target_info: OpenTargetInfo {
                         handle_id: grant.handle_id.clone(),
-                        path: full_vfs_path.as_str().to_owned(),
+                        path: full_fs_path.as_str().to_owned(),
                         display_path: grant.display_name.clone(),
                         name: grant.display_name.clone(),
                         mime: "application/octet-stream".to_owned(),
@@ -722,12 +720,12 @@ impl ProcessManager {
         mounted: &HandleGrant,
         sm_entry: Option<BoundSpaceMount>,
         oh_entry: Option<BoundOpenFile>,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         if let Some(entry) = sm_entry {
             let mut sm = proc_ref
                 .space_mounts
                 .write()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             sm.retain(|m| m.mount_point != entry.mount_point);
             sm.push(entry);
         }
@@ -735,7 +733,7 @@ impl ProcessManager {
             let mut oh = proc_ref
                 .open_handles
                 .write()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             oh.retain(|h| h.target_info.handle_id != entry.target_info.handle_id);
             oh.push(entry);
         }
@@ -748,9 +746,9 @@ impl ProcessManager {
     pub(super) fn unmount_handle_on_process(
         proc_ref: &AppProcess,
         handle_id: &str,
-    ) -> Result<bool, VfsError> {
+    ) -> Result<bool, FsError> {
         let valid_id = validate_handle_id(handle_id)?;
-        let mount_root = VfsPath::parse(&format!("/open/{valid_id}"))?;
+        let mount_root = FsPath::parse(&format!("/open/{valid_id}"))?;
         let mount_root_str = mount_root.as_str().to_owned();
         proc_ref.revoke_host_handle(&valid_id);
         let removed = proc_ref.namespace.unbind(&mount_root)?;
@@ -774,38 +772,38 @@ impl ProcessManager {
         child_domain: AccessDomainId,
         mount_point: Option<&str>,
         writable: bool,
-    ) -> Result<(String, bool), VfsError> {
+    ) -> Result<(String, bool), FsError> {
         let proc_ref = self.ensure_domains_read(pid)?;
         let info = self
             .fabric
             .domain_info(child_domain)
             .await
             .map_err(map_fabric_err)?
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         let allowed_parent = info.parent_domain.is_some_and(|parent| {
             parent == proc_ref.personal_space.default_domain()
                 || proc_ref.has_domain_mount(parent, false)
                 || proc_ref.has_kernel_contract(KernelContract::DomainsAllRead)
         });
         if !allowed_parent {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let expected_tag = proc_ref.package_ref.canonical_key();
         if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let child_hex = hex::encode(child_domain.as_bytes());
         let raw_mp = match mount_point.map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => s.to_owned(),
             None => format!("/domains/{child_hex}"),
         };
-        let mp = VfsPath::parse(&raw_mp)?;
-        let domains_root = VfsPath::parse("/domains")?;
+        let mp = FsPath::parse(&raw_mp)?;
+        let domains_root = FsPath::parse("/domains")?;
         let Some(rel) = mp.strip_prefix(&domains_root) else {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         };
         if rel.is_root() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let can_write =
             !info.parent_access_blocked && matches!(info.local_role, Some(role) if role.can_edit());
@@ -818,7 +816,7 @@ impl ProcessManager {
             let sm = proc_ref
                 .space_mounts
                 .read()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             if sm.iter().any(|m| {
                 m.mount_point == norm_mp
                     && m.backend.domain() == child_domain
@@ -827,15 +825,15 @@ impl ProcessManager {
                 return Ok((norm_mp, effective_writable));
             }
         }
-        let child_backend = Arc::new(SpaceVfsBackend::for_domain(
+        let child_backend = Arc::new(SpaceFsBackend::for_domain(
             Arc::clone(&self.fabric),
             child_domain,
         ));
-        let backend: Arc<dyn VfsBackend> = if effective_writable {
-            Arc::clone(&child_backend) as Arc<dyn VfsBackend>
+        let backend: Arc<dyn FsBackend> = if effective_writable {
+            Arc::clone(&child_backend) as Arc<dyn FsBackend>
         } else {
             Arc::new(ReadOnlyBackend::new(
-                Arc::clone(&child_backend) as Arc<dyn VfsBackend>
+                Arc::clone(&child_backend) as Arc<dyn FsBackend>
             ))
         };
         proc_ref.namespace.bind(
@@ -848,7 +846,7 @@ impl ProcessManager {
             let mut sm = proc_ref
                 .space_mounts
                 .write()
-                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             sm.retain(|m| m.mount_point != norm_mp);
             sm.push(BoundSpaceMount {
                 backend: child_backend,
@@ -864,21 +862,21 @@ impl ProcessManager {
         &self,
         pid: u64,
         mount_point: &str,
-    ) -> Result<Option<AccessDomainId>, VfsError> {
+    ) -> Result<Option<AccessDomainId>, FsError> {
         let proc_ref = self.ensure_domains_read(pid)?;
-        let mp = VfsPath::parse(mount_point)?;
-        let domains_root = VfsPath::parse("/domains")?;
+        let mp = FsPath::parse(mount_point)?;
+        let domains_root = FsPath::parse("/domains")?;
         let Some(rel) = mp.strip_prefix(&domains_root) else {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         };
         if rel.is_root() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let norm_mp = mp.as_str().to_owned();
         let mut sm = proc_ref
             .space_mounts
             .write()
-            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
         let removed_domain = sm
             .iter()
             .find(|m| m.mount_point == norm_mp)
