@@ -21,7 +21,7 @@
     {
       "binding": "DB",
       "database_name": "space-volunteer-directory",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "15d4a9cc-2422-4e31-bb0c-ebfd4d71f579",
       "migrations_dir": "migrations"
     }
   ],
