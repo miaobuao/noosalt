@@ -972,6 +972,11 @@ async fn dispatch_accounts_and_node(
             let out = host::node_status(p.node_id).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
+        "unlock_node" => {
+            let p: NodeIdParams = parse_params(params)?;
+            host::unlock_node(p.node_id).await?;
+            Ok(Some(HostDispatchResponse::empty()))
+        }
         "trigger_sync" => {
             let p: NodeIdParams = parse_params(params)?;
             host::trigger_sync(p.node_id).await?;

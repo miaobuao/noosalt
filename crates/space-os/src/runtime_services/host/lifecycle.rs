@@ -162,6 +162,8 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
             addrs: status.addrs,
             default_display_name,
+            connected_peers: status.connected_peers,
+            known_peers: status.known_peers,
         })
     })
     .await
@@ -192,6 +194,17 @@ pub async fn list_domain_sync_progress(
             }
         }
         Ok(out)
+    })
+    .await
+}
+
+pub async fn unlock_node(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        fabric
+            .unlock()
+            .await
+            .map_err(|e| ClientError::from_fabric("unlock node", &e))
     })
     .await
 }

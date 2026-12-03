@@ -143,6 +143,8 @@ pub struct NodeStatus {
     pub endpoint_hex: String,
     pub addrs: Vec<String>,
     pub default_display_name: Option<String>,
+    pub connected_peers: usize,
+    pub known_peers: usize,
 }
 
 /// Category tag for an individual large file entry in the local storage overview.

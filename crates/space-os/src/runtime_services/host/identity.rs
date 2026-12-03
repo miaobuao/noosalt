@@ -677,8 +677,11 @@ pub async fn enrollee_pairing_status(
 ) -> Result<Option<EnrolleePairingInfo>, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
+        // UI status checks read the cached ceremony snapshot only; the bounded background
+        // poller (`spawn_enrollee_pairing_poller`) is the sole network poll driver so
+        // approver anti-replay nonce budgets are never exhausted prematurely.
         let status = fabric
-            .enrollee_pairing_status()
+            .enrollee_pairing_snapshot()
             .await
             .map_err(|e| ClientError::from_fabric("enrollee pairing status", &e))?;
         if let Some(ref s) = status

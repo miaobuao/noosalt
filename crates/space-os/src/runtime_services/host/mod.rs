@@ -60,7 +60,7 @@ pub use identity::{
 pub(crate) use lifecycle::open_node_with_binding;
 pub use lifecycle::{
     close_node, latest_cursor, list_domain_sync_progress, node_status, open_node, subscribe_events,
-    trigger_sync,
+    trigger_sync, unlock_node,
 };
 pub(in crate::runtime_services) use spaces::build_space_info;
 pub use spaces::{
