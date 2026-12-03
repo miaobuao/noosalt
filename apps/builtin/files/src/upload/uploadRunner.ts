@@ -4,6 +4,7 @@ import {
   type CallOptions,
   type VfsBeginWriteOptions,
   type VfsDirEntry,
+  type VfsReadChunk,
   type VfsStat,
   type VfsWriteChunkAck,
   type VfsWriteSession,
@@ -95,7 +96,8 @@ export interface UploadConflictInfo {
 
 export type UploadSource =
   | { kind: "file"; relativePath: string; file: File }
-  | { kind: "bytes"; relativePath: string; bytes: Uint8Array };
+  | { kind: "bytes"; relativePath: string; bytes: Uint8Array }
+  | { kind: "vfs"; relativePath: string; sourcePath: string; size: number };
 
 export interface UploadRunnerMessages {
   dirConflictWithFile: string;
@@ -104,8 +106,16 @@ export interface UploadRunnerMessages {
 
 export interface UploadVfsAdapter {
   mkdir(path: string, opts?: CallOptions): Promise<void>;
-  stat(path: string, opts?: CallOptions): Promise<Pick<VfsStat, "kind">>;
+  stat(path: string, opts?: CallOptions): Promise<Pick<VfsStat, "kind"> & { size?: number }>;
   readdir(path: string, opts?: CallOptions): Promise<VfsDirEntry[]>;
+  open?(path: string, opts?: { writable?: boolean; signal?: AbortSignal }): Promise<number>;
+  readRange?(
+    handleId: number,
+    offset: number,
+    len: number,
+    opts?: CallOptions,
+  ): Promise<VfsReadChunk>;
+  close?(handleId: number, opts?: CallOptions): Promise<void>;
   beginWrite(path: string, opts?: VfsBeginWriteOptions): Promise<VfsWriteSession>;
   writeChunk(
     sessionId: string,
@@ -115,6 +125,67 @@ export interface UploadVfsAdapter {
   ): Promise<VfsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<string | null>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
+}
+
+const MAX_WALK_DEPTH = 32;
+const MAX_WALK_ENTRIES = 20_000;
+
+export async function collectVfsDirectoryEntries(
+  vfs: Pick<UploadVfsAdapter, "readdir">,
+  sourceRootPath: string,
+  rootPrefix: string,
+  signal: AbortSignal,
+  onScanProgress?: (files: number, dirs: number) => void,
+): Promise<{
+  directories: string[];
+  files: Array<{ kind: "vfs"; relativePath: string; sourcePath: string; size: number }>;
+}> {
+  const directories: string[] = [];
+  const files: Array<{ kind: "vfs"; relativePath: string; sourcePath: string; size: number }> = [];
+  const cleanPrefix = rootPrefix.replace(/^\/+|\/+$/g, "");
+  if (cleanPrefix) {
+    directories.push(cleanPrefix);
+  }
+  const queue: Array<{ vfsPath: string; relDir: string; depth: number }> = [
+    { vfsPath: sourceRootPath, relDir: cleanPrefix, depth: 0 },
+  ];
+
+  while (queue.length > 0) {
+    if (signal.aborted) {
+      throw createAbortError();
+    }
+    const cur = queue.shift()!;
+    if (cur.depth > MAX_WALK_DEPTH) continue;
+    const entries = await vfs.readdir(cur.vfsPath, { signal });
+    for (const entry of entries) {
+      if (signal.aborted) {
+        throw createAbortError();
+      }
+      if (!entry.name || entry.name === "." || entry.name === ".." || entry.name.includes("/")) {
+        continue;
+      }
+      if (entry.kind === "AppendLog") continue;
+      if (files.length + directories.length >= MAX_WALK_ENTRIES) {
+        break;
+      }
+      const nextVfsPath = joinVfsPath(cur.vfsPath, entry.name);
+      const nextRel = cur.relDir ? `${cur.relDir}/${entry.name}` : entry.name;
+      if (entry.kind === "Directory") {
+        directories.push(nextRel);
+        queue.push({ vfsPath: nextVfsPath, relDir: nextRel, depth: cur.depth + 1 });
+      } else {
+        files.push({
+          kind: "vfs",
+          relativePath: nextRel,
+          sourcePath: nextVfsPath,
+          size: Math.max(0, Number(entry.size ?? 0)),
+        });
+      }
+    }
+    onScanProgress?.(files.length, directories.length);
+  }
+
+  return { directories, files };
 }
 
 export interface RunUploadBatchParams {
@@ -220,6 +291,12 @@ function resolveUploadChunkSize(hint: number, max: number): number {
   return Math.max(1, Math.min(safeHint, safeMax));
 }
 
+function uploadSourceSize(item: UploadSource): number {
+  if (item.kind === "file") return item.file.size;
+  if (item.kind === "bytes") return item.bytes.byteLength;
+  return Math.max(0, Number(item.size ?? 0));
+}
+
 async function streamUploadItem(
   vfs: UploadVfsAdapter,
   destPath: string,
@@ -230,7 +307,62 @@ async function streamUploadItem(
   if (signal.aborted) {
     throw createAbortError();
   }
-  const totalSize = item.kind === "file" ? item.file.size : item.bytes.byteLength;
+  if (item.kind === "vfs") {
+    if (!vfs.open || !vfs.readRange || !vfs.close) {
+      throw new Error("streaming VFS read adapter is required for VFS source copy");
+    }
+    let expectedSize = uploadSourceSize(item);
+    const readHandle = await vfs.open(item.sourcePath, { writable: false, signal });
+    let sessionId: string | null = null;
+    let committed = false;
+    try {
+      const session = await vfs.beginWrite(destPath, {
+        totalSize: expectedSize,
+        signal,
+      });
+      sessionId = session.sessionId;
+      const chunkSize = resolveUploadChunkSize(
+        session.chunkBytesHint,
+        session.maxChunkBytes,
+      );
+      let offset = 0;
+      while (true) {
+        if (signal.aborted) {
+          throw createAbortError();
+        }
+        const chunk = await vfs.readRange(readHandle, offset, chunkSize, { signal });
+        if (typeof chunk.totalSize === "number" && chunk.totalSize > expectedSize) {
+          expectedSize = chunk.totalSize;
+        }
+        if (chunk.data.byteLength > 0) {
+          if (signal.aborted) {
+            throw createAbortError();
+          }
+          await vfs.writeChunk(session.sessionId, offset, chunk.data, { signal });
+          offset += chunk.data.byteLength;
+          onChunkProgress(offset, Math.max(expectedSize, offset));
+        }
+        if (chunk.eof || chunk.data.byteLength === 0) {
+          break;
+        }
+      }
+      if (signal.aborted) {
+        throw createAbortError();
+      }
+      await vfs.commitWrite(session.sessionId, { signal });
+      committed = true;
+      return offset;
+    } catch (err) {
+      if (sessionId !== null && !committed) {
+        await vfs.abortWrite(sessionId).catch(() => {});
+      }
+      throw err;
+    } finally {
+      await vfs.close(readHandle).catch(() => {});
+    }
+  }
+
+  const totalSize = uploadSourceSize(item);
   const session = await vfs.beginWrite(destPath, { totalSize, signal });
   const chunkSize = resolveUploadChunkSize(
     session.chunkBytesHint,
@@ -316,11 +448,7 @@ export async function runUploadBatch(
 
   const orderedDirs = collectOrderedDirectories(params.directories, files);
   const emptyDirs = findEmptyDirectories(orderedDirs, files);
-  const totalBytes = files.reduce(
-    (sum, item) =>
-      sum + (item.kind === "file" ? item.file.size : item.bytes.byteLength),
-    0,
-  );
+  const totalBytes = files.reduce((sum, item) => sum + uploadSourceSize(item), 0);
 
   const tasks: UploadTaskItem[] = [];
   const fileTaskIdByIndex: string[] = [];
@@ -329,7 +457,7 @@ export async function runUploadBatch(
   for (let i = 0; i < files.length; i++) {
     const item = files[i];
     if (!item) continue;
-    const size = item.kind === "file" ? item.file.size : item.bytes.byteLength;
+    const size = uploadSourceSize(item);
     const id = `file:${i}:${item.relativePath}`;
     tasks.push({
       id,
@@ -575,8 +703,7 @@ export async function runUploadBatch(
       const taskId = fileTaskIdByIndex[idx];
       if (!item || !taskId) continue;
 
-      const itemSize =
-        item.kind === "file" ? item.file.size : item.bytes.byteLength;
+      const itemSize = uploadSourceSize(item);
       const slashIdx = item.relativePath.lastIndexOf("/");
       const relParent =
         slashIdx > 0 ? item.relativePath.slice(0, slashIdx) : "";

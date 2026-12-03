@@ -8,6 +8,7 @@ export const mediaViewerZh: MediaViewerDict = {
   unsupported: "暂不支持查看此文件格式。",
   loadFailed: "无法加载该媒体文件。",
   saveAs: "另存为",
+  saveFailed: "保存媒体文件失败。",
   setAsWallpaper: "设为壁纸",
   wallpaperApplied: "壁纸已更新",
   zoomIn: "放大 (+)",

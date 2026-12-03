@@ -479,12 +479,12 @@ struct PortalGrantSpaceHandleParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PortalGrantHostFileParams {
+struct PortalGrantSpaceSaveFileParams {
     node_id: u64,
     pid: u64,
+    space_hex: String,
+    dir_subpath: String,
     file_name: String,
-    #[serde(default)]
-    bytes: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -511,51 +511,6 @@ struct SysCommitOpenParams {
     target_source_space_hex: Option<String>,
     #[serde(default)]
     save_binding: Option<SaveBindingSpec>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SysCommitSaveAsParams {
-    node_id: u64,
-    caller_pid: u64,
-    dir_subpath: String,
-    file_name: String,
-    #[serde(default)]
-    data: Option<Vec<u8>>,
-    #[serde(default)]
-    target_space_hex: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SysBeginSaveAsParams {
-    node_id: u64,
-    caller_pid: u64,
-    dir_subpath: String,
-    file_name: String,
-    #[serde(default)]
-    total_size: Option<u64>,
-    #[serde(default)]
-    target_space_hex: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SysWriteSaveAsChunkParams {
-    node_id: u64,
-    caller_pid: u64,
-    session_id: String,
-    offset: u64,
-    #[serde(default)]
-    data: Option<Vec<u8>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SysSessionSaveAsParams {
-    node_id: u64,
-    caller_pid: u64,
-    session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1373,11 +1328,16 @@ async fn dispatch_process_and_srv(
             .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "portal_grant_picked_host_file" => {
-            let p: PortalGrantHostFileParams = parse_params(params)?;
-            let bytes = take_bytes(binary, p.bytes, "bytes")?;
-            let out =
-                host::portal_grant_picked_host_file(p.node_id, p.pid, p.file_name, bytes).await?;
+        "portal_grant_picked_space_save_file" => {
+            let p: PortalGrantSpaceSaveFileParams = parse_params(params)?;
+            let out = host::portal_grant_picked_space_save_file(
+                p.node_id,
+                p.pid,
+                p.space_hex,
+                p.dir_subpath,
+                p.file_name,
+            )
+            .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         "sys_resolve_open" => {
@@ -1401,57 +1361,6 @@ async fn dispatch_process_and_srv(
             )
             .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
-        }
-        "sys_commit_save_as" => {
-            let p: SysCommitSaveAsParams = parse_params(params)?;
-            let bytes = take_bytes(binary, p.data, "data")?;
-            let out = host::sys_commit_save_as(
-                p.node_id,
-                p.caller_pid,
-                p.dir_subpath,
-                p.file_name,
-                bytes,
-                p.target_space_hex,
-            )
-            .await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
-        }
-        "sys_begin_save_as" => {
-            let p: SysBeginSaveAsParams = parse_params(params)?;
-            let out = host::sys_begin_save_as(
-                p.node_id,
-                p.caller_pid,
-                p.dir_subpath,
-                p.file_name,
-                p.total_size,
-                p.target_space_hex,
-            )
-            .await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
-        }
-        "sys_write_save_as_chunk" => {
-            let p: SysWriteSaveAsChunkParams = parse_params(params)?;
-            let bytes = take_bytes(binary, p.data, "data")?;
-            let out = host::sys_write_save_as_chunk(
-                p.node_id,
-                p.caller_pid,
-                p.session_id,
-                p.offset,
-                bytes,
-            )
-            .await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
-        }
-        "sys_commit_save_as_stream" => {
-            let p: SysSessionSaveAsParams = parse_params(params)?;
-            let out =
-                host::sys_commit_save_as_stream(p.node_id, p.caller_pid, p.session_id).await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
-        }
-        "sys_abort_save_as" => {
-            let p: SysSessionSaveAsParams = parse_params(params)?;
-            host::sys_abort_save_as(p.node_id, p.caller_pid, p.session_id).await?;
-            Ok(Some(HostDispatchResponse::empty()))
         }
         "srv_list_instances" => {
             let p: SrvContractParams = parse_params(params)?;

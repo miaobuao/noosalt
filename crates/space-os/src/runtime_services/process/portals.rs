@@ -1,18 +1,18 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use peer_fabric::{BlobCompressionPolicy, SpaceId};
+use peer_fabric::SpaceId;
 use space_vfs::{
-    MemoryBackend, ReadOnlyBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsSegment,
+    MemoryBackend, ReadOnlyBackend, SingleFileBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
+    VfsSegment,
 };
 
 use super::lifecycle::SpawnProcessOptions;
 use super::mounts::narrow_package_to_surface_unit;
 use super::{
-    AppProcess, BindFileSource, BindSingleFileParams, BoundOpenFile, BoundOpenSource,
-    CommittedOpen, CommittedOpenOutcome, OpenTargetInfo, ProcessKind, ProcessManager,
-    ResolvedCallerSource, ResolvedTransferTarget, SaveAsStreamTarget, TransferredHandleMount,
-    bind_source_to_process, picked_handle_info_from, vfs_mount_info_from,
+    AppProcess, BoundOpenFile, BoundOpenSource, CommittedOpen, CommittedOpenOutcome,
+    OpenTargetInfo, ProcessKind, ProcessManager, ResolvedCallerSource, ResolvedTransferTarget,
+    TransferredHandleMount, bind_source_to_process, picked_handle_info_from, vfs_mount_info_from,
 };
 use crate::runtime_services::bindings::{
     BindingMatchKind, BindingScope, list_bindings, set_binding,
@@ -35,7 +35,7 @@ use crate::runtime_services::open::{
     resolve_open_candidates,
 };
 use crate::runtime_services::package::resolve_runnable_package;
-use crate::vfs::{SpaceResourceBackend, SpaceVfsBackend, anchor_data_subpath, map_fabric_err};
+use crate::vfs::{SpaceVfsBackend, anchor_data_subpath, map_fabric_err};
 
 impl ProcessManager {
     async fn resolve_transfer_source(
@@ -462,45 +462,103 @@ impl ProcessManager {
         })
     }
 
-    /// Mounts a host-OS imported file read-only at `/open/<handle>/<name>` for `pid` (zero
-    /// base64/Uint8List RPC payload copying; caller reads via standard `api.vfs.*` / `api.media.*`).
-    pub async fn grant_picked_host_file(
+    /// Mounts a single-file Space save destination at `/open/<handle>/<file_name>` using
+    /// `SingleFileBackend` (strictly confined to that single file; zero sibling visibility or
+    /// parent directory enumeration; supports both new and existing files and streaming writes).
+    pub async fn grant_picked_space_save_file(
         &self,
         pid: u64,
+        target_space: SpaceId,
+        dir_subpath: &str,
         file_name: &str,
-        bytes: Vec<u8>,
     ) -> Result<PickedHandleOutcomeInfo, VfsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_kernel_contract(KernelContract::PortalPick) {
             return Err(VfsError::PermissionDenied);
         }
+        let info = self
+            .fabric
+            .domain_info(target_space.default_domain())
+            .await
+            .map_err(map_fabric_err)?
+            .ok_or(VfsError::NotFound)?;
+        if info.parent_domain.is_some()
+            || !info.crypto_ready
+            || info.domain_roots.is_empty()
+            || info.local_role.is_none()
+            || info.parent_access_blocked
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        let can_write = matches!(info.local_role, Some(role) if role.can_edit());
+        if !can_write {
+            return Err(VfsError::ReadOnly);
+        }
+        let space_backend = Arc::new(SpaceVfsBackend::for_space(
+            Arc::clone(&self.fabric),
+            target_space,
+        ));
+        let requested_dir = if dir_subpath.trim().is_empty() {
+            VfsPath::root()
+        } else {
+            VfsPath::parse(dir_subpath)?
+        };
+        let dir_path = anchor_data_subpath(&requested_dir)?;
+        let dir_stat = space_backend.stat(&dir_path).await?;
+        if dir_stat.kind != VfsNodeKind::Directory {
+            return Err(VfsError::NotADirectory);
+        }
+        let file_seg = VfsSegment::parse(file_name)?;
+        let target_space_path = dir_path.join_validated_segment(&file_seg);
+        let existing_size = match space_backend.stat(&target_space_path).await {
+            Ok(st) if st.kind == VfsNodeKind::File => Some(st.size),
+            Ok(st) if st.kind == VfsNodeKind::Directory => return Err(VfsError::IsADirectory),
+            Ok(_) => {
+                return Err(VfsError::InvalidInput(
+                    "save destination cannot overwrite a non-file object".into(),
+                ));
+            }
+            Err(VfsError::NotFound) => None,
+            Err(err) => return Err(err),
+        };
+
         let handle_id = self.grants.allocate_ephemeral_handle_id();
-        let display_name = sanitize_handle_display_name(file_name, HandleResourceKind::File);
-        let size = bytes.len() as u64;
-        let mem = Arc::new(MemoryBackend::new());
-        let file_rel = VfsPath::parse(&format!("/{display_name}"))?;
-        mem.write(&file_rel, &bytes).await?;
         let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
-        let full_path = format!("/open/{handle_id}/{display_name}");
+        let full_path = format!("/open/{handle_id}/{}", file_seg.as_str());
         let full_vfs_path = VfsPath::parse(&full_path)?;
+        let single_backend = Arc::new(SingleFileBackend::new(
+            Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+            target_space_path.clone(),
+            file_seg.as_str(),
+            true,
+        )?);
         proc_ref.namespace.bind(
             mount_root,
-            Arc::new(ReadOnlyBackend::new(mem as Arc<dyn VfsBackend>)),
-            false,
-            format!("handle-import:{handle_id}"),
+            single_backend,
+            true,
+            format!("handle-save:{handle_id}"),
         )?;
+
+        let display_rel = requested_dir.join_validated_segment(&file_seg);
+        let space_hex = hex::encode(target_space.as_bytes());
+        let display_path = format!("/spaces/{space_hex}/data{}", display_rel.as_str());
+        let content = sniff_content_type(file_seg.as_str(), &[]);
         if let Ok(mut oh) = proc_ref.open_handles.write() {
             oh.push(BoundOpenFile {
                 file_vfs_path: full_vfs_path,
-                source: BoundOpenSource::NonSpace,
+                source: BoundOpenSource::Space {
+                    space_path: target_space_path,
+                    space_backend,
+                    resource: None,
+                },
                 target_info: OpenTargetInfo {
                     handle_id: handle_id.clone(),
                     path: full_path.clone(),
-                    display_path: display_name.clone(),
-                    name: display_name.clone(),
-                    mime: "application/octet-stream".to_owned(),
-                    action: OpenAction::View,
-                    writable: false,
+                    display_path,
+                    name: file_seg.as_str().to_owned(),
+                    mime: content.mime,
+                    action: OpenAction::Edit,
+                    writable: true,
                 },
             });
         }
@@ -515,14 +573,146 @@ impl ProcessManager {
                 handle_id,
                 kind: HandleResourceKindInfo::File,
                 path: full_path,
-                display_name,
-                writable: false,
+                display_name: file_seg.as_str().to_owned(),
+                writable: true,
                 persistent: false,
-                space_hex: None,
-                size: Some(size),
+                space_hex: Some(space_hex),
+                size: existing_size,
             },
             mounts,
         })
+    }
+
+    /// Mounts a trusted native OS file or directory selected through the platform file dialog
+    /// directly via Plan 9 `HostFileBackend` (bounded-memory streaming, zero full-file RAM copy,
+    /// `O_NOFOLLOW` symlink confinement, and immediate handle revocation).
+    ///
+    /// Raw OS paths MUST only come from trusted native Rust file dialogs and MUST NEVER be
+    /// accepted from WebView or remote HTTP RPC callers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn grant_picked_host_path(
+        &self,
+        pid: u64,
+        os_path: &std::path::Path,
+        kind: HandleResourceKind,
+        writable: bool,
+        allow_create: bool,
+    ) -> Result<PickedHandleOutcomeInfo, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_kernel_contract(KernelContract::PortalPick) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let handle_id = self.grants.allocate_ephemeral_handle_id();
+        let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
+
+        match kind {
+            HandleResourceKind::File => {
+                let (backend, file_seg) =
+                    crate::vfs::HostFileBackend::open_single_file(os_path, writable, allow_create)?;
+                let rel_file = VfsPath::parse(&format!("/{}", file_seg.as_str()))?;
+                let size = backend.stat(&rel_file).await.ok().map(|s| s.size);
+                let rev_flag = backend.revocation_flag();
+                let full_path = format!("/open/{handle_id}/{}", file_seg.as_str());
+                let full_vfs_path = VfsPath::parse(&full_path)?;
+                let backend_arc: Arc<dyn VfsBackend> = if writable {
+                    Arc::new(backend)
+                } else {
+                    Arc::new(ReadOnlyBackend::new(Arc::new(backend)))
+                };
+                proc_ref.namespace.bind(
+                    mount_root,
+                    backend_arc,
+                    writable,
+                    format!("host-file:{handle_id}"),
+                )?;
+                if let Ok(mut rev) = proc_ref.host_handle_revocations.write() {
+                    rev.insert(handle_id.clone(), rev_flag);
+                }
+                let content = sniff_content_type(file_seg.as_str(), &[]);
+                if let Ok(mut oh) = proc_ref.open_handles.write() {
+                    oh.push(BoundOpenFile {
+                        file_vfs_path: full_vfs_path,
+                        source: BoundOpenSource::NonSpace,
+                        target_info: OpenTargetInfo {
+                            handle_id: handle_id.clone(),
+                            path: full_path.clone(),
+                            display_path: file_seg.as_str().to_owned(),
+                            name: file_seg.as_str().to_owned(),
+                            mime: content.mime,
+                            action: if writable {
+                                OpenAction::Edit
+                            } else {
+                                OpenAction::View
+                            },
+                            writable,
+                        },
+                    });
+                }
+                let mounts = proc_ref
+                    .namespace
+                    .mounts()?
+                    .into_iter()
+                    .map(vfs_mount_info_from)
+                    .collect();
+                Ok(PickedHandleOutcomeInfo {
+                    handle: PickedHandleInfo {
+                        handle_id,
+                        kind: HandleResourceKindInfo::File,
+                        path: full_path,
+                        display_name: file_seg.as_str().to_owned(),
+                        writable,
+                        persistent: false,
+                        space_hex: None,
+                        size,
+                    },
+                    mounts,
+                })
+            }
+            HandleResourceKind::Directory => {
+                let backend = crate::vfs::HostFileBackend::open_directory(os_path, writable)?;
+                let rev_flag = backend.revocation_flag();
+                let raw_name = os_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("folder");
+                let display_name =
+                    sanitize_handle_display_name(raw_name, HandleResourceKind::Directory);
+                let full_path = mount_root.as_str().to_owned();
+                let backend_arc: Arc<dyn VfsBackend> = if writable {
+                    Arc::new(backend)
+                } else {
+                    Arc::new(ReadOnlyBackend::new(Arc::new(backend)))
+                };
+                proc_ref.namespace.bind(
+                    mount_root,
+                    backend_arc,
+                    writable,
+                    format!("host-dir:{handle_id}"),
+                )?;
+                if let Ok(mut rev) = proc_ref.host_handle_revocations.write() {
+                    rev.insert(handle_id.clone(), rev_flag);
+                }
+                let mounts = proc_ref
+                    .namespace
+                    .mounts()?
+                    .into_iter()
+                    .map(vfs_mount_info_from)
+                    .collect();
+                Ok(PickedHandleOutcomeInfo {
+                    handle: PickedHandleInfo {
+                        handle_id,
+                        kind: HandleResourceKindInfo::Directory,
+                        path: full_path,
+                        display_name,
+                        writable,
+                        persistent: false,
+                        space_hex: None,
+                        size: None,
+                    },
+                    mounts,
+                })
+            }
+        }
     }
 
     async fn resolve_open_inner(
@@ -897,186 +1087,6 @@ impl ProcessManager {
         Ok(CommittedOpen {
             outcome: CommittedOpenOutcome::SpawnedNew(Box::new(launched)),
             target,
-        })
-    }
-
-    fn resolve_target_space_opt(
-        caller: &AppProcess,
-        target_space_hex: Option<&str>,
-    ) -> Result<SpaceId, VfsError> {
-        if let Some(raw) = target_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
-            return SpaceId::from_hex(raw)
-                .map_err(|_| VfsError::InvalidInput("invalid target_space_hex".into()));
-        }
-        Ok(caller.personal_space)
-    }
-
-    pub async fn commit_save_as(
-        &self,
-        caller_pid: u64,
-        dir_subpath: &str,
-        file_name: &str,
-        data: &[u8],
-        target_space_hex: Option<&str>,
-    ) -> Result<OpenTargetInfo, VfsError> {
-        let caller = self.process(caller_pid)?;
-        if !caller.has_kernel_contract(KernelContract::PortalSaveAs) {
-            return Err(VfsError::PermissionDenied);
-        }
-        let target_space = Self::resolve_target_space_opt(&caller, target_space_hex)?;
-        if !self.space_is_writable(target_space).await? {
-            return Err(VfsError::ReadOnly);
-        }
-        let space_backend = Arc::new(SpaceVfsBackend::for_space(
-            Arc::clone(&self.fabric),
-            target_space,
-        ));
-        let requested_dir = VfsPath::parse(dir_subpath)?;
-        let dir_path = anchor_data_subpath(&requested_dir)?;
-        let dir_stat = space_backend.stat(&dir_path).await?;
-        if dir_stat.kind != VfsNodeKind::Directory {
-            return Err(VfsError::NotADirectory);
-        }
-        let file_seg = VfsSegment::parse(file_name)?;
-        let target_space_path = dir_path.join_validated_segment(&file_seg);
-        space_backend.write(&target_space_path, data).await?;
-        let resolved = space_backend.resolve_object_ref(&target_space_path).await?;
-        let res_backend = Arc::new(SpaceResourceBackend::new(
-            Arc::clone(&self.fabric),
-            resolved.domain,
-            resolved.object,
-            file_seg.clone(),
-            true,
-        ));
-
-        let content = sniff_content_type(file_seg.as_str(), data);
-        let display_rel = requested_dir.join_validated_segment(&file_seg);
-        let display_path = format!(
-            "/spaces/{}/data{}",
-            hex::encode(target_space.as_bytes()),
-            display_rel.as_str()
-        );
-        caller.bind_single_file_handle(BindSingleFileParams {
-            source: BindFileSource::Space {
-                space_path: target_space_path,
-                space_backend,
-                resource: res_backend,
-            },
-            display_path,
-            file_name: &file_seg,
-            mime: content.mime,
-            action: OpenAction::Edit,
-            writable: true,
-        })
-    }
-
-    pub async fn begin_save_as_stream(
-        &self,
-        caller_pid: u64,
-        dir_subpath: &str,
-        file_name: &str,
-        target_space_hex: Option<&str>,
-    ) -> Result<SaveAsStreamTarget, VfsError> {
-        let caller = self.process(caller_pid)?;
-        if !caller.has_kernel_contract(KernelContract::PortalSaveAs) {
-            return Err(VfsError::PermissionDenied);
-        }
-        let target_space = Self::resolve_target_space_opt(&caller, target_space_hex)?;
-        if !self.space_is_writable(target_space).await? {
-            return Err(VfsError::ReadOnly);
-        }
-        let space_backend = Arc::new(SpaceVfsBackend::for_space(
-            Arc::clone(&self.fabric),
-            target_space,
-        ));
-        let requested_dir = VfsPath::parse(dir_subpath)?;
-        let dir_path = anchor_data_subpath(&requested_dir)?;
-        let dir_stat = space_backend.stat(&dir_path).await?;
-        if dir_stat.kind != VfsNodeKind::Directory {
-            return Err(VfsError::NotADirectory);
-        }
-        let file_seg = VfsSegment::parse(file_name)?;
-        let target_space_path = dir_path.join_validated_segment(&file_seg);
-        let stream = space_backend
-            .begin_streaming_write(&target_space_path, None, BlobCompressionPolicy::default())
-            .await?;
-        Ok(SaveAsStreamTarget {
-            target_space,
-            space_backend,
-            target_space_path,
-            file_name: file_seg,
-            stream,
-            header_preview: Vec::new(),
-        })
-    }
-
-    /// Consumes `target` by value to commit the save-as stream, aborting the underlying blob
-    /// session if pre-commit authorization checks fail.
-    pub async fn commit_save_as_stream(
-        &self,
-        caller_pid: u64,
-        target: SaveAsStreamTarget,
-    ) -> Result<OpenTargetInfo, VfsError> {
-        let target_space = target.target_space;
-        let preflight = async {
-            let caller = self.process(caller_pid)?;
-            if !caller.has_kernel_contract(KernelContract::PortalSaveAs) {
-                return Err(VfsError::PermissionDenied);
-            }
-            if !self.space_is_writable(target_space).await? {
-                return Err(VfsError::ReadOnly);
-            }
-            Ok(caller)
-        }
-        .await;
-        let caller = match preflight {
-            Ok(c) => c,
-            Err(err) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort abort of save_as stream when pre-commit check fails"
-                )]
-                let _ = target.abort().await;
-                return Err(err);
-            }
-        };
-        let SaveAsStreamTarget {
-            target_space,
-            space_backend,
-            target_space_path,
-            file_name,
-            stream,
-            header_preview,
-        } = target;
-        let _ver = space_backend.commit_streaming_write(stream).await?;
-        let resolved = space_backend.resolve_object_ref(&target_space_path).await?;
-        let res_backend = Arc::new(SpaceResourceBackend::new(
-            Arc::clone(space_backend.fabric()),
-            resolved.domain,
-            resolved.object,
-            file_name.clone(),
-            true,
-        ));
-        let content = sniff_content_type(file_name.as_str(), &header_preview);
-        let display_rel = target_space_path
-            .strip_prefix(&VfsPath::parse("/data")?)
-            .unwrap_or_else(|| target_space_path.clone());
-        let display_path = format!(
-            "/spaces/{}/data{}",
-            hex::encode(target_space.as_bytes()),
-            display_rel.as_str()
-        );
-        caller.bind_single_file_handle(BindSingleFileParams {
-            source: BindFileSource::Space {
-                space_path: target_space_path,
-                space_backend,
-                resource: res_backend,
-            },
-            display_path,
-            file_name: &file_name,
-            mime: content.mime,
-            action: OpenAction::Edit,
-            writable: true,
         })
     }
 }

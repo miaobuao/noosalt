@@ -716,6 +716,9 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
         throw new Error("chunk write failed");
       }
       const sess = writeSessions.get(sessionId);
+      if (failSaveWriteOffset !== null && sess.path.startsWith("/open/save_") && offset === failSaveWriteOffset) {
+        throw new Error("save chunk failed");
+      }
       assert.equal(offset, sess.total);
       sess.chunks.push(new Uint8Array(data));
       sess.total += data.byteLength;
@@ -732,6 +735,9 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
         p += c.byteLength;
       }
       files.set(sess.path, out);
+      if (sess.path.startsWith("/open/save_")) {
+        savedFiles.set(sess.path.slice("/open/save_".length), out);
+      }
       return "ver_1";
     },
     async abortWrite(sessionId, opts) {
@@ -761,56 +767,23 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   };
 
   const savedFiles = new Map();
-  const saveSessions = new Map();
-  const sys = {
-    async beginSaveAs(suggestedName) {
-      calls.push({ method: "sys.beginSaveAs", params: { suggestedName } });
-      if (cancelSaveDialog) return null;
-      const sessionId = `save_${seq++}`;
-      saveSessions.set(sessionId, { name: suggestedName, chunks: [], total: 0 });
-      return { sessionId, maxChunkBytes: 4, chunkBytesHint: 3 };
-    },
-    async writeSaveAsChunk(sessionId, offset, data, opts) {
-      if (opts?.signal?.aborted) {
-        const err = new Error("operation cancelled");
-        err.name = "SpaceKernelError";
-        err.code = "Cancelled";
-        throw err;
-      }
-      calls.push({ method: "sys.writeSaveAsChunk", params: { sessionId, offset, len: data.byteLength } });
-      if (failSaveWriteOffset !== null && offset === failSaveWriteOffset) {
-        throw new Error("save chunk failed");
-      }
-      const s = saveSessions.get(sessionId);
-      assert.equal(offset, s.total);
-      s.chunks.push(new Uint8Array(data));
-      s.total += data.byteLength;
-      return { sessionId, receivedBytes: s.total };
-    },
-    async commitSaveAsStream(sessionId) {
-      calls.push({ method: "sys.commitSaveAsStream", params: { sessionId } });
-      const s = saveSessions.get(sessionId);
-      saveSessions.delete(sessionId);
-      const out = new Uint8Array(s.total);
-      let p = 0;
-      for (const c of s.chunks) {
-        out.set(c, p);
-        p += c.byteLength;
-      }
-      savedFiles.set(s.name, out);
-      return {
-        handleId: "h1",
-        path: `/space/${s.name}`,
-        displayPath: `/${s.name}`,
-        name: s.name,
-        mime: "application/octet-stream",
-        action: "edit",
-        writable: true,
-      };
-    },
-    async abortSaveAs(sessionId, opts) {
-      calls.push({ method: "sys.abortSaveAs", params: { sessionId }, hasSignal: Boolean(opts?.signal) });
-      saveSessions.delete(sessionId);
+  const portal = {
+    async pick(opts) {
+      calls.push({ method: "portal.pick", params: { intent: opts?.intent, suggestedName: opts?.suggestedName } });
+      if (cancelSaveDialog) return [];
+      const suggested = opts?.suggestedName || "out.bin";
+      return [
+        {
+          handleId: `save_${suggested}`,
+          kind: "file",
+          path: `/open/save_${suggested}`,
+          displayName: suggested,
+          writable: true,
+          persistent: false,
+          spaceHex: null,
+          size: null,
+        },
+      ];
     },
   };
 
@@ -823,12 +796,12 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   });
   assert.equal(upRef.size, 7);
   assert.equal(payload.byteLength, 7);
-  const savedTarget = await streamSaveAttachment(vfs, sys, {
+  const savedTarget = await streamSaveAttachment(vfs, portal, {
     path: upRef.path,
     fileName: "multi.bin",
     expectedSize: upRef.size,
   });
-  assert.equal(savedTarget?.name, "multi.bin");
+  assert.equal(savedTarget?.displayName, "multi.bin");
   assert.deepEqual(Array.from(savedFiles.get("multi.bin")), Array.from(payload));
 
   // 2. 0-byte upload & download (0 chunk calls)
@@ -839,18 +812,18 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   });
   assert.equal(zeroRef.size, 0);
   assert.equal(calls.some((c) => c.method === "vfs.writeChunk"), false);
-  await streamSaveAttachment(vfs, sys, {
+  await streamSaveAttachment(vfs, portal, {
     path: zeroRef.path,
     fileName: "empty.bin",
     expectedSize: 0,
   });
-  assert.equal(calls.some((c) => c.method === "sys.writeSaveAsChunk"), false);
+  assert.equal(calls.some((c) => c.method === "vfs.writeChunk"), false);
   assert.deepEqual(Array.from(savedFiles.get("empty.bin")), []);
 
   // 3. Cancelled Save-As dialog returns null without opening VFS file
   calls.length = 0;
   cancelSaveDialog = true;
-  const cancelledRes = await streamSaveAttachment(vfs, sys, {
+  const cancelledRes = await streamSaveAttachment(vfs, portal, {
     path: upRef.path,
     fileName: "ignored.bin",
   });
@@ -871,10 +844,10 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   calls.length = 0;
   failSaveWriteOffset = 3;
   await assert.rejects(
-    streamSaveAttachment(vfs, sys, { path: upRef.path, fileName: "bad_save.bin" }),
+    streamSaveAttachment(vfs, portal, { path: upRef.path, fileName: "bad_save.bin" }),
     /save chunk failed/,
   );
-  assert.equal(calls.some((c) => c.method === "sys.abortSaveAs"), true);
+  assert.equal(calls.some((c) => c.method === "vfs.abortWrite"), true);
   failSaveWriteOffset = null;
 
   // 5. AbortSignal cancellation calls abort without passing aborted signal
@@ -896,7 +869,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
 
   // 6. Reject attachment path traversal / cross-directory paths fail-closed
   await assert.rejects(
-    streamSaveAttachment(vfs, sys, {
+    streamSaveAttachment(vfs, portal, {
       path: "/space/secret.txt",
       fileName: "secret.txt",
       conversationRootPath: "/data/Chats/general",
@@ -904,7 +877,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     (err) => err.code === "PermissionDenied",
   );
   await assert.rejects(
-    streamSaveAttachment(vfs, sys, {
+    streamSaveAttachment(vfs, portal, {
       path: "/data/Chats/general/attachments/../../secret.txt",
       fileName: "secret.txt",
       conversationRootPath: "/data/Chats/general",

@@ -1,12 +1,15 @@
+import type { WebPickedTarget } from "../stage/webHostFiles.ts";
 import type {
   GrantableRoleKind,
   OpenResolutionInfo,
   PackageSummary,
   PermissionDecisionKind,
   PermissionTargetInput,
+  PickedHandleInfo,
   ServiceProviderCandidateInfo,
   SpaceBindingInfo,
   SpaceMountBindingInput,
+  VfsMountInfo,
 } from "../transport/types.ts";
 
 export interface PermissionPromptRequest {
@@ -44,13 +47,16 @@ export interface PackageApprovalResult {
 }
 
 export interface PortalPickRequest {
+  pid: number;
   appName: string;
+  intent: "open" | "save";
   kind: "file" | "directory";
   writable: boolean;
   persistent: boolean;
   multiple: boolean;
   source?: "space" | "device" | null;
   initialSpaceHex?: string | null;
+  suggestedName?: string | null;
 }
 
 export type PortalPickResult =
@@ -63,8 +69,19 @@ export type PortalPickResult =
       persistent: boolean;
     }
   | {
-      kind: "device";
-      files: Array<{ name: string; bytes: Uint8Array }>;
+      kind: "spaceSave";
+      spaceHex: string;
+      dirSubpath: string;
+      fileName: string;
+    }
+  | {
+      kind: "deviceWeb";
+      targets: WebPickedTarget[];
+    }
+  | {
+      kind: "deviceNative";
+      handles: PickedHandleInfo[];
+      mounts: VfsMountInfo[];
     };
 
 export interface OpenWithChoice {
@@ -74,17 +91,6 @@ export interface OpenWithChoice {
     scope: "global" | "space";
     matchKind: "extension" | "mimeExact" | "mimeFamily";
   } | null;
-}
-
-export interface SaveAsRequest {
-  suggestedName?: string | null;
-  initialSpaceHex?: string | null;
-}
-
-export interface SaveAsResult {
-  spaceHex: string;
-  dirSubpath: string;
-  fileName: string;
 }
 
 export type InviteAudience =
@@ -130,7 +136,6 @@ export interface HostUiModalsDelegate {
   showPackageApproval(req: PackageApprovalRequest): Promise<PackageApprovalResult | null>;
   pickPortalHandles(req: PortalPickRequest): Promise<PortalPickResult | null>;
   showOpenWithChooser(resolution: OpenResolutionInfo): Promise<OpenWithChoice | null>;
-  showSaveAs(req: SaveAsRequest): Promise<SaveAsResult | null>;
   showTrustedInvite(req: TrustedInviteRequest): Promise<TrustedInviteResult | null>;
   confirmGovernanceAction(req: GovernanceConfirmRequest): Promise<boolean>;
   openSecurityAction(action: string, spaceHex?: string): Promise<void>;

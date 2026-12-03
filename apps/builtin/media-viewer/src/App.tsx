@@ -1,6 +1,7 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   SLOT_WORKBENCH_BACKDROP,
+  isSpaceKernelError,
   localizeError,
   setHostBackdropViaService,
   spacekernel,
@@ -137,6 +138,7 @@ export function App() {
   }>({});
   const [wallpaperBusy, setWallpaperBusy] = createSignal(false);
   const [wallpaperApplied, setWallpaperApplied] = createSignal(false);
+  const [saveError, setSaveError] = createSignal<string | null>(null);
   let wallpaperAppliedTimer: number | null = null;
 
   const activeMotionUrl = createMemo(() => {
@@ -179,25 +181,46 @@ export function App() {
   async function saveCurrentFile() {
     const t = target();
     if (!t) return;
-    if (activeBytes) {
-      await spacekernel.sys.saveAs(t.name, { bytes: activeBytes }).catch(() => {});
-      return;
-    }
-    const { bytes } = await readTargetBytes(
-      t.path,
-      MAX_VIEWER_VIDEO_BYTES,
-      new AbortController().signal,
-    ).catch(() => ({ bytes: null as Uint8Array | null }));
-    if (bytes) {
-      await spacekernel.sys.saveAs(t.name, { bytes }).catch(() => {});
+    setSaveError(null);
+    try {
+      const picked = await spacekernel.portal.pick({
+        intent: "save",
+        kind: "file",
+        suggestedName: t.name,
+      });
+      const dst = picked[0];
+      if (!dst || !dst.path) return;
+      if (activeBytes) {
+        await spacekernel.vfs.writeBytes(dst.path, activeBytes);
+      } else {
+        await spacekernel.vfs.copyStream(t.path, dst.path);
+      }
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        setSaveError(localizeError(err, locale(), dict().saveFailed));
+      }
     }
   }
 
   async function exportLiveVideo() {
     const t = target();
     if (!t || !activeMotionBytes) return;
-    const outName = suggestMotionVideoFileName(t.name);
-    await spacekernel.sys.saveAs(outName, { bytes: activeMotionBytes }).catch(() => {});
+    setSaveError(null);
+    try {
+      const outName = suggestMotionVideoFileName(t.name);
+      const picked = await spacekernel.portal.pick({
+        intent: "save",
+        kind: "file",
+        suggestedName: outName,
+      });
+      const dst = picked[0];
+      if (!dst || !dst.path) return;
+      await spacekernel.vfs.writeBytes(dst.path, activeMotionBytes);
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        setSaveError(localizeError(err, locale(), dict().saveFailed));
+      }
+    }
   }
 
   async function setCurrentAsWallpaper() {
@@ -682,6 +705,29 @@ export function App() {
           </Show>
         </div>
         </header>
+      </Show>
+
+      <Show when={saveError()}>
+        {(msg) => (
+          <div
+            role="alert"
+            class="px-3 py-2 text-xs flex items-center justify-between gap-2 border-b"
+            style={{
+              background: "var(--ui-error-container)",
+              color: "var(--ui-on-error-container)",
+              "border-color": "var(--ui-border)",
+            }}
+          >
+            <span>{msg()}</span>
+            <button
+              type="button"
+              class="px-2 py-0.5 rounded text-xs cursor-pointer"
+              onClick={() => setSaveError(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
       </Show>
 
       <div class="mv-workspace">

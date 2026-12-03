@@ -1889,7 +1889,7 @@ export function App() {
     try {
       await streamSaveAttachment(
         spacekernel.vfs,
-        spacekernel.sys,
+        spacekernel.portal,
         {
           path,
           fileName,
@@ -3173,9 +3173,24 @@ export function App() {
         onClose={() => setPreviewState(null)}
         onDownload={(item) => {
           if (item.inlineBytes) {
-            spacekernel.sys
-              .saveAs(item.name, { bytes: item.inlineBytes })
-              .catch(() => {});
+            const inlineBytes = item.inlineBytes;
+            void (async () => {
+              try {
+                const picked = await spacekernel.portal.pick({
+                  intent: "save",
+                  kind: "file",
+                  suggestedName: item.name,
+                });
+                const dst = picked[0];
+                if (dst?.path) {
+                  await spacekernel.vfs.writeBytes(dst.path, inlineBytes);
+                }
+              } catch (err) {
+                if (!disposed) {
+                  setErrorMsg(errText(err, dict().actionFailed));
+                }
+              }
+            })();
             return;
           }
           saveAttachment(item.id, item.name, item.sizeBytes).catch(() => {});
@@ -3194,7 +3209,15 @@ export function App() {
               isDark={env().isDark}
               labels={boardLabels()}
               onExportPng={async (bytes, suggestedName) => {
-                await spacekernel.sys.saveAs(suggestedName, { bytes });
+                const picked = await spacekernel.portal.pick({
+                  intent: "save",
+                  kind: "file",
+                  suggestedName,
+                });
+                const dst = picked[0];
+                if (dst?.path) {
+                  await spacekernel.vfs.writeBytes(dst.path, bytes);
+                }
               }}
               onClose={closeBoardModal}
             />

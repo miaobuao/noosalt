@@ -44,9 +44,7 @@ pub(crate) use network_guard::{assemble_whatwg_ipv4_parts, parse_whatwg_ipv4_lit
 pub use network_guard::{
     is_loopback_or_private_literal, is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6,
 };
-pub use streaming_targets::{
-    ProcessStreamingWriteTarget, SAVE_AS_HEADER_SNIFF_BYTES, SaveAsStreamTarget,
-};
+pub use streaming_targets::ProcessStreamingWriteTarget;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TargetKind {
@@ -77,7 +75,7 @@ enum BoundOpenSource {
     Space {
         space_path: VfsPath,
         space_backend: Arc<SpaceVfsBackend>,
-        resource: Arc<SpaceResourceBackend>,
+        resource: Option<Arc<SpaceResourceBackend>>,
     },
     NonSpace,
 }
@@ -102,7 +100,7 @@ enum BindFileSource {
     Space {
         space_path: VfsPath,
         space_backend: Arc<SpaceVfsBackend>,
-        resource: Arc<SpaceResourceBackend>,
+        resource: Option<Arc<SpaceResourceBackend>>,
     },
     NonSpace {
         backend: Arc<dyn VfsBackend>,
@@ -206,15 +204,6 @@ enum ResolvedCallerSource {
         display_path: String,
         writable: bool,
     },
-}
-
-enum ResolvedOpenHandle {
-    Space {
-        res: Arc<SpaceResourceBackend>,
-        space_backend: Arc<SpaceVfsBackend>,
-    },
-    NonSpace,
-    NotOpenHandle,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -330,6 +319,14 @@ impl VfsBackend for NamespaceReadBridge {
     fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
         Box::pin(async move { self.0.read(path).await })
     }
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+        Box::pin(async move { self.0.read_range(path, offset, len).await })
+    }
     fn write<'a>(
         &'a self,
         _path: &'a VfsPath,
@@ -432,6 +429,7 @@ impl ProcessManager {
     pub fn invalidate_all(&self) {
         if let Ok(mut map) = self.processes.write() {
             for proc_ref in map.values() {
+                proc_ref.revoke_all_host_handles();
                 proc_ref.namespace.invalidate();
             }
             map.clear();
@@ -473,6 +471,7 @@ impl ProcessManager {
         }
         for target_pid in &to_kill {
             if let Some(proc_ref) = map.remove(target_pid) {
+                proc_ref.revoke_all_host_handles();
                 proc_ref.namespace.invalidate();
             }
         }
@@ -590,7 +589,7 @@ async fn bind_source_to_process(
                 source: BindFileSource::Space {
                     space_path,
                     space_backend,
-                    resource: res_backend,
+                    resource: Some(res_backend),
                 },
                 display_path,
                 file_name,

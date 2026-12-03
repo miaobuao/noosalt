@@ -86,8 +86,6 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
       return dict.permCapPortalPick;
     case "srv:connect:kernel.portal.open@1":
       return dict.permCapPortalOpen;
-    case "srv:connect:kernel.portal.save_as@1":
-      return dict.permCapPortalSaveAs;
     case "srv:connect:kernel.pkg.read@1":
       return dict.permCapPkgRead;
     case "srv:connect:kernel.pkg.manage@1":

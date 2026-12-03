@@ -6,6 +6,7 @@ export interface TopLayerDialogProps {
   title: string;
   subtitle?: string;
   wide?: boolean;
+  flushBody?: boolean;
   dismissible?: boolean;
   onClose?: () => void;
   closeLabel?: string;
@@ -65,12 +66,20 @@ export function TopLayerDialog(props: TopLayerDialogProps) {
       <Show when={props.open}>
         <div class="flex flex-col max-h-[calc(100dvh-2rem)]">
           <header
-            class="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b"
+            class={
+              props.flushBody
+                ? "flex items-center justify-between gap-4 px-5 py-3.5 border-b"
+                : "flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b"
+            }
             style={{ "border-color": "var(--ui-border)" }}
           >
             <div class="min-w-0 flex-1">
               <h2
-                class="text-lg font-semibold leading-snug tracking-tight"
+                class={
+                  props.flushBody
+                    ? "text-[15px] font-semibold leading-snug tracking-tight"
+                    : "text-lg font-semibold leading-snug tracking-tight"
+                }
                 style={{ color: "var(--ui-ink)" }}
               >
                 {props.title}
@@ -88,23 +97,34 @@ export function TopLayerDialog(props: TopLayerDialogProps) {
               <button
                 type="button"
                 aria-label={props.closeLabel ?? "Close"}
-                class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors cursor-pointer"
+                class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors cursor-pointer hover:bg-ui-surface-high"
                 style={{
                   color: "var(--ui-muted)",
-                  background: "transparent",
                 }}
                 onClick={() => props.onClose?.()}
               >
-                <X size={18} />
+                <X size={17} />
               </button>
             </Show>
           </header>
 
-          <div class="overflow-y-auto px-6 py-5 flex-1">{props.children}</div>
+          <div
+            class={
+              props.flushBody
+                ? "flex-1 min-h-0 overflow-hidden flex flex-col"
+                : "overflow-y-auto px-6 py-5 flex-1"
+            }
+          >
+            {props.children}
+          </div>
 
           <Show when={props.footer}>
             <footer
-              class="flex flex-wrap items-center justify-end gap-2.5 px-6 py-4 border-t"
+              class={
+                props.flushBody
+                  ? "flex items-center justify-between gap-3 px-4 py-3 border-t"
+                  : "flex flex-wrap items-center justify-end gap-2.5 px-6 py-4 border-t"
+              }
               style={{
                 "border-color": "var(--ui-border)",
                 background: "var(--ui-surface-low)",

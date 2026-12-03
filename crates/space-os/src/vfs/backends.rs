@@ -20,7 +20,7 @@ use peer_fabric::{
 use space_vfs::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
     VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage,
-    VfsNodeKind, VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
+    VfsNodeKind, VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy, VfsWriteStream,
 };
 
 use crate::projectors::{
@@ -341,12 +341,13 @@ impl SpaceStreamingWriteTarget {
 }
 
 /// `space_vfs::VfsBackend` bound to a single `AccessDomain` (root Space or managed child domain).
+#[derive(Clone)]
 pub struct SpaceVfsBackend {
     fabric: Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     explicit_root: Option<ObjectId>,
-    nonce_counter: AtomicU64,
-    cache: Mutex<ProjectionCache>,
+    nonce_counter: Arc<AtomicU64>,
+    cache: Arc<Mutex<ProjectionCache>>,
 }
 
 impl SpaceVfsBackend {
@@ -359,8 +360,8 @@ impl SpaceVfsBackend {
             fabric,
             domain,
             explicit_root: Some(root_dir),
-            nonce_counter: AtomicU64::new(1),
-            cache: Mutex::new(ProjectionCache::default()),
+            nonce_counter: Arc::new(AtomicU64::new(1)),
+            cache: Arc::new(Mutex::new(ProjectionCache::default())),
         }
     }
 
@@ -369,8 +370,8 @@ impl SpaceVfsBackend {
             fabric,
             domain,
             explicit_root: None,
-            nonce_counter: AtomicU64::new(1),
-            cache: Mutex::new(ProjectionCache::default()),
+            nonce_counter: Arc::new(AtomicU64::new(1)),
+            cache: Arc::new(Mutex::new(ProjectionCache::default())),
         }
     }
 
@@ -1969,6 +1970,58 @@ impl SpaceVfsBackend {
     }
 }
 
+struct SpaceWriteStreamHandle {
+    backend: SpaceVfsBackend,
+    target: Option<SpaceStreamingWriteTarget>,
+    written_bytes: u64,
+}
+
+impl VfsWriteStream for SpaceWriteStreamHandle {
+    fn write_chunk<'a>(
+        &'a mut self,
+        offset: u64,
+        chunk: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            if offset != self.written_bytes {
+                return Err(VfsError::Conflict);
+            }
+            let next_total = self
+                .written_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| VfsError::InvalidInput("write offset overflow".into()))?;
+            let target = self
+                .target
+                .as_mut()
+                .ok_or_else(|| VfsError::Backend("space write stream already closed".into()))?;
+            self.backend
+                .feed_streaming_write_chunk(target, chunk)
+                .await?;
+            self.written_bytes = next_total;
+            Ok(())
+        })
+    }
+
+    fn commit(mut self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            let target = self
+                .target
+                .take()
+                .ok_or_else(|| VfsError::Backend("space write stream already closed".into()))?;
+            self.backend.commit_streaming_write(target).await.map(Some)
+        })
+    }
+
+    fn abort(mut self: Box<Self>) -> ScopedFuture<'static, Result<(), VfsError>> {
+        Box::pin(async move {
+            if let Some(target) = self.target.take() {
+                self.backend.abort_streaming_write(target).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl VfsBackend for SpaceVfsBackend {
     fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
         Box::pin(async move {
@@ -2093,6 +2146,23 @@ impl VfsBackend for SpaceVfsBackend {
             self.write_file_internal(path, data, None, None, None)
                 .await?;
             Ok(())
+        })
+    }
+
+    fn begin_write_stream<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+        Box::pin(async move {
+            let target = self
+                .begin_streaming_write(path, expected_version_hex, BlobCompressionPolicy::default())
+                .await?;
+            Ok(Some(Box::new(SpaceWriteStreamHandle {
+                backend: self.clone(),
+                target: Some(target),
+                written_bytes: 0,
+            }) as Box<dyn VfsWriteStream>))
         })
     }
 
@@ -2895,6 +2965,32 @@ impl VfsBackend for SpaceResourceBackend {
         Box::pin(async move {
             self.write_cas(path, data, None).await?;
             Ok(())
+        })
+    }
+
+    fn begin_write_stream<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            let target = self
+                .begin_streaming_write(expected_version_hex, BlobCompressionPolicy::default())
+                .await?;
+            Ok(Some(Box::new(SpaceWriteStreamHandle {
+                backend: self.helper_backend(),
+                target: Some(target),
+                written_bytes: 0,
+            }) as Box<dyn VfsWriteStream>))
         })
     }
 

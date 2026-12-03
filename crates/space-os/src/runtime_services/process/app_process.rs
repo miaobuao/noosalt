@@ -1,20 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use peer_fabric::{AccessDomainId, BlobCompressionPolicy, SpaceId};
+use peer_fabric::{AccessDomainId, SpaceId};
 use space_vfs::{
-    HandleId, MountInfo, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
-    SubtreeBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
-    VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
-    VfsReadChunk, VfsStat, VfsWritePolicy,
+    HandleId, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend, SubtreeBackend,
+    VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent, VfsLogFlags,
+    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
+    VfsStat, VfsWritePolicy,
 };
 
 use super::{
     BindFileSource, BindSingleFileParams, BoundOpenFile, BoundOpenSource, BoundSpaceMount,
     NamespaceReadBridge, OpenTargetInfo, ProcessKind, ProcessStreamingWriteTarget,
-    ResolvedCallerSource, ResolvedOpenHandle, ResolvedSpaceMountWithEpoch, VfsAnchorTarget,
-    VfsPathAnchor,
+    ResolvedCallerSource, ResolvedSpaceMountWithEpoch, VfsAnchorTarget, VfsPathAnchor,
 };
 use crate::projectors::NodeKind;
 use crate::runtime_services::grants::{HandleGrant, SpaceBinding, SubjectKey};
@@ -45,6 +44,7 @@ pub struct AppProcess {
     pub(super) space_bindings: RwLock<BTreeMap<SpaceMountGrant, SpaceBinding>>,
     pub(super) open_handles: RwLock<Vec<BoundOpenFile>>,
     pub(super) durable_handles: RwLock<BTreeMap<String, HandleGrant>>,
+    pub(super) host_handle_revocations: RwLock<BTreeMap<String, Arc<AtomicBool>>>,
     pub(super) declared_capabilities: BTreeSet<GrantedCapability>,
     pub(super) capabilities: RwLock<BTreeSet<GrantedCapability>>,
     pub(super) next_handle_seq: AtomicU64,
@@ -178,34 +178,20 @@ impl AppProcess {
             .is_ok_and(|mounts| !mounts.is_empty())
     }
 
-    fn resolve_open_handle(
-        &self,
-        vfs_path: &VfsPath,
-        require_writable: bool,
-    ) -> Result<ResolvedOpenHandle, VfsError> {
-        let handles = self
-            .open_handles
-            .read()
-            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-        for h in handles.iter() {
-            if &h.file_vfs_path == vfs_path {
-                if require_writable && !h.target_info.writable {
-                    return Err(VfsError::ReadOnly);
-                }
-                return Ok(match &h.source {
-                    BoundOpenSource::Space {
-                        space_backend,
-                        resource,
-                        ..
-                    } => ResolvedOpenHandle::Space {
-                        res: Arc::clone(resource),
-                        space_backend: Arc::clone(space_backend),
-                    },
-                    BoundOpenSource::NonSpace => ResolvedOpenHandle::NonSpace,
-                });
+    pub(super) fn revoke_host_handle(&self, handle_id: &str) {
+        if let Ok(mut revocations) = self.host_handle_revocations.write()
+            && let Some(flag) = revocations.remove(handle_id)
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn revoke_all_host_handles(&self) {
+        if let Ok(mut revocations) = self.host_handle_revocations.write() {
+            for (_, flag) in std::mem::take(&mut *revocations) {
+                flag.store(true, Ordering::SeqCst);
             }
         }
-        Ok(ResolvedOpenHandle::NotOpenHandle)
     }
 
     fn resolve_space_mount_with_epoch(
@@ -267,23 +253,6 @@ impl AppProcess {
         Ok((Arc::clone(&matched.backend), resolved_path, epoch))
     }
 
-    pub(super) fn matching_space_mount_subpath(&self, vfs_path: &VfsPath) -> Option<VfsPath> {
-        let mounts = self.space_mounts.read().ok()?;
-        let mut best: Option<(usize, String)> = None;
-        for m in mounts.iter() {
-            let Ok(mp) = VfsPath::parse(&m.mount_point) else {
-                continue;
-            };
-            if vfs_path.strip_prefix(&mp).is_some() {
-                let depth = mp.as_str().len();
-                if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
-                    best = Some((depth, m.space_subpath.clone()));
-                }
-            }
-        }
-        best.and_then(|(_, sub)| VfsPath::parse(&sub).ok())
-    }
-
     pub fn resolve_space_mount(
         &self,
         vfs_path: &VfsPath,
@@ -318,11 +287,12 @@ impl AppProcess {
         }
 
         // 1. Check single-file open handles (`/open/<handle_id>/<name>`, or `/open/<handle_id>` for RO watches).
-        {
+        let matched_open_source = {
             let handles = self
                 .open_handles
                 .read()
                 .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            let mut found = None;
             for h in handles.iter() {
                 let exact_file = &h.file_vfs_path == vfs_path;
                 let handle_root_watch = !require_writable
@@ -332,30 +302,75 @@ impl AppProcess {
                     if require_writable && !h.target_info.writable {
                         return Err(VfsError::ReadOnly);
                     }
-                    let anchor = match &h.source {
-                        BoundOpenSource::Space { resource, .. } => {
-                            let obj = resource.object();
-                            VfsPathAnchor {
-                                vfs_path: vfs_path.clone(),
-                                mount_point,
-                                mount_generation,
-                                require_writable,
-                                target: VfsAnchorTarget::SpaceObject {
-                                    domain: resource.domain(),
-                                    object: obj,
-                                    siblings: vec![obj],
-                                    kind: NodeKind::File,
-                                },
-                            }
-                        }
-                        BoundOpenSource::NonSpace => return Err(VfsError::PermissionDenied),
-                    };
-                    if !self.is_anchor_valid(&anchor) {
-                        return Err(VfsError::NotFound);
-                    }
-                    return Ok(anchor);
+                    found = Some(match &h.source {
+                        BoundOpenSource::Space {
+                            space_path,
+                            space_backend,
+                            resource,
+                        } => Ok((
+                            space_path.clone(),
+                            Arc::clone(space_backend),
+                            resource.as_ref().map(Arc::clone),
+                        )),
+                        BoundOpenSource::NonSpace => Err(VfsError::PermissionDenied),
+                    });
+                    break;
                 }
             }
+            found
+        };
+        if let Some(res) = matched_open_source {
+            let (space_path, space_backend, resource) = res?;
+            let anchor = if let Some(resource) = resource {
+                let obj = resource.object();
+                VfsPathAnchor {
+                    vfs_path: vfs_path.clone(),
+                    mount_point,
+                    mount_generation,
+                    require_writable,
+                    target: VfsAnchorTarget::SpaceObject {
+                        domain: resource.domain(),
+                        object: obj,
+                        siblings: vec![obj],
+                        kind: NodeKind::File,
+                    },
+                }
+            } else {
+                match space_backend
+                    .resolve_object_refs_with_siblings(&space_path)
+                    .await
+                {
+                    Ok((primary, siblings)) => VfsPathAnchor {
+                        vfs_path: vfs_path.clone(),
+                        mount_point,
+                        mount_generation,
+                        require_writable,
+                        target: VfsAnchorTarget::SpaceObject {
+                            domain: primary.domain,
+                            object: primary.object,
+                            siblings,
+                            kind: primary.kind,
+                        },
+                    },
+                    Err(VfsError::NotFound | VfsError::MissingObject) if allow_missing_subtree => {
+                        VfsPathAnchor {
+                            vfs_path: vfs_path.clone(),
+                            mount_point,
+                            mount_generation,
+                            require_writable,
+                            target: VfsAnchorTarget::SpaceSubtree {
+                                domain: space_backend.domain(),
+                                space_path,
+                            },
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            if !self.is_anchor_valid(&anchor) {
+                return Err(VfsError::NotFound);
+            }
+            return Ok(anchor);
         }
 
         // 2. Resolve any mounted Space path (`/spaces/*`, `/domains/*`, `/open/<dirHandle>/*`).
@@ -436,7 +451,7 @@ impl AppProcess {
                     return Ok(ResolvedCallerSource::Space {
                         space_path: space_path.clone(),
                         space_backend: Arc::clone(space_backend),
-                        source_resource: Some(Arc::clone(resource)),
+                        source_resource: resource.as_ref().map(Arc::clone),
                         display_path: h.target_info.display_path.clone(),
                         writable: h.target_info.writable,
                     });
@@ -538,104 +553,27 @@ impl AppProcess {
             return Err(VfsError::SessionInvalidated);
         }
         let epoch = self.namespace.mount_revocation_epoch();
-        match self.resolve_open_handle(vfs_path, true)? {
-            ResolvedOpenHandle::Space { res, space_backend } => {
-                let stream = res
-                    .begin_streaming_write(expected_version_hex, BlobCompressionPolicy::default())
-                    .await?;
-                return Ok(ProcessStreamingWriteTarget::Space {
-                    space_backend,
-                    stream: Box::new(stream),
-                    mount_revocation_epoch: epoch,
-                });
-            }
-            ResolvedOpenHandle::NonSpace => {
-                if expected_version_hex.is_some() {
-                    return Err(VfsError::Unsupported);
-                }
-                return Ok(ProcessStreamingWriteTarget::NonSpaceBuffered {
-                    vfs_path: vfs_path.clone(),
-                    mount_revocation_epoch: epoch,
-                    buffer: Vec::new(),
-                });
-            }
-            ResolvedOpenHandle::NotOpenHandle => {}
+        if let Some(stream) = self
+            .namespace
+            .begin_write_stream(vfs_path, expected_version_hex)
+            .await?
+        {
+            return Ok(ProcessStreamingWriteTarget::Stream {
+                stream,
+                mount_revocation_epoch: epoch,
+            });
         }
-
-        match self.resolve_space_mount_with_epoch(vfs_path, true) {
-            Ok((space_backend, space_path, mount_revocation_epoch)) => {
-                let stream = match space_backend
-                    .begin_streaming_write(
-                        &space_path,
-                        expected_version_hex,
-                        BlobCompressionPolicy::default(),
-                    )
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(VfsError::NotFound) => {
-                        let mount_root = self.matching_space_mount_subpath(vfs_path);
-                        let created = match mount_root {
-                            Some(root) => {
-                                ensure_data_mount_root(space_backend.as_ref(), &root).await?
-                            }
-                            None => false,
-                        };
-                        if !created {
-                            return Err(VfsError::NotFound);
-                        }
-                        space_backend
-                            .begin_streaming_write(
-                                &space_path,
-                                expected_version_hex,
-                                BlobCompressionPolicy::default(),
-                            )
-                            .await?
-                    }
-                    Err(e) => return Err(e),
-                };
-                Ok(ProcessStreamingWriteTarget::Space {
-                    space_backend,
-                    stream: Box::new(stream),
-                    mount_revocation_epoch,
-                })
-            }
-            Err(VfsError::NotFound) => {
-                let mounts = self.namespace.mounts()?;
-                let mut best: Option<(usize, MountInfo)> = None;
-                for m in mounts {
-                    if vfs_path.strip_prefix(&m.mount_point).is_some() {
-                        let depth = m.mount_point.as_str().len();
-                        if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
-                            best = Some((depth, m));
-                        }
-                    }
-                }
-                let Some((_, matched)) = best else {
-                    return match self.namespace.stat(vfs_path).await {
-                        Ok(_) => Err(VfsError::ReadOnly),
-                        Err(e) => Err(e),
-                    };
-                };
-                if !matched.writable {
-                    return Err(VfsError::ReadOnly);
-                }
-                if expected_version_hex.is_some() {
-                    return Err(VfsError::Unsupported);
-                }
-                match self.namespace.stat(vfs_path).await {
-                    Ok(st) if st.kind == VfsNodeKind::Directory => Err(VfsError::IsADirectory),
-                    Ok(_) | Err(VfsError::NotFound) => {
-                        Ok(ProcessStreamingWriteTarget::NonSpaceBuffered {
-                            vfs_path: vfs_path.clone(),
-                            mount_revocation_epoch: epoch,
-                            buffer: Vec::new(),
-                        })
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            Err(err) => Err(err),
+        if expected_version_hex.is_some() {
+            return Err(VfsError::Unsupported);
+        }
+        match self.namespace.stat(vfs_path).await {
+            Ok(st) if st.kind == VfsNodeKind::Directory => Err(VfsError::IsADirectory),
+            Ok(_) | Err(VfsError::NotFound) => Ok(ProcessStreamingWriteTarget::SmallBuffered {
+                vfs_path: vfs_path.clone(),
+                mount_revocation_epoch: epoch,
+                buffer: Vec::new(),
+            }),
+            Err(e) => Err(e),
         }
     }
 
@@ -718,14 +656,25 @@ impl AppProcess {
                     space_path,
                     space_backend,
                     resource,
-                } => (
-                    Arc::clone(&resource) as Arc<dyn VfsBackend>,
-                    BoundOpenSource::Space {
-                        space_path,
-                        space_backend,
-                        resource,
-                    },
-                ),
+                } => {
+                    let backend: Arc<dyn VfsBackend> = match &resource {
+                        Some(res) => Arc::clone(res) as Arc<dyn VfsBackend>,
+                        None => Arc::new(SingleFileBackend::new(
+                            Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+                            space_path.clone(),
+                            params.file_name.as_str(),
+                            params.writable,
+                        )?),
+                    };
+                    (
+                        backend,
+                        BoundOpenSource::Space {
+                            space_path,
+                            space_backend,
+                            resource,
+                        },
+                    )
+                }
                 BindFileSource::NonSpace {
                     backend,
                     backend_path,
@@ -921,6 +870,29 @@ impl VfsBackend for LazyDataSubtreeBackend {
         len: u64,
     ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
         self.subtree.read_range(path, offset, len)
+    }
+
+    fn begin_write_stream<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn space_vfs::VfsWriteStream>>, VfsError>> {
+        Box::pin(async move {
+            match self
+                .subtree
+                .begin_write_stream(path, expected_version_hex)
+                .await
+            {
+                Err(VfsError::NotFound)
+                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                {
+                    self.subtree
+                        .begin_write_stream(path, expected_version_hex)
+                        .await
+                }
+                other => other,
+            }
+        })
     }
 
     fn write_cas<'a>(

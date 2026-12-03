@@ -430,7 +430,7 @@ export function App() {
   }
 
   async function saveAsNewFile() {
-    if (!canWrite() || docState().kind !== "ready" || saving()) return;
+    if (docState().kind !== "ready" || saving()) return;
     setSaving(true);
     setBanner(null);
     try {
@@ -438,19 +438,38 @@ export function App() {
       const eol = currentEol();
       const bytes = encodeDocumentText(text, eol, hasBom());
       const suggested = target()?.name || "untitled.md";
-      const createdTarget = await spacekernel.sys.saveAs(suggested, bytes);
-      if (createdTarget && createdTarget.path) {
-        setTarget(createdTarget);
-        setSavedText(text);
-        setSavedEol(eol);
-        setByteLength(bytes.byteLength);
-        setIsDirty(false);
-        const st = await spacekernel.vfs.stat(createdTarget.path).catch(() => null);
-        setLoadedVersionHex(st?.kind === "File" ? (st.versionHex ?? null) : null);
-        setBanner(null);
+      const picked = await spacekernel.portal.pick({
+        intent: "save",
+        kind: "file",
+        suggestedName: suggested,
+      });
+      const dst = picked[0];
+      if (!dst || !dst.path) return;
+      await spacekernel.vfs.writeBytes(dst.path, bytes);
+      const createdTarget: OpenTarget = {
+        handleId: dst.handleId,
+        path: dst.path,
+        displayPath: dst.displayName,
+        name: dst.displayName,
+        mime: "text/markdown",
+        action: "edit",
+        writable: dst.writable,
+      };
+      setTarget(createdTarget);
+      setSavedText(text);
+      setSavedEol(eol);
+      setByteLength(bytes.byteLength);
+      setIsDirty(false);
+      const st = await spacekernel.vfs.stat(createdTarget.path).catch(() => null);
+      setLoadedVersionHex(st?.kind === "File" ? (st.versionHex ?? null) : null);
+      setBanner(null);
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        setBanner({
+          kind: "save-error",
+          message: localizeError(err, locale(), dict().saveFailed),
+        });
       }
-    } catch {
-      // Cancelled or rejected by user.
     } finally {
       setSaving(false);
     }

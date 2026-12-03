@@ -344,6 +344,123 @@ impl fmt::Display for VfsError {
 
 impl std::error::Error for VfsError {}
 
+/// Streaming write handle returned by [`VfsBackend::begin_write_stream`].
+///
+/// Consumes `Box<Self>` on [`Self::commit`] or [`Self::abort`] so a stream can never
+/// be double-committed or reused after abort.
+pub trait VfsWriteStream: Send + Sync {
+    fn write_chunk<'a>(
+        &'a mut self,
+        offset: u64,
+        chunk: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), VfsError>>;
+    fn commit(self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, VfsError>>;
+    fn abort(self: Box<Self>) -> ScopedFuture<'static, Result<(), VfsError>>;
+}
+
+/// Pure, overflow-free `u64` byte-range clamping shared by bounded VFS readers.
+///
+/// Returns `(start, end_exclusive, eof)` satisfying:
+/// - `start <= end_exclusive <= total_size`
+/// - `len > 0 ==> end_exclusive - start <= len`
+/// - `eof == (end_exclusive >= total_size)`
+pub const fn clamp_byte_range(total_size: u64, offset: u64, len: u64) -> (u64, u64, bool) {
+    let start = if offset > total_size {
+        total_size
+    } else {
+        offset
+    };
+    let end = if len == 0 {
+        total_size
+    } else {
+        let candidate = start.saturating_add(len);
+        if candidate > total_size {
+            total_size
+        } else {
+            candidate
+        }
+    };
+    (start, end, end >= total_size)
+}
+
+/// Error returned when an HTTP `Range: bytes=...` header is malformed or unsatisfiable (`416`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttpByteRangeError;
+
+/// Pure, overflow-free HTTP `Range: bytes=...` numeric resolver for `(total_size, start, end)`.
+///
+/// Guarantees `start <= end < total_size` and `(end - start) < total_size` on `Ok`.
+pub const fn resolve_http_byte_range_bounds(
+    total_size: u64,
+    start_opt: Option<u64>,
+    end_opt: Option<u64>,
+) -> Result<(u64, u64), HttpByteRangeError> {
+    if total_size == 0 {
+        return Err(HttpByteRangeError);
+    }
+    let last = total_size - 1;
+    match (start_opt, end_opt) {
+        (None, Some(suffix)) => {
+            if suffix == 0 {
+                return Err(HttpByteRangeError);
+            }
+            let start = total_size.saturating_sub(suffix);
+            Ok((start, last))
+        }
+        (Some(start), None) => {
+            if start >= total_size {
+                return Err(HttpByteRangeError);
+            }
+            Ok((start, last))
+        }
+        (Some(start), Some(end)) => {
+            if start >= total_size || end < start {
+                return Err(HttpByteRangeError);
+            }
+            let clamped_end = if end > last { last } else { end };
+            Ok((start, clamped_end))
+        }
+        (None, None) => Err(HttpByteRangeError),
+    }
+}
+
+/// Parses a single HTTP `Range: bytes=...` header value against `total_size`.
+///
+/// Returns `Ok(None)` for non-bytes or multi-range headers (caller serves 200 full body),
+/// `Ok(Some((start, end)))` with `start <= end < total_size` for a valid single range,
+/// or `Err(HttpByteRangeError)` for unsatisfiable/malformed ranges (`416 Range Not Satisfiable`).
+pub fn parse_http_byte_range(
+    header_value: &str,
+    total_size: u64,
+) -> Result<Option<(u64, u64)>, HttpByteRangeError> {
+    if total_size == 0 {
+        return Err(HttpByteRangeError);
+    }
+    let trimmed = header_value.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return Err(HttpByteRangeError);
+    };
+    let start_s = start_raw.trim();
+    let end_s = end_raw.trim();
+    let start_opt = if start_s.is_empty() {
+        None
+    } else {
+        Some(start_s.parse::<u64>().map_err(|_| HttpByteRangeError)?)
+    };
+    let end_opt = if end_s.is_empty() {
+        None
+    } else {
+        Some(end_s.parse::<u64>().map_err(|_| HttpByteRangeError)?)
+    };
+    resolve_http_byte_range_bounds(total_size, start_opt, end_opt).map(Some)
+}
+
 pub trait VfsBackend: Send + Sync {
     fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>>;
     fn readdir<'a>(
@@ -364,27 +481,25 @@ pub trait VfsBackend: Send + Sync {
         to: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<(), VfsError>>;
 
+    /// Bounded range read (`[offset .. offset + len)`). Required on every backend so no
+    /// implementation can silently fall back to loading an entire file into memory.
     fn read_range<'a>(
         &'a self,
         path: &'a VfsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
-        Box::pin(async move {
-            let bytes = self.read(path).await?;
-            let total_size = bytes.len() as u64;
-            let start = usize::try_from(offset)
-                .unwrap_or(bytes.len())
-                .min(bytes.len());
-            let end = if len == 0 {
-                bytes.len()
-            } else {
-                start
-                    .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
-                    .min(bytes.len())
-            };
-            VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
-        })
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>>;
+
+    /// Opens a bounded-memory streaming write session directly against the underlying backend
+    /// when supported (returning `Ok(None)` for small in-memory/KV backends that use buffered
+    /// single-shot writes).
+    fn begin_write_stream<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+        let _ = path;
+        Box::pin(async { Ok(None) })
     }
 
     fn write_cas<'a>(

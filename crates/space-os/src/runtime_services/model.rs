@@ -947,14 +947,6 @@ pub struct VfsWriteChunkAckInfo {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SaveAsStreamSessionInfo {
-    pub session_id: String,
-    pub max_chunk_bytes: u64,
-    pub chunk_bytes_hint: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ShellExecInfo {
     pub stdout: String,
     pub stderr: String,

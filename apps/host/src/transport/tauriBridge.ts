@@ -9,6 +9,8 @@ import {
   type NativeSpawnedInstanceResult,
   type NativeSpawnedSurface,
   type NativeUiRpcRequest,
+  type PickedHandleInfo,
+  type VfsMountInfo,
   type WatchBatch,
 } from "./types.ts";
 
@@ -139,6 +141,21 @@ export class TauriHostBridge implements HostBridge {
     env: Record<string, unknown>;
   }): Promise<NativeCommittedOpenResult> {
     return tauriInvoke<NativeCommittedOpenResult>("origin_commit_open", { req: args });
+  }
+
+  async pickNativeOsHandles(args: {
+    nodeId: number;
+    pid: number;
+    kind: "file" | "directory";
+    intent: "open" | "save";
+    multiple: boolean;
+    suggestedName?: string | null;
+  }): Promise<{
+    status: "granted" | "cancelled" | "unsupported";
+    handles: PickedHandleInfo[];
+    mounts: VfsMountInfo[];
+  }> {
+    return tauriInvoke("host_pick_and_grant_os_handles", { req: args });
   }
 
   async closeNativeSurface(nodeId: number, pid: number): Promise<void> {

@@ -3,6 +3,8 @@
 //! (MUST NOT import `crate::runtime_services`).
 
 pub mod backends;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host_fs;
 pub mod local_fs;
 pub mod volume_layout;
 
@@ -11,6 +13,8 @@ pub use backends::{
     SpaceStreamingWriteTarget, SpaceVfsBackend, base_policy_to_vfs, map_fabric_err,
     node_kind_to_vfs, vfs_policy_to_base,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_fs::HostFileBackend;
 pub use local_fs::LocalFsBackend;
 pub use volume_layout::{
     DATA_DIR_NAME, MEMBER_AVATARS_DIR_NAME, MEMBER_PROFILES_LOG_NAME, META_DIR_NAME,

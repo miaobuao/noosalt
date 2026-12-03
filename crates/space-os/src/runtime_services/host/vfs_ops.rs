@@ -11,7 +11,7 @@ use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::model::*;
 use crate::runtime_services::streaming::{
-    MAX_NON_SPACE_BUFFERED_WRITE_BYTES, STREAMING_CHUNK_BYTES_HINT, STREAMING_MAX_CHUNK_BYTES,
+    MAX_SMALL_BUFFERED_WRITE_BYTES, STREAMING_CHUNK_BYTES_HINT, STREAMING_MAX_CHUNK_BYTES,
     STREAMING_SESSION_IDLE_TIMEOUT_MS, VfsWriteSession,
 };
 
@@ -304,8 +304,7 @@ pub async fn vfs_begin_write(
             .await
             .map_err(|e| ClientError::from_vfs("vfs begin_write", &e))?;
         let session_id = streaming.mint_id(fabric.as_ref(), "vfsw");
-        let rollback_sid = target.session_id();
-        if let Err(err) = streaming.insert_vfs_write(
+        if let Err((err, session)) = streaming.insert_vfs_write(
             session_id.clone(),
             node_id,
             pid,
@@ -316,13 +315,11 @@ pub async fn vfs_begin_write(
                 target,
             },
         ) {
-            if let Some(sid) = rollback_sid {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "rollback streaming blob write on session insert failure"
-                )]
-                let _ = fabric.abort_blob_write(sid).await;
-            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "rollback streaming write target on session insert failure"
+            )]
+            let _ = session.target.abort().await;
             return Err(err);
         }
         Ok(VfsWriteSessionInfo {
@@ -392,7 +389,7 @@ pub async fn vfs_write_chunk(
         }
         session
             .target
-            .write_chunk(offset, &data, MAX_NON_SPACE_BUFFERED_WRITE_BYTES)
+            .write_chunk(offset, &data, MAX_SMALL_BUFFERED_WRITE_BYTES)
             .await
             .map_err(|e| ClientError::from_vfs("vfs write_chunk", &e))?;
         session.received_bytes = next_total;

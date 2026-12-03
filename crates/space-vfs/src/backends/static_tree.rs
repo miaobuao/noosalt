@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsSegment, VfsStat,
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk,
+    VfsSegment, VfsStat, clamp_byte_range,
 };
 
 static NEXT_STATIC_TREE_ID: AtomicU64 = AtomicU64::new(1);
@@ -159,6 +160,27 @@ impl VfsBackend for StaticTreeBackend {
             match self.nodes.get(path) {
                 Some(StaticNode::Dir) => Err(VfsError::IsADirectory),
                 Some(StaticNode::File(bytes)) => Ok(bytes.to_vec()),
+                None => Err(VfsError::NotFound),
+            }
+        })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            match self.nodes.get(path) {
+                Some(StaticNode::Dir) => Err(VfsError::IsADirectory),
+                Some(StaticNode::File(bytes)) => {
+                    let total_size = bytes.len() as u64;
+                    let (start, end, eof) = clamp_byte_range(total_size, offset, len);
+                    let s = usize::try_from(start).unwrap_or(bytes.len());
+                    let e = usize::try_from(end).unwrap_or(bytes.len());
+                    VfsReadChunk::new(bytes[s..e].to_vec(), total_size, eof)
+                }
                 None => Err(VfsError::NotFound),
             }
         })

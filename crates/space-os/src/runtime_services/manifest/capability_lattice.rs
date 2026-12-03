@@ -209,7 +209,6 @@ pub enum KernelContract {
     Media,
     PortalOpen,
     PortalPick,
-    PortalSaveAs,
     PortalSecuritySpace,
     PortalSecurityAccount,
 }
@@ -236,7 +235,6 @@ impl KernelContract {
         Self::Media,
         Self::PortalOpen,
         Self::PortalPick,
-        Self::PortalSaveAs,
         Self::PortalSecuritySpace,
         Self::PortalSecurityAccount,
     ];
@@ -263,7 +261,6 @@ impl KernelContract {
             "kernel.media@1" => Some(Self::Media),
             "kernel.portal.open@1" => Some(Self::PortalOpen),
             "kernel.portal.pick@1" => Some(Self::PortalPick),
-            "kernel.portal.save_as@1" => Some(Self::PortalSaveAs),
             "kernel.portal.security.space@1" => Some(Self::PortalSecuritySpace),
             "kernel.portal.security.account@1" => Some(Self::PortalSecurityAccount),
             _ => None,
@@ -292,7 +289,6 @@ impl KernelContract {
             Self::Media => "kernel.media@1",
             Self::PortalOpen => "kernel.portal.open@1",
             Self::PortalPick => "kernel.portal.pick@1",
-            Self::PortalSaveAs => "kernel.portal.save_as@1",
             Self::PortalSecuritySpace => "kernel.portal.security.space@1",
             Self::PortalSecurityAccount => "kernel.portal.security.account@1",
         }
@@ -300,9 +296,7 @@ impl KernelContract {
 
     pub const fn tier(self) -> CapabilityTier {
         match self {
-            Self::Media | Self::PortalOpen | Self::PortalPick | Self::PortalSaveAs => {
-                CapabilityTier::Tier0
-            }
+            Self::Media | Self::PortalOpen | Self::PortalPick => CapabilityTier::Tier0,
             Self::DomainsChildrenRead
             | Self::DomainsChildrenManage
             | Self::DomainsRead
@@ -338,7 +332,6 @@ impl KernelContract {
                 | Self::HostAssetsWrite
                 | Self::PortalOpen
                 | Self::PortalPick
-                | Self::PortalSaveAs
                 | Self::PortalSecuritySpace
                 | Self::PortalSecurityAccount
         )

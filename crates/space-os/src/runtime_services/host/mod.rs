@@ -40,15 +40,16 @@ pub use crate::runtime_services::storage::{
     reclaim_storage, recover_node_storage, set_storage_quota, storage_overview,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use apps::portal_grant_picked_host_path;
 pub use apps::{
     permissions_commit_approval, permissions_list_for_actor, permissions_prepare_request,
     permissions_query, permissions_revoke_self, permissions_set_by_host,
-    portal_grant_picked_host_file, portal_grant_picked_space_handle,
+    portal_grant_picked_space_handle, portal_grant_picked_space_save_file,
     portal_list_space_picker_entries, proc_check_http_target, proc_close_instance, proc_kill,
     proc_report_surface_crashed, proc_session_snapshot_json, proc_spawn_instance,
     proc_spawn_service_unit, proc_spawn_workbench, srv_set_contract_binding_by_host,
-    sys_abort_save_as, sys_begin_save_as, sys_commit_open, sys_commit_save_as,
-    sys_commit_save_as_stream, sys_resolve_open, sys_write_save_as_chunk,
+    sys_commit_open, sys_resolve_open,
 };
 pub use identity::{
     approve_pairing, create_node_identity, create_pairing_offer, create_recovery_assist_bundle,
