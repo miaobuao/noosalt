@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use peer_fabric::FabricDataPlane;
-use space_vfs::{VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsPath};
+use space_vfs::{
+    HandleId, VfsHandleMeta, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsPath,
+};
 
 use super::mappers::{
     from_model_write_policy, map_log_event, map_mounts, map_vfs_kind, map_vfs_write_policy,
@@ -9,6 +11,7 @@ use super::mappers::{
 use super::{get_node_streaming, get_node_vfs, get_node_vfs_watches, run_on_runtime};
 use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::ClientError;
+use crate::runtime_services::host_assets::{get_host_asset_meta, read_host_asset_range_pinned};
 use crate::runtime_services::model::*;
 use crate::runtime_services::streaming::{
     MAX_SMALL_BUFFERED_WRITE_BYTES, STREAMING_CHUNK_BYTES_HINT, STREAMING_MAX_CHUNK_BYTES,
@@ -744,6 +747,59 @@ pub async fn vfs_unwatch(node_id: u64, pid: u64, watch_id: String) -> Result<boo
     run_on_runtime(async move {
         let watches = get_node_vfs_watches(node_id)?;
         watches.unwatch(pid, &watch_id)
+    })
+    .await
+}
+
+pub fn vfs_handle_meta(
+    node_id: u64,
+    pid: u64,
+    handle_id: u64,
+) -> Result<VfsHandleMeta, ClientError> {
+    let (_, pm) = get_node_vfs(node_id)?;
+    let proc_ref = pm
+        .process(pid)
+        .map_err(|e| ClientError::from_vfs("vfs handle meta pid", &e))?;
+    let handle = HandleId::new(handle_id)
+        .ok_or_else(|| ClientError::invalid_input("handleId must be non-zero"))?;
+    proc_ref
+        .namespace
+        .handle_meta(handle)
+        .map_err(|e| ClientError::from_vfs("vfs handle meta", &e))
+}
+
+pub async fn host_asset_get_meta(
+    node_id: u64,
+    pid: u64,
+    slot: String,
+) -> Result<Option<HostAssetInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        get_host_asset_meta(fabric.as_ref(), &pm, pid, &slot).await
+    })
+    .await
+}
+
+pub async fn host_asset_read_range(
+    node_id: u64,
+    pid: u64,
+    slot: String,
+    expected_revision: Option<u64>,
+    offset: u64,
+    len: u64,
+) -> Result<VfsReadChunkInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        read_host_asset_range_pinned(
+            fabric.as_ref(),
+            &pm,
+            pid,
+            &slot,
+            expected_revision,
+            offset,
+            len,
+        )
+        .await
     })
     .await
 }

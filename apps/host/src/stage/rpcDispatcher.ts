@@ -838,6 +838,9 @@ export async function dispatchKernelRpc(
       eof: res.result.eof,
     };
   }
+  if (method === "vfs.getReadUrl") {
+    return null;
+  }
   if (method === "vfs.close") {
     const handleId = Number(params.handleId);
     if (ctx.webHostFiles.isWebReadHandle(handleId)) {

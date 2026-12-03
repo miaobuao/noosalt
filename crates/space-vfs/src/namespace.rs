@@ -43,12 +43,22 @@ struct MountEntry {
     generation: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VfsHandleMeta {
+    pub path: VfsPath,
+    pub size: u64,
+    pub version_hex: Option<String>,
+    pub writable: bool,
+}
+
 #[derive(Clone)]
 struct OpenHandle {
     path: VfsPath,
     mount_point: VfsPath,
     mount_generation: u64,
     writable: bool,
+    pinned_version_hex: Option<String>,
+    pinned_size: u64,
 }
 
 enum ResolvedTarget {
@@ -664,6 +674,25 @@ impl Namespace {
         }
     }
 
+    pub async fn read_version_range(
+        &self,
+        path: &VfsPath,
+        version_hex: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<VfsReadChunk, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::Mounted {
+                rel_path, backend, ..
+            } => {
+                backend
+                    .read_version_range(&rel_path, version_hex, offset, len)
+                    .await
+            }
+        }
+    }
+
     pub async fn merge_write(
         &self,
         path: &VfsPath,
@@ -846,6 +875,9 @@ impl Namespace {
             return Err(VfsError::ReadOnly);
         }
         let st = self.stat(path).await?;
+        if st.kind == VfsNodeKind::Directory {
+            return Err(VfsError::IsADirectory);
+        }
         if writable && st.readonly {
             return Err(VfsError::ReadOnly);
         }
@@ -865,14 +897,39 @@ impl Namespace {
                 mount_point,
                 mount_generation,
                 writable,
+                pinned_version_hex: if writable { None } else { st.version_hex },
+                pinned_size: st.size,
             },
         );
         Ok(id)
     }
 
+    pub fn handle_meta(&self, handle: HandleId) -> Result<VfsHandleMeta, VfsError> {
+        self.ensure_valid()?;
+        let entry = {
+            let handles = self
+                .handles
+                .lock()
+                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            handles.get(&handle).cloned().ok_or(VfsError::NotFound)?
+        };
+        self.verify_handle_mount(
+            &entry.path,
+            &entry.mount_point,
+            entry.mount_generation,
+            false,
+        )?;
+        Ok(VfsHandleMeta {
+            path: entry.path,
+            size: entry.pinned_size,
+            version_hex: entry.pinned_version_hex,
+            writable: entry.writable,
+        })
+    }
+
     pub async fn read_handle(&self, handle: HandleId) -> Result<Vec<u8>, VfsError> {
         self.ensure_valid()?;
-        let (path, mount_point, mount_generation) = {
+        let (path, mount_point, mount_generation, pinned_version_hex) = {
             let handles = self
                 .handles
                 .lock()
@@ -882,9 +939,17 @@ impl Namespace {
                 entry.path.clone(),
                 entry.mount_point.clone(),
                 entry.mount_generation,
+                entry.pinned_version_hex.clone(),
             )
         };
         self.verify_handle_mount(&path, &mount_point, mount_generation, false)?;
+        if let Some(version_hex) = pinned_version_hex {
+            match self.read_version(&path, &version_hex).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(VfsError::Unsupported) => {}
+                Err(err) => return Err(err),
+            }
+        }
         self.read(&path).await
     }
 
@@ -895,7 +960,7 @@ impl Namespace {
         len: u64,
     ) -> Result<VfsReadChunk, VfsError> {
         self.ensure_valid()?;
-        let (path, mount_point, mount_generation) = {
+        let (path, mount_point, mount_generation, pinned_version_hex) = {
             let handles = self
                 .handles
                 .lock()
@@ -905,9 +970,20 @@ impl Namespace {
                 entry.path.clone(),
                 entry.mount_point.clone(),
                 entry.mount_generation,
+                entry.pinned_version_hex.clone(),
             )
         };
         self.verify_handle_mount(&path, &mount_point, mount_generation, false)?;
+        if let Some(version_hex) = pinned_version_hex {
+            match self
+                .read_version_range(&path, &version_hex, offset, len)
+                .await
+            {
+                Ok(chunk) => return Ok(chunk),
+                Err(VfsError::Unsupported) => {}
+                Err(err) => return Err(err),
+            }
+        }
         self.read_range(&path, offset, len).await
     }
 

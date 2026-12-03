@@ -2434,6 +2434,33 @@ impl VfsBackend for SpaceVfsBackend {
         })
     }
 
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let (node, _) = self.walk(path).await?;
+            if node.kind != NodeKind::File {
+                return Err(VfsError::IsADirectory);
+            }
+            let target_rid = parse_record_id_hex(version_hex)?;
+            let rec = self
+                .fabric
+                .get_record(node.domain, target_rid)
+                .await
+                .map_err(map_fabric_err)?
+                .ok_or(VfsError::NotFound)?;
+            if rec.signed.context.object != node.object {
+                return Err(VfsError::NotFound);
+            }
+            self.read_file_content_range(extract_record_file_content(&rec), offset, len)
+                .await
+        })
+    }
+
     fn merge_write<'a>(
         &'a self,
         path: &'a VfsPath,
@@ -3156,6 +3183,33 @@ impl VfsBackend for SpaceResourceBackend {
             }
             self.helper_backend()
                 .read_file_content(extract_record_file_content(&rec))
+                .await
+        })
+    }
+
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            let target_rid = parse_record_id_hex(version_hex)?;
+            let rec = self
+                .fabric
+                .get_record(self.domain, target_rid)
+                .await
+                .map_err(map_fabric_err)?
+                .ok_or(VfsError::NotFound)?;
+            if rec.signed.context.object != self.object {
+                return Err(VfsError::NotFound);
+            }
+            self.helper_backend()
+                .read_file_content_range(extract_record_file_content(&rec), offset, len)
                 .await
         })
     }

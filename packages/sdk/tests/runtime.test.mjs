@@ -1919,3 +1919,36 @@ test("api.srv supports symmetric userland serve/connect, async* streaming, Abort
   await stop();
   assert.deepEqual(readyContracts, []);
 });
+
+test("vfs.getReadUrl returns handle-backed Native URL or null on Web", async () => {
+  const harness = createMockRuntimeHarness();
+  const port = createMockPort("read-url");
+  harness.win.dispatch("message", {
+    source: harness.parentWindow,
+    data: { type: "spacekernel:init", meta: { pid: 10, appId: "sys.media-viewer" } },
+    ports: [port],
+  });
+  await harness.api.ready();
+
+  const origPost = port.postMessage.bind(port);
+  port.postMessage = (payload, transfers) => {
+    origPost(payload, transfers);
+    queueMicrotask(() => {
+      if (payload.method === "vfs.getReadUrl") {
+        const id = payload.params.handleId;
+        port.respond({
+          id: payload.id,
+          ok: true,
+          result: id === 11 ? { url: "http://127.0.0.1:41234/_spacekernel/vfs-media/abc/11" } : null,
+        });
+      } else {
+        port.respond({ id: payload.id, ok: true, result: null });
+      }
+    });
+  };
+  assert.equal(
+    await harness.api.vfs.getReadUrl(11),
+    "http://127.0.0.1:41234/_spacekernel/vfs-media/abc/11",
+  );
+  assert.equal(await harness.api.vfs.getReadUrl(12), null);
+});

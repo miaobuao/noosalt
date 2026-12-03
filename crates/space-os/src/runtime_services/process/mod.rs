@@ -327,6 +327,19 @@ impl VfsBackend for NamespaceReadBridge {
     ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
         Box::pin(async move { self.0.read_range(path, offset, len).await })
     }
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            self.0
+                .read_version_range(path, version_hex, offset, len)
+                .await
+        })
+    }
     fn write<'a>(
         &'a self,
         _path: &'a VfsPath,
