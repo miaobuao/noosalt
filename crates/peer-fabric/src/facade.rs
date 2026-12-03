@@ -48,6 +48,8 @@ pub struct FabricNodeStatus {
     pub identity: NodeIdentityStatus,
     pub endpoint: EndpointId,
     pub addrs: Vec<String>,
+    pub connected_peers: usize,
+    pub known_peers: usize,
 }
 
 impl FabricNodeStatus {
@@ -541,6 +543,11 @@ pub trait FabricCeremonies: Send + Sync {
         bundle: PairingBundleV1,
     ) -> FabricFuture<'_, Result<EnrolleePairingSnapshot, FabricError>>;
     fn enrollee_pairing_status(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>>;
+    /// Pure read-only snapshot of the current enrollee pairing ceremony state without
+    /// issuing any network poll or consuming an approver anti-replay nonce.
+    fn enrollee_pairing_snapshot(
         &self,
     ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>>;
     fn reset_enrollee_pairing(&self) -> FabricFuture<'_, Result<(), FabricError>>;

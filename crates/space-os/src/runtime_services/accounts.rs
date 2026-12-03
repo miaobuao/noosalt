@@ -1045,7 +1045,7 @@ pub async fn open_accounts_workspace(
                         let is_still_blank_idle = if can_prune_candidate && record.subject.is_none()
                         {
                             if let Some(fabric) = host::get_node_fabric(node_id)? {
-                                matches!(fabric.enrollee_pairing_status().await, Ok(None))
+                                matches!(fabric.enrollee_pairing_snapshot().await, Ok(None))
                             } else {
                                 false
                             }
@@ -1453,7 +1453,7 @@ pub(crate) async fn ensure_no_duplicate_user(
                 other_binding.account_id
             )));
         }
-        if let Ok(Some(pairing)) = fabric.enrollee_pairing_status().await
+        if let Ok(Some(pairing)) = fabric.enrollee_pairing_snapshot().await
             && pairing.phase != EnrolleePairingPhase::Rejected
             && pairing.user == user
         {

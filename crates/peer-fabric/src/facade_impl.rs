@@ -23,7 +23,9 @@ use node_substrate::{
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
-use crate::ceremonies::{ApproverPairingEntry, ApproverPairingState, PendingInvitationEntry};
+use crate::ceremonies::{
+    ApproverPairingEntry, ApproverPairingState, EnrolleePairingEntry, PendingInvitationEntry,
+};
 use crate::direct::{
     DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
 };
@@ -49,10 +51,17 @@ impl FabricCeremonies for FabricNode {
                     NodeIdentityStatus::Unlocked { user, device }
                 }
             };
+            let (connected_peers, known_peers) = self
+                .state
+                .lock()
+                .map(|st| (st.preferred_sessions.len(), st.known_peers.len()))
+                .unwrap_or((0, 0));
             Ok(FabricNodeStatus {
                 identity,
                 endpoint: net.local_endpoint_id(),
                 addrs: net.local_addrs(),
+                connected_peers,
+                known_peers,
             })
         })
     }
@@ -240,6 +249,21 @@ impl FabricCeremonies for FabricNode {
         &self,
     ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>> {
         Box::pin(async move { self.poll_enrollee_pairing_impl().await })
+    }
+
+    fn enrollee_pairing_snapshot(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            Ok(guard
+                .enrollee_pairing
+                .as_ref()
+                .map(EnrolleePairingEntry::snapshot))
+        })
     }
 
     fn reset_enrollee_pairing(&self) -> FabricFuture<'_, Result<(), FabricError>> {
@@ -1166,39 +1190,112 @@ impl FabricDataPlane for FabricNode {
         domain: AccessDomainId,
     ) -> FabricFuture<'_, Result<DomainSyncProgressSnapshot, FabricError>> {
         Box::pin(async move {
-            let (pending, total, has_peers) = self
+            let (
+                meta_done,
+                meta_pending,
+                files_done,
+                files_pending,
+                blob_records,
+                has_connected_peers,
+                in_flight_sync,
+                in_flight_blobs,
+            ) = self
                 .state
                 .lock()
                 .map(|st| {
-                    let all: Vec<_> = st
-                        .obligations
-                        .values()
-                        .filter(|o| o.domain == domain)
-                        .collect();
-                    let done = all.iter().filter(|o| o.satisfied).count() as u64;
+                    let mut m_done = 0u64;
+                    let mut m_pending = 0u64;
+                    let mut f_done = 0u64;
+                    let mut f_pending = 0u64;
+                    let mut blob_recs: Vec<(RecordId, bool)> = Vec::new();
+                    for o in st.obligations.values().filter(|o| o.domain == domain) {
+                        if o.satisfied {
+                            m_done = m_done.saturating_add(1);
+                        } else {
+                            m_pending = m_pending.saturating_add(1);
+                        }
+                        if o.requires_blobs() {
+                            if o.satisfied {
+                                f_done = f_done.saturating_add(1);
+                            } else {
+                                f_pending = f_pending.saturating_add(1);
+                            }
+                            if blob_recs.len() < 256 {
+                                blob_recs.push((o.record_id, o.satisfied));
+                            }
+                        }
+                    }
+                    let connected = !st.preferred_sessions.is_empty();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let sync_active = st
+                        .in_flight_syncs_per_domain
+                        .get(&domain)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
+                    #[cfg(target_arch = "wasm32")]
+                    let sync_active = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let blob_active = st
+                        .in_flight_blob_fetches_per_domain
+                        .get(&domain)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
+                    #[cfg(target_arch = "wasm32")]
+                    let blob_active = false;
                     (
-                        (all.len() as u64).saturating_sub(done),
-                        all.len() as u64,
-                        !st.known_peers.is_empty(),
+                        m_done,
+                        m_pending,
+                        f_done,
+                        f_pending,
+                        blob_recs,
+                        connected,
+                        sync_active,
+                        blob_active,
                     )
                 })
-                .unwrap_or((0, 0, false));
-            let phase = if pending > 0 && has_peers {
+                .unwrap_or((0, 0, 0, 0, Vec::new(), false, false, false));
+
+            let mut bytes_done = 0u64;
+            let mut bytes_pending = 0u64;
+            for (rid, satisfied) in blob_records {
+                if let Ok(Some((_, pt, _, _))) = self.node.get_record_async(domain, rid).await {
+                    let payload = match pt.body() {
+                        node_substrate::RecordBodyV1::Genesis {
+                            initial_payload, ..
+                        } => initial_payload.as_ref(),
+                        node_substrate::RecordBodyV1::Append { payload } => Some(payload),
+                    };
+                    let size = match payload {
+                        Some(RecordPayloadV1::External(bref)) => bref.total_logical_length(),
+                        Some(RecordPayloadV1::Inline(inline)) => inline.as_slice().len() as u64,
+                        None => 0,
+                    };
+                    if satisfied {
+                        bytes_done = bytes_done.saturating_add(size);
+                    } else {
+                        bytes_pending = bytes_pending.saturating_add(size);
+                    }
+                }
+            }
+
+            let phase = if in_flight_blobs || (files_pending > 0 && has_connected_peers) {
+                DomainSyncPhase::SyncingBodies
+            } else if in_flight_sync || (meta_pending > 0 && has_connected_peers) {
                 DomainSyncPhase::SyncingMetadata
+            } else if meta_pending > 0 || files_pending > 0 {
+                DomainSyncPhase::WaitingPeer
             } else {
                 DomainSyncPhase::Idle
             };
-            let meta = if has_peers {
-                ProgressCounter::new(total.saturating_sub(pending), pending)
-            } else {
-                ProgressCounter::new(total, 0)
-            };
+
             Ok(DomainSyncProgressSnapshot {
                 domain,
                 phase,
-                meta,
-                files: ProgressCounter::default(),
-                bytes: ProgressCounter::default(),
+                meta: ProgressCounter::new(meta_done, meta_pending),
+                files: ProgressCounter::new(files_done, files_pending),
+                bytes: ProgressCounter::new(bytes_done, bytes_pending),
             })
         })
     }

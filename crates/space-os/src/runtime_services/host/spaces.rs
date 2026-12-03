@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, FabricDataPlane, InvitationBundleV1, InvitationClaimPhase, InvitationId, Role,
-    SpaceId, UserId,
+    AccessDomainId, FabricDataPlane, InvitationBundleV1, InvitationId, Role, SpaceId, UserId,
 };
 use space_vfs::{VfsError, VfsPath};
 
@@ -242,9 +241,7 @@ pub async fn list_pending_invitations(
             .map_err(|e| ClientError::from_fabric("list pending invitations", &e))?;
         Ok(records
             .into_iter()
-            .filter(|rec| {
-                rec.phase != InvitationClaimPhase::Rejected && !domains.contains(&rec.domain)
-            })
+            .filter(|rec| !domains.contains(&rec.domain))
             .map(|rec| PendingInvitationInfo {
                 invitation_hex: hex::encode(rec.invitation_id.as_bytes()),
                 domain_hex: hex::encode(rec.domain.as_bytes()),
