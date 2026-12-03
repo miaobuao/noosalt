@@ -241,11 +241,11 @@ test("Flat Stage, lazy-loading, Members invite isolation, BSP split, Save As, Qu
     await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-partitions.png") });
   }
 
-  await filesFrame.locator("#entries").getByRole("button", { name: ".meta", exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: ".meta", exact: true }).first().dblclick();
   await filesFrame.locator("#entries").getByRole("button", { name: "members", exact: true }).first().waitFor({ timeout: 15000 });
-  await filesFrame.locator("#entries").getByRole("button", { name: "members", exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: "members", exact: true }).first().dblclick();
   await filesFrame.locator("#entries").getByRole("button", { name: "profiles", exact: true }).first().waitFor({ timeout: 15000 });
-  await filesFrame.locator("#entries").getByRole("button", { name: "profiles", exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: "profiles", exact: true }).first().dblclick();
   await filesFrame.locator('[data-testid="file-inspector-modal"]').waitFor({ state: "visible", timeout: 15000 });
   if (screenshotsDir) {
     await sleep(150);

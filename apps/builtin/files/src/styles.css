@@ -1,6 +1,16 @@
 @import "@spacekernel/ui/tailwind.css";
 
 @layer base {
+  :root {
+    --ui-warning: #d97706;
+    --ui-warning-container: rgba(245, 158, 11, 0.14);
+    --ui-on-warning-container: #b45309;
+  }
+  :root[data-theme="dark"] {
+    --ui-warning: #fbbf24;
+    --ui-warning-container: rgba(245, 158, 11, 0.18);
+    --ui-on-warning-container: #fcd34d;
+  }
   body {
     display: flex;
     flex-direction: column;
@@ -70,4 +80,12 @@
   max-width: 140px;
   opacity: 1;
   pointer-events: auto;
+}
+
+:root[data-pointer="coarse"] .entry-checkbox {
+  opacity: 0.72;
+}
+
+:root[data-pointer="coarse"] .entry-checkbox[aria-pressed="true"] {
+  opacity: 1;
 }

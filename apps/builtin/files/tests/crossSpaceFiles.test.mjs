@@ -27,6 +27,33 @@ import {
   resolveManualMergeText,
   resolveSaveBoth,
 } from "../src/conflict/fileConflict.ts";
+import {
+  EMPTY_SELECTION,
+  RemoveError,
+  applySelectionClick,
+  canDropInternalPathsOntoDir,
+  extractFileExtension,
+  isProtectedRemovePath,
+  isSameOrDescendantPath,
+  moveSelectionByArrow,
+  parseInternalDragPaths,
+  primarySelectedPath,
+  pruneNestedPaths,
+  reconcileSelection,
+  removeRecursive,
+  searchDirectoryRecursive,
+  selectAllPaths,
+  selectSinglePath,
+  serializeInternalDragPaths,
+  sortDirEntries,
+  validateInternalDrop,
+} from "../src/ops/fileOps.ts";
+import {
+  defaultFilesPrefs,
+  normalizeFilesPrefs,
+} from "../src/storage/localPrefs.ts";
+import { filesEn } from "../src/locales/en.ts";
+import { filesZh } from "../src/locales/zh.ts";
 
 const SPACE_A = "a".repeat(64);
 const SPACE_B = "b".repeat(64);
@@ -449,4 +476,410 @@ test("physical root helpers classify partitions, external open eligibility, and 
   assert.equal(isWritableFsPath(`/spaces/${SPACE_A}/data`, mounts, spaces, false), true);
   assert.equal(isWritableFsPath(`/spaces/${SPACE_A}/.meta`, mounts, spaces, true), false);
   assert.equal(isWritableFsPath(`/spaces/${SPACE_B}/data`, mounts, spaces, false), false);
+});
+
+test("removeRecursive removes nested trees in strict post-order and guards protected roots and bounds", async () => {
+  const protectedPaths = [
+    "/",
+    "/spaces",
+    "/local",
+    "/local/apps",
+    "/sys",
+    "/app",
+    "/dev",
+    "/open",
+    `/spaces/${SPACE_A}`,
+    `/spaces/${SPACE_A.toUpperCase()}`,
+    `/spaces/${SPACE_A}/data`,
+    `/spaces/${SPACE_A}/data/`,
+    `/spaces/${SPACE_A}/.meta`,
+    "",
+    "relative/path",
+    `/spaces/${SPACE_A}/data/../escape`,
+  ];
+  for (const p of protectedPaths) {
+    assert.equal(isProtectedRemovePath(p), true, `expected protected: ${p}`);
+  }
+  assert.equal(isProtectedRemovePath(`/spaces/${SPACE_A}/data/notes`), false);
+  assert.equal(isProtectedRemovePath(`/spaces/${SPACE_A}/data/notes/a.md`), false);
+
+  // Strict non-empty directory enforcement + post-order trace
+  const treeDirs = new Set([
+    `/spaces/${SPACE_A}/data`,
+    `/spaces/${SPACE_A}/data/proj`,
+    `/spaces/${SPACE_A}/data/proj/sub`,
+    `/spaces/${SPACE_A}/data/proj/empty`,
+  ]);
+  const treeFiles = new Map([
+    [`/spaces/${SPACE_A}/data/proj/readme.md`, "File"],
+    [`/spaces/${SPACE_A}/data/proj/events`, "AppendLog"],
+    [`/spaces/${SPACE_A}/data/proj/sub/deep.txt`, "File"],
+  ]);
+  const removedOrder = [];
+
+  const strictFs = {
+    async stat(path) {
+      if (treeDirs.has(path)) return { kind: "Directory" };
+      const k = treeFiles.get(path);
+      if (k) return { kind: k };
+      throw new Error(`NotFound: ${path}`);
+    },
+    async readdir(path) {
+      const prefix = `${path}/`;
+      const out = [];
+      for (const d of treeDirs) {
+        if (!d.startsWith(prefix)) continue;
+        const rest = d.slice(prefix.length);
+        if (!rest || rest.includes("/")) continue;
+        out.push({ name: rest, kind: "Directory", size: 0, readonly: false });
+      }
+      for (const [f, kind] of treeFiles.entries()) {
+        if (!f.startsWith(prefix)) continue;
+        const rest = f.slice(prefix.length);
+        if (!rest || rest.includes("/")) continue;
+        out.push({ name: rest, kind, size: 12, readonly: false });
+      }
+      return out;
+    },
+    async remove(path) {
+      if (treeDirs.has(path)) {
+        const children = await this.readdir(path);
+        assert.equal(
+          children.length,
+          0,
+          `directory ${path} must be empty before remove (children: ${children.map((c) => c.name).join(",")})`,
+        );
+        treeDirs.delete(path);
+      } else {
+        assert.ok(treeFiles.has(path), `missing file ${path}`);
+        treeFiles.delete(path);
+      }
+      removedOrder.push(path);
+    },
+  };
+
+  // Protected root refusal never touches FS
+  await assert.rejects(
+    () => removeRecursive(strictFs, `/spaces/${SPACE_A}/data`),
+    (err) => err instanceof RemoveError && err.code === "protected_root",
+  );
+  await assert.rejects(
+    () => removeRecursive(strictFs, `/spaces/${SPACE_A}/.meta`),
+    (err) => err instanceof RemoveError && err.code === "protected_root",
+  );
+  assert.equal(removedOrder.length, 0);
+
+  // Successful recursive removal
+  const res = await removeRecursive(strictFs, `/spaces/${SPACE_A}/data/proj`);
+  assert.equal(res.removedCount, 6);
+  assert.equal(treeDirs.has(`/spaces/${SPACE_A}/data/proj`), false);
+  assert.equal(treeFiles.size, 0);
+  assert.ok(
+    removedOrder.indexOf(`/spaces/${SPACE_A}/data/proj/sub/deep.txt`) <
+      removedOrder.indexOf(`/spaces/${SPACE_A}/data/proj/sub`),
+    "nested file must be removed before its parent folder",
+  );
+  assert.equal(
+    removedOrder[removedOrder.length - 1],
+    `/spaces/${SPACE_A}/data/proj`,
+    "root target folder must be removed last",
+  );
+
+  // Depth limit check
+  const deepFs = {
+    async stat() {
+      return { kind: "Directory" };
+    },
+    async readdir() {
+      return [{ name: "child", kind: "Directory", size: 0, readonly: false }];
+    },
+    async remove() {},
+  };
+  await assert.rejects(
+    () => removeRecursive(deepFs, `/spaces/${SPACE_A}/data/deep`, { maxDepth: 3 }),
+    (err) => err instanceof RemoveError && err.code === "depth_limit",
+  );
+
+  // Entry budget check
+  const wideFs = {
+    async stat(path) {
+      return { kind: path.endsWith("/wide") ? "Directory" : "File" };
+    },
+    async readdir() {
+      return [
+        { name: "a.txt", kind: "File", size: 1, readonly: false },
+        { name: "b.txt", kind: "File", size: 1, readonly: false },
+        { name: "c.txt", kind: "File", size: 1, readonly: false },
+      ];
+    },
+    async remove() {},
+  };
+  await assert.rejects(
+    () => removeRecursive(wideFs, `/spaces/${SPACE_A}/data/wide`, { maxEntries: 3 }),
+    (err) => err instanceof RemoveError && err.code === "entry_limit",
+  );
+
+  // Abort check
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => removeRecursive(wideFs, `/spaces/${SPACE_A}/data/wide`, { signal: ac.signal }),
+    (err) => err instanceof Error && err.name === "AbortError",
+  );
+});
+
+test("multi-select reducer supports single, Cmd/Ctrl toggle, Shift range, arrows, and reconciliation", () => {
+  const ordered = ["/a", "/b", "/c", "/d", "/e"];
+
+  // Single click + selectSinglePath
+  assert.deepEqual(Array.from(selectSinglePath("/a").selected), ["/a"]);
+  let st = applySelectionClick(EMPTY_SELECTION, ordered, "/b", {});
+  assert.deepEqual(Array.from(st.selected), ["/b"]);
+  assert.equal(st.anchor, "/b");
+  assert.equal(st.focused, "/b");
+
+  // Shift+Click forward range
+  st = applySelectionClick(st, ordered, "/d", { shiftKey: true });
+  assert.deepEqual(Array.from(st.selected), ["/b", "/c", "/d"]);
+  assert.equal(st.anchor, "/b", "anchor stays fixed during Shift+Click");
+  assert.equal(st.focused, "/d");
+
+  // Subsequent Shift+Click backwards from same anchor
+  st = applySelectionClick(st, ordered, "/a", { shiftKey: true });
+  assert.deepEqual(Array.from(st.selected), ["/a", "/b"]);
+  assert.equal(st.anchor, "/b");
+
+  // Cmd/Ctrl toggle add & remove
+  st = applySelectionClick(st, ordered, "/e", { metaKey: true });
+  assert.deepEqual(Array.from(st.selected).sort(), ["/a", "/b", "/e"]);
+  st = applySelectionClick(st, ordered, "/b", { ctrlKey: true });
+  assert.deepEqual(Array.from(st.selected).sort(), ["/a", "/e"]);
+
+  // Select all + primary + reconcile after deletion
+  st = selectAllPaths(ordered);
+  assert.equal(st.selected.size, 5);
+  assert.equal(primarySelectedPath(st, ordered), "/a");
+  st = reconcileSelection(st, new Set(["/c", "/e"]));
+  assert.deepEqual(Array.from(st.selected), ["/c", "/e"]);
+  assert.equal(primarySelectedPath(st, ["/c", "/e"]), "/c");
+
+  // Arrow navigation (grid/list delta & Shift+Arrow extension)
+  let arrowSt = moveSelectionByArrow(EMPTY_SELECTION, ordered, 1, false);
+  assert.deepEqual(Array.from(arrowSt.selected), ["/a"]);
+  arrowSt = moveSelectionByArrow(arrowSt, ordered, 2, false);
+  assert.deepEqual(Array.from(arrowSt.selected), ["/c"]);
+  arrowSt = moveSelectionByArrow(arrowSt, ordered, 2, true);
+  assert.deepEqual(Array.from(arrowSt.selected), ["/c", "/d", "/e"]);
+  // Clamps at end
+  arrowSt = moveSelectionByArrow(arrowSt, ordered, 10, false);
+  assert.deepEqual(Array.from(arrowSt.selected), ["/e"]);
+});
+
+test("sorting comparator groups directories first and sorts by name, size, and kind + prefs normalize", () => {
+  const entries = [
+    { name: "item10.txt", kind: "File", size: 50, readonly: false },
+    { name: "item2.txt", kind: "File", size: 300, readonly: false },
+    { name: "photo.png", kind: "File", size: 1200, readonly: false },
+    { name: "README", kind: "File", size: 10, readonly: false },
+    { name: "events", kind: "AppendLog", size: 500, readonly: false },
+    { name: "beta", kind: "Directory", size: 0, readonly: false },
+    { name: "alpha", kind: "Directory", size: 0, readonly: false },
+  ];
+
+  // Natural name ascending
+  assert.deepEqual(
+    sortDirEntries(entries, { key: "name", dir: "asc" }).map((e) => e.name),
+    ["alpha", "beta", "events", "item2.txt", "item10.txt", "photo.png", "README"],
+  );
+  // Name descending reverses folders & files within their groups
+  assert.deepEqual(
+    sortDirEntries(entries, { key: "name", dir: "desc" }).map((e) => e.name),
+    ["beta", "alpha", "README", "photo.png", "item10.txt", "item2.txt", "events"],
+  );
+  // Size ascending (directories stay first)
+  assert.deepEqual(
+    sortDirEntries(entries, { key: "size", dir: "asc" }).map((e) => e.name),
+    ["alpha", "beta", "README", "item10.txt", "item2.txt", "events", "photo.png"],
+  );
+  // Size descending
+  assert.deepEqual(
+    sortDirEntries(entries, { key: "size", dir: "desc" }).map((e) => e.name),
+    ["alpha", "beta", "photo.png", "events", "item2.txt", "item10.txt", "README"],
+  );
+  // Kind ascending (folders -> typed files by extension -> generic extensionless files -> AppendLog)
+  assert.deepEqual(
+    sortDirEntries(entries, { key: "kind", dir: "asc" }).map((e) => e.name),
+    ["alpha", "beta", "photo.png", "item2.txt", "item10.txt", "README", "events"],
+  );
+  // Kind descending (folders stay first; files reverse by kind while tie-breaking by name)
+  assert.deepEqual(
+    sortDirEntries(entries, { key: "kind", dir: "desc" }).map((e) => e.name),
+    ["alpha", "beta", "events", "README", "item2.txt", "item10.txt", "photo.png"],
+  );
+  assert.equal(extractFileExtension("archive.tar.gz"), "gz");
+  assert.equal(extractFileExtension(".hidden"), "");
+  assert.equal(extractFileExtension("README"), "");
+
+  // Local prefs v1 normalization
+  assert.deepEqual(defaultFilesPrefs(), {
+    schema_version: 1,
+    desktopViewMode: "grid",
+    sortKey: "name",
+    sortDir: "asc",
+  });
+  assert.deepEqual(
+    normalizeFilesPrefs({
+      schema_version: 1,
+      desktopViewMode: "list",
+      sortKey: "size",
+      sortDir: "desc",
+    }),
+    {
+      schema_version: 1,
+      desktopViewMode: "list",
+      sortKey: "size",
+      sortDir: "desc",
+    },
+  );
+  assert.deepEqual(
+    normalizeFilesPrefs({ schema_version: 2, desktopViewMode: "list", sortKey: "size", sortDir: "desc" }),
+    defaultFilesPrefs(),
+  );
+  assert.deepEqual(
+    normalizeFilesPrefs({ schema_version: 1, desktopViewMode: "weird", sortKey: "bad", sortDir: "up" }),
+    defaultFilesPrefs(),
+  );
+});
+
+test("searchDirectoryRecursive traverses nested folders via BFS, enforces budget/depth, and honors AbortSignal", async () => {
+  const fs = createMultiTipMemoryFs();
+  const root = `/spaces/${SPACE_A}/data`;
+  await fs.mkdir(`${root}/projects`);
+  await fs.mkdir(`${root}/projects/2026`);
+  await fs.mkdir(`${root}/media`);
+  await fs.writeText(`${root}/notes.md`, "top");
+  await fs.writeText(`${root}/projects/report-2026.md`, "mid");
+  await fs.writeText(`${root}/projects/2026/quarterly-notes.md`, "deep");
+  await fs.writeText(`${root}/media/cover.png`, "img");
+
+  const found = await searchDirectoryRecursive({
+    fs,
+    rootDir: root,
+    query: "notes",
+  });
+  assert.equal(found.truncated, false);
+  assert.deepEqual(
+    found.results.map((r) => ({ rel: r.relativePath, dir: r.relativeDir })),
+    [
+      { rel: "notes.md", dir: "" },
+      { rel: "projects/2026/quarterly-notes.md", dir: "projects/2026" },
+    ],
+  );
+
+  // Entry budget truncation
+  const limited = await searchDirectoryRecursive({
+    fs,
+    rootDir: root,
+    query: "md",
+    maxEntries: 2,
+  });
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.scanned, 2);
+
+  // Depth limit (depth 0 scans only root direct children)
+  const shallow = await searchDirectoryRecursive({
+    fs,
+    rootDir: root,
+    query: "notes",
+    maxDepth: 0,
+  });
+  assert.deepEqual(
+    shallow.results.map((r) => r.relativePath),
+    ["notes.md"],
+  );
+
+  // AbortSignal cancellation
+  const ac = new AbortController();
+  const abortingFs = {
+    async readdir(path) {
+      if (path.endsWith("/projects")) {
+        ac.abort();
+      }
+      return fs.readdir(path);
+    },
+  };
+  await assert.rejects(
+    () =>
+      searchDirectoryRecursive({
+        fs: abortingFs,
+        rootDir: root,
+        query: "notes",
+        signal: ac.signal,
+      }),
+    (err) => err instanceof Error && err.name === "AbortError",
+  );
+});
+
+test("internal drag-and-drop guards self/descendant drops, prunes nested paths, and serializes safely", () => {
+  const root = `/spaces/${SPACE_A}/data`;
+  assert.equal(isSameOrDescendantPath(`${root}/a`, `${root}/a`), true);
+  assert.equal(isSameOrDescendantPath(`${root}/a`, `${root}/a/b/c`), true);
+  assert.equal(isSameOrDescendantPath(`${root}/a`, `${root}/ab`), false);
+
+  // Reject dropping a folder onto itself or its own descendant (including uppercase hex / trailing slash)
+  assert.equal(
+    canDropInternalPathsOntoDir([`${root}/proj`], `${root}/proj`),
+    false,
+  );
+  assert.deepEqual(
+    validateInternalDrop([`/spaces/${SPACE_A.toUpperCase()}/data/proj/`], `${root}/proj/sub/leaf`),
+    { valid: false, movablePaths: [], blockedReason: "into_self" },
+  );
+
+  // Reject dropping onto current parent (no-op)
+  assert.deepEqual(
+    validateInternalDrop([`${root}/file.txt`], root),
+    { valid: false, movablePaths: [], blockedReason: "same_parent" },
+  );
+
+  // Reject protected volume root drag
+  assert.deepEqual(
+    validateInternalDrop([root], `${root}/dest`),
+    { valid: false, movablePaths: [], blockedReason: "protected_root" },
+  );
+
+  // Valid move into sibling folder and parent breadcrumb, pruning nested descendant
+  assert.deepEqual(
+    validateInternalDrop(
+      [`${root}/folder`, `${root}/folder/nested.txt`, `${root}/other.md`],
+      `${root}/archive`,
+    ),
+    {
+      valid: true,
+      movablePaths: [`${root}/folder`, `${root}/other.md`],
+    },
+  );
+  assert.deepEqual(
+    validateInternalDrop([`${root}/projects/sub/report.md`], `${root}/projects`),
+    {
+      valid: true,
+      movablePaths: [`${root}/projects/sub/report.md`],
+    },
+  );
+
+  // Prune nested + drag payload round-trip drops protected/invalid entries
+  assert.deepEqual(
+    pruneNestedPaths([`${root}/a/b/c`, `${root}/a`, `${root}/d`, `${root}/a/b`]),
+    [`${root}/a`, `${root}/d`],
+  );
+  const encoded = serializeInternalDragPaths([`${root}/x`, `${root}/x/y`, `${root}/z`]);
+  assert.deepEqual(parseInternalDragPaths(encoded), [`${root}/x`, `${root}/z`]);
+  assert.deepEqual(
+    parseInternalDragPaths(JSON.stringify([`/spaces/${SPACE_A}/data`, `${root}/ok.txt`, "../bad"])),
+    [`${root}/ok.txt`],
+  );
+});
+
+test("files locales en.ts and zh.ts export identical top-level keys", () => {
+  assert.deepEqual(Object.keys(filesZh).sort(), Object.keys(filesEn).sort());
 });

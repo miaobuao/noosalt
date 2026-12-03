@@ -60,9 +60,20 @@ export const filesZh: FilesDict = {
   cutItem: "剪切",
   pasteHere: (name: string, mode: "copy" | "move") =>
     mode === "move" ? `移动「${name}」到此处` : `粘贴「${name}」到此处`,
+  pasteCountHere: (count: number, mode: "copy" | "move") =>
+    mode === "move"
+      ? `移动选中的 ${count} 项到此处`
+      : `粘贴 ${count} 项到此处`,
   pasteShort: "粘贴",
+  pasteCountShort: (count: number) => `${count} 项`,
   clearClipboard: "清除",
   transferringTitle: (name: string) => `正在传输「${name}」…`,
+  transferringBatchTitle: (done: number, total: number, name: string) =>
+    `正在传输 (${done}/${total})：${name}…`,
+  deletingProgress: (removed: number) =>
+    removed > 0 ? `正在删除…（已移除 ${removed} 项）` : "正在删除…",
+  movingTitle: (count: number) =>
+    count === 1 ? "正在移动项目…" : `正在移动 ${count} 个项目…`,
   trustBoundaryTitle: "确认将个人私密文件放入共享空间？",
   trustBoundaryBody: (
     itemName: string,
@@ -72,6 +83,14 @@ export const filesZh: FilesDict = {
     mode: "copy" | "move",
   ) =>
     `你正准备将「${itemName}」从个人私密卷「${sourceName}」${mode === "move" ? "移动" : "复制"}到共享空间「${targetName}」（共 ${memberCount} 位成员）。操作完成后，该空间成员均可访问此内容。`,
+  trustBoundaryBatchBody: (
+    count: number,
+    sourceName: string,
+    targetName: string,
+    memberCount: number,
+    mode: "copy" | "move",
+  ) =>
+    `你正准备将 ${count} 个项目从个人私密卷「${sourceName}」${mode === "move" ? "移动" : "复制"}到共享空间「${targetName}」（共 ${memberCount} 位成员）。操作完成后，该空间成员均可访问这些内容。`,
   trustBoundaryConfirm: (mode: "copy" | "move") =>
     mode === "move" ? "确认移动到共享空间" : "确认复制到共享空间",
   conflictBadge: (count: number) => `${count} 个冲突版本`,
@@ -140,6 +159,33 @@ export const filesZh: FilesDict = {
   viewGrid: "网格视图",
   viewList: "列表视图",
   searchPlaceholder: "筛选当前目录…",
+  searchRecursivePlaceholder: "搜索当前及子目录…",
+  searchScopeCurrent: "当前目录",
+  searchScopeRecursive: "含子目录",
+  searchRecursiveToggle: "搜索时包含子目录",
+  searchClear: "清除搜索",
+  searchingSubfolders: (scanned: number) =>
+    scanned > 0 ? `正在搜索…（已扫描 ${scanned} 项）` : "正在搜索子目录…",
+  searchTruncatedHint: (scanned: number) => `已达搜索上限（已扫描 ${scanned} 项）`,
+  sortByLabel: "排序方式",
+  sortName: "名称",
+  sortSize: "大小",
+  sortKind: "类型",
+  sortAsc: "升序排列",
+  sortDesc: "降序排列",
+  columnName: "名称",
+  columnType: "类型",
+  columnSize: "大小",
+  fileLabel: "文件",
+  selectedCount: (n: number) => `已选 ${n} 项`,
+  selectAll: "全选",
+  clearSelection: "取消选择",
+  selectItem: (name: string) => `选择 ${name}`,
+  copySelectedCount: (n: number) => `复制选中的 ${n} 项`,
+  cutSelectedCount: (n: number) => `剪切选中的 ${n} 项`,
+  exportSelectedCount: (n: number) => `导出选中的 ${n} 项到本机…`,
+  deleteSelectedCount: (n: number) => `删除选中的 ${n} 项`,
+  exportBatchDone: (n: number) => `已导出 ${n} 个项目`,
   emptyFolder: "此目录为空",
   noMatches: "没有匹配的文件或文件夹",
   folderLabel: "文件夹",
@@ -149,14 +195,23 @@ export const filesZh: FilesDict = {
   formatSize: (sz: number) => {
     if (sz < 1024) return `${sz} B`;
     if (sz < 1024 * 1024) return `${(sz / 1024).toFixed(1)} KB`;
-    return `${(sz / (1024 * 1024)).toFixed(1)} MB`;
+    if (sz < 1024 * 1024 * 1024) return `${(sz / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(sz / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   },
   fileNamePlaceholder: "文件名称",
   folderNamePlaceholder: "文件夹名称",
   deleteFileTitle: (n: string) => `删除“${n}”？`,
   deleteFileBody: "该文件将从当前空间中移除。",
   deleteFolderTitle: (n: string) => `删除文件夹“${n}”？`,
-  deleteFolderBody: "请先清空此文件夹后再删除。",
+  deleteFolderBody: "此文件夹及其中的所有子文件夹和文件都将从当前空间中永久移除。",
+  deleteBatchTitle: (count: number) => `删除选中的 ${count} 个项目？`,
+  deleteBatchBody: (hasDir: boolean) =>
+    hasDir
+      ? "选中的所有项目（包括文件夹及其中的所有嵌套内容）都将从当前空间中永久移除。"
+      : "选中的所有项目都将从当前空间中永久移除。",
+  removeProtectedRoot: "无法删除受保护的系统或空间根目录。",
+  removeDepthLimit: "文件夹嵌套层级过深，超出安全删除限制。",
+  removeEntryLimit: "所选目录包含过多嵌套项目，超出单次安全删除上限。",
   overwriteTitle: (n: string) => `覆盖“${n}”？`,
   overwriteBody: "当前目录已存在同名文件。",
   noHandlerTitle: "无法打开文件",

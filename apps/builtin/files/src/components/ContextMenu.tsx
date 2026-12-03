@@ -20,17 +20,25 @@ export type ContextMenuTarget =
   | { x: number; y: number; kind: "background" }
   | { x: number; y: number; kind: "item"; item: FsDirEntry; fullPath: string };
 
-export interface ClipboardItem {
-  mode: TransferMode;
+export interface ClipboardEntry {
   sourcePath: string;
   name: string;
+  kind: FsDirEntry["kind"];
+}
+
+export interface ClipboardState {
+  mode: TransferMode;
+  items: ClipboardEntry[];
 }
 
 export interface ContextMenuProps {
   target: ContextMenuTarget | null;
   canWrite: boolean;
   canExportCurrentFolder?: boolean;
-  clipboard: ClipboardItem | null;
+  selectedCount: number;
+  canExportSelected?: boolean;
+  canTransferSelected?: boolean;
+  clipboard: ClipboardState | null;
   isPinnedFolder?: (fullPath: string) => boolean;
   conflictCountFor?: (fullPath: string) => number;
   dict: FilesDict;
@@ -38,15 +46,19 @@ export interface ContextMenuProps {
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean, item: FsDirEntry) => void;
   onExportItem: (item: FsDirEntry, fullPath: string) => void;
+  onExportSelection: () => void;
   onExportCurrentFolder: () => void;
   onSetWallpaper: (fullPath: string) => void;
   onResolveConflict: (item: FsDirEntry, fullPath: string) => void;
   onTogglePinFolder: (fullPath: string, name: string) => void;
   onCopy: (item: FsDirEntry, fullPath: string) => void;
   onCut: (item: FsDirEntry, fullPath: string) => void;
+  onCopySelection: () => void;
+  onCutSelection: () => void;
   onPaste: () => void;
   onRename: (fullPath: string, name: string) => void;
   onDelete: (fullPath: string, name: string, isDir: boolean) => void;
+  onDeleteSelection: () => void;
   onNewFile: () => void;
   onNewFolder: () => void;
   onImport: () => void;
@@ -80,16 +92,57 @@ export function ContextMenu(props: ContextMenuProps) {
           onSelect: () => props.onExportCurrentFolder(),
         });
       }
-      if (props.canWrite && props.clipboard) {
+      if (props.canWrite && props.clipboard && props.clipboard.items.length > 0) {
         const clip = props.clipboard;
+        const label =
+          clip.items.length === 1
+            ? props.dict.pasteHere(clip.items[0]!.name, clip.mode)
+            : props.dict.pasteCountHere(clip.items.length, clip.mode);
         list.push(
           { kind: "divider" },
           {
             kind: "action",
-            label: props.dict.pasteHere(clip.name, clip.mode),
+            label,
             onSelect: () => props.onPaste(),
           },
         );
+      }
+      return list;
+    }
+
+    if (props.selectedCount > 1) {
+      const count = props.selectedCount;
+      const list: MenuEntry[] = [];
+      if (props.canExportSelected) {
+        list.push({
+          kind: "action",
+          label: props.dict.exportSelectedCount(count),
+          onSelect: () => props.onExportSelection(),
+        });
+      }
+      if (props.canTransferSelected) {
+        if (list.length > 0) list.push({ kind: "divider" });
+        list.push({
+          kind: "action",
+          label: props.dict.copySelectedCount(count),
+          onSelect: () => props.onCopySelection(),
+        });
+        if (props.canWrite) {
+          list.push({
+            kind: "action",
+            label: props.dict.cutSelectedCount(count),
+            onSelect: () => props.onCutSelection(),
+          });
+        }
+      }
+      if (props.canWrite) {
+        if (list.length > 0) list.push({ kind: "divider" });
+        list.push({
+          kind: "action",
+          label: props.dict.deleteSelectedCount(count),
+          danger: true,
+          onSelect: () => props.onDeleteSelection(),
+        });
       }
       return list;
     }
@@ -98,7 +151,10 @@ export function ContextMenu(props: ContextMenuProps) {
     const isDir = item.kind === "Directory";
     const isAppendLog = item.kind === "AppendLog";
     const canExternalOpen = !isDir && !isAppendLog && isFilesPartitionPath(fullPath);
-    const canPin = isDir && parseVolumePath(fullPath)?.relativePath !== "/" && Boolean(parseVolumePath(fullPath));
+    const canPin =
+      isDir &&
+      parseVolumePath(fullPath)?.relativePath !== "/" &&
+      Boolean(parseVolumePath(fullPath));
     const list: MenuEntry[] = [];
     if (isDir) {
       list.push({

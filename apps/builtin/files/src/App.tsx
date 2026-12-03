@@ -13,12 +13,15 @@ import {
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import {
+  ArrowDownIcon,
+  ArrowUpIcon,
   DownloadIcon,
   EmptyState,
   FilePlusIcon,
   FolderIcon,
   FolderInputIcon,
   FolderPlusIcon,
+  LayersIcon,
   LayoutGridIcon,
   ListIcon,
   LockIcon,
@@ -40,7 +43,8 @@ import { Breadcrumbs } from "./components/Breadcrumbs";
 import { ConflictModal } from "./components/ConflictModal";
 import {
   ContextMenu,
-  type ClipboardItem,
+  type ClipboardEntry,
+  type ClipboardState,
   type ContextMenuTarget,
 } from "./components/ContextMenu";
 import { DropOverlay } from "./components/DropOverlay";
@@ -54,12 +58,47 @@ import {
 } from "./components/FileInspectorModal";
 import { FileRow } from "./components/FileRow";
 import { FileTile } from "./components/FileTile";
+import { ListColumnHeader } from "./components/ListColumnHeader";
 import {
   PlacesSidebar,
   type SpaceVolumeEntry,
 } from "./components/PlacesSidebar";
+import { SelectionActionBar } from "./components/SelectionActionBar";
 import { UploadProgressCard } from "./components/UploadProgressCard";
 import { getFilesDict } from "./locales";
+import {
+  DEFAULT_FILES_SORT,
+  EMPTY_SELECTION,
+  INTERNAL_DRAG_MIME,
+  RemoveError,
+  applySelectionClick,
+  baseNameFsPath,
+  canDropInternalPathsOntoDir,
+  compareDirEntries,
+  hasInternalFilesDrag,
+  isProtectedRemovePath,
+  joinFsPaths,
+  moveSelectionByArrow,
+  parentFsPath,
+  parseInternalDragPaths,
+  primarySelectedPath,
+  pruneNestedPaths,
+  reconcileSelection,
+  removeRecursive,
+  searchDirectoryRecursive,
+  selectAllPaths,
+  selectRangeToPath,
+  selectSinglePath,
+  serializeInternalDragPaths,
+  toggleSelectPath,
+  validateInternalDrop,
+  type FilesSortDir,
+  type FilesSortKey,
+  type FilesSortSpec,
+  type SearchResultEntry,
+  type SelectionClickModifiers,
+  type SelectionState,
+} from "./ops/fileOps";
 import {
   createFilesPrefsSaver,
   loadFilesPrefs,
@@ -86,6 +125,7 @@ import {
   parseVolumePath,
   shouldWarnTrustBoundary,
   transferCrossSpaceEntry,
+  type TransferMode,
 } from "./transfer/crossSpaceTransfer";
 import {
   extractDroppedEntries,
@@ -133,14 +173,25 @@ type ModalState =
       resolve: (value: string | null) => void;
     };
 
-function joinPath(base: string, name: string): string {
-  return (base === "/" ? "" : base) + "/" + name;
+interface DisplayFileItem {
+  entry: FsDirEntry;
+  fullPath: string;
+  relativeDir: string;
 }
 
-function parentPath(p: string): string {
-  if (!p || p === "/") return "/";
-  const idx = p.lastIndexOf("/");
-  return idx <= 0 ? "/" : p.slice(0, idx);
+function isInteractiveShortcutTarget(target: EventTarget | null): boolean {
+  const el =
+    target instanceof HTMLElement
+      ? target
+      : document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.closest('[role="dialog"], [role="menu"], [role="listbox"]')) return true;
+  return false;
 }
 
 export function App() {
@@ -157,13 +208,15 @@ export function App() {
   const [cwd, setCwd] = createSignal("");
   const [cwdReadonly, setCwdReadonly] = createSignal(false);
   const [entries, setEntries] = createSignal<FsDirEntry[]>([]);
+  const [refreshTick, setRefreshTick] = createSignal(0);
   const [conflictCounts, setConflictCounts] = createSignal<Map<string, number>>(new Map());
   const [fileConflict, setFileConflict] = createSignal<FileConflictTarget | null>(null);
   const [inspectorTarget, setInspectorTarget] = createSignal<FileInspectorTarget | null>(null);
-  const [clipboard, setClipboard] = createSignal<ClipboardItem | null>(null);
+  const [clipboard, setClipboard] = createSignal<ClipboardState | null>(null);
   const [transferStatus, setTransferStatus] = createSignal<string | null>(null);
 
   const [dragOver, setDragOver] = createSignal(false);
+  const [internalDragActive, setInternalDragActive] = createSignal(false);
   const [dropTargetFolder, setDropTargetFolder] = createSignal<{
     path: string;
     label: string;
@@ -175,11 +228,34 @@ export function App() {
     info: UploadConflictInfo;
     resolve: (choice: ConflictResolution) => void;
   } | null>(null);
+  const [transferConflict, setTransferConflict] = createSignal<{
+    info: UploadConflictInfo;
+    resolve: (choice: ConflictResolution) => void;
+  } | null>(null);
   const [modal, setModal] = createSignal<ModalState | null>(null);
   const [viewMode, setViewMode] = createSignal<FilesViewMode>("grid");
+  const [sortKey, setSortKey] = createSignal<FilesSortKey>(DEFAULT_FILES_SORT.key);
+  const [sortDir, setSortDir] = createSignal<FilesSortDir>(DEFAULT_FILES_SORT.dir);
   const prefsSaver = createFilesPrefsSaver();
 
+  const [filterText, setFilterText] = createSignal("");
+  const [recursiveSearch, setRecursiveSearch] = createSignal(false);
+  const [recursiveResults, setRecursiveResults] = createSignal<SearchResultEntry[]>([]);
+  const [recursiveSearching, setRecursiveSearching] = createSignal(false);
+  const [recursiveTruncated, setRecursiveTruncated] = createSignal(false);
+  const [recursiveScanned, setRecursiveScanned] = createSignal(0);
+
+  const [selection, setSelection] = createSignal<SelectionState>(EMPTY_SELECTION);
+  const [contextMenu, setContextMenu] = createSignal<ContextMenuTarget | null>(null);
+  const [cwdPolicy, setCwdPolicy] = createSignal<FsWritePolicy>("domain_editors");
+  const [newFolderPolicy, setNewFolderPolicy] =
+    createSignal<FsWritePolicy>("domain_editors");
+  const [showFolderPolicy, setShowFolderPolicy] = createSignal(false);
+  const [gridContainerWidth, setGridContainerWidth] = createSignal(640);
+
+  let savedDesktopViewMode: FilesViewMode = "grid";
   let dragDepth = 0;
+  let activeInternalDragPaths: string[] | null = null;
   let activeUploadAbort: AbortController | null = null;
   let activeTransferAbort: AbortController | null = null;
   let uploadQueue: Promise<void> = Promise.resolve();
@@ -187,6 +263,7 @@ export function App() {
   let dismissTimer: number | undefined;
   let conflictScanGen = 0;
   let refreshDirGen = 0;
+  let entriesScrollEl: HTMLDivElement | undefined;
 
   function clearDismissTimer() {
     if (dismissTimer !== undefined) {
@@ -197,9 +274,61 @@ export function App() {
 
   function resetDragState() {
     dragDepth = 0;
+    activeInternalDragPaths = null;
+    setInternalDragActive(false);
     setDragOver(false);
     setDropTargetFolder(null);
   }
+
+  function persistLocalPrefs(overrides?: {
+    desktopViewMode?: FilesViewMode;
+    sortKey?: FilesSortKey;
+    sortDir?: FilesSortDir;
+  }) {
+    if (overrides?.desktopViewMode) {
+      savedDesktopViewMode = overrides.desktopViewMode;
+    }
+    prefsSaver.schedule({
+      schema_version: 1,
+      desktopViewMode: savedDesktopViewMode,
+      sortKey: overrides?.sortKey ?? sortKey(),
+      sortDir: overrides?.sortDir ?? sortDir(),
+    });
+  }
+
+  function selectViewMode(mode: FilesViewMode) {
+    setViewMode(mode);
+    if (!window.matchMedia("(max-width: 540px)").matches) {
+      persistLocalPrefs({ desktopViewMode: mode });
+    }
+  }
+
+  function selectSortKey(nextKey: FilesSortKey) {
+    if (sortKey() === nextKey) return;
+    setSortKey(nextKey);
+    persistLocalPrefs({ sortKey: nextKey });
+  }
+
+  function toggleSortDir() {
+    const nextDir: FilesSortDir = sortDir() === "asc" ? "desc" : "asc";
+    setSortDir(nextDir);
+    persistLocalPrefs({ sortDir: nextDir });
+  }
+
+  function handleSortColumn(key: FilesSortKey) {
+    if (sortKey() === key) {
+      toggleSortDir();
+    } else {
+      setSortKey(key);
+      setSortDir("asc");
+      persistLocalPrefs({ sortKey: key, sortDir: "asc" });
+    }
+  }
+
+  const sortSpec = createMemo<FilesSortSpec>(() => ({
+    key: sortKey(),
+    dir: sortDir(),
+  }));
 
   const volumes = createMemo<SpaceVolumeEntry[]>(() => {
     const spaceByHex = new Map<string, SpaceStatusSummary>();
@@ -262,21 +391,20 @@ export function App() {
     return idx >= 0 ? dirPath.slice(idx + 1) || dict().systemRootLabel : dirPath;
   }
 
-  function sublabelForEntry(item: FsDirEntry): string | null {
+  function sublabelForEntry(item: FsDirEntry, parentDir: string): string | null {
     if (item.kind !== "Directory") return null;
-    const cur = cwd();
-    if (cur === "/spaces" && /^[0-9a-fA-F]{64}$/.test(item.name)) {
+    if (parentDir === "/spaces" && /^[0-9a-fA-F]{64}$/.test(item.name)) {
       const s = spaces().find((x) => x.spaceHex.toLowerCase() === item.name.toLowerCase());
       if (s) {
         return s.isPersonal ? `${s.name} · ${dict().personalBadge}` : s.name;
       }
       return null;
     }
-    const sp = parseSpacePath(cur);
+    const sp = parseSpacePath(parentDir);
     if (sp && sp.partition === null) {
       return dict().partitionHint(item.name);
     }
-    if (cur === "/") {
+    if (parentDir === "/") {
       if (item.name === "local") return dict().localDeviceLabel;
       if (item.name === "spaces") return dict().allSpacesLabel;
     }
@@ -284,24 +412,6 @@ export function App() {
   }
 
   const cwdLabel = createMemo(() => labelForDir(cwd()));
-
-  function selectViewMode(mode: FilesViewMode) {
-    setViewMode(mode);
-    if (!window.matchMedia("(max-width: 540px)").matches) {
-      prefsSaver.schedule({ schema_version: 1, desktopViewMode: mode });
-    }
-  }
-
-  const [filterText, setFilterText] = createSignal("");
-  const [selectedPath, setSelectedPath] = createSignal<string | null>(null);
-  const [contextMenu, setContextMenu] = createSignal<ContextMenuTarget | null>(null);
-  const [cwdPolicy, setCwdPolicy] = createSignal<FsWritePolicy>("domain_editors");
-  const [newFolderPolicy, setNewFolderPolicy] =
-    createSignal<FsWritePolicy>("domain_editors");
-  const [showFolderPolicy, setShowFolderPolicy] = createSignal(false);
-  const [gridContainerWidth, setGridContainerWidth] = createSignal(640);
-
-  let entriesScrollEl: HTMLDivElement | undefined;
 
   const gridColumnCount = createMemo(() => {
     const cappedWidth = Math.min(gridContainerWidth(), 1440);
@@ -333,42 +443,177 @@ export function App() {
     isWritableFsPath(cwd(), liveMountsList(), spaces(), cwdReadonly()),
   );
 
-  const sortedEntries = createMemo(() => {
+  const isRecursiveQueryActive = createMemo(
+    () => recursiveSearch() && filterText().trim().length > 0,
+  );
+
+  createEffect(() => {
+    const recursive = recursiveSearch();
+    const q = filterText().trim();
+    const rootDir = cwd();
+    refreshTick();
+
+    if (!recursive || !q || !rootDir) {
+      setRecursiveResults([]);
+      setRecursiveSearching(false);
+      setRecursiveTruncated(false);
+      setRecursiveScanned(0);
+      return;
+    }
+
+    const ac = new AbortController();
+    setRecursiveSearching(true);
+    setRecursiveTruncated(false);
+    setRecursiveScanned(0);
+
+    const timer = window.setTimeout(() => {
+      void searchDirectoryRecursive({
+        fs: spacekernel.fs,
+        rootDir,
+        query: q,
+        signal: ac.signal,
+        maxEntries: 2000,
+        maxDepth: 16,
+        maxResults: 500,
+        matchQuery: (query, name, relativePath) => {
+          const m = matchFuzzyFields(query, [
+            { text: name, weight: 20 },
+            { text: relativePath, weight: 8 },
+          ]);
+          return m ? m.score : null;
+        },
+        onBatch: (batch, info) => {
+          if (ac.signal.aborted) return;
+          setRecursiveResults(batch);
+          setRecursiveScanned(info.scanned);
+          setRecursiveTruncated(info.truncated);
+        },
+      })
+        .then((outcome) => {
+          if (ac.signal.aborted) return;
+          setRecursiveResults(outcome.results);
+          setRecursiveScanned(outcome.scanned);
+          setRecursiveTruncated(outcome.truncated);
+          setRecursiveSearching(false);
+        })
+        .catch(() => {
+          if (ac.signal.aborted) return;
+          setRecursiveSearching(false);
+        });
+    }, 110);
+
+    onCleanup(() => {
+      window.clearTimeout(timer);
+      ac.abort();
+    });
+  });
+
+  const displayItems = createMemo<DisplayFileItem[]>(() => {
+    const spec = sortSpec();
+    const useRelevance = spec.key === "name" && spec.dir === "asc";
+
+    if (isRecursiveQueryActive()) {
+      const scored = recursiveResults().slice();
+      scored.sort((a, b) => {
+        if (useRelevance) {
+          const ad = a.entry.kind === "Directory" ? 0 : 1;
+          const bd = b.entry.kind === "Directory" ? 0 : 1;
+          if (ad !== bd) return ad - bd;
+          if (b.score !== a.score) return b.score - a.score;
+        }
+        return compareDirEntries(a.entry, b.entry, spec);
+      });
+      return scored.map((r) => ({
+        entry: r.entry,
+        fullPath: r.fullPath,
+        relativeDir: r.relativeDir,
+      }));
+    }
+
+    const dir = cwd();
     const q = filterText().trim();
     if (!q) {
       return entries()
         .slice()
-        .sort((a, b) => {
-          const ad = a.kind === "Directory" ? 0 : 1;
-          const bd = b.kind === "Directory" ? 0 : 1;
-          if (ad !== bd) return ad - bd;
-          return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-        });
+        .sort((a, b) => compareDirEntries(a, b, spec))
+        .map((entry) => ({
+          entry,
+          fullPath: joinFsPaths(dir, entry.name),
+          relativeDir: "",
+        }));
     }
+
     const scored: Array<{ entry: FsDirEntry; score: number }> = [];
     for (const entry of entries()) {
       const m = matchFuzzyFields(q, [{ text: entry.name, weight: 20 }]);
       if (m) scored.push({ entry, score: m.score });
     }
     scored.sort((a, b) => {
-      const ad = a.entry.kind === "Directory" ? 0 : 1;
-      const bd = b.entry.kind === "Directory" ? 0 : 1;
-      if (ad !== bd) return ad - bd;
-      if (b.score !== a.score) return b.score - a.score;
-      return a.entry.name.toLowerCase().localeCompare(b.entry.name.toLowerCase());
+      if (useRelevance) {
+        const ad = a.entry.kind === "Directory" ? 0 : 1;
+        const bd = b.entry.kind === "Directory" ? 0 : 1;
+        if (ad !== bd) return ad - bd;
+        if (b.score !== a.score) return b.score - a.score;
+      }
+      return compareDirEntries(a.entry, b.entry, spec);
     });
-    return scored.map((s) => s.entry);
+    return scored.map((s) => ({
+      entry: s.entry,
+      fullPath: joinFsPaths(dir, s.entry.name),
+      relativeDir: "",
+    }));
   });
+
+  const orderedDisplayPaths = createMemo(() =>
+    displayItems().map((it) => it.fullPath),
+  );
+
+  const displayItemByPath = createMemo(() => {
+    const map = new Map<string, DisplayFileItem>();
+    for (const it of displayItems()) {
+      map.set(it.fullPath, it);
+    }
+    return map;
+  });
+
+  createEffect(() => {
+    const valid = new Set(orderedDisplayPaths());
+    setSelection((prev) => reconcileSelection(prev, valid));
+  });
+
+  const selectedPaths = () => selection().selected;
+  const selectionCount = () => selection().selected.size;
+  const selectionActive = () => selection().selected.size > 0;
+
+  const selectedDisplayItems = createMemo<DisplayFileItem[]>(() => {
+    const sel = selectedPaths();
+    if (sel.size === 0) return [];
+    const items: DisplayFileItem[] = [];
+    for (const it of displayItems()) {
+      if (sel.has(it.fullPath)) items.push(it);
+    }
+    return items;
+  });
+
+  const transferableSelectedItems = createMemo(() =>
+    selectedDisplayItems().filter(
+      (it) => it.entry.kind !== "AppendLog" && isFilesPartitionPath(it.fullPath),
+    ),
+  );
+
+  const deletableSelectedItems = createMemo(() =>
+    selectedDisplayItems().filter((it) => !isProtectedRemovePath(it.fullPath)),
+  );
 
   const gridRowCount = createMemo(() => {
     const cols = gridColumnCount();
-    const len = sortedEntries().length;
+    const len = displayItems().length;
     return len === 0 ? 0 : Math.ceil(len / cols);
   });
 
   const entriesVirtualizer = createVirtualizer({
     get count() {
-      return viewMode() === "grid" ? gridRowCount() : sortedEntries().length;
+      return viewMode() === "grid" ? gridRowCount() : displayItems().length;
     },
     getScrollElement: () => entriesScrollEl ?? null,
     estimateSize: () => (viewMode() === "grid" ? 132 : 47),
@@ -378,6 +623,7 @@ export function App() {
   createEffect(() => {
     viewMode();
     gridColumnCount();
+    displayItems().length;
     entriesVirtualizer.measure();
     requestAnimationFrame(() => {
       if (!entriesScrollEl) return;
@@ -462,6 +708,18 @@ export function App() {
 
   function formatFilesError(err: unknown, fallback?: string): string {
     const d = dict();
+    if (err instanceof RemoveError) {
+      switch (err.code) {
+        case "invalid_path":
+          return d.transferInvalidPath;
+        case "protected_root":
+          return d.removeProtectedRoot;
+        case "depth_limit":
+          return d.removeDepthLimit;
+        case "entry_limit":
+          return d.removeEntryLimit;
+      }
+    }
     if (err instanceof TransferError) {
       switch (err.code) {
         case "invalid_path":
@@ -526,7 +784,7 @@ export function App() {
         let batchChanged = false;
         await Promise.all(
           chunk.map(async (item) => {
-            const full = joinPath(dirPath, item.name);
+            const full = joinFsPaths(dirPath, item.name);
             try {
               const tips = await spacekernel.fs.versions.tips(full);
               if (tips.length > 1) {
@@ -567,6 +825,7 @@ export function App() {
       setCwdPolicy(
         st?.kind === "Directory" ? (st.writePolicy || "domain_editors") : "domain_editors",
       );
+      setRefreshTick((t) => t + 1);
       scanDirConflicts(target, list);
     } catch {
       if (gen !== refreshDirGen) return;
@@ -589,6 +848,7 @@ export function App() {
         setCwdPolicy(
           st?.kind === "Directory" ? (st.writePolicy || "domain_editors") : "domain_editors",
         );
+        setRefreshTick((t) => t + 1);
         scanDirConflicts(fallback, list);
       } catch {
         if (gen !== refreshDirGen) return;
@@ -659,7 +919,7 @@ export function App() {
   async function navigateToDir(targetPath: string) {
     setCwd(targetPath);
     setFilterText("");
-    setSelectedPath(null);
+    setSelection(EMPTY_SELECTION);
     setContextMenu(null);
     await refreshDir();
   }
@@ -719,94 +979,322 @@ export function App() {
     }
   }
 
-  async function handlePasteClipboard() {
-    const clip = clipboard();
-    const targetDir = cwd();
-    if (!clip || !targetDir || !canWrite() || transferStatus() !== null) return;
+  function handleSelectClick(fullPath: string, mods: SelectionClickModifiers) {
+    setSelection((prev) =>
+      applySelectionClick(prev, orderedDisplayPaths(), fullPath, mods),
+    );
+  }
 
-    const srcVol = parseVolumePath(clip.sourcePath);
+  function handleToggleSelect(fullPath: string, shiftKey: boolean) {
+    setSelection((prev) =>
+      shiftKey
+        ? selectRangeToPath(prev, orderedDisplayPaths(), fullPath, true)
+        : toggleSelectPath(prev, fullPath),
+    );
+  }
+
+  function handleToggleSelectAll() {
+    const paths = orderedDisplayPaths();
+    if (paths.length === 0) return;
+    if (selectionCount() >= paths.length) {
+      setSelection(EMPTY_SELECTION);
+    } else {
+      setSelection(selectAllPaths(paths));
+    }
+  }
+
+  function setClipboardFromDisplayItems(mode: TransferMode, items: readonly DisplayFileItem[]) {
+    const eligible = items.filter(
+      (it) =>
+        it.entry.kind !== "AppendLog" &&
+        isFilesPartitionPath(it.fullPath) &&
+        !isProtectedRemovePath(it.fullPath),
+    );
+    if (eligible.length === 0) return;
+    const prunedSet = new Set(pruneNestedPaths(eligible.map((it) => it.fullPath)));
+    const entriesToStore: ClipboardEntry[] = eligible
+      .filter((it) => prunedSet.has(it.fullPath))
+      .map((it) => ({
+        sourcePath: it.fullPath,
+        name: it.entry.name,
+        kind: it.entry.kind,
+      }));
+    if (entriesToStore.length === 0) return;
+    setClipboard({ mode, items: entriesToStore });
+  }
+
+  function copySelectedItems() {
+    setClipboardFromDisplayItems("copy", selectedDisplayItems());
+  }
+
+  function cutSelectedItems() {
+    if (!canWrite()) return;
+    setClipboardFromDisplayItems("move", selectedDisplayItems());
+  }
+
+  function resolveTransferConflict(choice: ConflictResolution) {
+    const current = transferConflict();
+    if (!current) return;
+    setTransferConflict(null);
+    current.resolve(choice);
+  }
+
+  async function runTransferBatch(opts: {
+    mode: TransferMode;
+    items: readonly { sourcePath: string; name: string }[];
+    targetDir: string;
+    statusOverride?: string;
+    onItemMoved?: (sourcePath: string) => void;
+  }): Promise<void> {
+    const { mode, items, targetDir, statusOverride, onItemMoved } = opts;
+    if (items.length === 0 || !targetDir || transferStatus() !== null) return;
+    if (!canDropToPath(targetDir)) return;
+
     const dstVol = parseVolumePath(targetDir);
-    const sameVolume = Boolean(srcVol && dstVol && srcVol.spaceHex === dstVol.spaceHex);
-
     let liveSpaces = spaces();
-    let srcSummary = srcVol
-      ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === srcVol.spaceHex) ?? null
-      : null;
     let dstSummary = dstVol
       ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === dstVol.spaceHex) ?? null
       : null;
-    if (!sameVolume && (!srcSummary || !dstSummary)) {
-      liveSpaces = await spacekernel.spaces.list().catch(() => liveSpaces);
-      setSpaces(liveSpaces);
-      srcSummary = srcVol
+
+    let trustWarningSource: SpaceStatusSummary | null = null;
+    let trustWarningSrcVolHex: string | null = null;
+    let needsTrustWarning = false;
+
+    for (const item of items) {
+      const srcVol = parseVolumePath(item.sourcePath);
+      const sameVolume = Boolean(srcVol && dstVol && srcVol.spaceHex === dstVol.spaceHex);
+      if (sameVolume) continue;
+
+      let srcSummary = srcVol
         ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === srcVol.spaceHex) ?? null
         : null;
-      dstSummary = dstVol
-        ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === dstVol.spaceHex) ?? null
-        : null;
+      if (!srcSummary || !dstSummary) {
+        liveSpaces = await spacekernel.spaces.list().catch(() => liveSpaces);
+        setSpaces(liveSpaces);
+        srcSummary = srcVol
+          ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === srcVol.spaceHex) ?? null
+          : null;
+        dstSummary = dstVol
+          ? liveSpaces.find((s) => s.spaceHex.toLowerCase() === dstVol.spaceHex) ?? null
+          : null;
+      }
+      if (shouldWarnTrustBoundary(srcSummary, dstSummary, false)) {
+        needsTrustWarning = true;
+        trustWarningSource = srcSummary;
+        trustWarningSrcVolHex = srcVol?.spaceHex ?? null;
+        break;
+      }
     }
 
-    if (shouldWarnTrustBoundary(srcSummary, dstSummary, sameVolume)) {
+    if (needsTrustWarning) {
+      const sourceLabel =
+        trustWarningSource?.name ??
+        trustWarningSrcVolHex?.slice(0, 8) ??
+        dict().personalBadge;
+      const targetLabel =
+        dstSummary?.name ?? dstVol?.spaceHex.slice(0, 8) ?? dict().root;
+      const memberCount = dstSummary?.memberCount ?? 1;
       const ok = await showConfirm({
         title: dict().trustBoundaryTitle,
-        body: dict().trustBoundaryBody(
-          clip.name,
-          srcSummary?.name ?? srcVol?.spaceHex.slice(0, 8) ?? dict().personalBadge,
-          dstSummary?.name ?? dstVol?.spaceHex.slice(0, 8) ?? dict().root,
-          dstSummary?.memberCount ?? 1,
-          clip.mode,
-        ),
-        confirmLabel: dict().trustBoundaryConfirm(clip.mode),
+        body:
+          items.length === 1
+            ? dict().trustBoundaryBody(
+                items[0]!.name,
+                sourceLabel,
+                targetLabel,
+                memberCount,
+                mode,
+              )
+            : dict().trustBoundaryBatchBody(
+                items.length,
+                sourceLabel,
+                targetLabel,
+                memberCount,
+                mode,
+              ),
+        confirmLabel: dict().trustBoundaryConfirm(mode),
         destructive: true,
       });
       if (!ok) return;
-    }
-
-    const destPath = joinPath(targetDir, clip.name);
-    let overwrite = false;
-    try {
-      await spacekernel.fs.stat(destPath);
-      const ok = await showConfirm({
-        title: dict().overwriteTitle(clip.name),
-        body: dict().overwriteBody,
-        confirmLabel: dict().replace,
-        destructive: true,
-      });
-      if (!ok) return;
-      overwrite = true;
-    } catch {
-      overwrite = false;
     }
 
     const ac = new AbortController();
     activeTransferAbort = ac;
-    setTransferStatus(dict().transferringTitle(clip.name));
+    let conflictPolicy: "ask" | "replace_all" | "skip_all" = "ask";
+    let firstError: unknown = null;
+
     try {
-      await transferCrossSpaceEntry({
-        fs: spacekernel.fs,
-        mode: clip.mode,
-        sourcePath: clip.sourcePath,
-        targetDir,
-        overwrite,
-        signal: ac.signal,
-      });
-      if (clip.mode === "move") {
-        setClipboard(null);
+      for (let i = 0; i < items.length; i++) {
+        if (ac.signal.aborted) break;
+        const item = items[i]!;
+        const destPath = joinFsPaths(targetDir, item.name);
+
+        let destExists = false;
+        try {
+          await spacekernel.fs.stat(destPath, { signal: ac.signal });
+          destExists = true;
+        } catch {
+          destExists = false;
+        }
+
+        let overwrite = false;
+        if (destExists) {
+          if (conflictPolicy === "skip_all") {
+            continue;
+          }
+          if (conflictPolicy === "replace_all") {
+            overwrite = true;
+          } else if (items.length === 1) {
+            const ok = await showConfirm({
+              title: dict().overwriteTitle(item.name),
+              body: dict().overwriteBody,
+              confirmLabel: dict().replace,
+              destructive: true,
+            });
+            if (!ok) return;
+            overwrite = true;
+          } else {
+            const choice = await new Promise<ConflictResolution>((resolve) => {
+              if (ac.signal.aborted) {
+                resolve("cancel");
+                return;
+              }
+              setTransferConflict({
+                info: {
+                  fileName: item.name,
+                  relativePath: item.name,
+                  remainingCount: items.length - i,
+                },
+                resolve,
+              });
+            });
+            if (ac.signal.aborted || choice === "cancel") break;
+            if (choice === "skip") continue;
+            if (choice === "skip_all") {
+              conflictPolicy = "skip_all";
+              continue;
+            }
+            if (choice === "replace_all") {
+              conflictPolicy = "replace_all";
+            }
+            overwrite = true;
+          }
+        }
+
+        setTransferStatus(
+          items.length === 1
+            ? (statusOverride ?? dict().transferringTitle(item.name))
+            : dict().transferringBatchTitle(i + 1, items.length, item.name),
+        );
+
+        try {
+          await transferCrossSpaceEntry({
+            fs: spacekernel.fs,
+            mode,
+            sourcePath: item.sourcePath,
+            targetDir,
+            overwrite,
+            signal: ac.signal,
+          });
+          onItemMoved?.(item.sourcePath);
+        } catch (err) {
+          if (ac.signal.aborted) break;
+          if (firstError === null) firstError = err;
+        }
       }
-      await refreshDir();
-    } catch (err) {
-      if (clip.mode === "move") {
-        setClipboard(null);
-      }
+
       await refreshDir().catch(() => {});
-      if (!ac.signal.aborted) {
-        await showError(err);
+      if (firstError !== null && !ac.signal.aborted) {
+        await showError(firstError);
       }
     } finally {
       if (activeTransferAbort === ac) {
         activeTransferAbort = null;
       }
+      setTransferConflict((prev) => {
+        if (!prev) return null;
+        prev.resolve("cancel");
+        return null;
+      });
       setTransferStatus(null);
+    }
+  }
+
+  async function handlePasteClipboard() {
+    const clip = clipboard();
+    const targetDir = cwd();
+    if (!clip || clip.items.length === 0 || !targetDir || !canWrite()) return;
+    if (transferStatus() !== null) return;
+
+    const movedPaths = new Set<string>();
+    await runTransferBatch({
+      mode: clip.mode,
+      items: clip.items,
+      targetDir,
+      onItemMoved: (srcPath) => {
+        if (clip.mode === "move") {
+          movedPaths.add(srcPath);
+        }
+      },
+    });
+
+    if (clip.mode === "move" && movedPaths.size > 0) {
+      setClipboard((cur) => {
+        if (!cur || cur.mode !== "move") return cur;
+        const remaining = cur.items.filter((it) => !movedPaths.has(it.sourcePath));
+        return remaining.length > 0 ? { ...cur, items: remaining } : null;
+      });
+    }
+  }
+
+  async function handleInternalMoveToDir(
+    rawPaths: readonly string[],
+    targetDir: string,
+  ) {
+    if (transferStatus() !== null) return;
+    if (!canDropToPath(targetDir)) return;
+
+    const check = validateInternalDrop(rawPaths, targetDir);
+    if (!check.valid) {
+      if (check.blockedReason === "into_self") {
+        await showAlert({
+          title: dict().opFailed,
+          body: dict().transferIntoSelf,
+          confirmLabel: dict().ok,
+        });
+      }
+      return;
+    }
+
+    const moveItems = check.movablePaths.map((p) => ({
+      sourcePath: p,
+      name: baseNameFsPath(p),
+    }));
+    const movedPaths = new Set<string>();
+
+    await runTransferBatch({
+      mode: "move",
+      items: moveItems,
+      targetDir,
+      statusOverride: dict().movingTitle(moveItems.length),
+      onItemMoved: (srcPath) => {
+        movedPaths.add(srcPath);
+      },
+    });
+
+    if (movedPaths.size > 0) {
+      setSelection((prev) => {
+        const remaining = new Set(prev.selected);
+        for (const p of movedPaths) remaining.delete(p);
+        return remaining.size === 0
+          ? EMPTY_SELECTION
+          : { ...prev, selected: remaining };
+      });
+      setClipboard((cur) => {
+        if (!cur) return null;
+        const remaining = cur.items.filter((it) => !movedPaths.has(it.sourcePath));
+        return remaining.length > 0 ? { ...cur, items: remaining } : null;
+      });
     }
   }
 
@@ -871,7 +1359,7 @@ export function App() {
     });
     if (!name) return;
     if (!(await confirmOverwriteIfNeeded(name))) return;
-    const fullPath = joinPath(cwd(), name);
+    const fullPath = joinFsPaths(cwd(), name);
     try {
       await spacekernel.fs.writeText(fullPath, "");
       await refreshDir();
@@ -902,7 +1390,7 @@ export function App() {
     }
     if (!name) return;
     try {
-      await spacekernel.fs.mkdir(joinPath(cwd(), name), {
+      await spacekernel.fs.mkdir(joinFsPaths(cwd(), name), {
         writePolicy: newFolderPolicy(),
       });
       await refreshDir();
@@ -921,30 +1409,112 @@ export function App() {
     });
     if (!newName || newName === currentName) return;
     try {
-      await spacekernel.fs.rename(
-        fullPath,
-        joinPath(parentPath(fullPath), newName),
-      );
+      const nextPath = joinFsPaths(parentFsPath(fullPath), newName);
+      await spacekernel.fs.rename(fullPath, nextPath);
+      setSelection(selectSinglePath(nextPath));
       await refreshDir();
     } catch (err) {
       await showError(err);
     }
   }
 
-  async function confirmDelete(fullPath: string, name: string, isDir: boolean) {
+  async function confirmDeleteItems(
+    rawItems: readonly { fullPath: string; name: string; isDir: boolean }[],
+  ) {
+    if (rawItems.length === 0 || transferStatus() !== null) return;
+    if (rawItems.some((it) => isProtectedRemovePath(it.fullPath))) {
+      await showAlert({
+        title: dict().opFailed,
+        body: dict().removeProtectedRoot,
+        confirmLabel: dict().ok,
+      });
+      return;
+    }
+
+    const prunedSet = new Set(pruneNestedPaths(rawItems.map((it) => it.fullPath)));
+    const targets = rawItems.filter((it) => prunedSet.has(it.fullPath));
+    if (targets.length === 0) return;
+
+    const single = targets.length === 1 ? targets[0]! : null;
+    const hasAnyDir = targets.some((it) => it.isDir);
     const ok = await showConfirm({
-      title: isDir ? dict().deleteFolderTitle(name) : dict().deleteFileTitle(name),
-      body: isDir ? dict().deleteFolderBody : dict().deleteFileBody,
+      title: single
+        ? single.isDir
+          ? dict().deleteFolderTitle(single.name)
+          : dict().deleteFileTitle(single.name)
+        : dict().deleteBatchTitle(targets.length),
+      body: single
+        ? single.isDir
+          ? dict().deleteFolderBody
+          : dict().deleteFileBody
+        : dict().deleteBatchBody(hasAnyDir),
       confirmLabel: dict().delete,
       destructive: true,
     });
     if (!ok) return;
+
+    const ac = new AbortController();
+    activeTransferAbort = ac;
+    setTransferStatus(dict().deletingProgress(0));
+    let totalRemoved = 0;
+    let firstError: unknown = null;
+    const deletedPaths = new Set<string>();
+
     try {
-      await spacekernel.fs.remove(fullPath);
-      await refreshDir();
-    } catch (err) {
-      await showError(err);
+      for (const item of targets) {
+        if (ac.signal.aborted) break;
+        const baseRemoved = totalRemoved;
+        try {
+          const res = await removeRecursive(spacekernel.fs, item.fullPath, {
+            signal: ac.signal,
+            onProgress: (count) => {
+              setTransferStatus(dict().deletingProgress(baseRemoved + count));
+            },
+          });
+          totalRemoved = baseRemoved + res.removedCount;
+          deletedPaths.add(item.fullPath);
+        } catch (err) {
+          if (ac.signal.aborted) break;
+          if (firstError === null) firstError = err;
+        }
+      }
+
+      if (deletedPaths.size > 0) {
+        setSelection((prev) => {
+          const next = new Set(prev.selected);
+          for (const p of deletedPaths) next.delete(p);
+          return next.size === 0 ? EMPTY_SELECTION : { ...prev, selected: next };
+        });
+        setClipboard((cur) => {
+          if (!cur) return null;
+          const remaining = cur.items.filter((it) => !deletedPaths.has(it.sourcePath));
+          return remaining.length > 0 ? { ...cur, items: remaining } : null;
+        });
+      }
+
+      await refreshDir().catch(() => {});
+      if (firstError !== null && !ac.signal.aborted) {
+        await showError(firstError);
+      }
+    } finally {
+      if (activeTransferAbort === ac) {
+        activeTransferAbort = null;
+      }
+      setTransferStatus(null);
     }
+  }
+
+  async function confirmDelete(fullPath: string, name: string, isDir: boolean) {
+    await confirmDeleteItems([{ fullPath, name, isDir }]);
+  }
+
+  async function confirmDeleteSelection() {
+    const targets = deletableSelectedItems().map((it) => ({
+      fullPath: it.fullPath,
+      name: it.entry.name,
+      isDir: it.entry.kind === "Directory",
+    }));
+    await confirmDeleteItems(targets);
   }
 
   function resolveActiveConflict(choice: ConflictResolution) {
@@ -970,7 +1540,7 @@ export function App() {
     _targetLabel: string,
     directories: string[],
     files: UploadSource[],
-  ) {
+  ): Promise<boolean> {
     const initialTargetEntries = targetDir === cwd() ? entries() : undefined;
     try {
       const finalPhase = await runUploadBatch({
@@ -1005,15 +1575,15 @@ export function App() {
       });
 
       const finalState = uploadProgress();
-      if (
+      const cleanSuccess = Boolean(
         finalPhase === "done" &&
-        !uploadExpanded() &&
-        finalState &&
-        finalState.id === id &&
-        finalState.failedFiles === 0 &&
-        finalState.skippedFiles === 0 &&
-        finalState.errors.length === 0
-      ) {
+          finalState &&
+          finalState.id === id &&
+          finalState.failedFiles === 0 &&
+          finalState.skippedFiles === 0 &&
+          finalState.errors.length === 0,
+      );
+      if (cleanSuccess && !uploadExpanded()) {
         clearDismissTimer();
         dismissTimer = window.setTimeout(() => {
           if (uploadExpanded()) return;
@@ -1021,6 +1591,7 @@ export function App() {
           dismissTimer = undefined;
         }, 3500);
       }
+      return cleanSuccess;
     } finally {
       if (activeUploadAbort === ac) {
         activeUploadAbort = null;
@@ -1467,9 +2038,212 @@ export function App() {
     await exportFileToDevice(fullPath, item.name, item.size ?? 0);
   }
 
+  async function exportSelectionToDevice() {
+    const eligible = transferableSelectedItems();
+    if (eligible.length === 0) return;
+    const prunedSet = new Set(pruneNestedPaths(eligible.map((it) => it.fullPath)));
+    const items = eligible.filter((it) => prunedSet.has(it.fullPath));
+    if (items.length === 0) return;
+
+    if (items.length === 1) {
+      await exportItemToDevice(items[0]!.entry, items[0]!.fullPath);
+      return;
+    }
+
+    try {
+      const picked = await spacekernel.portal.pick({
+        intent: "open",
+        kind: "directory",
+        source: "device",
+        writable: true,
+      });
+      const dst = picked[0];
+      if (!dst || !dst.path) return;
+
+      const nameCounts = new Map<string, number>();
+      for (const it of items) {
+        nameCounts.set(it.entry.name, (nameCounts.get(it.entry.name) ?? 0) + 1);
+      }
+
+      enqueueUpload(async () => {
+        clearDismissTimer();
+        setUploadExpanded(false);
+        const id = nextUploadId++;
+        const ac = new AbortController();
+        activeUploadAbort = ac;
+        setUploadProgress({
+          id,
+          phase: "scanning",
+          targetDir: dst.path,
+          targetLabel: dst.displayName || dict().exportToDevice,
+          totalFiles: 0,
+          completedFiles: 0,
+          skippedFiles: 0,
+          failedFiles: 0,
+          totalDirs: 0,
+          createdDirs: 0,
+          totalBytes: 0,
+          uploadedBytes: 0,
+          handledBytes: 0,
+          currentName: items[0]!.entry.name,
+          errors: [],
+          tasks: [],
+        });
+
+        try {
+          const allDirs: string[] = [];
+          const allFiles: UploadSource[] = [];
+
+          for (const it of items) {
+            if (ac.signal.aborted) break;
+            if (!isValidFsSegment(it.entry.name)) continue;
+            const hasCollision = (nameCounts.get(it.entry.name) ?? 0) > 1;
+            const relBase =
+              hasCollision && it.relativeDir
+                ? `${it.relativeDir}/${it.entry.name}`
+                : it.entry.name;
+
+            if (it.entry.kind === "Directory") {
+              const baseFiles = allFiles.length;
+              const baseDirs = allDirs.length;
+              const collected = await collectFsDirectoryEntries(
+                spacekernel.fs,
+                it.fullPath,
+                relBase,
+                ac.signal,
+                (fCount, dCount) => {
+                  setUploadProgress((cur) =>
+                    cur && cur.id === id
+                      ? {
+                          ...cur,
+                          totalFiles: baseFiles + fCount,
+                          totalDirs: baseDirs + dCount,
+                        }
+                      : cur,
+                  );
+                },
+              );
+              allDirs.push(...collected.directories);
+              allFiles.push(...collected.files);
+            } else {
+              const slashIdx = relBase.lastIndexOf("/");
+              if (slashIdx > 0) {
+                allDirs.push(relBase.slice(0, slashIdx));
+              }
+              allFiles.push({
+                kind: "fs",
+                relativePath: relBase,
+                sourcePath: it.fullPath,
+                size: Math.max(0, Number(it.entry.size ?? 0)),
+              });
+              setUploadProgress((cur) =>
+                cur && cur.id === id
+                  ? { ...cur, totalFiles: allFiles.length, totalDirs: allDirs.length }
+                  : cur,
+              );
+            }
+          }
+
+          if (ac.signal.aborted) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id ? { ...cur, phase: "cancelled" } : cur,
+            );
+            return;
+          }
+
+          if (allFiles.length === 0 && allDirs.length === 0) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id
+                ? {
+                    ...cur,
+                    phase: "error",
+                    errors: [{ path: "", message: dict().uploadNoReadableFiles }],
+                  }
+                : cur,
+            );
+            return;
+          }
+
+          const ok = await executeUploadBatch(
+            id,
+            ac,
+            dst.path,
+            dst.displayName || dict().exportToDevice,
+            allDirs,
+            allFiles,
+          );
+          if (ok) {
+            const doneMsg = dict().exportBatchDone(items.length);
+            setTransferStatus(doneMsg);
+            window.setTimeout(() => {
+              setTransferStatus((cur) => (cur === doneMsg ? null : cur));
+            }, 3000);
+          }
+        } catch (err) {
+          if (ac.signal.aborted || isSpaceKernelError(err, "Cancelled")) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id ? { ...cur, phase: "cancelled" } : cur,
+            );
+          } else {
+            setUploadProgress((cur) =>
+              cur && cur.id === id
+                ? {
+                    ...cur,
+                    phase: "error",
+                    errors: [
+                      {
+                        path: "",
+                        message: localizeError(err, locale(), dict().opFailed),
+                      },
+                    ],
+                  }
+                : cur,
+            );
+          }
+        } finally {
+          if (activeUploadAbort === ac) {
+            activeUploadAbort = null;
+          }
+          await revokePickedHandles([dst.handleId]);
+        }
+      });
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        await showError(err);
+      }
+    }
+  }
+
   async function exportCurrentFolderToDevice() {
     if (!isFilesPartitionPath(cwd())) return;
     await exportFolderToDevice(cwd(), cwdLabel());
+  }
+
+  function handleItemDragStart(e: DragEvent, fullPath: string) {
+    if (!canWrite() || isProtectedRemovePath(fullPath) || !e.dataTransfer) {
+      e.preventDefault();
+      return;
+    }
+    const sel = selectedPaths();
+    const rawPaths = sel.has(fullPath)
+      ? Array.from(sel).filter((p) => !isProtectedRemovePath(p))
+      : [fullPath];
+    const dragPaths = pruneNestedPaths(rawPaths);
+    if (dragPaths.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    activeInternalDragPaths = dragPaths;
+    setInternalDragActive(true);
+    e.dataTransfer.setData(
+      INTERNAL_DRAG_MIME,
+      serializeInternalDragPaths(dragPaths),
+    );
+    e.dataTransfer.effectAllowed = "move";
+  }
+
+  function handleItemDragEnd() {
+    resetDragState();
   }
 
   function handleDropOnTarget(
@@ -1477,11 +2251,27 @@ export function App() {
     targetDir: string,
     targetLabel: string,
   ) {
+    const dt = e.dataTransfer;
+    if (hasInternalFilesDrag(dt)) {
+      const rawData = dt?.getData(INTERNAL_DRAG_MIME) ?? "";
+      const parsed =
+        rawData.length > 0
+          ? parseInternalDragPaths(rawData)
+          : activeInternalDragPaths ?? [];
+      resetDragState();
+      e.preventDefault();
+      e.stopPropagation();
+      if (parsed.length > 0) {
+        void handleInternalMoveToDir(parsed, targetDir);
+      }
+      return;
+    }
+
     resetDragState();
-    if (!canWrite() || !e.dataTransfer || !hasFileDrag(e.dataTransfer)) return;
+    if (!canDropToPath(targetDir) || !dt || !hasFileDrag(dt)) return;
     e.preventDefault();
     e.stopPropagation();
-    const snapshot = snapshotDataTransfer(e.dataTransfer);
+    const snapshot = snapshotDataTransfer(dt);
     if (snapshot.entries.length === 0 && snapshot.fallbackFiles.length === 0) {
       return;
     }
@@ -1582,7 +2372,30 @@ export function App() {
     targetDir: string,
     targetLabel: string,
   ) {
-    if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
+    if (hasInternalFilesDrag(e.dataTransfer)) {
+      const canDrop =
+        canDropToPath(targetDir) &&
+        canDropInternalPathsOntoDir(activeInternalDragPaths ?? [], targetDir);
+      if (!canDrop) {
+        setDropTargetFolder((prev) =>
+          prev && prev.path === targetDir ? null : prev,
+        );
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "move";
+      }
+      setDropTargetFolder((prev) =>
+        prev && prev.path === targetDir && prev.label === targetLabel
+          ? prev
+          : { path: targetDir, label: targetLabel },
+      );
+      return;
+    }
+
+    if (!canDropToPath(targetDir) || !hasFileDrag(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.dataTransfer) {
@@ -1597,7 +2410,7 @@ export function App() {
   }
 
   function handleTargetDragLeave(e: DragEvent, targetDir: string) {
-    if (!hasFileDrag(e.dataTransfer)) return;
+    if (!hasFileDrag(e.dataTransfer) && !hasInternalFilesDrag(e.dataTransfer)) return;
     setDropTargetFolder((prev) =>
       prev && prev.path === targetDir ? null : prev,
     );
@@ -1610,7 +2423,9 @@ export function App() {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    setSelectedPath(fullPath);
+    if (!selectedPaths().has(fullPath)) {
+      setSelection(selectSinglePath(fullPath));
+    }
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
@@ -1621,14 +2436,26 @@ export function App() {
   }
 
   function openBgContextMenu(e: MouseEvent) {
-    setSelectedPath(null);
-    if (!canWrite()) return;
+    setSelection(EMPTY_SELECTION);
+    if (!canWrite() && !isFilesPartitionPath(cwd())) return;
     e.preventDefault();
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
       kind: "background",
     });
+  }
+
+  function scrollSelectedIndexIntoView(nextSelection: SelectionState) {
+    const focusPath = nextSelection.focused;
+    if (!focusPath) return;
+    const itemIdx = orderedDisplayPaths().indexOf(focusPath);
+    if (itemIdx < 0) return;
+    const virtualIdx =
+      viewMode() === "grid"
+        ? Math.floor(itemIdx / gridColumnCount())
+        : itemIdx;
+    entriesVirtualizer.scrollToIndex(virtualIdx, { align: "auto" });
   }
 
   onMount(() => {
@@ -1655,7 +2482,7 @@ export function App() {
     }
 
     const onWindowDragOver = (e: DragEvent) => {
-      if (!hasFileDrag(e.dataTransfer)) return;
+      if (!hasFileDrag(e.dataTransfer) && !hasInternalFilesDrag(e.dataTransfer)) return;
       if (e.defaultPrevented) return;
       e.preventDefault();
       if (e.dataTransfer) {
@@ -1664,7 +2491,7 @@ export function App() {
     };
     const onWindowDrop = (e: DragEvent) => {
       resetDragState();
-      if (!hasFileDrag(e.dataTransfer)) return;
+      if (!hasFileDrag(e.dataTransfer) && !hasInternalFilesDrag(e.dataTransfer)) return;
       if (!e.defaultPrevented) {
         e.preventDefault();
       }
@@ -1672,10 +2499,149 @@ export function App() {
     const onVisibilityChange = () => {
       if (document.hidden) resetDragState();
     };
+
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (
+        modal() !== null ||
+        fileConflict() !== null ||
+        inspectorTarget() !== null ||
+        uploadConflict() !== null ||
+        transferConflict() !== null
+      ) {
+        return;
+      }
+
+      if (e.key === "Escape" && contextMenu() !== null) {
+        e.preventDefault();
+        setContextMenu(null);
+        return;
+      }
+
+      if (isInteractiveShortcutTarget(e.target)) return;
+
+      const mod = e.metaKey || e.ctrlKey;
+      const lower = e.key.toLowerCase();
+
+      if (e.key === "Escape") {
+        if (selectionCount() > 0) {
+          e.preventDefault();
+          setSelection(EMPTY_SELECTION);
+        }
+        return;
+      }
+
+      if (mod && !e.altKey) {
+        if (lower === "a") {
+          e.preventDefault();
+          setSelection(selectAllPaths(orderedDisplayPaths()));
+          return;
+        }
+        if (lower === "c" && selectionCount() > 0) {
+          e.preventDefault();
+          copySelectedItems();
+          return;
+        }
+        if (lower === "x" && selectionCount() > 0 && canWrite()) {
+          e.preventDefault();
+          cutSelectedItems();
+          return;
+        }
+        if (lower === "v" && clipboard() !== null && canWrite()) {
+          e.preventDefault();
+          void handlePasteClipboard();
+          return;
+        }
+        return;
+      }
+
+      if (e.altKey) return;
+
+      if (e.key === "F2" && selectionCount() === 1 && canWrite()) {
+        const primary = primarySelectedPath(selection(), orderedDisplayPaths());
+        const target = primary ? displayItemByPath().get(primary) : null;
+        if (target && !isProtectedRemovePath(target.fullPath)) {
+          e.preventDefault();
+          void promptRename(target.fullPath, target.entry.name);
+        }
+        return;
+      }
+
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        selectionCount() > 0 &&
+        canWrite()
+      ) {
+        if (deletableSelectedItems().length > 0) {
+          e.preventDefault();
+          void confirmDeleteSelection();
+        }
+        return;
+      }
+
+      if (e.key === "Enter" && selectionCount() > 0) {
+        const activeEl =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const focusedButton = activeEl?.closest("button, a, [role='button']");
+        if (focusedButton) {
+          const insideEntries = Boolean(focusedButton.closest("#entries"));
+          const isAuxEntryButton = Boolean(
+            focusedButton.matches(
+              '[data-testid^="select-checkbox-"], [data-open-with], [data-testid^="conflict-badge-"]',
+            ) || !focusedButton.closest(".entry-row, .entry-tile"),
+          );
+          if (!insideEntries || isAuxEntryButton) {
+            return;
+          }
+        }
+        const primary = primarySelectedPath(selection(), orderedDisplayPaths());
+        const target = primary ? displayItemByPath().get(primary) : null;
+        if (target) {
+          e.preventDefault();
+          if (target.entry.kind === "Directory") {
+            void navigateToDir(target.fullPath);
+          } else {
+            void openFileEntry(target.fullPath, false, target.entry);
+          }
+        }
+        return;
+      }
+
+      if (
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight"
+      ) {
+        let delta = 0;
+        if (viewMode() === "grid") {
+          const cols = gridColumnCount();
+          if (e.key === "ArrowLeft") delta = -1;
+          else if (e.key === "ArrowRight") delta = 1;
+          else if (e.key === "ArrowUp") delta = -cols;
+          else if (e.key === "ArrowDown") delta = cols;
+        } else {
+          if (e.key === "ArrowUp") delta = -1;
+          else if (e.key === "ArrowDown") delta = 1;
+          else return;
+        }
+        if (delta === 0 || orderedDisplayPaths().length === 0) return;
+        e.preventDefault();
+        const next = moveSelectionByArrow(
+          selection(),
+          orderedDisplayPaths(),
+          delta,
+          e.shiftKey,
+        );
+        setSelection(next);
+        scrollSelectedIndexIntoView(next);
+      }
+    };
+
     window.addEventListener("dragover", onWindowDragOver);
     window.addEventListener("drop", onWindowDrop);
     window.addEventListener("dragend", resetDragState);
     window.addEventListener("blur", resetDragState);
+    window.addEventListener("keydown", onWindowKeyDown);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     const offSpacesList = spacekernel.spaces.subscribe((nextSpaces) => {
@@ -1695,6 +2661,7 @@ export function App() {
       window.removeEventListener("drop", onWindowDrop);
       window.removeEventListener("dragend", resetDragState);
       window.removeEventListener("blur", resetDragState);
+      window.removeEventListener("keydown", onWindowKeyDown);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       clearDismissTimer();
       cancelActiveUpload();
@@ -1708,9 +2675,12 @@ export function App() {
       if (Array.isArray(readyMeta?.mounts)) {
         setMounts(readyMeta.mounts);
       }
+      const prefs = await loadFilesPrefs();
+      savedDesktopViewMode = prefs.desktopViewMode;
+      setSortKey(prefs.sortKey);
+      setSortDir(prefs.sortDir);
       if (!mq.matches) {
-        const prefs = await loadFilesPrefs();
-        if (!mq.matches) setViewMode(prefs.desktopViewMode);
+        setViewMode(prefs.desktopViewMode);
       }
       await refreshVolumesAndPlaces();
       await refreshDir();
@@ -1733,7 +2703,14 @@ export function App() {
     onCleanup(() => ac.abort());
   });
 
-  const hasRawEntries = () => entries().length > 0;
+  const hasRawEntries = () => entries().length > 0 || isRecursiveQueryActive();
+
+  const sortOptions = createMemo(() => [
+    { value: "name" as FilesSortKey, label: dict().sortName },
+    { value: "size" as FilesSortKey, label: dict().sortSize },
+    { value: "kind" as FilesSortKey, label: dict().sortKind },
+  ]);
+
   const folderPolicyOptions = createMemo(() => {
     const opts: Array<{ value: FsWritePolicy; label: string }> = [
       { value: "domain_editors", label: dict().policyEditors },
@@ -1743,6 +2720,18 @@ export function App() {
       opts.push({ value: "managers_only", label: dict().policyManagers });
     }
     return opts;
+  });
+
+  const footerStatusText = createMemo(() => {
+    const t = transferStatus();
+    if (t) return t;
+    if (recursiveSearching()) {
+      return dict().searchingSubfolders(recursiveScanned());
+    }
+    if (isRecursiveQueryActive() && recursiveTruncated()) {
+      return dict().searchTruncatedHint(recursiveScanned());
+    }
+    return null;
   });
 
   return (
@@ -1790,11 +2779,13 @@ export function App() {
           class="@container relative flex min-h-0 min-w-0 flex-1 flex-col bg-ui-surface"
           id="dirPane"
           onDragEnter={(e) => {
+            if (hasInternalFilesDrag(e.dataTransfer)) return;
             if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
             dragDepth++;
             setDragOver(true);
           }}
           onDragOver={(e) => {
+            if (hasInternalFilesDrag(e.dataTransfer)) return;
             if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
             e.preventDefault();
             if (e.dataTransfer) {
@@ -1803,6 +2794,7 @@ export function App() {
             if (!dragOver()) setDragOver(true);
           }}
           onDragLeave={(e) => {
+            if (hasInternalFilesDrag(e.dataTransfer)) return;
             if (!hasFileDrag(e.dataTransfer)) return;
             dragDepth = Math.max(0, dragDepth - 1);
             if (dragDepth === 0) {
@@ -1811,11 +2803,15 @@ export function App() {
             }
           }}
           onDrop={(e) => {
+            if (hasInternalFilesDrag(e.dataTransfer)) {
+              resetDragState();
+              return;
+            }
             handleDropOnTarget(e, cwd(), cwdLabel());
           }}
         >
-          <div class="ns-bar @max-[600px]:h-auto @max-[600px]:min-h-0 @max-[600px]:flex-wrap @max-[600px]:gap-x-2 @max-[600px]:gap-y-1.5 @max-[600px]:px-3 @max-[600px]:py-2">
-            <div class="flex min-w-0 flex-1 items-center gap-1.5 @max-[600px]:basis-full">
+          <div class="ns-bar @max-[720px]:h-auto @max-[720px]:min-h-0 @max-[720px]:flex-wrap @max-[720px]:gap-x-2 @max-[720px]:gap-y-1.5 @max-[720px]:px-3 @max-[720px]:py-2">
+            <div class="flex min-w-0 flex-1 items-center gap-1.5 @max-[720px]:basis-full">
               <NsIconButton
                 size="sm"
                 data-testid="toggle-places-btn"
@@ -1862,7 +2858,7 @@ export function App() {
                       "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[0.6563rem] font-medium whitespace-nowrap",
                       badge().personal
                         ? "bg-ui-primary-container/70 text-ui-on-primary-container"
-                        : "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                        : "bg-ui-warning-container text-ui-on-warning-container",
                     )}
                   >
                     <Show when={badge().personal} fallback={<LockIcon size={10} />}>
@@ -1878,7 +2874,7 @@ export function App() {
               </Show>
             </div>
 
-            <div class="flex shrink-0 items-center gap-2 @max-[600px]:w-full @max-[600px]:gap-1.5">
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5 @max-[720px]:w-full">
               <Show when={canWrite() ? clipboard() : null}>
                 {(clip) => (
                   <div class="ns-anim-pop inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ui-primary/40 bg-ui-primary-container/50 px-2 py-1 text-[0.75rem] text-ui-on-primary-container">
@@ -1892,8 +2888,11 @@ export function App() {
                       }}
                     >
                       <PasteIcon size={13} />
-                      <span>
-                        {dict().pasteShort}: {clip().name}
+                      <span class="max-w-[140px] ns-truncate">
+                        {dict().pasteShort}:{" "}
+                        {clip().items.length === 1
+                          ? clip().items[0]!.name
+                          : dict().pasteCountShort(clip().items.length)}
                       </span>
                     </button>
                     <button
@@ -1909,20 +2908,94 @@ export function App() {
                 )}
               </Show>
 
-              <div class="relative flex items-center @max-[600px]:min-w-0 @max-[600px]:flex-1">
+              <div class="relative flex min-w-0 items-center @max-[720px]:min-w-[140px] @max-[720px]:flex-1">
                 <SearchIcon
                   size={14}
                   strokeWidth={2}
                   class="pointer-events-none absolute left-2.5 text-ui-muted opacity-75"
                 />
                 <input
-                  type="search"
+                  type="text"
+                  role="searchbox"
                   id="fileSearchInput"
-                  class="h-8 w-[156px] rounded-[10px] border border-ui-border bg-ui-surface-low pr-3 pl-8 font-[inherit] text-[0.7813rem] text-ui-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ui-muted focus:w-[200px] focus:border-ui-primary focus:bg-ui-surface @max-[600px]:w-full @max-[600px]:focus:w-full"
+                  class={cn(
+                    "h-8 w-[174px] rounded-[10px] border border-ui-border bg-ui-surface-low pl-8 font-[inherit] text-[0.7813rem] text-ui-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ui-muted focus:w-[216px] focus:border-ui-primary focus:bg-ui-surface @max-[720px]:w-full @max-[720px]:focus:w-full",
+                    filterText().length > 0 ? "pr-[52px]" : "pr-8",
+                  )}
                   value={filterText()}
-                  placeholder={dict().searchPlaceholder}
+                  placeholder={
+                    recursiveSearch()
+                      ? dict().searchRecursivePlaceholder
+                      : dict().searchPlaceholder
+                  }
                   onInput={(e) => setFilterText(e.currentTarget.value)}
                 />
+                <div class="absolute right-1 flex items-center gap-0.5">
+                  <Show when={filterText().length > 0}>
+                    <button
+                      type="button"
+                      data-testid="search-clear-btn"
+                      title={dict().searchClear}
+                      aria-label={dict().searchClear}
+                      class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[7px] text-ui-muted transition hover:bg-ui-surface-high hover:text-ui-ink"
+                      onClick={() => setFilterText("")}
+                    >
+                      <XIcon size={12} strokeWidth={2.2} />
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    data-testid="recursive-search-toggle"
+                    aria-pressed={recursiveSearch()}
+                    title={
+                      recursiveSearch()
+                        ? `${dict().searchRecursiveToggle} (${dict().searchScopeRecursive})`
+                        : `${dict().searchRecursiveToggle} (${dict().searchScopeCurrent})`
+                    }
+                    aria-label={dict().searchRecursiveToggle}
+                    class={cn(
+                      "inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[7px] border-0 transition",
+                      recursiveSearch()
+                        ? "bg-ui-primary-container text-ui-on-primary-container"
+                        : "bg-transparent text-ui-muted hover:bg-ui-surface-high hover:text-ui-ink",
+                    )}
+                    onClick={() => setRecursiveSearch((v) => !v)}
+                  >
+                    <LayersIcon size={13} strokeWidth={2} />
+                  </button>
+                </div>
+              </div>
+
+              <div
+                class="inline-flex h-8 shrink-0 items-center rounded-ui-control border border-ui-border bg-ui-surface-low p-0.5"
+                role="group"
+                aria-label={dict().sortByLabel}
+              >
+                <NsSelect<FilesSortKey>
+                  data-testid="sort-key-select"
+                  aria-label={dict().sortByLabel}
+                  value={sortKey()}
+                  onChange={selectSortKey}
+                  options={sortOptions()}
+                  class="min-w-[82px]"
+                  triggerClass="h-7 min-h-0 gap-1 rounded-[calc(var(--ui-control-radius)-2px)] border-0 bg-transparent px-2 py-0 text-[0.75rem] font-medium whitespace-nowrap text-ui-ink hover:bg-ui-surface-high"
+                />
+                <span class="mx-0.5 h-4 w-px bg-ui-border/80" aria-hidden="true" />
+                <button
+                  type="button"
+                  data-testid="sort-dir-btn"
+                  title={sortDir() === "asc" ? dict().sortAsc : dict().sortDesc}
+                  aria-label={sortDir() === "asc" ? dict().sortAsc : dict().sortDesc}
+                  class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[calc(var(--ui-control-radius)-2px)] border-0 bg-transparent p-0 text-ui-muted transition hover:bg-ui-surface-high hover:text-ui-ink"
+                  onClick={toggleSortDir}
+                >
+                  <Show
+                    when={sortDir() === "asc"}
+                    fallback={<ArrowDownIcon size={14} strokeWidth={2} />}
+                  >
+                    <ArrowUpIcon size={14} strokeWidth={2} />
+                  </Show>
+                </button>
               </div>
 
               <div
@@ -2040,27 +3113,41 @@ export function App() {
               id="entries"
               ref={entriesScrollEl}
               onClick={(e) => {
-                if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
+                if (
+                  (e.target as HTMLElement | null)?.closest(
+                    ".entry-tile, .entry-row, [data-testid='list-column-header']",
+                  )
+                ) {
                   return;
                 }
-                setSelectedPath(null);
+                setSelection(EMPTY_SELECTION);
                 setContextMenu(null);
               }}
               onContextMenu={(e) => {
-                if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
+                if (
+                  (e.target as HTMLElement | null)?.closest(
+                    ".entry-tile, .entry-row, [data-testid='list-column-header']",
+                  )
+                ) {
                   return;
                 }
                 openBgContextMenu(e);
               }}
             >
               <Show
-                when={sortedEntries().length > 0}
+                when={displayItems().length > 0}
                 fallback={
                   <EmptyState
                     icon={<FolderIcon size={24} strokeWidth={1.8} />}
-                    title={hasRawEntries() ? dict().noMatches : dict().emptyFolder}
+                    title={
+                      recursiveSearching()
+                        ? dict().searchingSubfolders(recursiveScanned())
+                        : hasRawEntries()
+                          ? dict().noMatches
+                          : dict().emptyFolder
+                    }
                     actions={
-                      <Show when={canWrite() && !hasRawEntries()}>
+                      <Show when={canWrite() && !hasRawEntries() && !recursiveSearching()}>
                         <>
                           <NsButton
                             variant="tonal"
@@ -2084,6 +3171,20 @@ export function App() {
                   />
                 }
               >
+                <Show when={viewMode() === "list"}>
+                  <ListColumnHeader
+                    sortSpec={sortSpec()}
+                    allSelected={
+                      displayItems().length > 0 &&
+                      selectionCount() >= displayItems().length
+                    }
+                    someSelected={selectionCount() > 0}
+                    dict={dict()}
+                    onToggleSelectAll={handleToggleSelectAll}
+                    onSortColumn={handleSortColumn}
+                  />
+                </Show>
+
                 <div
                   class={cn(
                     "mx-auto w-full shrink-0",
@@ -2099,11 +3200,13 @@ export function App() {
                       <Show
                         when={viewMode() === "grid"}
                         fallback={(() => {
-                          const item = () => sortedEntries()[virtualRow.index];
+                          const displayItem = () => displayItems()[virtualRow.index];
                           return (
-                            <Show when={item()}>
-                              {(entry) => {
-                                const fullPath = () => joinPath(cwd(), entry().name);
+                            <Show when={displayItem()}>
+                              {(dItem) => {
+                                const entry = () => dItem().entry;
+                                const fullPath = () => dItem().fullPath;
+                                const itemParentDir = () => parentFsPath(fullPath());
                                 return (
                                   <div
                                     class="pb-[3px]"
@@ -2124,15 +3227,24 @@ export function App() {
                                     <FileRow
                                       item={entry()}
                                       fullPath={fullPath()}
+                                      relativeDir={dItem().relativeDir}
                                       isAppPkg={false}
                                       canWrite={canWrite()}
+                                      canDrag={
+                                        canWrite() && !isProtectedRemovePath(fullPath())
+                                      }
                                       canExternalOpen={isFilesPartitionPath(fullPath())}
-                                      sublabelOverride={sublabelForEntry(entry())}
-                                      selected={selectedPath() === fullPath()}
+                                      sublabelOverride={sublabelForEntry(
+                                        entry(),
+                                        itemParentDir(),
+                                      )}
+                                      selected={selectedPaths().has(fullPath())}
+                                      selectionActive={selectionActive()}
                                       conflictCount={conflictCounts().get(fullPath())}
                                       isDropTarget={dropTargetFolder()?.path === fullPath()}
                                       dict={dict()}
-                                      onSelect={setSelectedPath}
+                                      onSelectClick={handleSelectClick}
+                                      onToggleSelect={handleToggleSelect}
                                       onOpenDir={(p) => {
                                         navigateToDir(p).catch((err) => {
                                           void showError(err);
@@ -2151,6 +3263,8 @@ export function App() {
                                         void confirmDelete(p, name, isDir);
                                       }}
                                       onContextMenu={openItemContextMenu}
+                                      onItemDragStart={handleItemDragStart}
+                                      onItemDragEnd={handleItemDragEnd}
                                       onFolderDragOver={handleTargetDragOver}
                                       onFolderDragLeave={handleTargetDragLeave}
                                       onFolderDrop={handleDropOnTarget}
@@ -2166,7 +3280,7 @@ export function App() {
                           const rowItems = () => {
                             const cols = gridColumnCount();
                             const start = virtualRow.index * cols;
-                            return sortedEntries().slice(start, start + cols);
+                            return displayItems().slice(start, start + cols);
                           };
                           return (
                             <div
@@ -2187,21 +3301,31 @@ export function App() {
                               }}
                             >
                               <For each={rowItems()}>
-                                {(item) => {
-                                  const fullPath = () => joinPath(cwd(), item.name);
+                                {(dItem) => {
+                                  const fullPath = () => dItem.fullPath;
+                                  const itemParentDir = () => parentFsPath(fullPath());
                                   return (
                                     <FileTile
-                                      item={item}
+                                      item={dItem.entry}
                                       fullPath={fullPath()}
+                                      relativeDir={dItem.relativeDir}
                                       isAppPkg={false}
                                       canWrite={canWrite()}
+                                      canDrag={
+                                        canWrite() && !isProtectedRemovePath(fullPath())
+                                      }
                                       canExternalOpen={isFilesPartitionPath(fullPath())}
-                                      sublabelOverride={sublabelForEntry(item)}
-                                      selected={selectedPath() === fullPath()}
+                                      sublabelOverride={sublabelForEntry(
+                                        dItem.entry,
+                                        itemParentDir(),
+                                      )}
+                                      selected={selectedPaths().has(fullPath())}
+                                      selectionActive={selectionActive()}
                                       conflictCount={conflictCounts().get(fullPath())}
                                       isDropTarget={dropTargetFolder()?.path === fullPath()}
                                       dict={dict()}
-                                      onSelect={setSelectedPath}
+                                      onSelectClick={handleSelectClick}
+                                      onToggleSelect={handleToggleSelect}
                                       onOpenDir={(p) => {
                                         navigateToDir(p).catch((err) => {
                                           void showError(err);
@@ -2214,6 +3338,8 @@ export function App() {
                                         setFileConflict({ fullPath: p, name: it.name });
                                       }}
                                       onContextMenu={openItemContextMenu}
+                                      onItemDragStart={handleItemDragStart}
+                                      onItemDragEnd={handleItemDragEnd}
                                       onFolderDragOver={handleTargetDragOver}
                                       onFolderDragLeave={handleTargetDragLeave}
                                       onFolderDrop={handleDropOnTarget}
@@ -2232,11 +3358,36 @@ export function App() {
             </div>
 
             <DropOverlay
-              visible={dragOver() && dropTargetFolder() === null}
+              visible={
+                dragOver() && !internalDragActive() && dropTargetFolder() === null
+              }
               targetLabel={cwdLabel()}
               dict={dict()}
             />
           </div>
+
+          <SelectionActionBar
+            selectedCount={selectionCount()}
+            totalCount={displayItems().length}
+            canWrite={canWrite()}
+            canTransfer={transferableSelectedItems().length > 0}
+            canExport={
+              isFilesPartitionPath(cwd()) && transferableSelectedItems().length > 0
+            }
+            canDelete={deletableSelectedItems().length > 0}
+            busy={transferStatus() !== null}
+            dict={dict()}
+            onSelectAll={() => setSelection(selectAllPaths(orderedDisplayPaths()))}
+            onCopy={copySelectedItems}
+            onCut={cutSelectedItems}
+            onExport={() => {
+              void exportSelectionToDevice();
+            }}
+            onDelete={() => {
+              void confirmDeleteSelection();
+            }}
+            onClear={() => setSelection(EMPTY_SELECTION)}
+          />
 
           <UploadProgressCard
             progress={uploadProgress()}
@@ -2256,13 +3407,17 @@ export function App() {
 
           <footer
             class={cn(
-              "flex h-7 shrink-0 items-center justify-between border-t border-ui-border/60 bg-transparent px-3.5 text-[0.7188rem] text-ui-muted",
-              !transferStatus() && "max-[540px]:hidden",
+              "flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ui-border/60 bg-transparent px-3.5 text-[0.7188rem] text-ui-muted",
+              !footerStatusText() && "max-[540px]:hidden",
             )}
           >
-            <span class="max-[540px]:hidden">{dict().itemsCount(sortedEntries().length)}</span>
-            <Show when={transferStatus()}>
-              {(msg) => <span class="ns-truncate font-medium text-ui-primary">{msg()}</span>}
+            <span class="max-[540px]:hidden">
+              {dict().itemsCount(displayItems().length)}
+            </span>
+            <Show when={footerStatusText()}>
+              {(msg) => (
+                <span class="ns-truncate font-medium text-ui-primary">{msg()}</span>
+              )}
             </Show>
           </footer>
         </section>
@@ -2272,6 +3427,11 @@ export function App() {
         target={contextMenu()}
         canWrite={canWrite()}
         canExportCurrentFolder={isFilesPartitionPath(cwd())}
+        selectedCount={selectionCount()}
+        canExportSelected={
+          isFilesPartitionPath(cwd()) && transferableSelectedItems().length > 0
+        }
+        canTransferSelected={transferableSelectedItems().length > 0}
         clipboard={clipboard()}
         isPinnedFolder={isPinnedFolder}
         conflictCountFor={(p) => conflictCounts().get(p) ?? 0}
@@ -2288,6 +3448,9 @@ export function App() {
         onExportItem={(item, fullPath) => {
           void exportItemToDevice(item, fullPath);
         }}
+        onExportSelection={() => {
+          void exportSelectionToDevice();
+        }}
         onExportCurrentFolder={() => {
           void exportCurrentFolderToDevice();
         }}
@@ -2301,11 +3464,19 @@ export function App() {
           void togglePinFolder(p, name);
         }}
         onCopy={(item, fullPath) => {
-          setClipboard({ mode: "copy", sourcePath: fullPath, name: item.name });
+          setClipboard({
+            mode: "copy",
+            items: [{ sourcePath: fullPath, name: item.name, kind: item.kind }],
+          });
         }}
         onCut={(item, fullPath) => {
-          setClipboard({ mode: "move", sourcePath: fullPath, name: item.name });
+          setClipboard({
+            mode: "move",
+            items: [{ sourcePath: fullPath, name: item.name, kind: item.kind }],
+          });
         }}
+        onCopySelection={copySelectedItems}
+        onCutSelection={cutSelectedItems}
         onPaste={() => {
           void handlePasteClipboard();
         }}
@@ -2314,6 +3485,9 @@ export function App() {
         }}
         onDelete={(p, name, isDir) => {
           void confirmDelete(p, name, isDir);
+        }}
+        onDeleteSelection={() => {
+          void confirmDeleteSelection();
         }}
         onNewFile={() => {
           void promptNewFile();
@@ -2346,9 +3520,15 @@ export function App() {
       />
 
       <ConflictModal
-        conflict={uploadConflict()?.info ?? null}
+        conflict={uploadConflict()?.info ?? transferConflict()?.info ?? null}
         dict={dict()}
-        onResolve={resolveActiveConflict}
+        onResolve={(choice) => {
+          if (uploadConflict()) {
+            resolveActiveConflict(choice);
+          } else {
+            resolveTransferConflict(choice);
+          }
+        }}
       />
 
       <div id="modalRoot">
