@@ -102,6 +102,47 @@ export interface NodeStatus {
   endpointHex: string;
   addrs: string[];
   defaultDisplayName: string | null;
+  connectedPeers?: number;
+  knownPeers?: number;
+}
+
+export type DomainSyncPhaseKind =
+  | "idle"
+  | "waitingPeer"
+  | "waitingHost"
+  | "connecting"
+  | "syncingMetadata"
+  | "syncingBodies";
+
+export interface DomainSyncProgressInfo {
+  domainHex: string;
+  phase: DomainSyncPhaseKind;
+  metaDone: number;
+  metaTotal: number;
+  filesDone: number;
+  filesTotal: number;
+  bytesDone: number;
+  bytesTotal: number;
+}
+
+export type InvitationClaimPhaseKind = "pendingHost" | "admitted" | "rejected";
+
+export interface InvitationClaimedInfo {
+  invitationHex: string;
+  domainHex: string;
+  phase: InvitationClaimPhaseKind;
+  hintSpaceName: string | null;
+}
+
+export interface PendingInvitationInfo {
+  invitationHex: string;
+  domainHex: string;
+  spaceHex: string | null;
+  hintSpaceName: string | null;
+  role: GrantableRoleKind;
+  phase: InvitationClaimPhaseKind;
+  expiresAtUnixSecs: number | null;
+  inviterHex: string;
 }
 
 export interface SpaceInfo {
@@ -223,6 +264,13 @@ export interface NativeSpawnedInstanceResult {
   eventJson: string;
 }
 
+export interface NativeCommittedOpenResult {
+  outcome:
+    | { kind: "reusedExisting"; value: { pid: number } }
+    | { kind: "spawnedNew"; value: NativeSpawnedSurface };
+  target: OpenTargetInfo;
+}
+
 export interface WatchEvent {
   kind:
     | "hostChanged"
@@ -324,6 +372,7 @@ export interface HostInvokeResponse<T = unknown> {
 
 export interface NativeUiRpcRequest {
   requestId: string;
+  nodeId?: number;
   pid: number;
   method: string;
   params: Record<string, unknown>;
@@ -511,9 +560,28 @@ export interface HostBridge {
     isDark: boolean;
     env: Record<string, unknown>;
   }): Promise<NativeSpawnedInstanceResult>;
-  closeNativeSurface?(pid: number): Promise<void>;
-  pushNativeEvent?(pid: number, eventName: string, payload: Record<string, unknown>): Promise<void>;
+  commitNativeOpen?(args: {
+    nodeId: number;
+    callerPid: number;
+    desktopPid: number;
+    path: string;
+    action: "view" | "edit";
+    targetAppId: string;
+    targetSourceSpaceHex: string | null;
+    saveBinding?: Record<string, unknown> | null;
+    tokens: Record<string, string>;
+    isDark: boolean;
+    env: Record<string, unknown>;
+  }): Promise<NativeCommittedOpenResult>;
+  closeNativeSurface?(nodeId: number, pid: number): Promise<void>;
+  pushNativeEvent?(
+    nodeId: number,
+    pid: number,
+    eventName: string,
+    payload: Record<string, unknown>,
+  ): Promise<void>;
   updateNativeTokens?(args: {
+    nodeId?: number;
     tokens: Record<string, string>;
     isDark: boolean;
     env: Record<string, unknown>;

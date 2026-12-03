@@ -523,8 +523,7 @@ export type HostSecurityAction =
   | "accounts"
   | "devices_pairing"
   | "rename_account"
-  | "remove_account"
-  | "lock";
+  | "remove_account";
 
 export type HostThemeMode = "system" | "light" | "dark";
 export type HostLocalePref = "system" | "en_US" | "zh_CN";

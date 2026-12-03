@@ -5,6 +5,7 @@ import {
   type HostBridge,
   HostClientError,
   type HostInvokeResponse,
+  type NativeCommittedOpenResult,
   type NativeSpawnedInstanceResult,
   type NativeSpawnedSurface,
   type NativeUiRpcRequest,
@@ -124,16 +125,34 @@ export class TauriHostBridge implements HostBridge {
     return tauriInvoke<NativeSpawnedInstanceResult>("origin_spawn_instance", { req: args });
   }
 
-  async closeNativeSurface(pid: number): Promise<void> {
-    await tauriInvoke("origin_close_surface", { pid });
+  async commitNativeOpen(args: {
+    nodeId: number;
+    callerPid: number;
+    desktopPid: number;
+    path: string;
+    action: "view" | "edit";
+    targetAppId: string;
+    targetSourceSpaceHex: string | null;
+    saveBinding?: Record<string, unknown> | null;
+    tokens: Record<string, string>;
+    isDark: boolean;
+    env: Record<string, unknown>;
+  }): Promise<NativeCommittedOpenResult> {
+    return tauriInvoke<NativeCommittedOpenResult>("origin_commit_open", { req: args });
+  }
+
+  async closeNativeSurface(nodeId: number, pid: number): Promise<void> {
+    await tauriInvoke("origin_close_surface", { nodeId, pid });
   }
 
   async pushNativeEvent(
+    nodeId: number,
     pid: number,
     eventName: string,
     payload: Record<string, unknown>,
   ): Promise<void> {
     await tauriInvoke("origin_push_event", {
+      nodeId,
       pid,
       eventName,
       payloadJson: JSON.stringify(payload),
@@ -141,6 +160,7 @@ export class TauriHostBridge implements HostBridge {
   }
 
   async updateNativeTokens(args: {
+    nodeId?: number;
     tokens: Record<string, string>;
     isDark: boolean;
     env: Record<string, unknown>;
@@ -182,6 +202,7 @@ export class TauriHostBridge implements HostBridge {
   async onNativeUiRpc(handler: (req: NativeUiRpcRequest) => void): Promise<() => void> {
     const unlisten = await tauriListen<{
       requestId: string;
+      nodeId?: number;
       pid: number;
       method: string;
       paramsJson: string;
@@ -198,6 +219,7 @@ export class TauriHostBridge implements HostBridge {
       }
       handler({
         requestId: ev.payload.requestId,
+        nodeId: ev.payload.nodeId,
         pid: ev.payload.pid,
         method: ev.payload.method,
         params,

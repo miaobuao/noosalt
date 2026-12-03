@@ -13,11 +13,13 @@ import type {
   PermissionPromptRequest,
   PermissionPromptResult,
 } from "./modalTypes.ts";
+import { describePermissionTarget, resolveLocalizedAppName } from "./permissionLabels.ts";
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
 
 export interface PermissionGrantDialogProps {
   request: PermissionPromptRequest | null;
   spaces: SpaceInfo[];
+  locale: "en" | "zh";
   messages: HostMessageDict;
   onDecide: (result: PermissionPromptResult) => void;
 }
@@ -32,16 +34,12 @@ export function formatPermissionTarget(target: PermissionTargetInput): string {
   return `handle:${target.handleId}`;
 }
 
-function resolveProviderName(p: ServiceProviderCandidateInfo): string {
-  return p.name.en || Object.values(p.name)[0] || p.appId;
-}
-
 export function PermissionGrantDialog(props: PermissionGrantDialogProps) {
   const [selectedProvider, setSelectedProvider] = createSignal<ServiceProviderCandidateInfo | null>(
     null,
   );
   const [providerMenuOpen, setProviderMenuOpen] = createSignal(false);
-  const [spaceScope, setSpaceScope] = createSignal<"all" | "selected">("all");
+  const [spaceScope, setSpaceScope] = createSignal<"all" | "selected">("selected");
   const [selectedSpaceHexes, setSelectedSpaceHexes] = createSignal<string[]>([]);
 
   createEffect(() => {
@@ -58,8 +56,15 @@ export function PermissionGrantDialog(props: PermissionGrantDialogProps) {
     } else {
       setSelectedProvider(null);
     }
-    setSpaceScope("all");
-    setSelectedSpaceHexes(props.spaces.map((s) => s.spaceHex));
+    const personal = props.spaces.find((s) => s.isPersonal);
+    const defaultSpace = personal ?? props.spaces[0] ?? null;
+    if (defaultSpace) {
+      setSpaceScope("selected");
+      setSelectedSpaceHexes([defaultSpace.spaceHex]);
+    } else {
+      setSpaceScope("all");
+      setSelectedSpaceHexes([]);
+    }
   });
 
   const isMountTarget = () =>
@@ -179,11 +184,14 @@ export function PermissionGrantDialog(props: PermissionGrantDialogProps) {
                 >
                   {props.messages.permissionTargetLabel}
                 </div>
+                <div class="text-sm font-medium leading-snug" style={{ color: "var(--ui-ink)" }}>
+                  {describePermissionTarget(req().target, props.locale).label}
+                </div>
                 <div
-                  class="host-mono text-sm font-medium break-all"
-                  style={{ color: "var(--ui-ink)" }}
+                  class="host-mono text-xs break-all"
+                  style={{ color: "var(--ui-muted)" }}
                 >
-                  {formatPermissionTarget(req().target)}
+                  {describePermissionTarget(req().target, props.locale).technical}
                 </div>
               </div>
             </div>
@@ -208,7 +216,13 @@ export function PermissionGrantDialog(props: PermissionGrantDialogProps) {
                   onClick={() => setProviderMenuOpen((v) => !v)}
                 >
                   <span>
-                    {selectedProvider() ? resolveProviderName(selectedProvider()!) : ""}
+                    {selectedProvider()
+                      ? resolveLocalizedAppName(
+                          selectedProvider()!.name,
+                          props.locale,
+                          selectedProvider()!.appId,
+                        )
+                      : ""}
                   </span>
                   <ChevronDown size={16} />
                 </button>
@@ -240,7 +254,9 @@ export function PermissionGrantDialog(props: PermissionGrantDialogProps) {
                             setProviderMenuOpen(false);
                           }}
                         >
-                          <span class="font-medium">{resolveProviderName(provider)}</span>
+                          <span class="font-medium">
+                            {resolveLocalizedAppName(provider.name, props.locale, provider.appId)}
+                          </span>
                           <span class="host-mono text-xs" style={{ color: "var(--ui-muted)" }}>
                             {provider.appId}
                           </span>
@@ -342,6 +358,7 @@ export function PermissionGrantDialog(props: PermissionGrantDialogProps) {
 
 export interface HostPermissionConfirmDialogProps {
   request: HostPermissionConfirmRequest | null;
+  locale: "en" | "zh";
   messages: HostMessageDict;
   onResolve: (confirmed: boolean) => void;
 }
@@ -351,7 +368,7 @@ export function HostPermissionConfirmDialog(props: HostPermissionConfirmDialogPr
     if (d === "grantPersistent") return props.messages.allowAlways;
     if (d === "grantSession") return props.messages.allowSession;
     if (d === "deny") return props.messages.deny;
-    return "Ask";
+    return props.messages.askDecision;
   };
 
   return (
@@ -389,13 +406,31 @@ export function HostPermissionConfirmDialog(props: HostPermissionConfirmDialogPr
       }
     >
       <Show when={props.request}>
-        {(req) => (
-          <p class="text-sm leading-relaxed" style={{ color: "var(--ui-ink)" }}>
-            Change <span class="host-mono font-medium">{formatPermissionTarget(req().target)}</span>{" "}
-            for <span class="font-semibold">{req().appName}</span> to{" "}
-            <span class="font-semibold">{decisionLabel(req().decision)}</span>?
-          </p>
-        )}
+        {(req) => {
+          const targetDesc = () => describePermissionTarget(req().target, props.locale);
+          const bodyText = () =>
+            props.messages.hostPermConfirmTemplate
+              .replace("{target}", targetDesc().label)
+              .replace("{app}", req().appName)
+              .replace("{decision}", decisionLabel(req().decision));
+          return (
+            <div class="space-y-2">
+              <p class="text-sm leading-relaxed" style={{ color: "var(--ui-ink)" }}>
+                {bodyText()}
+              </p>
+              <div
+                class="host-mono text-xs break-all rounded-lg px-2.5 py-1.5 border"
+                style={{
+                  background: "var(--ui-surface-low)",
+                  "border-color": "var(--ui-border)",
+                  color: "var(--ui-muted)",
+                }}
+              >
+                {targetDesc().technical}
+              </div>
+            </div>
+          );
+        }}
       </Show>
     </TopLayerDialog>
   );
