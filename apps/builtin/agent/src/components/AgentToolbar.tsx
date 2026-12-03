@@ -189,7 +189,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
                       onCreateWorkspace={s().openCreateWorkspaceModal}
                       onEditWorkspace={s().openEditWorkspaceModal}
                       onDeleteWorkspace={(wsId) =>
-                        void s().deleteWorkspaceById(wsId)
+                        s().requestDeleteWorkspace(wsId)
                       }
                       onRemountWorkspace={(wsId) =>
                         void s().remountMissingWorkspaceFolders(wsId)

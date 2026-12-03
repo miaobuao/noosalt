@@ -23,6 +23,7 @@ import {
   DownloadIcon,
   EmptyState,
   NsButton,
+  NsDialog,
   NsIconButton,
   NsTabs,
   NsTabsContent,
@@ -113,6 +114,11 @@ export function App() {
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [noticeMsg, setNoticeMsg] = createSignal<string | null>(null);
   const [selectedPkgKey, setSelectedPkgKey] = createSignal<string | null>(null);
+  const [pendingUninstall, setPendingUninstall] = createSignal<{
+    appId: string;
+    sourceSpaceHex: string | null;
+    displayName: string;
+  } | null>(null);
 
   let searchInputEl: HTMLInputElement | undefined;
   let reconcilingBindings = false;
@@ -543,6 +549,79 @@ export function App() {
     });
   }
 
+  async function handleOpenApp(
+    appId: string,
+    sourceSpaceHex: string | null,
+  ): Promise<void> {
+    if (busy()) return;
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const capability = `srv:connect:${CONTRACT_SURFACE_WM}`;
+      const queryRes = await spacekernel.permissions.query({
+        kind: "capability",
+        key: capability,
+      });
+      if (queryRes.state === "prompt") {
+        const reqRes = await spacekernel.permissions.request({
+          kind: "capability",
+          key: capability,
+        });
+        if (reqRes.state !== "granted") return;
+      } else if (queryRes.state === "denied") {
+        const err = new Error(`permission denied: ${capability}`) as Error & {
+          code: string;
+        };
+        err.name = "SpaceKernelError";
+        err.code = "PermissionDenied";
+        throw err;
+      }
+      const conn = await spacekernel.srv.connect({
+        kind: "contract",
+        contract: CONTRACT_SURFACE_WM,
+      });
+      try {
+        await conn.call("launchApp", {
+          appId,
+          ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
+        });
+      } finally {
+        await conn.close().catch(() => {});
+      }
+    } catch (err) {
+      reportError(err);
+    }
+  }
+
+  function requestUninstall(appId: string, sourceSpaceHex: string | null): void {
+    const pkg = catalog().find(
+      (p) => p.appId === appId && (p.sourceSpaceHex ?? null) === sourceSpaceHex,
+    );
+    const displayName = pkg
+      ? resolveLocalizedText(pkg.name, locale(), pkg.appId)
+      : appId;
+    setPendingUninstall({ appId, sourceSpaceHex, displayName });
+  }
+
+  function confirmUninstallNow(): void {
+    const target = pendingUninstall();
+    setPendingUninstall(null);
+    if (!target) return;
+    const { appId: id, sourceSpaceHex } = target;
+    void runAction(async () => {
+      await spacekernel.pkg.uninstall(
+        id,
+        sourceSpaceHex ? { sourceSpaceHex } : undefined,
+      );
+      const pHex = personalSpaceHex();
+      if (pHex) {
+        await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
+          recordUninstalledInDoc(doc, id, sourceSpaceHex),
+        ).catch(() => {});
+      }
+    });
+  }
+
   const makeCardActions = () => ({
     busy: busy(),
     dict: dict(),
@@ -550,6 +629,9 @@ export function App() {
     activeDesktopPackageId: activeDesktopPackageId(),
     activeDesktopSourceSpaceHex: activeDesktopSourceSpaceHex(),
     onSelect: (pkg: PackageSummary) => setSelectedPkgKey(packageKey(pkg)),
+    onOpen: (id: string, sourceSpaceHex: string | null) => {
+      void handleOpenApp(id, sourceSpaceHex);
+    },
     onInstall: (id: string, sourceSpaceHex: string | null) => {
       void runAction(async () => {
         const pkg = catalog().find(
@@ -583,18 +665,7 @@ export function App() {
       );
     },
     onUninstall: (id: string, sourceSpaceHex: string | null) => {
-      void runAction(async () => {
-        await spacekernel.pkg.uninstall(
-          id,
-          sourceSpaceHex ? { sourceSpaceHex } : undefined,
-        );
-        const pHex = personalSpaceHex();
-        if (pHex) {
-          await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
-            recordUninstalledInDoc(doc, id, sourceSpaceHex),
-          ).catch(() => {});
-        }
-      });
+      requestUninstall(id, sourceSpaceHex);
     },
   });
 
@@ -977,6 +1048,7 @@ export function App() {
           setSelectedPkgKey(null);
           setNoticeMsg(null);
         }}
+        onOpen={(id, src) => void handleOpenApp(id, src)}
         onInstall={(id, src) => makeCardActions().onInstall(id, src)}
         onUpdate={(id, src) => makeCardActions().onUpdate(id, src)}
         onUninstall={(id, src) => makeCardActions().onUninstall(id, src)}
@@ -984,6 +1056,42 @@ export function App() {
           void handlePublishToSpace(pkg, targetHex)
         }
       />
+
+      <NsDialog
+        open={pendingUninstall() !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingUninstall(null);
+        }}
+        title={dict().uninstallConfirmTitle}
+        size="sm"
+        closeLabel={dict().close}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              onClick={() => setPendingUninstall(null)}
+            >
+              {dict().cancel}
+            </NsButton>
+            <NsButton
+              variant="danger"
+              size="sm"
+              data-testid="store-confirm-uninstall-btn"
+              disabled={busy()}
+              onClick={() => confirmUninstallNow()}
+            >
+              {dict().uninstall}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {pendingUninstall()
+            ? dict().uninstallConfirmBody(pendingUninstall()!.displayName)
+            : ""}
+        </p>
+      </NsDialog>
     </NsTabs>
   );
 }

@@ -12,6 +12,11 @@ export const markdownEn = {
   saveCopy: "Save Copy…",
   saving: "Saving…",
   reload: "Reload",
+  cancel: "Cancel",
+  reloadConfirmTitle: "Discard unsaved edits and reload?",
+  reloadConfirmBody:
+    "Reloading will replace your unsaved local edits with the latest synced version. You can save a copy first if you want to keep both.",
+  reloadConfirmAction: "Discard & Reload",
   retry: "Retry",
   unsaved: "Unsaved changes",
   readOnly: "Read-only",

@@ -8,8 +8,13 @@ export const storeEn = {
   statusInstalled: "Installed",
   statusUpdate: "Update",
   install: "Install",
+  open: "Open",
   update: "Update",
   uninstall: "Uninstall",
+  cancel: "Cancel",
+  uninstallConfirmTitle: "Uninstall application?",
+  uninstallConfirmBody: (name: string) =>
+    `Uninstall "${name}"? Its default bindings will be cleared; data stored in Spaces will not be deleted.`,
   useAsDesktop: "Set Desktop",
   activeDesktop: "Active Desktop",
   resetDesktop: "Reset Desktop",

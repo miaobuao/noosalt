@@ -53,6 +53,10 @@ export const zh: WorkbenchDict = {
   spaceAliasPlaceholder: "输入自定义显示名称...",
   spaceActions: "空间选项",
   save: "保存",
+  cancel: "取消",
+  unsavedCloseTitle: "放弃未保存的更改？",
+  unsavedCloseBody: (name: string) => `“${name}”有尚未保存的更改，关闭窗口后这些更改将会丢失。`,
+  discardAndClose: "放弃并关闭",
   qsNavigateHint: "切换",
   qsOpenHint: "打开",
 };

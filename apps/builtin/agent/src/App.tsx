@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { Dialog, UndoIcon } from "@spacekernel/ui";
+import { Dialog, NsButton, NsDialog, UndoIcon } from "@spacekernel/ui";
 import type { ApprovalRequestRecord } from "./domain/types";
 import { AgentSettingsView } from "./components/AgentSettingsView";
 import { AgentToolbar } from "./components/AgentToolbar";
@@ -75,7 +75,7 @@ export function App() {
                 onNewChatInWorkspace={(wsId) => s.startNewChatInWorkspace(wsId)}
                 onCreateWorkspace={s.openCreateWorkspaceModal}
                 onEditWorkspace={s.openEditWorkspaceModal}
-                onDeleteWorkspace={(wsId) => void s.deleteWorkspaceById(wsId)}
+                onDeleteWorkspace={(wsId) => s.requestDeleteWorkspace(wsId)}
                 onRemountWorkspace={(wsId) =>
                   void s.remountMissingWorkspaceFolders(wsId)
                 }
@@ -179,8 +179,43 @@ export function App() {
         onPickSpaceFolder={s.pickSpaceFolderForWorkspace}
         onRemountSpaceFolder={s.remountWorkspaceFolder}
         onSubmit={s.submitWorkspaceModal}
-        onDelete={s.deleteWorkspaceById}
+        onDelete={s.requestDeleteWorkspace}
       />
+
+      <NsDialog
+        open={s.pendingDeleteWorkspace() !== null}
+        onOpenChange={(open) => {
+          if (!open) s.cancelDeleteWorkspace();
+        }}
+        title={t().confirmDeleteWorkspaceTitle}
+        size="sm"
+        closeLabel={t().dismissLabel}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              onClick={() => s.cancelDeleteWorkspace()}
+            >
+              {t().cancelAction}
+            </NsButton>
+            <NsButton
+              variant="danger"
+              size="sm"
+              data-testid="confirm-delete-workspace-btn"
+              onClick={() => void s.confirmDeleteWorkspace()}
+            >
+              {t().deleteLabel}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {s.pendingDeleteWorkspace()
+            ? t().confirmDeleteWorkspaceBody(s.pendingDeleteWorkspace()!.name)
+            : ""}
+        </p>
+      </NsDialog>
 
       <Show when={!s.effectiveSidebarOpen() ? s.undoToast() : null}>
         {(toast) => (

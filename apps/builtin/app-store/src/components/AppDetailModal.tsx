@@ -33,6 +33,7 @@ export interface AppDetailModalProps {
   activeDesktopPackageId?: string | null;
   activeDesktopSourceSpaceHex?: string | null;
   onClose: () => void;
+  onOpen?: (appId: string, sourceSpaceHex: string | null) => void;
   onInstall: (appId: string, sourceSpaceHex: string | null) => void;
   onUpdate: (appId: string, sourceSpaceHex: string | null) => void;
   onUninstall: (appId: string, sourceSpaceHex: string | null) => void;
@@ -74,6 +75,17 @@ export function AppDetailModal(props: AppDetailModalProps) {
       (!srcSpaceHex() ||
         !props.activeDesktopSourceSpaceHex ||
         props.activeDesktopSourceSpaceHex === srcSpaceHex())
+    );
+  });
+  const canOpenSurface = createMemo(() => {
+    const p = pkg();
+    if (!p || isActiveDesktop()) return false;
+    const units = p.units || [];
+    if (units.length === 0) return Boolean(p.entry);
+    return units.some(
+      (u) =>
+        u.kind === "Surface" &&
+        !(u.provides || []).includes(CONTRACT_SURFACE_WM),
     );
   });
 
@@ -177,6 +189,30 @@ export function AppDetailModal(props: AppDetailModalProps) {
                           }
                         >
                           {props.dict.update}
+                        </NsButton>
+                      </Show>
+                      <Show
+                        when={
+                          canOpenSurface() &&
+                          props.onOpen &&
+                          (item().installStatus === "Installed" ||
+                            item().installStatus === "UpdateAvailable")
+                        }
+                      >
+                        <NsButton
+                          variant={
+                            item().installStatus === "Installed"
+                              ? "primary"
+                              : "tonal"
+                          }
+                          class="min-h-[32px] rounded-full px-4 text-[0.7813rem] font-semibold"
+                          data-testid="detail-open-app-btn"
+                          disabled={props.busy}
+                          onClick={() =>
+                            props.onOpen?.(item().appId, srcSpaceHex())
+                          }
+                        >
+                          {props.dict.open}
                         </NsButton>
                       </Show>
                       <Show

@@ -11,6 +11,7 @@ import {
   isVersionTooNewError,
   memberAvatarPath,
   resolveHostAssetMedia,
+  resolveLocalizedText,
   type CompositorEvent,
   type CompositorFrameCommit,
   type CompositorViewportInfo,
@@ -28,6 +29,7 @@ import {
   type SurfaceTransitionSpec,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
+import { NsButton, NsDialog } from "@spacekernel/ui";
 import { AppDock } from "./components/AppDock";
 import { AppDrawer } from "./components/AppDrawer";
 import { PinnedPane } from "./components/PinnedPane";
@@ -185,6 +187,11 @@ export default function App() {
   const [appDrawerOpen, setAppDrawerOpen] = createSignal(false);
   const [dockMenuOpen, setDockMenuOpen] = createSignal(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = createSignal(false);
+  const [pendingDirtyClose, setPendingDirtyClose] = createSignal<{
+    instanceId: string;
+    surfaceId: SurfaceId;
+    title: string;
+  } | null>(null);
   const [dragActive, setDragActive] = createSignal(false);
   const [dragPreview, setDragPreview] = createSignal<DragPreviewTarget | null>(null);
   const [activeTarget, setActiveTarget] = createSignal<SurfaceId | "wm" | "host" | null>(
@@ -500,7 +507,8 @@ export default function App() {
     const specs: SurfaceFrameSpec[] = [];
     const seen = new Set<SurfaceId>();
     const bySurface = instancesBySurface();
-    const isOverlayBlocking = quickSwitcherOpen() || appDrawerOpen();
+    const isOverlayBlocking =
+      quickSwitcherOpen() || appDrawerOpen() || pendingDirtyClose() !== null;
     const vp = viewport();
     const relayoutTransition = planRelayoutTransition(dragActive());
 
@@ -665,7 +673,11 @@ export default function App() {
       }
     }
 
-    const isMenu = quickSwitcherOpen() || appDrawerOpen() || dockMenuOpen();
+    const isMenu =
+      quickSwitcherOpen() ||
+      appDrawerOpen() ||
+      dockMenuOpen() ||
+      pendingDirtyClose() !== null;
     const isDrag = dragActive();
     let overlaySession: OverlaySession | null = null;
     if (isMenu) {
@@ -1203,7 +1215,10 @@ export default function App() {
       setActiveTarget(ev.activeTarget);
       if (
         ev.activeTarget === "wm" &&
-        (dockMenuOpen() || appDrawerOpen() || quickSwitcherOpen()) &&
+        (dockMenuOpen() ||
+          appDrawerOpen() ||
+          quickSwitcherOpen() ||
+          pendingDirtyClose() !== null) &&
         !activeOverlaySession
       ) {
         scheduleFrameCommit();
@@ -1228,6 +1243,7 @@ export default function App() {
       setQuickSwitcherOpen(false);
       setAppDrawerOpen(false);
       setDockMenuOpen(false);
+      setPendingDirtyClose(null);
       setDragActive(false);
       scheduleFrameCommit();
     } else if (ev.kind === "shortcut_triggered") {
@@ -1255,10 +1271,16 @@ export default function App() {
         if (sid) void handleCloseSurface(sid);
       }
     } else if (ev.kind === "system_back_triggered") {
-      if (quickSwitcherOpen() || appDrawerOpen() || dockMenuOpen()) {
+      if (
+        quickSwitcherOpen() ||
+        appDrawerOpen() ||
+        dockMenuOpen() ||
+        pendingDirtyClose() !== null
+      ) {
         setQuickSwitcherOpen(false);
         setAppDrawerOpen(false);
         setDockMenuOpen(false);
+        setPendingDirtyClose(null);
         scheduleFrameCommit();
       } else if (compact()) {
         const leavingSid = compactActiveSurfaceId();
@@ -1280,7 +1302,12 @@ export default function App() {
   async function handleLaunchApp(
     appId: string,
     spaceHex: string | null,
-    opts?: { split?: boolean; pin?: boolean; originRect?: Rect },
+    opts?: {
+      split?: boolean;
+      pin?: boolean;
+      originRect?: Rect;
+      sourceSpaceHex?: string | null;
+    },
   ): Promise<void> {
     const originRect = opts?.originRect;
     setAppDrawerOpen(false);
@@ -1291,7 +1318,12 @@ export default function App() {
     if (!launchDomainHex) return;
 
     if (!opts?.split && !opts?.pin) {
-      const existing = windowInstances().find((inst) => inst.appId === appId);
+      const existing = windowInstances().find(
+        (inst) =>
+          inst.appId === appId &&
+          (!opts?.sourceSpaceHex ||
+            inst.sourceSpaceHex === opts.sourceSpaceHex),
+      );
       if (existing) {
         handleFocusSurface(existing.surfaceId, originRect);
         return;
@@ -1311,6 +1343,7 @@ export default function App() {
       const res = await api.wm.launch({
         appId,
         domainHex: launchDomainHex,
+        ...(opts?.sourceSpaceHex ? { sourceSpaceHex: opts.sourceSpaceHex } : {}),
         focus: true,
       });
       applyInstanceUpsert(res.instance, res.grantId, res.controlEpoch, {
@@ -1376,11 +1409,9 @@ export default function App() {
     scheduleFrameCommit();
   }
 
-  async function handleCloseSurface(surfaceId: SurfaceId): Promise<void> {
-    const inst = instancesBySurface().get(surfaceId);
-    if (!inst) return;
-    applyInstanceClosed(inst.instanceId, surfaceId);
-    lastOriginRectBySurface.delete(surfaceId);
+  async function closeInstanceNow(inst: InstanceRecord): Promise<void> {
+    applyInstanceClosed(inst.instanceId, inst.surfaceId);
+    lastOriginRectBySurface.delete(inst.surfaceId);
     try {
       await api.wm.close(inst.instanceId);
     } catch {
@@ -1388,16 +1419,37 @@ export default function App() {
     }
   }
 
+  async function requestCloseInstance(
+    inst: InstanceRecord,
+    force = false,
+  ): Promise<void> {
+    if (!force && inst.windowDirty) {
+      setAppDrawerOpen(false);
+      setDockMenuOpen(false);
+      setQuickSwitcherOpen(false);
+      setPendingDirtyClose({
+        instanceId: inst.instanceId,
+        surfaceId: inst.surfaceId,
+        title:
+          inst.windowTitle?.trim() ||
+          resolveLocalizedText(inst.name, locale(), inst.appId),
+      });
+      scheduleFrameCommit();
+      return;
+    }
+    await closeInstanceNow(inst);
+  }
+
+  async function handleCloseSurface(surfaceId: SurfaceId): Promise<void> {
+    const inst = instancesBySurface().get(surfaceId);
+    if (!inst) return;
+    await requestCloseInstance(inst);
+  }
+
   async function handleCloseInstance(instanceId: string): Promise<void> {
     const inst = instancesById().get(instanceId);
     if (!inst) return;
-    applyInstanceClosed(instanceId, inst.surfaceId);
-    lastOriginRectBySurface.delete(inst.surfaceId);
-    try {
-      await api.wm.close(instanceId);
-    } catch {
-      // Already closed.
-    }
+    await requestCloseInstance(inst);
   }
 
   function handleHostAction(action: HostSecurityAction): void {
@@ -1425,6 +1477,7 @@ export default function App() {
       quickSwitcherOpen() ||
       appDrawerOpen() ||
       dockMenuOpen() ||
+      pendingDirtyClose() !== null ||
       (compact() && workspace().activeNavEntryId !== null);
     api.compositor.setCanHandleBack(canHandle).catch(() => {});
   });
@@ -1445,6 +1498,7 @@ export default function App() {
     void quickSwitcherOpen();
     void appDrawerOpen();
     void dockMenuOpen();
+    void pendingDirtyClose();
     scheduleFrameCommit();
   });
 
@@ -1487,6 +1541,7 @@ export default function App() {
     if (workspaceCanvasEl) resizeObserver.observe(workspaceCanvasEl);
 
     let stopBackdropService: (() => Promise<void>) | null = null;
+    let stopSurfaceWmService: (() => Promise<void>) | null = null;
     let unmounted = false;
 
     onCleanup(() => {
@@ -1494,6 +1549,8 @@ export default function App() {
       watchAbort.abort();
       void stopBackdropService?.().catch(() => {});
       stopBackdropService = null;
+      void stopSurfaceWmService?.().catch(() => {});
+      stopSurfaceWmService = null;
       offWm();
       offComp();
       offSpaces();
@@ -1609,6 +1666,67 @@ export default function App() {
       }
     } catch (err) {
       console.warn("[workbench] failed to serve std.host.backdrop@1", err);
+    }
+
+    const surfaceWmDescribe = {
+      contract: CONTRACT_SURFACE_WM,
+      version: 1,
+      description:
+        "Launch installed applications into the active workbench workspace.",
+      methods: {
+        "meta.describe": {
+          description: "Return machine-readable metadata for this service contract.",
+          params: {},
+        },
+        launchApp: {
+          description:
+            "Launch or focus an installed application inside the active workspace.",
+          params: {
+            appId: "Required package identifier of the application to open.",
+            sourceSpaceHex:
+              "Optional source Space hex for space-scoped packages.",
+          },
+        },
+      },
+    };
+    try {
+      const stopWm = await api.srv.serve(CONTRACT_SURFACE_WM, {
+        async onCall(req) {
+          if (req.method === "meta.describe") {
+            return { data: surfaceWmDescribe };
+          }
+          if (req.method === "launchApp") {
+            const rawAppId =
+              typeof req.params.appId === "string" ? req.params.appId.trim() : "";
+            if (!rawAppId) {
+              throw new SpaceKernelError(
+                "InvalidInput",
+                "launchApp requires a non-empty appId",
+              );
+            }
+            const rawSourceSpaceHex =
+              typeof req.params.sourceSpaceHex === "string"
+                ? req.params.sourceSpaceHex.trim().toLowerCase()
+                : "";
+            const spaceHex = rawSourceSpaceHex.length > 0 ? rawSourceSpaceHex : null;
+            await handleLaunchApp(rawAppId, spaceHex, {
+              sourceSpaceHex: spaceHex,
+            });
+            return { data: { status: "launched", appId: rawAppId } };
+          }
+          throw new SpaceKernelError(
+            "NotFound",
+            `unknown method '${req.method}' on ${CONTRACT_SURFACE_WM}`,
+          );
+        },
+      });
+      if (unmounted) {
+        void stopWm().catch(() => {});
+      } else {
+        stopSurfaceWmService = stopWm;
+      }
+    } catch (err) {
+      console.warn("[workbench] failed to serve sys.surface.wm@1", err);
     }
 
     try {
@@ -1863,7 +1981,12 @@ export default function App() {
     () => windowOpacityPct() < 100 && windowBlurPx() > 0,
   );
   const overlayActive = createMemo(
-    () => quickSwitcherOpen() || appDrawerOpen() || dockMenuOpen() || dragActive(),
+    () =>
+      quickSwitcherOpen() ||
+      appDrawerOpen() ||
+      dockMenuOpen() ||
+      pendingDirtyClose() !== null ||
+      dragActive(),
   );
   const wallpaperBlurRects = createMemo(() =>
     windowFrosted() && !overlayActive() ? visibleSurfaceRects() : [],
@@ -2143,6 +2266,59 @@ export default function App() {
         onFocusInstance={(inst, originRect) => handleFocusSurface(inst.surfaceId, originRect)}
         onClose={() => setQuickSwitcherOpen(false)}
       />
+
+      <NsDialog
+        open={pendingDirtyClose() !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingDirtyClose(null);
+            scheduleFrameCommit();
+          }
+        }}
+        title={dict().unsavedCloseTitle}
+        size="sm"
+        closeLabel={dict().close}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              data-testid="wb-dirty-close-cancel"
+              onClick={() => {
+                setPendingDirtyClose(null);
+                scheduleFrameCommit();
+              }}
+            >
+              {dict().cancel}
+            </NsButton>
+            <NsButton
+              variant="danger"
+              size="sm"
+              data-testid="wb-dirty-close-confirm"
+              onClick={() => {
+                const pending = pendingDirtyClose();
+                setPendingDirtyClose(null);
+                scheduleFrameCommit();
+                if (!pending) return;
+                const inst =
+                  instancesById().get(pending.instanceId) ??
+                  instancesBySurface().get(pending.surfaceId);
+                if (inst) {
+                  void closeInstanceNow(inst);
+                }
+              }}
+            >
+              {dict().discardAndClose}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {pendingDirtyClose()
+            ? dict().unsavedCloseBody(pendingDirtyClose()!.title)
+            : ""}
+        </p>
+      </NsDialog>
     </div>
   );
 }

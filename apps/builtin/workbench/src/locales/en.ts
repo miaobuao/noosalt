@@ -51,6 +51,11 @@ export const en = {
   spaceAliasPlaceholder: "Custom display name...",
   spaceActions: "Space options",
   save: "Save",
+  cancel: "Cancel",
+  unsavedCloseTitle: "Discard unsaved changes?",
+  unsavedCloseBody: (name: string) =>
+    `"${name}" has unsaved changes. Closing this window will discard them.`,
+  discardAndClose: "Discard & Close",
   qsNavigateHint: "Navigate",
   qsOpenHint: "Open",
 };
