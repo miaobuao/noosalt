@@ -343,7 +343,7 @@ impl CustodianState {
 pub(crate) struct DropSubsystemState {
     /// Custodian storage & push state: `None` on `StorageClass::Ephemeral` nodes.
     pub custodian: Option<CustodianState>,
-    /// Configured stable BlindDrop anchor endpoints (from `NetworkManifest.blind_anchors` or local config).
+    /// Configured stable BlindDrop anchor endpoints (from local config or test harnesses).
     pub blind_anchors: BTreeSet<EndpointId>,
     /// Cached solved first-write PoW nonces per `(mailbox_id, write_vk)`.
     pub pow_nonce_cache: BTreeMap<(DropBucketId, Ed25519PublicKey), u64>,

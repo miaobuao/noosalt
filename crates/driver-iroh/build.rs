@@ -18,8 +18,6 @@ fn main() {
     println!("cargo::rerun-if-env-changed={ENV_CUSTOM_IROH_RELAY_URLS}");
     println!("cargo::rerun-if-env-changed={ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT}");
     println!("cargo::rerun-if-env-changed=SPACE_VOLUNTEER_DIRECTORY_URL");
-    println!("cargo::rerun-if-env-changed=SPACE_NETWORK_MANIFEST_URL");
-    println!("cargo::rerun-if-env-changed=SPACE_NETWORK_MANIFEST_PUBKEYS");
 
     let include_default =
         parse_include_default(env::var(ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT).ok());

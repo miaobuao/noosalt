@@ -1129,7 +1129,6 @@ pub const DEFAULT_OFFLINE_SYNC_CACHE_MB: u32 = 512;
 pub struct NetworkPreferences {
     pub use_official_relays: bool,
     pub custom_relay_urls: Vec<String>,
-    pub manifest_url: Option<String>,
     pub enable_lan_discovery: bool,
     pub assist_offline_sync: bool,
     pub offline_sync_cache_mb: u32,
@@ -1140,7 +1139,6 @@ impl Default for NetworkPreferences {
         Self {
             use_official_relays: true,
             custom_relay_urls: Vec::new(),
-            manifest_url: None,
             enable_lan_discovery: true,
             assist_offline_sync: false,
             offline_sync_cache_mb: DEFAULT_OFFLINE_SYNC_CACHE_MB,

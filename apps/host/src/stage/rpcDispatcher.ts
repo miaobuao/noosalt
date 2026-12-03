@@ -2129,12 +2129,6 @@ export async function dispatchKernelRpc(
         rawNet && Array.isArray(rawNet.customRelayUrls)
           ? rawNet.customRelayUrls.map((u) => String(u))
           : cur.network.customRelayUrls,
-      manifestUrl:
-        rawNet && "manifestUrl" in rawNet
-          ? rawNet.manifestUrl === null || rawNet.manifestUrl === undefined
-            ? null
-            : String(rawNet.manifestUrl)
-          : cur.network.manifestUrl,
       enableLanDiscovery:
         rawNet && typeof rawNet.enableLanDiscovery === "boolean"
           ? rawNet.enableLanDiscovery

@@ -6,7 +6,6 @@
 //   IP persistence), and executes a single D1 UPSERT row write.
 // - GET /v1/volunteers.json: serves CDN-cached JSON snapshot (Cache-Control + caches.default + ETag)
 //   capped at 2 volunteers per subnet and ranked by storage_class + continuous uptime.
-// - GET /v1/network-manifest.json: optional pass-through for an offline-signed static Relay manifest.
 // - Cron (every 15 min): prunes stale rows (>24h) and optionally publishes static `volunteers.json`
 //   to R2 (`SNAPSHOT_BUCKET`) so public reads never touch Worker invocations.
 
@@ -49,7 +48,6 @@ export interface DirectoryEnv {
   DB: D1DatabaseLike;
   SNAPSHOT_BUCKET?: R2BucketLike;
   SUBNET_HMAC_SALT?: string;
-  STATIC_NETWORK_MANIFEST_JSON?: string;
   ACTIVE_TTL_MS?: string;
   STALE_RETENTION_MS?: string;
   SUBNET_MAX_PER_SNAPSHOT?: string;
@@ -309,28 +307,6 @@ async function handleGetRelays(
   });
 }
 
-async function handleGetNetworkManifest(env: DirectoryEnv): Promise<Response> {
-  let raw = env.STATIC_NETWORK_MANIFEST_JSON?.trim() ?? "";
-  if (!raw && env.SNAPSHOT_BUCKET) {
-    const obj = await env.SNAPSHOT_BUCKET.get("network-manifest.json");
-    if (obj) {
-      raw = (await obj.text()).trim();
-    }
-  }
-  if (!raw) {
-    return jsonResponse(404, { ok: false, error: "manifest_not_configured" });
-  }
-  const etag = await sha256Etag(raw);
-  return new Response(raw, {
-    status: 200,
-    headers: baseHeaders({
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "public, max-age=300, s-maxage=300, stale-while-revalidate=3600",
-      ETag: etag,
-    }),
-  });
-}
-
 export async function handleDirectoryRequest(
   request: Request,
   env: DirectoryEnv,
@@ -355,12 +331,6 @@ export async function handleDirectoryRequest(
   }
   if (request.method === "GET" && pathname === "/v1/relays.json") {
     return handleGetRelays(request, env, nowMs);
-  }
-  if (
-    request.method === "GET" &&
-    (pathname === "/v1/network-manifest.json" || pathname === "/network-manifest.json")
-  ) {
-    return handleGetNetworkManifest(env);
   }
 
   return jsonResponse(404, { ok: false, error: "not_found" });

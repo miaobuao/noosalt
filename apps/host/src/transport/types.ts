@@ -51,7 +51,6 @@ export type HostAssetMediaKind = "image" | "video";
 export interface NetworkPreferences {
   useOfficialRelays: boolean;
   customRelayUrls: string[];
-  manifestUrl: string | null;
   enableLanDiscovery: boolean;
   assistOfflineSync: boolean;
   offlineSyncCacheMb: number;

@@ -15,7 +15,6 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lan_discovery;
-pub mod network_manifest;
 mod relay_config;
 pub mod volunteer_directory;
 
@@ -38,15 +37,6 @@ use iroh::endpoint::{Connection, ReadExactError, RecvStream, SendStream, VarInt,
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, SecretKey};
 use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions};
 use n0_future::task::{AbortOnDropHandle, spawn};
-pub use network_manifest::{
-    ENV_NETWORK_MANIFEST_PUBKEYS, ENV_NETWORK_MANIFEST_URL, ManifestError, ManifestTrustRoot,
-    NetworkManifest, default_manifest_url_from_env, resolve_manifest_with_fallback,
-    sign_network_manifest, validate_manifest_fetch_url,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use network_manifest::{
-    fetch_and_verify_manifest, read_cached_manifest, write_cached_manifest,
-};
 use node_substrate::hal::{
     AlpnId, ByteStream, EndpointId, HalError, HalFuture, MeshEvent, RawConnection, RawNetPort,
     TopicId,

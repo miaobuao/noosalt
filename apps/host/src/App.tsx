@@ -127,7 +127,6 @@ const DEFAULT_PREFS: ClientPreferences = {
   network: {
     useOfficialRelays: true,
     customRelayUrls: [],
-    manifestUrl: null,
     enableLanDiscovery: true,
     assistOfflineSync: false,
     offlineSyncCacheMb: 512,

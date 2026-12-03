@@ -143,8 +143,6 @@ struct NetworkPreferencesInput {
     use_official_relays: bool,
     #[serde(default)]
     custom_relay_urls: Vec<String>,
-    #[serde(default)]
-    manifest_url: Option<String>,
     #[serde(default = "default_true")]
     enable_lan_discovery: bool,
     #[serde(default)]
@@ -158,7 +156,6 @@ impl Default for NetworkPreferencesInput {
         Self {
             use_official_relays: true,
             custom_relay_urls: Vec::new(),
-            manifest_url: None,
             enable_lan_discovery: true,
             assist_offline_sync: false,
             offline_sync_cache_mb: super::model::DEFAULT_OFFLINE_SYNC_CACHE_MB,
@@ -943,7 +940,6 @@ async fn dispatch_accounts_and_node(
                 network: NetworkPreferences {
                     use_official_relays: p.preferences.network.use_official_relays,
                     custom_relay_urls: p.preferences.network.custom_relay_urls,
-                    manifest_url: p.preferences.network.manifest_url,
                     enable_lan_discovery: p.preferences.network.enable_lan_discovery,
                     assist_offline_sync: p.preferences.network.assist_offline_sync,
                     offline_sync_cache_mb: p.preferences.network.offline_sync_cache_mb,

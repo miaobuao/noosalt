@@ -279,13 +279,6 @@ export const settingsEn = {
   networkRelayErrorInvalid: "Enter a valid http:// or https:// relay URL.",
   networkRelayErrorDuplicate: "This relay URL is already in the list.",
   networkRelayErrorLimit: "You can configure up to 16 custom relay servers.",
-  networkAdvancedTitle: "Advanced",
-  networkAdvancedHint: "Signed network directory URL override",
-  networkManifestUrlLabel: "Signed network directory URL",
-  networkManifestUrlHint:
-    "Optional HTTPS URL pointing to a signed relay directory. Leave blank to use the built-in default.",
-  networkManifestUrlPlaceholder: "https://example.com/network-manifest.json",
-  networkManifestClearAction: "Use default",
   networkSaveAction: "Save Changes",
   networkSavingAction: "Saving…",
   networkResetAction: "Reset",
