@@ -37,7 +37,7 @@ export interface FileTileProps {
 }
 
 const TILE_ACTION_CLASS =
-  "inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-ui-pill border border-ui-border bg-ui-surface/92 p-0 text-ui-muted transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-primary";
+  "inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-ui-pill border border-ui-border bg-ui-surface-elevated/95 p-0 text-ui-muted shadow-xs backdrop-blur-xs transition duration-140 hover:bg-ui-surface-high hover:text-ui-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-primary";
 
 export function FileTile(props: FileTileProps) {
   const isDir = () => props.item.kind === "Directory";
@@ -109,7 +109,7 @@ export function FileTile(props: FileTileProps) {
         {(label) => (
           <span
             class={cn(
-              "absolute top-1.5 left-1.5 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-ui-border bg-ui-surface-low",
+              "absolute top-1.5 left-1.5 z-10 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-ui-border bg-ui-surface-elevated/95 shadow-xs backdrop-blur-xs",
               props.item.writePolicy === "managers_only"
                 ? "text-ui-primary"
                 : "text-ui-muted",
@@ -126,7 +126,7 @@ export function FileTile(props: FileTileProps) {
           </span>
         )}
       </Show>
-      <div class="tile-corner-actions absolute top-[5px] right-[5px] flex gap-0.5 opacity-0 transition-opacity duration-140 group-focus-within:opacity-100 group-hover:opacity-100">
+      <div class="tile-corner-actions absolute top-[5px] right-[5px] z-10 flex gap-0.5 opacity-0 transition-opacity duration-140 group-focus-within:opacity-100 group-hover:opacity-100">
         <Show when={!isDir() && !isAppendLog() && (props.canExternalOpen ?? true)}>
           <button
             type="button"
