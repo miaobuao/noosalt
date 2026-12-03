@@ -10,8 +10,13 @@ export const storeZh: StoreDict = {
   statusInstalled: "已安装",
   statusUpdate: "可更新",
   install: "安装",
+  open: "打开",
   update: "更新",
   uninstall: "卸载",
+  cancel: "取消",
+  uninstallConfirmTitle: "确认卸载应用？",
+  uninstallConfirmBody: (name: string) =>
+    `确定要卸载「${name}」吗？卸载后将清除其默认打开绑定，但不会删除你保存在空间中的数据文件。`,
   useAsDesktop: "设为桌面",
   activeDesktop: "当前桌面",
   resetDesktop: "还原桌面",

@@ -325,6 +325,10 @@ export function useAgentState() {
   const [pendingDeleteIds, setPendingDeleteIds] = createSignal<Set<string>>(
     new Set(),
   );
+  const [pendingDeleteWorkspace, setPendingDeleteWorkspace] = createSignal<{
+    id: string;
+    name: string;
+  } | null>(null);
   const [undoToast, setUndoToast] = createSignal<{
     id: number;
     action: "archive" | "delete";
@@ -1339,6 +1343,31 @@ export function useAgentState() {
       void scanMountedFilesAndInstructions(k);
       showComposerNotice(t().workspacePromotedNotice(created.name), "info");
     }
+  };
+
+  const requestDeleteWorkspace = (workspaceId: string) => {
+    const existing = workspaces().find((w) => w.id === workspaceId);
+    if (!existing) return;
+    setPendingDeleteWorkspace({ id: existing.id, name: existing.name });
+  };
+
+  const cancelDeleteWorkspace = () => {
+    setPendingDeleteWorkspace(null);
+  };
+
+  const confirmDeleteWorkspace = async () => {
+    const pending = pendingDeleteWorkspace();
+    setPendingDeleteWorkspace(null);
+    if (!pending) return;
+    const modal = workspaceModalState();
+    if (
+      modal.open &&
+      modal.mode === "edit" &&
+      modal.workspace.id === pending.id
+    ) {
+      closeWorkspaceModal();
+    }
+    await deleteWorkspaceById(pending.id);
   };
 
   const deleteWorkspaceById = async (workspaceId: string) => {
@@ -2988,6 +3017,10 @@ export function useAgentState() {
     remountMissingWorkspaceFolders,
     submitWorkspaceModal,
     deleteWorkspaceById,
+    pendingDeleteWorkspace,
+    requestDeleteWorkspace,
+    cancelDeleteWorkspace,
+    confirmDeleteWorkspace,
     moveThreadToWorkspace,
     startNewChatInWorkspace,
     startNewScratchChat,

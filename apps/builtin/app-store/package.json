@@ -68,6 +68,18 @@
               "en": "Install, update, uninstall Space applications, and configure default bindings",
               "zh": "安装、更新、卸载空间应用并配置默认打开方式"
             }
+          },
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "sys.surface.wm@1"
+              ]
+            },
+            "reason": {
+              "en": "Open installed applications directly from the App Store",
+              "zh": "在应用商店中直接打开已安装的应用"
+            }
           }
         ]
       }

@@ -25,6 +25,7 @@ export interface PackageCardProps {
   activeDesktopPackageId?: string | null;
   activeDesktopSourceSpaceHex?: string | null;
   onSelect?: (pkg: PackageSummary) => void;
+  onOpen?: (appId: string, sourceSpaceHex: string | null) => void;
   onInstall: (appId: string, sourceSpaceHex: string | null) => void;
   onUpdate: (appId: string, sourceSpaceHex: string | null) => void;
   onUninstall: (appId: string, sourceSpaceHex: string | null) => void;
@@ -71,6 +72,16 @@ export function PackageCard(props: PackageCardProps) {
     (!srcSpaceHex() ||
       !props.activeDesktopSourceSpaceHex ||
       props.activeDesktopSourceSpaceHex === srcSpaceHex());
+  const canOpenSurface = () => {
+    if (isActiveDesktop()) return false;
+    const units = props.pkg.units || [];
+    if (units.length === 0) return Boolean(props.pkg.entry);
+    return units.some(
+      (u) =>
+        u.kind === "Surface" &&
+        !(u.provides || []).includes(CONTRACT_SURFACE_WM),
+    );
+  };
   const sourceSpaceLabel = () => {
     const hex = srcSpaceHex();
     if (!hex) return null;
@@ -130,16 +141,29 @@ export function PackageCard(props: PackageCardProps) {
             </span>
           }
         >
-          <NsButton
-            variant="outlined"
+          <Show when={canOpenSurface() && props.onOpen}>
+            <NsButton
+              variant="tonal"
+              size="sm"
+              class="min-h-[30px] rounded-full px-3.5 text-[0.75rem] font-semibold"
+              data-pkg-open={props.pkg.appId}
+              disabled={props.busy}
+              onClick={() => props.onOpen?.(props.pkg.appId, srcSpaceHex())}
+            >
+              {props.dict.open}
+            </NsButton>
+          </Show>
+          <NsIconButton
             size="sm"
-            class="min-h-[30px] rounded-full px-3.5 text-[0.75rem] font-semibold"
+            class="h-[30px] w-[30px] border border-ui-border bg-ui-surface hover:bg-ui-error-container/50 hover:text-ui-error"
             data-pkg-uninstall={props.pkg.appId}
+            title={props.dict.uninstall}
+            aria-label={props.dict.uninstall}
             disabled={props.busy}
             onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
           >
-            {props.dict.uninstall}
-          </NsButton>
+            <TrashIcon size={13} />
+          </NsIconButton>
         </Show>
       </Show>
     </div>

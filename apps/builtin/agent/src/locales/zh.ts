@@ -378,4 +378,15 @@ export const zh: AgentMessages = {
   workspaceNoSpacesAvailable: "当前没有可挂载的空间。",
   workspaceFolderCount: (n: number) => `${n} 个目录`,
   workspaceMissingBanner: (n: number) => `${n} 个目录待重新挂载`,
+  confirmDeleteProviderTitle: "确认删除模型提供商？",
+  confirmDeleteProviderBody: (name: string) =>
+    `确定要移除「${name}」及其已保存的 API 凭据吗？已有聊天记录不会被删除。`,
+  confirmDeleteMcpTitle: "确认删除 MCP 服务？",
+  confirmDeleteMcpBody: (name: string) =>
+    `确定要移除「${name}」及其自定义请求头配置吗？移除后该服务提供的工具将不可用。`,
+  confirmDeleteWorkspaceTitle: "确认删除工作区？",
+  confirmDeleteWorkspaceBody: (name: string) =>
+    `确定要删除工作区「${name}」吗？该工作区内的已有对话会完整保留并移回临时对话。`,
+  showSecretValue: "显示明文",
+  hideSecretValue: "隐藏内容",
 };

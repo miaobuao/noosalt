@@ -384,6 +384,17 @@ export const en = {
   workspaceFolderCount: (n: number) => (n === 1 ? "1 folder" : `${n} folders`),
   workspaceMissingBanner: (n: number) =>
     n === 1 ? "1 folder needs remounting" : `${n} folders need remounting`,
+  confirmDeleteProviderTitle: "Delete AI provider?",
+  confirmDeleteProviderBody: (name: string) =>
+    `Remove provider "${name}" and its stored API credentials? Existing conversation history will not be deleted.`,
+  confirmDeleteMcpTitle: "Delete MCP server?",
+  confirmDeleteMcpBody: (name: string) =>
+    `Remove MCP server "${name}" and its custom headers? Its tools will no longer be available in chats.`,
+  confirmDeleteWorkspaceTitle: "Delete workspace?",
+  confirmDeleteWorkspaceBody: (name: string) =>
+    `Delete workspace "${name}"? Conversations in this workspace will be kept and moved back to Scratch.`,
+  showSecretValue: "Show value",
+  hideSecretValue: "Hide value",
 };
 
 export type AgentMessages = typeof en;

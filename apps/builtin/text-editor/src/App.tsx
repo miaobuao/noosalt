@@ -31,6 +31,7 @@ import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import {
   CodeIcon,
   NsButton,
+  NsDialog,
   NsIconButton,
   RefreshCwIcon,
   SearchIcon,
@@ -78,6 +79,7 @@ export function App() {
     "content",
   );
   const [banner, setBanner] = createSignal<EditorBanner | null>(null);
+  const [confirmReloadOpen, setConfirmReloadOpen] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [versions, setVersions] = createSignal<FileVersion[]>([]);
 
@@ -787,12 +789,19 @@ export function App() {
             }
             onClick={() => {
               const cur = target();
-              if (cur) {
-                void loadTargetFile(cur, {
-                  preserveScroll: true,
-                  keepLanguage: true,
-                });
+              if (!cur) return;
+              if (
+                isDirty() &&
+                (banner()?.kind === "remote-conflict" ||
+                  banner()?.kind === "remote-updated")
+              ) {
+                setConfirmReloadOpen(true);
+                return;
               }
+              void loadTargetFile(cur, {
+                preserveScroll: true,
+                keepLanguage: true,
+              });
             }}
           >
             {dict().reload}
@@ -987,6 +996,46 @@ export function App() {
           onToggleWrap={() => updatePrefs({ wordWrap: !prefs().wordWrap })}
         />
       </Show>
+
+      <NsDialog
+        open={confirmReloadOpen()}
+        onOpenChange={setConfirmReloadOpen}
+        title={dict().reloadConfirmTitle}
+        size="sm"
+        closeLabel={dict().cancel}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              onClick={() => setConfirmReloadOpen(false)}
+            >
+              {dict().cancel}
+            </NsButton>
+            <NsButton
+              variant="danger"
+              size="sm"
+              id="confirmReloadFileBtn"
+              onClick={() => {
+                setConfirmReloadOpen(false);
+                const cur = target();
+                if (cur) {
+                  void loadTargetFile(cur, {
+                    preserveScroll: true,
+                    keepLanguage: true,
+                  });
+                }
+              }}
+            >
+              {dict().reloadConfirmAction}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {dict().reloadConfirmBody}
+        </p>
+      </NsDialog>
     </div>
   );
 }

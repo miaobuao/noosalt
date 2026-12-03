@@ -51,7 +51,7 @@ export function WorkspaceModal(props: {
     folder: Extract<WorkspaceFolderRef, { kind: "space" }>,
   ) => Promise<boolean>;
   onSubmit: (payload: WorkspaceModalSubmitPayload) => Promise<void>;
-  onDelete?: (workspaceId: string) => Promise<void>;
+  onDelete?: (workspaceId: string) => void | Promise<void>;
 }) {
   const [name, setName] = createSignal("");
   const [folders, setFolders] = createSignal<WorkspaceFolderRef[]>([]);
@@ -434,7 +434,7 @@ export function WorkspaceModal(props: {
                     onClick={() => {
                       const st = props.state;
                       if (st.open && st.mode === "edit" && props.onDelete) {
-                        void props.onDelete(st.workspace.id).then(() => props.onClose());
+                        void props.onDelete(st.workspace.id);
                       }
                     }}
                   >

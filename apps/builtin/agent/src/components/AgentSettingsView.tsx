@@ -55,6 +55,7 @@ import {
   EyeOffIcon,
   LockIcon,
   NsButton,
+  NsDialog,
   NsSwitch,
   PlugIcon,
   PlusIcon,
@@ -662,7 +663,18 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
   const [mcpFocusHeaderIdx, setMcpFocusHeaderIdx] = createSignal<number | null>(
     null,
   );
+  const [mcpRevealedHeaderIndices, setMcpRevealedHeaderIndices] = createSignal<
+    Set<number>
+  >(new Set());
   const [mcpSaving, setMcpSaving] = createSignal(false);
+  const [pendingDeleteProvider, setPendingDeleteProvider] = createSignal<{
+    id: string;
+    name: string;
+  } | null>(null);
+  const [pendingDeleteMcp, setPendingDeleteMcp] = createSignal<{
+    id: string;
+    name: string;
+  } | null>(null);
 
   const headerValueRefs = new Map<number, HTMLInputElement>();
   let customNameInputEl: HTMLInputElement | undefined;
@@ -702,6 +714,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
     setMcpEditDirectExpose(opts.directExpose ?? false);
     setMcpEditNote(opts.note ?? null);
     setMcpFocusHeaderIdx(opts.focusHeaderIndex ?? null);
+    setMcpRevealedHeaderIndices(new Set<number>());
     setMcpEditorOpen(true);
 
     const targetIdx = opts.focusHeaderIndex;
@@ -1070,7 +1083,18 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                         data-testid="provider-delete-btn"
                         title={props.t().deleteLabel}
                         aria-label={props.t().deleteLabel}
-                        onClick={() => void props.onDeleteProvider(saved().id)}
+                        onClick={() => {
+                          const s = selectedSlot();
+                          const displayName =
+                            name().trim() ||
+                            (s.kind === "builtin" ? s.builtin.name : "") ||
+                            saved().name ||
+                            props.t().customProviderDefaultName;
+                          setPendingDeleteProvider({
+                            id: saved().id,
+                            name: displayName,
+                          });
+                        }}
                       >
                         <TrashIcon size={13} />
                       </button>
@@ -1514,7 +1538,12 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                                 class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-error-container hover:text-ui-on-error-container"
                                 title={props.t().deleteLabel}
                                 aria-label={props.t().deleteLabel}
-                                onClick={() => void props.onDeleteMcpServer(srv.id)}
+                                onClick={() =>
+                                  setPendingDeleteMcp({
+                                    id: srv.id,
+                                    name: srv.name || srv.url,
+                                  })
+                                }
                               >
                                 <TrashIcon size={13} />
                               </button>
@@ -1798,62 +1827,110 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
                   </div>
                   <div class="flex min-w-0 flex-col gap-1.5">
                     <For each={mcpEditHeaders()}>
-                      {(h, idx) => (
-                        <div class="flex w-full min-w-0 items-center gap-1.5">
-                          <input
-                            type="text"
-                            class={cn(
-                              SETTINGS_INPUT_BASE_CLS,
-                              "w-[38%] min-w-0 shrink-0 font-mono",
-                            )}
-                            data-testid={`mcp-header-key-${idx()}`}
-                            value={h.key}
-                            placeholder="Authorization"
-                            onInput={(ev) => {
-                              const val = ev.currentTarget.value;
-                              setMcpEditHeaders((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx() ? { ...row, key: val } : row,
-                                ),
-                              );
-                            }}
-                          />
-                          <input
-                            type="text"
-                            class={cn(
-                              SETTINGS_INPUT_BASE_CLS,
-                              "min-w-0 flex-1 font-mono",
-                              mcpFocusHeaderIdx() === idx() &&
-                                "focus:shadow-[var(--ag-shadow-inset),0_0_0_3px_color-mix(in_srgb,var(--ui-primary)_24%,transparent)]",
-                            )}
-                            data-testid={`mcp-header-val-${idx()}`}
-                            ref={(el) => {
-                              headerValueRefs.set(idx(), el);
-                            }}
-                            value={h.value}
-                            placeholder="Bearer ..."
-                            onInput={(ev) => {
-                              const val = ev.currentTarget.value;
-                              setMcpEditHeaders((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx() ? { ...row, value: val } : row,
-                                ),
-                              );
-                            }}
-                          />
-                          <button
-                            type="button"
-                            class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-error-container hover:text-ui-on-error-container"
-                            onClick={() =>
-                              setMcpEditHeaders((prev) =>
-                                prev.filter((_, i) => i !== idx()),
-                              )
-                            }
-                          >
-                            <XIcon size={12} />
-                          </button>
-                        </div>
-                      )}
+                      {(h, idx) => {
+                        const revealed = () =>
+                          mcpRevealedHeaderIndices().has(idx());
+                        return (
+                          <div class="flex w-full min-w-0 items-center gap-1.5">
+                            <input
+                              type="text"
+                              class={cn(
+                                SETTINGS_INPUT_BASE_CLS,
+                                "w-[36%] min-w-0 shrink-0 font-mono",
+                              )}
+                              data-testid={`mcp-header-key-${idx()}`}
+                              value={h.key}
+                              placeholder="Authorization"
+                              onInput={(ev) => {
+                                const val = ev.currentTarget.value;
+                                setMcpEditHeaders((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx() ? { ...row, key: val } : row,
+                                  ),
+                                );
+                              }}
+                            />
+                            <div class="relative flex min-w-0 flex-1 items-center">
+                              <input
+                                type={revealed() ? "text" : "password"}
+                                autocomplete="off"
+                                spellcheck={false}
+                                class={cn(
+                                  SETTINGS_INPUT_BASE_CLS,
+                                  "min-w-0 w-full pr-8 font-mono",
+                                  mcpFocusHeaderIdx() === idx() &&
+                                    "focus:shadow-[var(--ag-shadow-inset),0_0_0_3px_color-mix(in_srgb,var(--ui-primary)_24%,transparent)]",
+                                )}
+                                data-testid={`mcp-header-val-${idx()}`}
+                                ref={(el) => {
+                                  headerValueRefs.set(idx(), el);
+                                }}
+                                value={h.value}
+                                placeholder="Bearer ..."
+                                onInput={(ev) => {
+                                  const val = ev.currentTarget.value;
+                                  setMcpEditHeaders((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx() ? { ...row, value: val } : row,
+                                    ),
+                                  );
+                                }}
+                              />
+                              <button
+                                type="button"
+                                class="absolute right-1 inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[5px] border-none bg-transparent text-ui-muted transition hover:bg-ag-hover hover:text-ui-ink"
+                                data-testid={`mcp-header-reveal-${idx()}`}
+                                title={
+                                  revealed()
+                                    ? props.t().hideSecretValue
+                                    : props.t().showSecretValue
+                                }
+                                aria-label={
+                                  revealed()
+                                    ? props.t().hideSecretValue
+                                    : props.t().showSecretValue
+                                }
+                                onClick={() => {
+                                  const i = idx();
+                                  setMcpRevealedHeaderIndices((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(i)) next.delete(i);
+                                    else next.add(i);
+                                    return next;
+                                  });
+                                }}
+                              >
+                                <Show
+                                  when={revealed()}
+                                  fallback={<EyeIcon size={12} />}
+                                >
+                                  <EyeOffIcon size={12} />
+                                </Show>
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              class="inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-transparent bg-transparent text-ui-muted transition hover:bg-ui-error-container hover:text-ui-on-error-container"
+                              onClick={() => {
+                                const removed = idx();
+                                setMcpEditHeaders((prev) =>
+                                  prev.filter((_, i) => i !== removed),
+                                );
+                                setMcpRevealedHeaderIndices((prev) => {
+                                  const next = new Set<number>();
+                                  for (const i of prev) {
+                                    if (i < removed) next.add(i);
+                                    else if (i > removed) next.add(i - 1);
+                                  }
+                                  return next;
+                                });
+                              }}
+                            >
+                              <XIcon size={12} />
+                            </button>
+                          </div>
+                        );
+                      }}
                     </For>
                   </div>
                 </div>
@@ -1899,6 +1976,88 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
           </div>
         </Dialog.Portal>
       </Dialog.Root>
+
+      <NsDialog
+        open={pendingDeleteProvider() !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDeleteProvider(null);
+        }}
+        title={props.t().confirmDeleteProviderTitle}
+        size="sm"
+        closeLabel={props.t().dismissLabel}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              onClick={() => setPendingDeleteProvider(null)}
+            >
+              {props.t().cancelAction}
+            </NsButton>
+            <NsButton
+              variant="danger"
+              size="sm"
+              data-testid="confirm-delete-provider-btn"
+              onClick={() => {
+                const pending = pendingDeleteProvider();
+                setPendingDeleteProvider(null);
+                if (pending) {
+                  void props.onDeleteProvider(pending.id);
+                }
+              }}
+            >
+              {props.t().deleteLabel}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {pendingDeleteProvider()
+            ? props.t().confirmDeleteProviderBody(pendingDeleteProvider()!.name)
+            : ""}
+        </p>
+      </NsDialog>
+
+      <NsDialog
+        open={pendingDeleteMcp() !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDeleteMcp(null);
+        }}
+        title={props.t().confirmDeleteMcpTitle}
+        size="sm"
+        closeLabel={props.t().dismissLabel}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              onClick={() => setPendingDeleteMcp(null)}
+            >
+              {props.t().cancelAction}
+            </NsButton>
+            <NsButton
+              variant="danger"
+              size="sm"
+              data-testid="confirm-delete-mcp-btn"
+              onClick={() => {
+                const pending = pendingDeleteMcp();
+                setPendingDeleteMcp(null);
+                if (pending) {
+                  void props.onDeleteMcpServer(pending.id);
+                }
+              }}
+            >
+              {props.t().deleteLabel}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {pendingDeleteMcp()
+            ? props.t().confirmDeleteMcpBody(pendingDeleteMcp()!.name)
+            : ""}
+        </p>
+      </NsDialog>
     </div>
   );
 }
