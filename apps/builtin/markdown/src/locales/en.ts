@@ -97,6 +97,28 @@ export const markdownEn = {
     "Large document (>1 MB): Live Preview decorations paused for smooth editing.",
   clickToEditTable: "Click to edit Markdown table",
   clickToEditDiagram: "Click to edit Mermaid diagram",
+  clickToEditImage: "Click to edit image Markdown",
+  openLinkHint: "Open link",
+  externalImageNotice: "External image",
+  imageUnavailableNotice: "Image unavailable",
+
+  // History inspector
+  historySelectHint: "Select a version to inspect or restore.",
+  historyPreviewTab: "Preview",
+  historyDiffTab: "Diff",
+  historyLoading: "Loading version…",
+  historyLoadFailed: "Unable to load version content.",
+  historyIdentical: "Same as current version",
+  historyDiffSummary: (added: number, removed: number) => `+${added} / -${removed}`,
+  historyFoldedLines: (count: number) => `⋯ ${count} unchanged lines ⋯`,
+  historyRestoreAction: "Restore this version",
+  historyRestoring: "Restoring…",
+  historyRestoreConfirm: "Write this version as the new latest version of the file?",
+  historyRestoreDirtyWarn:
+    "You have unsaved edits. Restoring will replace your editor buffer and write this version as the new latest version.",
+  historyRestoreConfirmBtn: "Confirm Restore",
+  historyCancelBtn: "Cancel",
+  historyRestoreFailed: "Unable to restore version.",
 
   // Preferences
   prefsFontSize: "Font Size",

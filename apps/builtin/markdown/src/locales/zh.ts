@@ -95,6 +95,28 @@ export const markdownZh: MarkdownDict = {
   largeFileTooltip: "文档超过 1 MB，已自动暂停实时渲染装饰以保证流畅编辑。",
   clickToEditTable: "点击编辑 Markdown 表格源码",
   clickToEditDiagram: "点击编辑 Mermaid 图表源码",
+  clickToEditImage: "点击编辑图片 Markdown 源码",
+  openLinkHint: "打开链接",
+  externalImageNotice: "外部图片",
+  imageUnavailableNotice: "无法加载图片",
+
+  // History inspector
+  historySelectHint: "选择任意历史版本以预览内容、查看差异或恢复。",
+  historyPreviewTab: "预览",
+  historyDiffTab: "对比当前",
+  historyLoading: "正在加载历史版本…",
+  historyLoadFailed: "无法加载该历史版本内容。",
+  historyIdentical: "与当前内容一致",
+  historyDiffSummary: (added: number, removed: number) => `+${added} / -${removed}`,
+  historyFoldedLines: (count: number) => `⋯ 已折叠 ${count} 行未变动内容 ⋯`,
+  historyRestoreAction: "恢复到此版本",
+  historyRestoring: "正在恢复…",
+  historyRestoreConfirm: "确认将此历史版本写回为文件最新内容？",
+  historyRestoreDirtyWarn:
+    "当前有未保存修改。恢复此版本将替换编辑器内容并将其保存为最新版本。",
+  historyRestoreConfirmBtn: "确认恢复",
+  historyCancelBtn: "取消",
+  historyRestoreFailed: "恢复历史版本失败。",
 
   // Preferences
   prefsFontSize: "字体大小",

@@ -1,7 +1,15 @@
 import type { BoardBackground } from "@spacekernel/board";
-import type { ImageMeta } from "@spacekernel/media-viewer";
-import { compareCodeUnits } from "@spacekernel/sdk";
-import type { ConversationAudioMeta } from "./audioCodec.ts";
+import { isImageFileName, type ImageMeta } from "@spacekernel/media-viewer";
+import {
+  compareCodeUnits,
+  type MemberInfo,
+  type MemberRole,
+} from "@spacekernel/sdk";
+import {
+  isAudioFileName,
+  isVoiceMessageFileName,
+  type ConversationAudioMeta,
+} from "./audioCodec.ts";
 
 export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";
 export type ConversationDeliveryStatus = "Pending" | "CustodianStored" | "Delivered";
@@ -141,15 +149,30 @@ export interface BoardMessageContent {
 
 export type MessageContent = TextMessageContent | BoardMessageContent;
 
+export interface MessageReplyRef {
+  messageId: string;
+  authorUserHex: string;
+  excerpt: string;
+}
+
 export interface ConversationMessage {
   messageId: string;
   recordHex: string;
   authorUserHex: string;
   sentAtMs: number;
+  editedAtMs?: number;
+  redacted?: boolean;
+  replyTo?: MessageReplyRef;
+  mentions?: string[];
   content: MessageContent;
   deliveryStatus: ConversationDeliveryStatus;
+  subkeyOwnerHex?: string;
+  subkeyNonceHex?: string;
+  activeRecordHexes?: string[];
 }
 
+export const MAX_REPLY_EXCERPT_CHARS = 200;
+export const MAX_MESSAGE_MENTIONS = 50;
 export const DEFAULT_MESSAGE_PAGE_LIMIT = 50;
 export const MAX_MESSAGE_PAGE_LIMIT = 200;
 
@@ -193,7 +216,10 @@ export function slugifyChannelName(raw: string): string {
   return cleaned || `channel-${Date.now().toString(36)}`;
 }
 
-export function groupConversations(items: ConversationSummary[]): ConversationGroups {
+export function groupConversations(
+  items: ConversationSummary[],
+  activityByConv?: Record<string, { lastActivityAtMs?: number }>,
+): ConversationGroups {
   const channels: SpaceChannelSummary[] = [];
   const dms: PrivateConversationSummary[] = [];
   const groups: PrivateConversationSummary[] = [];
@@ -208,23 +234,30 @@ export function groupConversations(items: ConversationSummary[]): ConversationGr
     }
   }
 
+  const activityMs = (conv: ConversationSummary): number => {
+    const raw = activityByConv?.[conv.conversationId]?.lastActivityAtMs;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+  };
+
   channels.sort((a, b) => {
     const aGen = a.conversationId === "channel:general";
     const bGen = b.conversationId === "channel:general";
     if (aGen !== bGen) return aGen ? -1 : 1;
+    const actDiff = activityMs(b) - activityMs(a);
+    if (actDiff !== 0) return actDiff;
     return compareCodeUnits(a.title, b.title);
   });
 
-  dms.sort(
-    (a, b) =>
-      b.createdAtMs - a.createdAtMs ||
-      compareCodeUnits(a.conversationId, b.conversationId),
-  );
-  groups.sort(
-    (a, b) =>
-      b.createdAtMs - a.createdAtMs ||
-      compareCodeUnits(a.conversationId, b.conversationId),
-  );
+  dms.sort((a, b) => {
+    const aTs = Math.max(activityMs(a), a.createdAtMs);
+    const bTs = Math.max(activityMs(b), b.createdAtMs);
+    return bTs - aTs || compareCodeUnits(a.conversationId, b.conversationId);
+  });
+  groups.sort((a, b) => {
+    const aTs = Math.max(activityMs(a), a.createdAtMs);
+    const bTs = Math.max(activityMs(b), b.createdAtMs);
+    return bTs - aTs || compareCodeUnits(a.conversationId, b.conversationId);
+  });
 
   return { channels, dms, groups };
 }
@@ -748,4 +781,789 @@ export function reduceMessageReactions(
     out[msgId] = items;
   }
   return out;
+}
+
+export interface MessagePreviewLabels {
+  image: string;
+  voice: string;
+  audio: string;
+  file: string;
+  board: string;
+  recalled: string;
+}
+
+export const DEFAULT_PREVIEW_LABELS: MessagePreviewLabels = {
+  image: "[Image]",
+  voice: "[Voice]",
+  audio: "[Audio]",
+  file: "[File]",
+  board: "[Board]",
+  recalled: "[Recalled]",
+};
+
+export interface ReadWatermark {
+  upToMessageId: string;
+  upToSentAtMs: number;
+}
+
+export interface ConversationActivitySummary {
+  lastMessageId: string | null;
+  lastMessagePreview: string;
+  lastActivityAtMs: number;
+  unreadCount: number;
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars === 1) return "…";
+  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function normalizeInlineExcerpt(raw: string): string {
+  let out = "";
+  let prevSpace = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      if (!prevSpace && out.length > 0) {
+        out += " ";
+        prevSpace = true;
+      }
+      continue;
+    }
+    const ch = raw[i]!;
+    if (/\s/.test(ch)) {
+      if (!prevSpace && out.length > 0) {
+        out += " ";
+        prevSpace = true;
+      }
+    } else {
+      out += ch;
+      prevSpace = false;
+    }
+  }
+  return out.trim();
+}
+
+export function canEditMessage(
+  msg: ConversationMessage,
+  selfUserHex: string,
+): boolean {
+  const self = selfUserHex.trim().toLowerCase();
+  if (!self || msg.redacted || msg.content.kind !== "text") {
+    return false;
+  }
+  return msg.authorUserHex.trim().toLowerCase() === self;
+}
+
+export function canRedactMessage(
+  msg: ConversationMessage,
+  selfUserHex: string,
+  canManageSpace: boolean,
+): boolean {
+  if (msg.redacted) return false;
+  if (canManageSpace) return true;
+  const self = selfUserHex.trim().toLowerCase();
+  return Boolean(self) && msg.authorUserHex.trim().toLowerCase() === self;
+}
+
+export function sanitizeMessageReplyRef(raw: unknown): MessageReplyRef | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const messageId =
+    typeof obj.messageId === "string" ? obj.messageId.trim() : "";
+  const authorUserHex =
+    typeof obj.authorUserHex === "string"
+      ? obj.authorUserHex.trim().toLowerCase()
+      : "";
+  if (
+    !messageId ||
+    messageId.length > 128 ||
+    /[\r\n\0]/.test(messageId) ||
+    !authorUserHex ||
+    authorUserHex.length > 128 ||
+    /[\s\r\n\0]/.test(authorUserHex)
+  ) {
+    return null;
+  }
+  const rawExcerpt = typeof obj.excerpt === "string" ? obj.excerpt : "";
+  const excerpt = truncateText(
+    normalizeInlineExcerpt(rawExcerpt),
+    MAX_REPLY_EXCERPT_CHARS,
+  );
+  return {
+    messageId,
+    authorUserHex,
+    excerpt,
+  };
+}
+
+export function sanitizeMentionUserHexes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().toLowerCase();
+    if (!clean || clean.length > 128 || /[\s\r\n\0]/.test(clean)) continue;
+    if (seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= MAX_MESSAGE_MENTIONS) break;
+  }
+  return out;
+}
+
+export function formatMessagePreviewText(
+  msg: ConversationMessage,
+  labels?: Partial<MessagePreviewLabels>,
+  maxChars = 80,
+): string {
+  const l: MessagePreviewLabels = { ...DEFAULT_PREVIEW_LABELS, ...labels };
+  if (msg.redacted) {
+    return truncateText(l.recalled, maxChars);
+  }
+  if (msg.content.kind === "board") {
+    const title = normalizeInlineExcerpt(msg.content.title);
+    const combined = title ? `${l.board} ${title}` : l.board;
+    return truncateText(combined, maxChars);
+  }
+  const body = normalizeInlineExcerpt(msg.content.body);
+  const firstAtt = msg.content.attachments[0];
+  if (firstAtt) {
+    const tag = isImageFileName(firstAtt.name)
+      ? l.image
+      : isVoiceMessageFileName(firstAtt.name)
+        ? l.voice
+        : isAudioFileName(firstAtt.name)
+          ? l.audio
+          : l.file;
+    if (body) {
+      return truncateText(`${tag} ${body}`, maxChars);
+    }
+    if (tag === l.file && firstAtt.name.trim()) {
+      return truncateText(`${tag} ${firstAtt.name.trim()}`, maxChars);
+    }
+    return truncateText(tag, maxChars);
+  }
+  return truncateText(body, maxChars);
+}
+
+export function buildMessageReplyRef(
+  msg: ConversationMessage,
+  labels?: Partial<MessagePreviewLabels>,
+): MessageReplyRef {
+  return {
+    messageId: msg.messageId,
+    authorUserHex: msg.authorUserHex.trim().toLowerCase(),
+    excerpt: formatMessagePreviewText(msg, labels, MAX_REPLY_EXCERPT_CHARS),
+  };
+}
+
+export function isMessageNewerThanWatermark(
+  msg: Pick<ConversationMessage, "messageId" | "sentAtMs">,
+  watermark: ReadWatermark | null | undefined,
+): boolean {
+  if (!watermark || !watermark.upToMessageId) {
+    return true;
+  }
+  if (msg.messageId === watermark.upToMessageId) {
+    return false;
+  }
+  if (msg.sentAtMs !== watermark.upToSentAtMs) {
+    return msg.sentAtMs > watermark.upToSentAtMs;
+  }
+  return compareCodeUnits(msg.messageId, watermark.upToMessageId) > 0;
+}
+
+export function pickNewerReadWatermark(
+  a: ReadWatermark | null | undefined,
+  b: ReadWatermark | null | undefined,
+): ReadWatermark | null {
+  if (!a?.upToMessageId) return b?.upToMessageId ? b : null;
+  if (!b?.upToMessageId) return a;
+  if (a.upToSentAtMs !== b.upToSentAtMs) {
+    return a.upToSentAtMs > b.upToSentAtMs ? a : b;
+  }
+  return compareCodeUnits(a.upToMessageId, b.upToMessageId) >= 0 ? a : b;
+}
+
+export function countUnreadMessages(
+  messages: readonly ConversationMessage[],
+  selfUserHex: string,
+  watermark?: ReadWatermark | null,
+): number {
+  const self = selfUserHex.trim().toLowerCase();
+  let count = 0;
+  for (const msg of messages) {
+    if (msg.redacted) continue;
+    if (self && msg.authorUserHex.trim().toLowerCase() === self) continue;
+    if (isMessageNewerThanWatermark(msg, watermark)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function computeConversationActivitySummary(params: {
+  conv: ConversationSummary;
+  messages: readonly ConversationMessage[];
+  selfUserHex: string;
+  readWatermark?: ReadWatermark | null;
+  isActiveAtBottom?: boolean;
+  previewLabels?: Partial<MessagePreviewLabels>;
+}): ConversationActivitySummary {
+  const { conv, messages, selfUserHex, readWatermark, isActiveAtBottom, previewLabels } =
+    params;
+  let latest: ConversationMessage | null = null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m && !m.redacted) {
+      latest = m;
+      break;
+    }
+  }
+  return {
+    lastMessageId: latest?.messageId ?? null,
+    lastMessagePreview: latest
+      ? formatMessagePreviewText(latest, previewLabels)
+      : "",
+    lastActivityAtMs: latest ? latest.sentAtMs : conv.createdAtMs,
+    unreadCount: isActiveAtBottom
+      ? 0
+      : countUnreadMessages(messages, selfUserHex, readWatermark),
+  };
+}
+
+export function localCalendarDayKey(tsMs: number): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "0000-00-00";
+  const d = new Date(tsMs);
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+export function formatDateDividerLabel(
+  tsMs: number,
+  nowMs: number,
+  locale: "en" | "zh",
+  labels: { today: string; yesterday: string },
+): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
+  const targetKey = localCalendarDayKey(tsMs);
+  const nowDate = new Date(nowMs);
+  const todayKey = localCalendarDayKey(nowMs);
+  if (targetKey === todayKey) return labels.today;
+
+  const yesterdayDate = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate() - 1,
+  );
+  if (targetKey === localCalendarDayKey(yesterdayDate.getTime())) {
+    return labels.yesterday;
+  }
+
+  const targetDate = new Date(tsMs);
+  const sameYear = targetDate.getFullYear() === nowDate.getFullYear();
+  const tag = locale === "zh" ? "zh-CN" : "en-US";
+  try {
+    return new Intl.DateTimeFormat(tag, {
+      ...(sameYear ? {} : { year: "numeric" }),
+      month: "short",
+      day: "numeric",
+      weekday: "short",
+    }).format(targetDate);
+  } catch {
+    return targetKey;
+  }
+}
+
+export function formatConversationListTime(
+  tsMs: number,
+  nowMs: number,
+  locale: "en" | "zh",
+  labels: { yesterday: string },
+): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
+  const targetKey = localCalendarDayKey(tsMs);
+  const nowDate = new Date(nowMs);
+  if (targetKey === localCalendarDayKey(nowMs)) {
+    return formatMessageTime(tsMs);
+  }
+  const yesterdayDate = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate() - 1,
+  );
+  if (targetKey === localCalendarDayKey(yesterdayDate.getTime())) {
+    return labels.yesterday;
+  }
+  const targetDate = new Date(tsMs);
+  const sameYear = targetDate.getFullYear() === nowDate.getFullYear();
+  const tag = locale === "zh" ? "zh-CN" : "en-US";
+  try {
+    return new Intl.DateTimeFormat(tag, {
+      ...(sameYear ? {} : { year: "numeric" }),
+      month: "short",
+      day: "numeric",
+    }).format(targetDate);
+  } catch {
+    return targetKey;
+  }
+}
+
+export interface ActiveMentionQuery {
+  start: number;
+  end: number;
+  query: string;
+}
+
+export interface MentionCandidate {
+  userHex: string;
+  displayName: string;
+  alias: string | null;
+  shortHex: string;
+  insertLabel: string;
+  role: MemberRole;
+  isSelf: boolean;
+}
+
+function isEmailPredecessorChar(ch: string): boolean {
+  return /[A-Za-z0-9._+-]/.test(ch);
+}
+
+export function detectActiveMentionQuery(
+  text: string,
+  cursorPos: number,
+): ActiveMentionQuery | null {
+  if (!text) return null;
+  const end = Math.max(0, Math.min(text.length, Math.floor(cursorPos)));
+  if (end === 0) return null;
+  let i = end - 1;
+  let scanned = 0;
+  while (i >= 0 && scanned <= 32) {
+    const ch = text[i]!;
+    if (ch === "@") {
+      if (i > 0 && isEmailPredecessorChar(text[i - 1]!)) {
+        return null;
+      }
+      return {
+        start: i,
+        end,
+        query: text.slice(i + 1, end),
+      };
+    }
+    if (/\s/.test(ch)) {
+      return null;
+    }
+    i -= 1;
+    scanned += 1;
+  }
+  return null;
+}
+
+export function resolveMentionInsertLabel(
+  member: Pick<MemberInfo, "userHex" | "displayName" | "localAlias" | "profileName">,
+): string {
+  const raw =
+    member.localAlias?.trim() ||
+    member.displayName?.trim() ||
+    member.profileName?.trim() ||
+    "";
+  const cleaned = normalizeInlineExcerpt(raw).replace(/^@+/, "").trim();
+  return cleaned || shortHex(member.userHex);
+}
+
+export function filterMentionCandidates(
+  members: readonly MemberInfo[],
+  query: string,
+  selfUserHex = "",
+  limit = 8,
+): MentionCandidate[] {
+  const self = selfUserHex.trim().toLowerCase();
+  const q = query.trim().toLowerCase();
+  const scored: Array<{ rank: number; candidate: MentionCandidate }> = [];
+
+  for (const m of members) {
+    const userHex = String(m.userHex || "").trim().toLowerCase();
+    if (!userHex) continue;
+    const fp = shortHex(userHex);
+    const alias = m.localAlias?.trim() || null;
+    const displayName = m.displayName?.trim() || m.profileName?.trim() || "";
+    const insertLabel = resolveMentionInsertLabel(m);
+    const isSelf = Boolean(self) && userHex === self;
+    const fields = [alias, displayName, m.profileName?.trim() || null, fp, userHex].filter(
+      (v): v is string => Boolean(v),
+    );
+
+    let matchRank = 3;
+    if (!q) {
+      matchRank = 0;
+    } else {
+      for (const field of fields) {
+        const lower = field.toLowerCase();
+        if (lower.startsWith(q)) {
+          matchRank = Math.min(matchRank, 0);
+        } else if (lower.includes(q)) {
+          matchRank = Math.min(matchRank, 1);
+        }
+      }
+      if (matchRank > 1) continue;
+    }
+
+    const selfPenalty = isSelf ? 10 : 0;
+    scored.push({
+      rank: matchRank + selfPenalty,
+      candidate: {
+        userHex,
+        displayName: displayName || fp,
+        alias,
+        shortHex: fp,
+        insertLabel,
+        role: m.role,
+        isSelf,
+      },
+    });
+  }
+
+  scored.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      compareCodeUnits(
+        a.candidate.insertLabel.toLowerCase(),
+        b.candidate.insertLabel.toLowerCase(),
+      ) ||
+      compareCodeUnits(a.candidate.userHex, b.candidate.userHex),
+  );
+  return scored.slice(0, Math.max(1, limit)).map((s) => s.candidate);
+}
+
+export function applyMentionSelection(
+  text: string,
+  match: Pick<ActiveMentionQuery, "start" | "end">,
+  insertLabel: string,
+): { text: string; nextCursor: number } {
+  const cleanLabel = normalizeInlineExcerpt(insertLabel).replace(/^@+/, "").trim();
+  const inserted = `@${cleanLabel} `;
+  const before = text.slice(0, match.start);
+  const after = text.slice(match.end);
+  const trimmedAfter = after.startsWith(" ") ? after.slice(1) : after;
+  return {
+    text: `${before}${inserted}${trimmedAfter}`,
+    nextCursor: before.length + inserted.length,
+  };
+}
+
+export function extractMentionedUserHexes(
+  text: string,
+  members: readonly MemberInfo[],
+  explicitHexes?: readonly string[],
+): string[] {
+  if (!text) return [];
+  const lowerText = text.toLowerCase();
+  const out = new Set<string>();
+  const memberMap = new Map<string, MemberInfo>();
+  for (const m of members) {
+    const hex = String(m.userHex || "").trim().toLowerCase();
+    if (hex) memberMap.set(hex, m);
+  }
+  const hasLabel = (label: string | null | undefined): boolean => {
+    const clean = label ? normalizeInlineExcerpt(label).replace(/^@+/, "").trim() : "";
+    if (!clean) return false;
+    return lowerText.includes(`@${clean.toLowerCase()}`);
+  };
+  for (const m of members) {
+    const hex = String(m.userHex || "").trim().toLowerCase();
+    if (!hex) continue;
+    if (
+      hasLabel(m.localAlias) ||
+      hasLabel(m.displayName) ||
+      hasLabel(m.profileName) ||
+      hasLabel(shortHex(hex))
+    ) {
+      out.add(hex);
+    }
+  }
+  if (explicitHexes) {
+    for (const rawHex of explicitHexes) {
+      const hex = String(rawHex || "").trim().toLowerCase();
+      if (!hex || out.has(hex)) continue;
+      const m = memberMap.get(hex);
+      if (
+        !m ||
+        hasLabel(m.localAlias) ||
+        hasLabel(m.displayName) ||
+        hasLabel(m.profileName) ||
+        hasLabel(shortHex(hex))
+      ) {
+        out.add(hex);
+      }
+    }
+  }
+  return Array.from(out).slice(0, MAX_MESSAGE_MENTIONS);
+}
+
+export type MessageTextSegment =
+  | { kind: "text"; text: string }
+  | { kind: "link"; text: string; url: string }
+  | { kind: "mention"; text: string; label: string; userHex?: string; isSelf: boolean };
+
+const URL_TOKEN_RE = /https?:\/\/[^\s<>"'`]+/gi;
+const GENERIC_MENTION_RE = /^[A-Za-z0-9_\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af.-]{1,32}/;
+
+function trimUrlTrailingPunct(raw: string): string {
+  let out = raw;
+  while (out.length > 0) {
+    const last = out[out.length - 1]!;
+    if (/[.,;:!?'"\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u3001]/.test(last)) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (out.match(/\(/g) ?? []).length;
+      const closes = (out.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    if (last === "]") {
+      const opens = (out.match(/\[/g) ?? []).length;
+      const closes = (out.match(/\]/g) ?? []).length;
+      if (closes > opens) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    if (last === "}") {
+      const opens = (out.match(/\{/g) ?? []).length;
+      const closes = (out.match(/\}/g) ?? []).length;
+      if (closes > opens) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return out;
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function isMentionTrailingBoundary(ch: string | undefined): boolean {
+  if (!ch) return true;
+  return /[\s,.;:!?()[\]{}"'`<>/\u3000-\u303f\uff00-\uffef]/.test(ch);
+}
+
+function tokenizeMentionsInPlainText(
+  chunk: string,
+  sortedKnown: ReadonlyArray<{ label: string; lowerLabel: string; userHex: string }>,
+  selfLower: string,
+): MessageTextSegment[] {
+  if (!chunk) return [];
+  const out: MessageTextSegment[] = [];
+  let cursor = 0;
+  let plainStart = 0;
+
+  while (cursor < chunk.length) {
+    const atIdx = chunk.indexOf("@", cursor);
+    if (atIdx < 0) break;
+
+    if (atIdx > 0 && isEmailPredecessorChar(chunk[atIdx - 1]!)) {
+      cursor = atIdx + 1;
+      continue;
+    }
+
+    const rest = chunk.slice(atIdx + 1);
+    const restLower = rest.toLowerCase();
+    let matchedLabel = "";
+    let matchedUserHex: string | undefined;
+
+    for (const item of sortedKnown) {
+      if (
+        restLower.startsWith(item.lowerLabel) &&
+        isMentionTrailingBoundary(rest[item.label.length])
+      ) {
+        matchedLabel = rest.slice(0, item.label.length);
+        matchedUserHex = item.userHex;
+        break;
+      }
+    }
+
+    if (!matchedLabel) {
+      const m = GENERIC_MENTION_RE.exec(rest);
+      if (m && m[0]) {
+        const cleaned = m[0].replace(/[.-]+$/, "");
+        if (cleaned.length > 0 && isMentionTrailingBoundary(rest[cleaned.length])) {
+          matchedLabel = cleaned;
+        }
+      }
+    }
+
+    if (!matchedLabel) {
+      cursor = atIdx + 1;
+      continue;
+    }
+
+    if (atIdx > plainStart) {
+      out.push({ kind: "text", text: chunk.slice(plainStart, atIdx) });
+    }
+    const tokenEnd = atIdx + 1 + matchedLabel.length;
+    out.push({
+      kind: "mention",
+      text: chunk.slice(atIdx, tokenEnd),
+      label: matchedLabel,
+      ...(matchedUserHex ? { userHex: matchedUserHex } : {}),
+      isSelf: Boolean(selfLower) && matchedUserHex === selfLower,
+    });
+    plainStart = tokenEnd;
+    cursor = tokenEnd;
+  }
+
+  if (plainStart < chunk.length) {
+    out.push({ kind: "text", text: chunk.slice(plainStart) });
+  }
+  return out;
+}
+
+export function tokenizeMessageBody(
+  body: string,
+  opts?: {
+    knownMentions?: ReadonlyArray<{ label: string; userHex: string }>;
+    selfUserHex?: string;
+  },
+): MessageTextSegment[] {
+  if (!body) return [];
+  const selfLower = (opts?.selfUserHex ?? "").trim().toLowerCase();
+  const sortedKnown = (opts?.knownMentions ?? [])
+    .map((item) => ({
+      label: item.label.trim().replace(/^@+/, ""),
+      lowerLabel: item.label.trim().replace(/^@+/, "").toLowerCase(),
+      userHex: item.userHex.trim().toLowerCase(),
+    }))
+    .filter((item) => item.label.length > 0 && item.userHex.length > 0)
+    .sort((a, b) => b.label.length - a.label.length);
+
+  const out: MessageTextSegment[] = [];
+  URL_TOKEN_RE.lastIndex = 0;
+  let lastIdx = 0;
+
+  while (true) {
+    const match = URL_TOKEN_RE.exec(body);
+    if (!match) break;
+    const start = match.index;
+    const rawUrl = match[0];
+    const cleanUrl = trimUrlTrailingPunct(rawUrl);
+    if (!cleanUrl || !isValidHttpUrl(cleanUrl)) {
+      continue;
+    }
+    if (start > lastIdx) {
+      out.push(
+        ...tokenizeMentionsInPlainText(
+          body.slice(lastIdx, start),
+          sortedKnown,
+          selfLower,
+        ),
+      );
+    }
+    out.push({ kind: "link", text: cleanUrl, url: cleanUrl });
+    lastIdx = start + cleanUrl.length;
+    URL_TOKEN_RE.lastIndex = lastIdx;
+  }
+
+  if (lastIdx < body.length) {
+    out.push(
+      ...tokenizeMentionsInPlainText(
+        body.slice(lastIdx),
+        sortedKnown,
+        selfLower,
+      ),
+    );
+  }
+  return out;
+}
+
+export function splitSearchHighlight(
+  text: string,
+  query: string,
+): Array<{ text: string; hit: boolean }> {
+  const clean = query.trim();
+  if (!text || !clean) {
+    return text ? [{ text, hit: false }] : [];
+  }
+  const lowerText = text.toLowerCase();
+  const lowerQuery = clean.toLowerCase();
+  const out: Array<{ text: string; hit: boolean }> = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const idx = lowerText.indexOf(lowerQuery, cursor);
+    if (idx < 0) {
+      out.push({ text: text.slice(cursor), hit: false });
+      break;
+    }
+    if (idx > cursor) {
+      out.push({ text: text.slice(cursor, idx), hit: false });
+    }
+    out.push({ text: text.slice(idx, idx + clean.length), hit: true });
+    cursor = idx + clean.length;
+  }
+  return out;
+}
+
+export function findMatchingMessageIds(
+  messages: readonly ConversationMessage[],
+  query: string,
+): string[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const matches: string[] = [];
+  for (const msg of messages) {
+    if (msg.redacted) continue;
+    let hay = "";
+    if (msg.content.kind === "board") {
+      hay = msg.content.title;
+    } else {
+      const attNames = msg.content.attachments.map((a) => a.name).join(" ");
+      hay = `${msg.content.body} ${attNames}`;
+    }
+    if (msg.replyTo?.excerpt) {
+      hay = `${hay} ${msg.replyTo.excerpt}`;
+    }
+    if (hay.toLowerCase().includes(q)) {
+      matches.push(msg.messageId);
+    }
+  }
+  return matches;
+}
+
+export function filterConversationsByQuery<T extends ConversationSummary>(
+  items: readonly T[],
+  query: string,
+  opts: {
+    getTitle: (conv: T) => string;
+    getPreview?: (conv: T) => string;
+    getMessages?: (conv: T) => readonly ConversationMessage[] | undefined;
+  },
+): T[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...items];
+  return items.filter((conv) => {
+    if (opts.getTitle(conv).toLowerCase().includes(q)) return true;
+    if (conv.conversationId.toLowerCase().includes(q)) return true;
+    const preview = opts.getPreview?.(conv) ?? "";
+    if (preview.toLowerCase().includes(q)) return true;
+    const msgs = opts.getMessages?.(conv);
+    if (msgs && findMatchingMessageIds(msgs, q).length > 0) return true;
+    return false;
+  });
 }

@@ -61,6 +61,12 @@ export type AttachmentSaveFs = AttachmentDownloadFs &
     "beginWrite" | "writeChunk" | "commitWrite" | "abortWrite"
   >;
 
+export interface AttachmentUploadProgress {
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
 /**
  * Streams an attachment directly into the conversation's FS `attachments/` folder
  * using generic `api.fs` streaming write primitives (`beginWrite`/`writeChunk`/`commitWrite`).
@@ -73,6 +79,8 @@ export async function streamUploadAttachment(
   opts?: CallOptions & {
     audioMeta?: ConversationAudioMeta;
     imageMeta?: ImageMeta;
+    fileIndex?: number;
+    onProgress?: (progress: AttachmentUploadProgress) => void;
   },
 ): Promise<ConversationAttachmentRef> {
   throwIfAborted(opts?.signal);
@@ -84,7 +92,11 @@ export async function streamUploadAttachment(
     // Directory may already exist.
   }
   const safeName = sanitizeAttachmentFileName(attachment.name);
-  const destPath = `${attachmentsDir}/${clientMessageId}_${safeName}`;
+  const indexSuffix =
+    typeof opts?.fileIndex === "number" && opts.fileIndex > 0
+      ? `_${Math.floor(opts.fileIndex)}`
+      : "";
+  const destPath = `${attachmentsDir}/${clientMessageId}${indexSuffix}_${safeName}`;
   const totalSize = attachment.bytes.byteLength;
   const resolvedAudioMeta =
     sanitizeAudioMeta(opts?.audioMeta) ??
@@ -117,6 +129,11 @@ export async function streamUploadAttachment(
     session.chunkBytesHint,
     session.maxChunkBytes,
   );
+  opts?.onProgress?.({
+    loadedBytes: 0,
+    totalBytes: totalSize,
+    percent: totalSize === 0 ? 100 : 0,
+  });
   let committed = false;
   try {
     let offset = 0;
@@ -126,10 +143,23 @@ export async function streamUploadAttachment(
       const chunk = attachment.bytes.slice(offset, end);
       await fs.writeChunk(session.sessionId, offset, chunk, opts);
       offset = end;
+      opts?.onProgress?.({
+        loadedBytes: offset,
+        totalBytes: totalSize,
+        percent:
+          totalSize === 0
+            ? 100
+            : Math.min(100, Math.round((offset / totalSize) * 100)),
+      });
     }
     throwIfAborted(opts?.signal);
     await fs.commitWrite(session.sessionId, opts);
     committed = true;
+    opts?.onProgress?.({
+      loadedBytes: totalSize,
+      totalBytes: totalSize,
+      percent: 100,
+    });
     return {
       name: attachment.name,
       path: destPath,

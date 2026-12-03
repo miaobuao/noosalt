@@ -94,6 +94,121 @@
   text-underline-offset: 3px;
 }
 
+.cm-md-link-clickable {
+  cursor: pointer;
+}
+
+.cm-md-link-launch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 2px;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-primary);
+  font-size: 0.78em;
+  line-height: 1.2;
+  opacity: 0.72;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+.cm-md-link-launch:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--ui-primary) 12%, transparent);
+}
+
+.cm-md-image-wrap {
+  margin: 0;
+}
+
+.cm-md-image-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 12px 0;
+}
+
+.cm-md-image-inline {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin: 0 2px;
+}
+
+.cm-md-image {
+  display: block;
+  max-width: 100%;
+  max-height: 460px;
+  height: auto;
+  border-radius: var(--ui-radius-sm);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface-low);
+  cursor: pointer;
+}
+
+.cm-md-image-inline .cm-md-image {
+  max-height: 1.5em;
+  border-radius: 4px;
+}
+
+.cm-md-image-caption {
+  font-size: 0.8em;
+  color: var(--ui-muted);
+  line-height: 1.4;
+}
+
+.cm-md-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 7px 11px;
+  border-radius: var(--ui-radius-sm);
+  border: 1px dashed var(--ui-border);
+  background: var(--ui-surface-low);
+  font-size: 0.82em;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+
+.cm-md-image-fallback-title {
+  color: var(--ui-ink);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.cm-md-image-fallback-meta {
+  font-size: 0.88em;
+  opacity: 0.8;
+  white-space: nowrap;
+}
+
+.cm-md-image-open-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  color: var(--ui-primary);
+  font-size: 0.85em;
+  cursor: pointer;
+}
+
+.cm-md-image-open-btn:hover {
+  background: color-mix(in srgb, var(--ui-primary) 10%, transparent);
+}
+
 .cm-md-bullet {
   display: inline-block;
   width: 1.15em;

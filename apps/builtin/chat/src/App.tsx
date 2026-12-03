@@ -28,6 +28,7 @@ import {
 import {
   SRV_DOMAINS,
   SRV_PUBSUB,
+  SpaceKernelError,
   createAvatarLoader,
   formatMemberDisplayParts,
   localizeError,
@@ -41,18 +42,34 @@ import {
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import {
+  ArrowDownIcon,
   ArrowLeftIcon,
+  ArrowUpIcon,
+  CheckIcon,
+  CornerUpLeftIcon,
+  EditIcon,
   EmptyState,
   MemberAvatar,
   PromptModal,
+  SearchIcon,
   UsersIcon,
   XIcon,
 } from "@spacekernel/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
+  applyMentionSelection,
+  buildMessageReplyRef,
+  computeConversationActivitySummary,
+  detectActiveMentionQuery,
+  extractMentionedUserHexes,
+  filterConversationsByQuery,
+  filterMentionCandidates,
   findExistingUnblockedDm,
   findLatestPeerMessage,
+  findMatchingMessageIds,
   findOwnReactionEvent,
+  formatConversationListTime,
+  formatMessagePreviewText,
   formatMessageTime,
   generateBoardId,
   generateClientMessageId,
@@ -61,30 +78,41 @@ import {
   mergeConversationMessage,
   mergeConversationMessages,
   mergeReactionEventsForMessages,
+  pickNewerReadWatermark,
   pruneExpiredTyping,
   reactionTokenKey,
   reduceMessageReactions,
   resolveConversationDisplayTitle,
+  resolveMentionInsertLabel,
   shortHex,
   type AggregatedReaction,
   type BoardMessageContent,
+  type ConversationActivitySummary,
   type ConversationAttachmentRef,
   type ConversationMessage,
   type ConversationReactionEvent,
   type ConversationReceiptsResult,
   type ConversationSummary,
   type EffectiveMessageDeliveryStatus,
+  type MentionCandidate,
+  type MessagePreviewLabels,
+  type MessageReplyRef,
   type ReactionToken,
+  type ReadWatermark,
 } from "./chatModel";
 import {
   appendConversationMessage,
   createPrivateConversation,
   createSpaceChannel,
+  editConversationMessage,
   listAllConversations,
   listConversationMessagesPage,
   listDirectMessageSpaces,
   listReactionsForMessages,
+  loadLocalReadWatermarks,
   readConversationReceipts,
+  redactConversationMessage,
+  saveLocalReadWatermark,
   upsertConversationReaction,
   writeConversationReadReceipt,
 } from "./chatStore";
@@ -112,17 +140,37 @@ import { VoiceRecorderController } from "./voiceRecorder";
 import { getChatDict } from "./locales";
 import {
   EMPTY_CONVERSATION_DRAFT,
+  MAX_PENDING_ATTACHMENTS,
   NO_DRAFT_ATTACHMENT,
   commitOutgoingSendIntent,
   deleteComposerDraft,
   deleteFailedDraft,
   hasDraftContent,
   loadAllPersistedDrafts,
+  normalizeDraftAttachments,
   saveComposerDraft,
   saveFailedDraft,
+  withDraftAttachments,
+  type ChatAttachmentFile,
   type ConversationDraft,
+  type DraftAttachment,
   type FailedOutgoingDraft,
 } from "./draftStore";
+
+interface UploadFileProgressItem {
+  name: string;
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  status: "queued" | "uploading" | "done" | "error" | "cancelled";
+}
+
+interface UploadBatchProgressState {
+  clientMessageId: string;
+  files: UploadFileProgressItem[];
+  currentIndex: number;
+  overallPercent: number;
+}
 
 type CreateModalState =
   | { kind: "none" }
@@ -227,6 +275,33 @@ export function App() {
     target: PreviewAttachmentItem;
     useConversationGallery: boolean;
   } | null>(null);
+  const [editingState, setEditingState] = createSignal<{
+    conversationId: string;
+    message: ConversationMessage;
+    text: string;
+    busy: boolean;
+  } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = createSignal<{
+    conv: ConversationSummary;
+    message: ConversationMessage;
+    busy: boolean;
+  } | null>(null);
+  const [sidebarQuery, setSidebarQuery] = createSignal("");
+  const [threadSearchOpen, setThreadSearchOpen] = createSignal(false);
+  const [threadSearchQuery, setThreadSearchQuery] = createSignal("");
+  const [threadSearchIdx, setThreadSearchIdx] = createSignal(0);
+  const [localReadWatermarks, setLocalReadWatermarks] = createSignal<
+    Record<string, ReadWatermark>
+  >({});
+  const [activeThreadSticking, setActiveThreadSticking] = createSignal(true);
+  const [composerCursorPos, setComposerCursorPos] = createSignal(0);
+  const [mentionDismissedKey, setMentionDismissedKey] = createSignal<string | null>(
+    null,
+  );
+  const [mentionSelectedIdx, setMentionSelectedIdx] = createSignal(0);
+  const [uploadProgress, setUploadProgress] =
+    createSignal<UploadBatchProgressState | null>(null);
+  const [dragOverThread, setDragOverThread] = createSignal(false);
 
   let domainsConn: DomainsServiceConnection | null = null;
   let pubsubConn: PubsubServiceConnection | null = null;
@@ -240,9 +315,14 @@ export function App() {
   const localMessageWriteSeq = new Map<string, number>();
   let typingCleanupTimer: ReturnType<typeof setInterval> | null = null;
   let threadApi: MessageThreadHandle | null = null;
+  let composerInputEl: HTMLTextAreaElement | undefined;
+  let threadSearchInputEl: HTMLInputElement | undefined;
+  let activeSendAbort: AbortController | null = null;
+  let dragDepth = 0;
   let lastTypingSentAt = 0;
   let lastTypingConvId = "";
   const lastMarkedReadByConv = new Map<string, { sentAtMs: number; messageId: string }>();
+  const explicitMentionHexesByConv = new Map<string, Set<string>>();
   const draftDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const draftWriteQueue = new Map<string, Promise<void>>();
   const locallyTouchedDrafts = new Set<string>();
@@ -363,7 +443,78 @@ export function App() {
   const selfHex = createMemo(() =>
     String(env().userHex || "").trim().toLowerCase(),
   );
-  const grouped = createMemo(() => groupConversations(conversations()));
+  const previewTextLabels = createMemo<MessagePreviewLabels>(() => {
+    const d = dict();
+    return {
+      image: d.previewImage,
+      voice: d.previewVoice,
+      audio: d.previewAudio,
+      file: d.previewFile,
+      board: d.previewBoard,
+      recalled: d.previewRecalled,
+    };
+  });
+
+  function readWatermarkKey(spaceHex: string, convId: string): string {
+    return `${spaceHex.trim().toLowerCase()}:${convId}`;
+  }
+
+  const activityByConv = createMemo<Record<string, ConversationActivitySummary>>(
+    () => {
+      const spHex = activeSpaceHex();
+      const self = selfHex();
+      const curActive = activeId();
+      const sticking = activeThreadSticking();
+      const msgsMap = messagesByConv();
+      const recMap = receiptsByConv();
+      const wmMap = localReadWatermarks();
+      const pLabels = previewTextLabels();
+      const out: Record<string, ConversationActivitySummary> = {};
+      for (const conv of conversations()) {
+        const msgs = msgsMap[conv.conversationId] || [];
+        const localWm = wmMap[readWatermarkKey(spHex, conv.conversationId)];
+        const ownReceipt = recMap[conv.conversationId]?.read?.find(
+          (w) => w.userHex.trim().toLowerCase() === self,
+        );
+        const mergedWm = pickNewerReadWatermark(localWm, ownReceipt);
+        out[conv.conversationId] = computeConversationActivitySummary({
+          conv,
+          messages: msgs,
+          selfUserHex: self,
+          readWatermark: mergedWm,
+          isActiveAtBottom: conv.conversationId === curActive && sticking,
+          previewLabels: pLabels,
+        });
+      }
+      return out;
+    },
+  );
+
+  const grouped = createMemo(() =>
+    groupConversations(conversations(), activityByConv()),
+  );
+  const filteredGrouped = createMemo(() => {
+    const q = sidebarQuery().trim();
+    const g = grouped();
+    if (!q) return g;
+    const actMap = activityByConv();
+    const msgsMap = messagesByConv();
+    const filterOpts = {
+      getTitle: (c: ConversationSummary) => displayTitle(c),
+      getPreview: (c: ConversationSummary) =>
+        actMap[c.conversationId]?.lastMessagePreview ?? "",
+      getMessages: (c: ConversationSummary) => msgsMap[c.conversationId],
+    };
+    return {
+      channels: filterConversationsByQuery(g.channels, q, filterOpts),
+      dms: filterConversationsByQuery(g.dms, q, filterOpts),
+      groups: filterConversationsByQuery(g.groups, q, filterOpts),
+    };
+  });
+  const totalFilteredConversations = createMemo(() => {
+    const fg = filteredGrouped();
+    return fg.channels.length + fg.dms.length + fg.groups.length;
+  });
   const otherMembers = createMemo(() => {
     const self = selfHex();
     return members().filter(
@@ -379,19 +530,76 @@ export function App() {
     if (!id) return EMPTY_CONVERSATION_DRAFT;
     return draftsByConv()[id] ?? EMPTY_CONVERSATION_DRAFT;
   });
-  const composerText = createMemo(() => activeDraft().text);
-  const pendingAttachment = createMemo(() => {
-    const att = activeDraft().attachment;
-    return att.kind === "ready" ? att.file : null;
+  const activeEditing = createMemo(() => {
+    const e = editingState();
+    const id = activeId();
+    return e && id && e.conversationId === id ? e : null;
   });
-  const activeCorruptAttachmentName = createMemo(() => {
-    const att = activeDraft().attachment;
-    return att.kind === "corrupt" ? att.name : null;
+  const composerText = createMemo(() => {
+    const ed = activeEditing();
+    return ed ? ed.text : activeDraft().text;
   });
+  const activeReplyTo = createMemo<MessageReplyRef | null>(() =>
+    activeEditing() ? null : (activeDraft().replyTo ?? null),
+  );
+  const pendingAttachments = createMemo<DraftAttachment[]>(() =>
+    activeEditing() ? [] : normalizeDraftAttachments(activeDraft()),
+  );
+  const readyPendingAttachments = createMemo<ChatAttachmentFile[]>(() =>
+    pendingAttachments()
+      .filter((a): a is Extract<DraftAttachment, { kind: "ready" }> => a.kind === "ready")
+      .map((a) => a.file),
+  );
   const activeMessages = createMemo(() => {
     const id = activeId();
     if (!id) return [];
     return messagesByConv()[id] || [];
+  });
+  const threadSearchMatches = createMemo(() =>
+    threadSearchOpen()
+      ? findMatchingMessageIds(activeMessages(), threadSearchQuery())
+      : [],
+  );
+  const activeSearchMatchMsgId = createMemo<string | null>(() => {
+    const matches = threadSearchMatches();
+    if (!threadSearchOpen() || matches.length === 0) return null;
+    const clamped = Math.max(0, Math.min(matches.length - 1, threadSearchIdx()));
+    return matches[clamped] ?? null;
+  });
+  const knownMentions = createMemo(() => {
+    const out: Array<{ label: string; userHex: string }> = [];
+    for (const m of members()) {
+      const hex = String(m.userHex || "").trim().toLowerCase();
+      if (!hex) continue;
+      const seen = new Set<string>();
+      for (const candidate of [
+        resolveMentionInsertLabel(m),
+        m.localAlias,
+        m.displayName,
+        m.profileName,
+        shortHex(hex),
+      ]) {
+        const clean = (candidate ?? "").trim().replace(/^@+/, "");
+        if (!clean) continue;
+        const lower = clean.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        out.push({ label: clean, userHex: hex });
+      }
+    }
+    return out;
+  });
+  const activeMentionMembers = createMemo<MemberInfo[]>(() => {
+    const conv = activeConv();
+    const all = members();
+    if (!conv || conv.kind === "SpaceChannel") return all;
+    const participantSet = new Set(
+      (conv.participantUserHexes || []).map((u) => u.trim().toLowerCase()),
+    );
+    const filtered = all.filter((m) =>
+      participantSet.has(String(m.userHex || "").trim().toLowerCase()),
+    );
+    return filtered.length > 0 ? filtered : all;
   });
   const activeReactionsByMsg = createMemo<Record<string, AggregatedReaction[]>>(() => {
     const id = activeId();
@@ -585,6 +793,25 @@ export function App() {
     if (conv.kind === "SpaceChannel" && !canWriteActiveSpace()) return false;
     return true;
   });
+  const activeMentionQuery = createMemo(() => {
+    if (!canSendInActive() || recording()) return null;
+    const q = detectActiveMentionQuery(composerText(), composerCursorPos());
+    if (!q) return null;
+    const key = `${q.start}:${q.query}`;
+    if (mentionDismissedKey() === key) return null;
+    return q;
+  });
+  const mentionCandidates = createMemo<MentionCandidate[]>(() => {
+    const q = activeMentionQuery();
+    if (!q) return [];
+    return filterMentionCandidates(activeMentionMembers(), q.query, selfHex(), 8);
+  });
+  const clampedMentionIdx = createMemo(() => {
+    const len = mentionCandidates().length;
+    if (len === 0) return 0;
+    const raw = mentionSelectedIdx();
+    return Math.max(0, Math.min(len - 1, raw));
+  });
 
   function conversationHasDraft(conversationId: string): boolean {
     if (hasDraftContent(draftsByConv()[conversationId])) {
@@ -612,12 +839,17 @@ export function App() {
       clearTimeout(existingTimer);
       draftDebounceTimers.delete(conversationId);
     }
+    const normalizedAtts = normalizeDraftAttachments(draft);
     const snapshot: ConversationDraft = {
       text: draft.text,
-      attachment: draft.attachment,
+      attachment: normalizedAtts[0] ?? NO_DRAFT_ATTACHMENT,
+      ...(normalizedAtts.length > 0 ? { attachments: normalizedAtts } : {}),
+      ...(draft.replyTo ? { replyTo: draft.replyTo } : {}),
     };
     enqueueFsOp(`c:${conversationId}`, () =>
-      snapshot.text.length === 0 && snapshot.attachment.kind === "none"
+      snapshot.text.length === 0 &&
+      normalizedAtts.length === 0 &&
+      !snapshot.replyTo
         ? deleteComposerDraft(spacekernel.fs, conversationId)
         : saveComposerDraft(spacekernel.fs, conversationId, snapshot),
     ).catch(() => {});
@@ -664,7 +896,8 @@ export function App() {
       updatedDraft = updater(current);
       if (
         updatedDraft.text.length === 0 &&
-        updatedDraft.attachment.kind === "none"
+        normalizeDraftAttachments(updatedDraft).length === 0 &&
+        !updatedDraft.replyTo
       ) {
         if (!(conversationId in prev)) return prev;
         const copy = { ...prev };
@@ -720,7 +953,29 @@ export function App() {
     conv: ConversationSummary,
     messages: ConversationMessage[],
   ) {
-    if (disposed || conv.kind === "SpaceChannel" || conv.parentAccessBlocked) return;
+    if (disposed) return;
+    const latestAny = messages[messages.length - 1];
+    if (latestAny) {
+      const wmKey = readWatermarkKey(activeSpaceHex(), conv.conversationId);
+      const candidate: ReadWatermark = {
+        upToMessageId: latestAny.messageId,
+        upToSentAtMs: latestAny.sentAtMs,
+      };
+      const existingLocal = localReadWatermarks()[wmKey];
+      const nextWm = pickNewerReadWatermark(existingLocal, candidate);
+      if (
+        nextWm &&
+        (!existingLocal ||
+          existingLocal.upToMessageId !== nextWm.upToMessageId ||
+          existingLocal.upToSentAtMs !== nextWm.upToSentAtMs)
+      ) {
+        setLocalReadWatermarks((prev) => ({ ...prev, [wmKey]: nextWm }));
+        enqueueFsOp("read-watermarks", () =>
+          saveLocalReadWatermark(spacekernel.fs, wmKey, nextWm).then(() => {}),
+        ).catch(() => {});
+      }
+    }
+    if (conv.kind === "SpaceChannel" || conv.parentAccessBlocked) return;
     const latest = findLatestPeerMessage(messages, selfHex());
     if (!latest) return;
     const prev = lastMarkedReadByConv.get(conv.conversationId);
@@ -1090,6 +1345,61 @@ export function App() {
           convOverride: nextConv,
         });
       }
+      // Hydrate recent messages & receipts for inactive conversations so sidebar previews,
+      // unread counts, and latest-activity sorting stay fresh.
+      const inactiveConvs = items
+        .filter((c) => c.conversationId !== nextId)
+        .slice(0, 24);
+      if (inactiveConvs.length > 0 && !disposed) {
+        const expectedSpace = spHex.toLowerCase();
+        void (async () => {
+          const BATCH = 6;
+          for (let i = 0; i < inactiveConvs.length; i += BATCH) {
+            if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpace) {
+              return;
+            }
+            const slice = inactiveConvs.slice(i, i + BATCH);
+            const results = await Promise.all(
+              slice.map(async (c) => {
+                const [page, rec] = await Promise.all([
+                  listConversationMessagesPage(spacekernel.fs, c, {
+                    limit: 20,
+                    selfUserHex: selfHex(),
+                  }).catch(() => null),
+                  c.kind !== "SpaceChannel"
+                    ? readConversationReceipts(spacekernel.fs, c).catch(() => null)
+                    : Promise.resolve(null),
+                ]);
+                return { convId: c.conversationId, page, rec };
+              }),
+            );
+            if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpace) {
+              return;
+            }
+            batch(() => {
+              for (const item of results) {
+                if (item.convId === activeId()) continue;
+                if (item.page) {
+                  setMessagesByConv((prev) => {
+                    const existing = prev[item.convId] || [];
+                    const merged =
+                      loadedOlderByConv()[item.convId] || existing.length > 20
+                        ? mergeConversationMessages(existing, item.page!.messages)
+                        : item.page!.messages;
+                    return { ...prev, [item.convId]: merged };
+                  });
+                }
+                if (item.rec) {
+                  setReceiptsByConv((prev) => ({
+                    ...prev,
+                    [item.convId]: item.rec!,
+                  }));
+                }
+              }
+            });
+          }
+        })();
+      }
       if (!quiet) setErrorMsg(null);
       setSyncGeneration((n) => n + 1);
     } catch (err) {
@@ -1199,9 +1509,26 @@ export function App() {
       .catch(() => {});
   }
 
-  function handleComposerInput(nextValue: string) {
+  function syncComposerHeight(el?: HTMLTextAreaElement | null) {
+    const target = el ?? composerInputEl;
+    if (!target) return;
+    target.style.height = "auto";
+    target.style.height = `${Math.min(target.scrollHeight, 128)}px`;
+  }
+
+  function handleComposerInput(nextValue: string, cursorPos?: number) {
     const conv = activeConv();
     if (!conv) return;
+    if (cursorPos !== undefined) {
+      setComposerCursorPos(cursorPos);
+    }
+    setMentionDismissedKey(null);
+    setMentionSelectedIdx(0);
+    const ed = activeEditing();
+    if (ed) {
+      setEditingState({ ...ed, text: nextValue });
+      return;
+    }
     setConversationDraft(
       conv.conversationId,
       (prev) => ({ ...prev, text: nextValue }),
@@ -1220,14 +1547,254 @@ export function App() {
     publishTypingSignal(conv);
   }
 
+  function selectMentionCandidate(candidate: MentionCandidate) {
+    const conv = activeConv();
+    const match = activeMentionQuery();
+    if (!conv || !match) return;
+    const current = composerText();
+    const { text: nextText, nextCursor } = applyMentionSelection(
+      current,
+      match,
+      candidate.insertLabel,
+    );
+    let set = explicitMentionHexesByConv.get(conv.conversationId);
+    if (!set) {
+      set = new Set<string>();
+      explicitMentionHexesByConv.set(conv.conversationId, set);
+    }
+    set.add(candidate.userHex);
+    handleComposerInput(nextText, nextCursor);
+    requestAnimationFrame(() => {
+      if (composerInputEl) {
+        composerInputEl.focus();
+        composerInputEl.setSelectionRange(nextCursor, nextCursor);
+        syncComposerHeight(composerInputEl);
+      }
+    });
+  }
+
+  function startReplyToMessage(msg: ConversationMessage) {
+    const conv = activeConv();
+    if (!conv || !canSendInActive() || msg.redacted) return;
+    setEditingState(null);
+    const ref = buildMessageReplyRef(msg, previewTextLabels());
+    setConversationDraft(
+      conv.conversationId,
+      (prev) => ({ ...prev, replyTo: ref }),
+      true,
+    );
+    requestAnimationFrame(() => composerInputEl?.focus());
+  }
+
+  function clearActiveReplyTo() {
+    const conv = activeConv();
+    if (!conv) return;
+    setConversationDraft(
+      conv.conversationId,
+      (prev) => ({ ...prev, replyTo: null }),
+      true,
+    );
+  }
+
+  function startEditMessage(msg: ConversationMessage) {
+    const conv = activeConv();
+    if (!conv || !canSendInActive() || msg.content.kind !== "text" || msg.redacted) {
+      return;
+    }
+    const initialBody = msg.content.body;
+    setEditingState({
+      conversationId: conv.conversationId,
+      message: msg,
+      text: initialBody,
+      busy: false,
+    });
+    setComposerCursorPos(initialBody.length);
+    setMentionDismissedKey(null);
+    requestAnimationFrame(() => {
+      if (composerInputEl) {
+        composerInputEl.focus();
+        composerInputEl.setSelectionRange(
+          initialBody.length,
+          initialBody.length,
+        );
+        syncComposerHeight(composerInputEl);
+      }
+    });
+  }
+
+  function cancelEditMessage() {
+    setEditingState(null);
+    setMentionDismissedKey(null);
+    requestAnimationFrame(() => syncComposerHeight());
+  }
+
+  async function submitEditMessage() {
+    const conv = activeConv();
+    const ed = activeEditing();
+    if (!conv || !ed || ed.busy) return;
+    if (ed.message.content.kind !== "text") return;
+    const trimmed = ed.text.trim();
+    if (!trimmed && ed.message.content.attachments.length === 0) {
+      return;
+    }
+    if (trimmed === ed.message.content.body.trim()) {
+      cancelEditMessage();
+      return;
+    }
+    setEditingState({ ...ed, busy: true });
+    try {
+      const explicitSet = explicitMentionHexesByConv.get(conv.conversationId);
+      const mentions = extractMentionedUserHexes(
+        trimmed,
+        members(),
+        explicitSet ? Array.from(explicitSet) : undefined,
+      );
+      const updated = await editConversationMessage(
+        spacekernel.fs,
+        conv,
+        {
+          targetMessage: ed.message,
+          body: trimmed,
+          selfUserHex: selfHex(),
+          mentions,
+        },
+        { signal: lifecycleAbort.signal },
+      );
+      if (disposed) return;
+      localMessageWriteSeq.set(
+        conv.conversationId,
+        (localMessageWriteSeq.get(conv.conversationId) ?? 0) + 1,
+      );
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [conv.conversationId]: mergeConversationMessage(
+          prev[conv.conversationId] || [],
+          updated,
+        ),
+      }));
+      setEditingState(null);
+      setErrorMsg(null);
+      requestAnimationFrame(() => syncComposerHeight());
+    } catch (err) {
+      if (!disposed) {
+        setEditingState((cur) => (cur ? { ...cur, busy: false } : null));
+        setErrorMsg(errText(err, dict().actionFailed));
+      }
+    }
+  }
+
+  function requestDeleteMessage(conv: ConversationSummary, msg: ConversationMessage) {
+    if (msg.redacted) return;
+    setDeleteConfirm({ conv, message: msg, busy: false });
+  }
+
+  async function confirmDeleteMessage() {
+    const pending = deleteConfirm();
+    if (!pending || pending.busy) return;
+    setDeleteConfirm({ ...pending, busy: true });
+    try {
+      await redactConversationMessage(
+        spacekernel.fs,
+        pending.conv,
+        {
+          targetMessage: pending.message,
+          selfUserHex: selfHex(),
+          canManageSpace: canManageActiveSpace(),
+        },
+        { signal: lifecycleAbort.signal },
+      );
+      if (disposed) return;
+      const convId = pending.conv.conversationId;
+      const targetId = pending.message.messageId;
+      localMessageWriteSeq.set(
+        convId,
+        (localMessageWriteSeq.get(convId) ?? 0) + 1,
+      );
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: (prev[convId] || []).filter((m) => m.messageId !== targetId),
+      }));
+      if (editingState()?.message.messageId === targetId) {
+        setEditingState(null);
+      }
+      const curDraft = draftsByConv()[convId];
+      if (curDraft?.replyTo?.messageId === targetId) {
+        setConversationDraft(
+          convId,
+          (prev) => ({ ...prev, replyTo: null }),
+          true,
+        );
+      }
+      setDeleteConfirm(null);
+      setErrorMsg(null);
+    } catch (err) {
+      if (!disposed) {
+        setDeleteConfirm(null);
+        setErrorMsg(errText(err, dict().actionFailed));
+      }
+    }
+  }
+
+  function openExternalUrl(url: string) {
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return;
+    spacekernel.sys.open({ url: trimmed }).catch((err) => {
+      if (!disposed) {
+        setErrorMsg(errText(err, dict().actionFailed));
+      }
+    });
+  }
+
+  function openThreadSearch() {
+    setThreadSearchOpen(true);
+    requestAnimationFrame(() => {
+      threadSearchInputEl?.focus();
+      threadSearchInputEl?.select();
+    });
+  }
+
+  function closeThreadSearch() {
+    setThreadSearchOpen(false);
+    setThreadSearchQuery("");
+    setThreadSearchIdx(0);
+  }
+
+  function jumpToSearchMatchAt(index: number, matches = threadSearchMatches()) {
+    if (matches.length === 0) return;
+    const wrapped = ((index % matches.length) + matches.length) % matches.length;
+    setThreadSearchIdx(wrapped);
+    const targetId = matches[wrapped];
+    if (targetId) {
+      threadApi?.scrollToMessage(targetId, false);
+    }
+  }
+
+  function handleThreadSearchInput(next: string) {
+    setThreadSearchQuery(next);
+    const matches = findMatchingMessageIds(activeMessages(), next);
+    if (matches.length > 0) {
+      const latestIdx = matches.length - 1;
+      setThreadSearchIdx(latestIdx);
+      const targetId = matches[latestIdx];
+      if (targetId) {
+        threadApi?.scrollToMessage(targetId, false);
+      }
+    } else {
+      setThreadSearchIdx(0);
+    }
+  }
+
   async function selectConversation(convId: string) {
     const prevId = activeId();
     if (prevId && prevId !== convId) {
       flushComposerDraft(prevId);
       cancelVoiceRecording();
+      setEditingState(null);
     }
     setOpenPickerMsgId(null);
     setInsertMenuOpen(false);
+    closeThreadSearch();
+    setActiveThreadSticking(true);
     setActiveId(convId);
     setMobilePane("thread");
     try {
@@ -1407,47 +1974,117 @@ export function App() {
     });
   }
 
+  function appendPendingAttachmentFiles(
+    conversationId: string,
+    files: readonly ChatAttachmentFile[],
+  ) {
+    if (files.length === 0) return;
+    let truncated = false;
+    setConversationDraft(
+      conversationId,
+      (prev) => {
+        const existing = normalizeDraftAttachments(prev);
+        const added: DraftAttachment[] = files.map((file) => ({
+          kind: "ready",
+          file,
+        }));
+        const combined = [...existing, ...added];
+        if (combined.length > MAX_PENDING_ATTACHMENTS) {
+          truncated = true;
+        }
+        return withDraftAttachments(prev, combined);
+      },
+      true,
+    );
+    if (truncated) {
+      setErrorMsg(dict().attachmentsLimitReached(MAX_PENDING_ATTACHMENTS));
+    } else {
+      setErrorMsg(null);
+    }
+  }
+
   function handleComposerPaste(e: ClipboardEvent) {
     const conv = activeConv();
-    if (!conv || !canSendInActive() || sending()) return;
+    if (!conv || !canSendInActive() || sending() || activeEditing()) return;
     const items = e.clipboardData?.items;
     if (!items || items.length === 0) return;
+    const pastedFiles: File[] = [];
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
-      if (!item || item.kind !== "file" || !item.type.startsWith("image/")) {
-        continue;
-      }
+      if (!item || item.kind !== "file") continue;
       const file = item.getAsFile();
-      if (!file) continue;
-      e.preventDefault();
-      const mime = file.type || "image/png";
-      const ext = extensionForImageMime(mime);
-      const rawName = (file.name || "").trim();
-      const fileName =
-        rawName && rawName.toLowerCase() !== "image.png"
-          ? rawName
-          : `pasted-image-${Date.now()}${ext}`;
-      file
-        .arrayBuffer()
-        .then((buf) => {
-          if (disposed) return;
-          const bytes = new Uint8Array(buf);
-          setConversationDraft(
-            conv.conversationId,
-            (prev) => ({
-              ...prev,
-              attachment: {
-                kind: "ready",
-                file: { name: fileName, bytes },
-              },
-            }),
-            true,
-          );
-          setErrorMsg(null);
-        })
-        .catch(() => {});
-      return;
+      if (file) pastedFiles.push(file);
     }
+    if (pastedFiles.length === 0) return;
+    e.preventDefault();
+    const baseTs = Date.now();
+    Promise.all(
+      pastedFiles.map(async (file, idx) => {
+        const mime = file.type || "";
+        const rawName = (file.name || "").trim();
+        const isGenericImg =
+          mime.startsWith("image/") &&
+          (!rawName || rawName.toLowerCase() === "image.png");
+        const fileName = isGenericImg
+          ? `pasted-image-${baseTs}${idx > 0 ? `-${idx + 1}` : ""}${extensionForImageMime(mime)}`
+          : rawName || `pasted-file-${baseTs}-${idx + 1}.bin`;
+        const buf = await file.arrayBuffer();
+        return { name: fileName, bytes: new Uint8Array(buf) };
+      }),
+    )
+      .then((loaded) => {
+        if (disposed) return;
+        appendPendingAttachmentFiles(conv.conversationId, loaded);
+      })
+      .catch(() => {});
+  }
+
+  function handleThreadDragEnter(e: DragEvent) {
+    if (!canSendInActive() || sending() || activeEditing()) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepth += 1;
+    setDragOverThread(true);
+  }
+
+  function handleThreadDragOver(e: DragEvent) {
+    if (!canSendInActive() || sending() || activeEditing()) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+  }
+
+  function handleThreadDragLeave(e: DragEvent) {
+    if (!dragOverThread()) return;
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      setDragOverThread(false);
+    }
+  }
+
+  function handleThreadDrop(e: DragEvent) {
+    dragDepth = 0;
+    setDragOverThread(false);
+    const conv = activeConv();
+    if (!conv || !canSendInActive() || sending() || activeEditing()) return;
+    const dropped = e.dataTransfer?.files;
+    if (!dropped || dropped.length === 0) return;
+    e.preventDefault();
+    const list = Array.from(dropped);
+    Promise.all(
+      list.map(async (file) => ({
+        name: file.name || `file-${Date.now()}.bin`,
+        bytes: new Uint8Array(await file.arrayBuffer()),
+      })),
+    )
+      .then((loaded) => {
+        if (disposed) return;
+        appendPendingAttachmentFiles(conv.conversationId, loaded);
+      })
+      .catch(() => {});
   }
 
   async function pickAttachment() {
@@ -1457,37 +2094,34 @@ export function App() {
       const picked = await spacekernel.portal.pick({
         kind: "file",
         source: "device",
-        multiple: false,
+        multiple: true,
       });
-      const first = Array.isArray(picked) ? picked[0] : undefined;
-      if (!first) return;
-      const bytes = await spacekernel.fs.readBytes(first.path);
-      setConversationDraft(
-        conv.conversationId,
-        (prev) => ({
-          ...prev,
-          attachment: {
-            kind: "ready",
-            file: { name: first.displayName, bytes },
-          },
-        }),
-        true,
-      );
-      setErrorMsg(null);
+      if (!Array.isArray(picked) || picked.length === 0) return;
+      const loaded: ChatAttachmentFile[] = [];
+      for (const item of picked) {
+        if (!item?.path) continue;
+        const bytes = await spacekernel.fs.readBytes(item.path);
+        if (disposed) return;
+        loaded.push({ name: item.displayName, bytes });
+      }
+      if (loaded.length > 0) {
+        appendPendingAttachmentFiles(conv.conversationId, loaded);
+      }
     } catch (err) {
       setErrorMsg(errText(err, dict().actionFailed));
     }
   }
 
-  function clearActivePendingAttachment() {
+  function removePendingAttachmentAt(index: number) {
     const conv = activeConv();
     if (!conv) return;
     setConversationDraft(
       conv.conversationId,
-      (prev) => ({
-        ...prev,
-        attachment: NO_DRAFT_ATTACHMENT,
-      }),
+      (prev) => {
+        const list = normalizeDraftAttachments(prev);
+        const next = list.filter((_, i) => i !== index);
+        return withDraftAttachments(prev, next);
+      },
       true,
     );
   }
@@ -1541,14 +2175,7 @@ export function App() {
       }
     }
     if (disposed || !conv || !recorded) return;
-    setConversationDraft(
-      conv.conversationId,
-      (prev) => ({
-        ...prev,
-        attachment: { kind: "ready", file: recorded.file },
-      }),
-      true,
-    );
+    appendPendingAttachmentFiles(conv.conversationId, [recorded.file]);
     setErrorMsg(null);
   }
 
@@ -1632,32 +2259,141 @@ export function App() {
     }
   }
 
+  function cancelActiveUpload() {
+    activeSendAbort?.abort();
+  }
+
+  function computeOverallUploadPercent(files: readonly UploadFileProgressItem[]): number {
+    if (files.length === 0) return 100;
+    let totalBytes = 0;
+    let loadedBytes = 0;
+    for (const f of files) {
+      totalBytes += f.totalBytes;
+      loadedBytes += f.status === "done" ? f.totalBytes : f.loadedBytes;
+    }
+    if (totalBytes <= 0) {
+      const done = files.filter((f) => f.status === "done").length;
+      return Math.round((done / files.length) * 100);
+    }
+    return Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
+  }
+
   async function executeSend(
     conv: ConversationSummary,
     clientMessageId: string,
     body: string,
-    attachment: { name: string; bytes: Uint8Array } | null,
+    attachments: readonly ChatAttachmentFile[],
+    opts?: {
+      replyTo?: MessageReplyRef | null;
+      mentions?: string[];
+      restoreToComposerOnCancel?: boolean;
+    },
   ) {
     setSending(true);
     setInFlightMessageIds((prev) =>
       prev.includes(clientMessageId) ? prev : [...prev, clientMessageId],
     );
+    const sendAbort = new AbortController();
+    const onLifecycleAbort = () => sendAbort.abort();
+    lifecycleAbort.signal.addEventListener("abort", onLifecycleAbort, {
+      once: true,
+    });
+    activeSendAbort = sendAbort;
+
+    if (attachments.length > 0) {
+      const initialItems: UploadFileProgressItem[] = attachments.map((f) => ({
+        name: f.name,
+        loadedBytes: 0,
+        totalBytes: f.bytes.byteLength,
+        percent: 0,
+        status: "queued",
+      }));
+      setUploadProgress({
+        clientMessageId,
+        files: initialItems,
+        currentIndex: 0,
+        overallPercent: 0,
+      });
+    }
+
     try {
       let attachmentRefs: ConversationAttachmentRef[] | undefined;
-      if (attachment) {
-        const imageMeta = isImageFileName(attachment.name)
-          ? await probeImageDimensions(attachment.bytes, attachment.name).catch(
-              () => undefined,
-            )
-          : undefined;
-        const uploaded = await streamUploadAttachment(
-          spacekernel.fs,
-          conv.rootPath,
-          clientMessageId,
-          attachment,
-          { signal: lifecycleAbort.signal, ...(imageMeta ? { imageMeta } : {}) },
-        );
-        attachmentRefs = [uploaded];
+      if (attachments.length > 0) {
+        const uploadedList: ConversationAttachmentRef[] = [];
+        for (let i = 0; i < attachments.length; i += 1) {
+          const att = attachments[i]!;
+          setUploadProgress((cur) => {
+            if (!cur || cur.clientMessageId !== clientMessageId) return cur;
+            const nextFiles = cur.files.map((item, idx) =>
+              idx === i ? { ...item, status: "uploading" as const } : item,
+            );
+            return {
+              ...cur,
+              currentIndex: i,
+              files: nextFiles,
+              overallPercent: computeOverallUploadPercent(nextFiles),
+            };
+          });
+          const imageMeta = isImageFileName(att.name)
+            ? await probeImageDimensions(att.bytes, att.name).catch(
+                () => undefined,
+              )
+            : undefined;
+          const uploaded = await streamUploadAttachment(
+            spacekernel.fs,
+            conv.rootPath,
+            clientMessageId,
+            att,
+            {
+              signal: sendAbort.signal,
+              fileIndex: i,
+              ...(imageMeta ? { imageMeta } : {}),
+              onProgress: (p) => {
+                if (disposed) return;
+                setUploadProgress((cur) => {
+                  if (!cur || cur.clientMessageId !== clientMessageId) return cur;
+                  const nextFiles = cur.files.map((item, idx) =>
+                    idx === i
+                      ? {
+                          ...item,
+                          loadedBytes: p.loadedBytes,
+                          totalBytes: p.totalBytes,
+                          percent: p.percent,
+                          status: "uploading" as const,
+                        }
+                      : item,
+                  );
+                  return {
+                    ...cur,
+                    currentIndex: i,
+                    files: nextFiles,
+                    overallPercent: computeOverallUploadPercent(nextFiles),
+                  };
+                });
+              },
+            },
+          );
+          uploadedList.push(uploaded);
+          setUploadProgress((cur) => {
+            if (!cur || cur.clientMessageId !== clientMessageId) return cur;
+            const nextFiles = cur.files.map((item, idx) =>
+              idx === i
+                ? {
+                    ...item,
+                    loadedBytes: item.totalBytes,
+                    percent: 100,
+                    status: "done" as const,
+                  }
+                : item,
+            );
+            return {
+              ...cur,
+              files: nextFiles,
+              overallPercent: computeOverallUploadPercent(nextFiles),
+            };
+          });
+        }
+        attachmentRefs = uploadedList;
       }
       const message = await appendConversationMessage(
         spacekernel.fs,
@@ -1666,10 +2402,15 @@ export function App() {
           clientMessageId,
           body,
           attachments: attachmentRefs,
+          ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
+          ...(opts?.mentions && opts.mentions.length > 0
+            ? { mentions: opts.mentions }
+            : {}),
         },
-        { signal: lifecycleAbort.signal },
+        { signal: sendAbort.signal },
       );
       if (disposed) return;
+      explicitMentionHexesByConv.delete(conv.conversationId);
       setFailedDrafts((prev) =>
         prev.filter((d) => d.clientMessageId !== clientMessageId),
       );
@@ -1689,14 +2430,46 @@ export function App() {
       setErrorMsg(null);
     } catch (err) {
       if (disposed) return;
-      const msg = errText(err, dict().actionFailed);
+      const wasUserCancelled =
+        sendAbort.signal.aborted &&
+        !lifecycleAbort.signal.aborted &&
+        (err instanceof SpaceKernelError ? err.code === "Cancelled" : true);
+      if (wasUserCancelled && opts?.restoreToComposerOnCancel) {
+        setFailedDrafts((prev) =>
+          prev.filter((d) => d.clientMessageId !== clientMessageId),
+        );
+        await removePersistedFailedDraftNow(clientMessageId).catch(() => {});
+        const draftAtts: DraftAttachment[] = attachments.map((file) => ({
+          kind: "ready",
+          file,
+        }));
+        setConversationDraft(
+          conv.conversationId,
+          () => ({
+            text: body,
+            attachment: draftAtts[0] ?? NO_DRAFT_ATTACHMENT,
+            ...(draftAtts.length > 0 ? { attachments: draftAtts } : {}),
+            ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
+          }),
+          true,
+        );
+        setErrorMsg(dict().uploadCancelled);
+        return;
+      }
+      const msg = wasUserCancelled
+        ? dict().uploadCancelled
+        : errText(err, dict().actionFailed);
+      const failedAtts: DraftAttachment[] = attachments.map((file) => ({
+        kind: "ready",
+        file,
+      }));
       const failedRecord: FailedOutgoingDraft = {
         conversationId: conv.conversationId,
         clientMessageId,
         body,
-        attachment: attachment
-          ? { kind: "ready", file: attachment }
-          : NO_DRAFT_ATTACHMENT,
+        attachment: failedAtts[0] ?? NO_DRAFT_ATTACHMENT,
+        ...(failedAtts.length > 0 ? { attachments: failedAtts } : {}),
+        ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
         errorMessage: msg,
       };
       setFailedDrafts((prev) => {
@@ -1705,6 +2478,13 @@ export function App() {
       });
       persistFailedDraftNow(failedRecord).catch(() => {});
     } finally {
+      lifecycleAbort.signal.removeEventListener("abort", onLifecycleAbort);
+      if (activeSendAbort === sendAbort) {
+        activeSendAbort = null;
+      }
+      setUploadProgress((cur) =>
+        cur && cur.clientMessageId === clientMessageId ? null : cur,
+      );
       setInFlightMessageIds((prev) =>
         prev.filter((id) => id !== clientMessageId),
       );
@@ -1715,14 +2495,28 @@ export function App() {
   async function submitComposer() {
     const conv = activeConv();
     if (!conv || !canSendInActive() || sending()) return;
+    if (activeEditing()) {
+      await submitEditMessage();
+      return;
+    }
     const draft = draftsByConv()[conv.conversationId] ?? EMPTY_CONVERSATION_DRAFT;
-    if (draft.attachment.kind === "corrupt") {
-      setErrorMsg(dict().draftAttachmentCorrupt(draft.attachment.name));
+    const allAtts = normalizeDraftAttachments(draft);
+    const firstCorrupt = allAtts.find(
+      (a): a is Extract<DraftAttachment, { kind: "corrupt" }> =>
+        a.kind === "corrupt",
+    );
+    if (firstCorrupt) {
+      setErrorMsg(dict().draftAttachmentCorrupt(firstCorrupt.name));
       return;
     }
     const body = draft.text.trim();
-    const att = draft.attachment.kind === "ready" ? draft.attachment.file : null;
-    if (!body && !att) return;
+    const readyFiles = allAtts
+      .filter(
+        (a): a is Extract<DraftAttachment, { kind: "ready" }> =>
+          a.kind === "ready",
+      )
+      .map((a) => a.file);
+    if (!body && readyFiles.length === 0) return;
 
     const clientMessageId = generateClientMessageId();
     const existingTimer = draftDebounceTimers.get(conv.conversationId);
@@ -1730,11 +2524,20 @@ export function App() {
       clearTimeout(existingTimer);
       draftDebounceTimers.delete(conv.conversationId);
     }
+    const replyTo = draft.replyTo ?? null;
+    const explicitSet = explicitMentionHexesByConv.get(conv.conversationId);
+    const mentions = extractMentionedUserHexes(
+      body,
+      members(),
+      explicitSet ? Array.from(explicitSet) : undefined,
+    );
     const outgoingIntent: FailedOutgoingDraft = {
       conversationId: conv.conversationId,
       clientMessageId,
       body,
-      attachment: draft.attachment,
+      attachment: allAtts[0] ?? NO_DRAFT_ATTACHMENT,
+      ...(allAtts.length > 0 ? { attachments: allAtts } : {}),
+      ...(replyTo ? { replyTo } : {}),
       errorMessage: "",
     };
 
@@ -1767,24 +2570,39 @@ export function App() {
       delete copy[conv.conversationId];
       return copy;
     });
-    await executeSend(conv, clientMessageId, body, att);
+    await executeSend(conv, clientMessageId, body, readyFiles, {
+      replyTo,
+      mentions,
+      restoreToComposerOnCancel: true,
+    });
   }
 
   async function retryDraft(draft: FailedOutgoingDraft) {
-    if (draft.attachment.kind === "corrupt") {
-      setErrorMsg(dict().draftAttachmentCorrupt(draft.attachment.name));
+    const allAtts = normalizeDraftAttachments(draft);
+    const firstCorrupt = allAtts.find(
+      (a): a is Extract<DraftAttachment, { kind: "corrupt" }> =>
+        a.kind === "corrupt",
+    );
+    if (firstCorrupt) {
+      setErrorMsg(dict().draftAttachmentCorrupt(firstCorrupt.name));
       return;
     }
     const conv = conversations().find(
       (c) => c.conversationId === draft.conversationId,
     );
     if (!conv || sending()) return;
-    await executeSend(
-      conv,
-      draft.clientMessageId,
-      draft.body,
-      draft.attachment.kind === "ready" ? draft.attachment.file : null,
-    );
+    const readyFiles = allAtts
+      .filter(
+        (a): a is Extract<DraftAttachment, { kind: "ready" }> =>
+          a.kind === "ready",
+      )
+      .map((a) => a.file);
+    const mentions = extractMentionedUserHexes(draft.body, members());
+    await executeSend(conv, draft.clientMessageId, draft.body, readyFiles, {
+      replyTo: draft.replyTo ?? null,
+      mentions,
+      restoreToComposerOnCancel: false,
+    });
   }
 
   function dismissDraft(clientMessageId: string) {
@@ -1977,10 +2795,35 @@ export function App() {
       }
     };
     const handleDocumentKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        if (activeConv()) {
+          e.preventDefault();
+          openThreadSearch();
+          return;
+        }
+      }
       if (e.key === "Escape") {
         if (openPickerMsgId()) setOpenPickerMsgId(null);
         if (insertMenuOpen()) setInsertMenuOpen(false);
-        if (createModal().kind !== "none") setCreateModal({ kind: "none" });
+        if (createModal().kind !== "none") {
+          setCreateModal({ kind: "none" });
+          return;
+        }
+        if (deleteConfirm()) {
+          setDeleteConfirm(null);
+          return;
+        }
+        if (threadSearchOpen()) {
+          closeThreadSearch();
+          return;
+        }
+        if (activeEditing()) {
+          cancelEditMessage();
+          return;
+        }
+        if (activeReplyTo()) {
+          clearActiveReplyTo();
+        }
       }
     };
     window.addEventListener("pagehide", handlePageHide);
@@ -1992,13 +2835,16 @@ export function App() {
       .then(async () => {
         if (disposed) return;
         fsReady = true;
-        const [dConn, pConn, persisted, spaceList] = await Promise.all([
+        const [dConn, pConn, persisted, watermarks, spaceList] = await Promise.all([
           spacekernel.connect(SRV_DOMAINS, "1"),
           spacekernel.connect(SRV_PUBSUB, "1"),
           loadAllPersistedDrafts(spacekernel.fs).catch(() => ({
             composerByConv: {},
             failedDrafts: [],
           })),
+          loadLocalReadWatermarks(spacekernel.fs).catch(
+            () => ({}) as Record<string, ReadWatermark>,
+          ),
           spacekernel.spaces.list().catch(() => [] as SpaceStatusSummary[]),
         ]);
         if (disposed) {
@@ -2006,6 +2852,7 @@ export function App() {
           pConn.close().catch(() => {});
           return;
         }
+        setLocalReadWatermarks((prev) => ({ ...watermarks, ...prev }));
         const safeSpaces = Array.isArray(spaceList) ? spaceList : [];
         setSpaces(safeSpaces);
         const preferred =
@@ -2048,6 +2895,7 @@ export function App() {
     onCleanup(() => {
       flushAllPendingComposerDrafts();
       voiceRecorder.cancel();
+      cancelActiveUpload();
       activeBoardModal()?.adapter.dispose();
       liveBarsRo?.disconnect();
       liveBarsRo = null;
@@ -2076,8 +2924,14 @@ export function App() {
   function switchChatSpace(spaceHex: string) {
     if (spaceHex.toLowerCase() === activeSpaceHex().toLowerCase()) return;
     cancelVoiceRecording();
+    cancelActiveUpload();
     setOpenPickerMsgId(null);
     setInsertMenuOpen(false);
+    setEditingState(null);
+    setDeleteConfirm(null);
+    closeThreadSearch();
+    setSidebarQuery("");
+    setActiveThreadSticking(true);
     batch(() => {
       setSelectedSpaceHex(spaceHex);
       setActiveId(null);
@@ -2159,184 +3013,387 @@ export function App() {
           </button>
         </div>
 
-        <div class="chat-sidebar-scroll">
-          <div class="chat-section">
-            <div class="chat-section-head">
-              <span class="chat-section-label">{dict().channelsSection}</span>
-              <Show when={canWriteActiveSpace()}>
-                <button
-                  type="button"
-                  class="chat-mini-btn"
-                  id="newChannelBtn"
-                  title={dict().newChannel}
-                  aria-label={dict().newChannel}
-                  onClick={() => setCreateModal({ kind: "channel", busy: false })}
-                >
-                  +
-                </button>
-              </Show>
-            </div>
-            <For each={grouped().channels}>
-              {(conv) => (
-                <button
-                  type="button"
-                  class={`ns-list-item conv-item${activeId() === conv.conversationId ? " active" : ""}`}
-                  data-conv-id={conv.conversationId}
-                  onClick={() => {
-                    selectConversation(conv.conversationId).catch(() => {});
-                  }}
-                >
-                  <span class="conv-item-main">
-                    <span class="conv-glyph">#</span>
-                    <span class="ns-truncate">
-                      {displayTitle(conv).replace(/^#/, "")}
-                    </span>
-                  </span>
-                  <Show
-                    when={
-                      activeId() !== conv.conversationId &&
-                      conversationHasDraft(conv.conversationId)
-                    }
-                  >
-                    <span class="ns-pill conv-draft-pill">
-                      {dict().draftBadge}
-                    </span>
-                  </Show>
-                </button>
-              )}
-            </For>
+        <div class="sidebar-search-wrap">
+          <div class="sidebar-search-box">
+            <SearchIcon size={13} class="sidebar-search-icon" />
+            <input
+              type="search"
+              class="sidebar-search-input"
+              data-testid="sidebar-search-input"
+              placeholder={dict().filterConversationsPlaceholder}
+              aria-label={dict().filterConversationsPlaceholder}
+              value={sidebarQuery()}
+              onInput={(e) => setSidebarQuery(e.currentTarget.value)}
+            />
+            <Show when={sidebarQuery().length > 0}>
+              <button
+                type="button"
+                class="sidebar-search-clear"
+                aria-label={dict().dismiss}
+                onClick={() => setSidebarQuery("")}
+              >
+                <XIcon size={12} />
+              </button>
+            </Show>
           </div>
+        </div>
 
-          <Show when={otherMembers().length > 0 || grouped().dms.length > 0}>
-            <div class="chat-section">
-              <div class="chat-section-head">
-                <span class="chat-section-label">{dict().dmsSection}</span>
-                <Show when={otherMembers().length > 0}>
-                  <button
-                    type="button"
-                    class="chat-mini-btn"
-                    id="newDmBtn"
-                    title={dict().newDm}
-                    aria-label={dict().newDm}
-                    onClick={() => setCreateModal({ kind: "dm", busy: false })}
-                  >
-                    +
-                  </button>
-                </Show>
+        <div class="chat-sidebar-scroll">
+          <Show
+            when={
+              !sidebarQuery().trim() || totalFilteredConversations() > 0
+            }
+            fallback={
+              <div class="sidebar-empty-filter" data-testid="sidebar-no-matches">
+                {dict().noMatchingConversations}
               </div>
-              <For each={grouped().dms}>
-                {(conv) => (
-                  <button
-                    type="button"
-                    class={`ns-list-item conv-item${activeId() === conv.conversationId ? " active" : ""}`}
-                    data-conv-id={conv.conversationId}
-                    onClick={() => {
-                      selectConversation(conv.conversationId).catch(() => {});
-                    }}
-                  >
-                  <span class="conv-item-main">
-                    <Show
-                      when={dmPeerHex(conv)}
-                      fallback={<span class="conv-glyph">@</span>}
+            }
+          >
+            <Show
+              when={
+                !sidebarQuery().trim() || filteredGrouped().channels.length > 0
+              }
+            >
+              <div class="chat-section">
+                <div class="chat-section-head">
+                  <span class="chat-section-label">{dict().channelsSection}</span>
+                  <Show when={canWriteActiveSpace()}>
+                    <button
+                      type="button"
+                      class="chat-mini-btn"
+                      id="newChannelBtn"
+                      title={dict().newChannel}
+                      aria-label={dict().newChannel}
+                      onClick={() => setCreateModal({ kind: "channel", busy: false })}
                     >
-                      {(peer) => (
-                        <MemberAvatar
-                          userHex={peer()}
-                          name={displayTitle(conv)}
-                          src={memberAvatarUrl(peer(), conv.parentSpaceHex)}
-                          size={20}
-                        />
-                      )}
-                    </Show>
-                    <span class="ns-truncate">{displayTitle(conv)}</span>
-                  </span>
-                    <span class="conv-item-badges">
-                      <Show
-                        when={
-                          activeId() !== conv.conversationId &&
-                          conversationHasDraft(conv.conversationId)
-                        }
+                      +
+                    </button>
+                  </Show>
+                </div>
+                <For each={filteredGrouped().channels}>
+                  {(conv) => {
+                    const act = () => activityByConv()[conv.conversationId];
+                    const hasDraft = () =>
+                      activeId() !== conv.conversationId &&
+                      conversationHasDraft(conv.conversationId);
+                    const unread = () =>
+                      activeId() === conv.conversationId
+                        ? 0
+                        : (act()?.unreadCount ?? 0);
+                    const timeLabel = () => {
+                      const ts = act()?.lastActivityAtMs ?? 0;
+                      return ts > 0 && act()?.lastMessageId
+                        ? formatConversationListTime(ts, Date.now(), locale(), {
+                            yesterday: dict().yesterday,
+                          })
+                        : "";
+                    };
+                    return (
+                      <button
+                        type="button"
+                        class={`ns-list-item conv-item${activeId() === conv.conversationId ? " active" : ""}${unread() > 0 ? " has-unread" : ""}`}
+                        data-conv-id={conv.conversationId}
+                        onClick={() => {
+                          selectConversation(conv.conversationId).catch(() => {});
+                        }}
                       >
-                        <span class="ns-pill conv-draft-pill">
-                          {dict().draftBadge}
+                        <span class="conv-glyph">#</span>
+                        <span class="conv-item-body">
+                          <span class="conv-item-top">
+                            <span class="conv-item-title ns-truncate">
+                              {displayTitle(conv).replace(/^#/, "")}
+                            </span>
+                            <Show when={timeLabel()}>
+                              <span class="conv-item-time">{timeLabel()}</span>
+                            </Show>
+                          </span>
+                          <Show
+                            when={
+                              Boolean(act()?.lastMessagePreview) ||
+                              hasDraft() ||
+                              unread() > 0
+                            }
+                          >
+                            <span class="conv-item-sub">
+                              <span class="conv-item-preview ns-truncate">
+                                {act()?.lastMessagePreview || ""}
+                              </span>
+                              <span class="conv-item-badges">
+                                <Show when={hasDraft()}>
+                                  <span class="ns-pill conv-draft-pill">
+                                    {dict().draftBadge}
+                                  </span>
+                                </Show>
+                                <Show when={unread() > 0}>
+                                  <span
+                                    class="conv-unread-badge"
+                                    data-testid="conv-unread-badge"
+                                    aria-label={dict().unreadMessagesAria(unread())}
+                                  >
+                                    {unread() > 99 ? "99+" : unread()}
+                                  </span>
+                                </Show>
+                              </span>
+                            </span>
+                          </Show>
                         </span>
-                      </Show>
-                      <Show when={conv.parentAccessBlocked}>
-                        <span
-                          class="ns-pill ns-pill-warn"
-                          title={dict().parentBlockedBanner}
-                          aria-label={dict().parentBlockedBanner}
-                        >
-                          !
-                        </span>
-                      </Show>
-                    </span>
-                  </button>
-                )}
-              </For>
-            </div>
-          </Show>
-
-          <Show when={(canManageActiveSpace() && otherMembers().length > 0) || grouped().groups.length > 0}>
-            <div class="chat-section">
-              <div class="chat-section-head">
-                <span class="chat-section-label">{dict().groupsSection}</span>
-                <Show when={canManageActiveSpace() && otherMembers().length > 0}>
-                  <button
-                    type="button"
-                    class="chat-mini-btn"
-                    id="newGroupBtn"
-                    title={dict().newGroup}
-                    aria-label={dict().newGroup}
-                    onClick={() => openNewGroupModal([])}
-                  >
-                    +
-                  </button>
-                </Show>
+                      </button>
+                    );
+                  }}
+                </For>
               </div>
-              <For each={grouped().groups}>
-                {(conv) => (
-                  <button
-                    type="button"
-                    class={`ns-list-item conv-item${activeId() === conv.conversationId ? " active" : ""}`}
-                    data-conv-id={conv.conversationId}
-                    onClick={() => {
-                      selectConversation(conv.conversationId).catch(() => {});
-                    }}
-                  >
-                    <span class="conv-item-main">
-                      <span class="conv-glyph">G</span>
-                      <span class="ns-truncate">{displayTitle(conv)}</span>
-                    </span>
-                    <span class="conv-item-badges">
-                      <Show
-                        when={
-                          activeId() !== conv.conversationId &&
-                          conversationHasDraft(conv.conversationId)
-                        }
+            </Show>
+
+            <Show
+              when={
+                (!sidebarQuery().trim() &&
+                  (otherMembers().length > 0 || grouped().dms.length > 0)) ||
+                filteredGrouped().dms.length > 0
+              }
+            >
+              <div class="chat-section">
+                <div class="chat-section-head">
+                  <span class="chat-section-label">{dict().dmsSection}</span>
+                  <Show when={otherMembers().length > 0}>
+                    <button
+                      type="button"
+                      class="chat-mini-btn"
+                      id="newDmBtn"
+                      title={dict().newDm}
+                      aria-label={dict().newDm}
+                      onClick={() => setCreateModal({ kind: "dm", busy: false })}
+                    >
+                      +
+                    </button>
+                  </Show>
+                </div>
+                <For each={filteredGrouped().dms}>
+                  {(conv) => {
+                    const act = () => activityByConv()[conv.conversationId];
+                    const hasDraft = () =>
+                      activeId() !== conv.conversationId &&
+                      conversationHasDraft(conv.conversationId);
+                    const unread = () =>
+                      activeId() === conv.conversationId
+                        ? 0
+                        : (act()?.unreadCount ?? 0);
+                    const timeLabel = () => {
+                      const ts = act()?.lastActivityAtMs ?? 0;
+                      return ts > 0 && act()?.lastMessageId
+                        ? formatConversationListTime(ts, Date.now(), locale(), {
+                            yesterday: dict().yesterday,
+                          })
+                        : "";
+                    };
+                    return (
+                      <button
+                        type="button"
+                        class={`ns-list-item conv-item${activeId() === conv.conversationId ? " active" : ""}${unread() > 0 ? " has-unread" : ""}`}
+                        data-conv-id={conv.conversationId}
+                        onClick={() => {
+                          selectConversation(conv.conversationId).catch(() => {});
+                        }}
                       >
-                        <span class="ns-pill conv-draft-pill">
-                          {dict().draftBadge}
+                        <Show
+                          when={dmPeerHex(conv)}
+                          fallback={<span class="conv-glyph">@</span>}
+                        >
+                          {(peer) => (
+                            <MemberAvatar
+                              userHex={peer()}
+                              name={displayTitle(conv)}
+                              src={memberAvatarUrl(peer(), conv.parentSpaceHex)}
+                              size={24}
+                            />
+                          )}
+                        </Show>
+                        <span class="conv-item-body">
+                          <span class="conv-item-top">
+                            <span class="conv-item-title ns-truncate">
+                              {displayTitle(conv)}
+                            </span>
+                            <Show when={timeLabel()}>
+                              <span class="conv-item-time">{timeLabel()}</span>
+                            </Show>
+                          </span>
+                          <Show
+                            when={
+                              Boolean(act()?.lastMessagePreview) ||
+                              hasDraft() ||
+                              unread() > 0 ||
+                              conv.parentAccessBlocked
+                            }
+                          >
+                            <span class="conv-item-sub">
+                              <span class="conv-item-preview ns-truncate">
+                                {act()?.lastMessagePreview || ""}
+                              </span>
+                              <span class="conv-item-badges">
+                                <Show when={hasDraft()}>
+                                  <span class="ns-pill conv-draft-pill">
+                                    {dict().draftBadge}
+                                  </span>
+                                </Show>
+                                <Show when={unread() > 0}>
+                                  <span
+                                    class="conv-unread-badge"
+                                    data-testid="conv-unread-badge"
+                                    aria-label={dict().unreadMessagesAria(unread())}
+                                  >
+                                    {unread() > 99 ? "99+" : unread()}
+                                  </span>
+                                </Show>
+                                <Show when={conv.parentAccessBlocked}>
+                                  <span
+                                    class="ns-pill ns-pill-warn"
+                                    title={dict().parentBlockedBanner}
+                                    aria-label={dict().parentBlockedBanner}
+                                  >
+                                    !
+                                  </span>
+                                </Show>
+                              </span>
+                            </span>
+                          </Show>
                         </span>
-                      </Show>
-                      <span
-                        class="conv-member-count"
-                        title={dict().groupKindLabel((conv.participantUserHexes || []).length)}
-                        aria-label={dict().groupKindLabel((conv.participantUserHexes || []).length)}
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+
+            <Show
+              when={
+                (!sidebarQuery().trim() &&
+                  ((canManageActiveSpace() && otherMembers().length > 0) ||
+                    grouped().groups.length > 0)) ||
+                filteredGrouped().groups.length > 0
+              }
+            >
+              <div class="chat-section">
+                <div class="chat-section-head">
+                  <span class="chat-section-label">{dict().groupsSection}</span>
+                  <Show when={canManageActiveSpace() && otherMembers().length > 0}>
+                    <button
+                      type="button"
+                      class="chat-mini-btn"
+                      id="newGroupBtn"
+                      title={dict().newGroup}
+                      aria-label={dict().newGroup}
+                      onClick={() => openNewGroupModal([])}
+                    >
+                      +
+                    </button>
+                  </Show>
+                </div>
+                <For each={filteredGrouped().groups}>
+                  {(conv) => {
+                    const act = () => activityByConv()[conv.conversationId];
+                    const hasDraft = () =>
+                      activeId() !== conv.conversationId &&
+                      conversationHasDraft(conv.conversationId);
+                    const unread = () =>
+                      activeId() === conv.conversationId
+                        ? 0
+                        : (act()?.unreadCount ?? 0);
+                    const timeLabel = () => {
+                      const ts = act()?.lastActivityAtMs ?? 0;
+                      return ts > 0 && act()?.lastMessageId
+                        ? formatConversationListTime(ts, Date.now(), locale(), {
+                            yesterday: dict().yesterday,
+                          })
+                        : "";
+                    };
+                    return (
+                      <button
+                        type="button"
+                        class={`ns-list-item conv-item${activeId() === conv.conversationId ? " active" : ""}${unread() > 0 ? " has-unread" : ""}`}
+                        data-conv-id={conv.conversationId}
+                        onClick={() => {
+                          selectConversation(conv.conversationId).catch(() => {});
+                        }}
                       >
-                        <UsersIcon size={11} />
-                        <span>{String((conv.participantUserHexes || []).length)}</span>
-                      </span>
-                    </span>
-                  </button>
-                )}
-              </For>
-            </div>
+                        <span class="conv-glyph">G</span>
+                        <span class="conv-item-body">
+                          <span class="conv-item-top">
+                            <span class="conv-item-title ns-truncate">
+                              {displayTitle(conv)}
+                            </span>
+                            <Show
+                              when={timeLabel()}
+                              fallback={
+                                <span
+                                  class="conv-member-count"
+                                  title={dict().groupKindLabel(
+                                    (conv.participantUserHexes || []).length,
+                                  )}
+                                  aria-label={dict().groupKindLabel(
+                                    (conv.participantUserHexes || []).length,
+                                  )}
+                                >
+                                  <UsersIcon size={11} />
+                                  <span>
+                                    {String((conv.participantUserHexes || []).length)}
+                                  </span>
+                                </span>
+                              }
+                            >
+                              <span class="conv-item-time">{timeLabel()}</span>
+                            </Show>
+                          </span>
+                          <Show
+                            when={
+                              Boolean(act()?.lastMessagePreview) ||
+                              hasDraft() ||
+                              unread() > 0
+                            }
+                          >
+                            <span class="conv-item-sub">
+                              <span class="conv-item-preview ns-truncate">
+                                {act()?.lastMessagePreview || ""}
+                              </span>
+                              <span class="conv-item-badges">
+                                <Show when={hasDraft()}>
+                                  <span class="ns-pill conv-draft-pill">
+                                    {dict().draftBadge}
+                                  </span>
+                                </Show>
+                                <Show when={unread() > 0}>
+                                  <span
+                                    class="conv-unread-badge"
+                                    data-testid="conv-unread-badge"
+                                    aria-label={dict().unreadMessagesAria(unread())}
+                                  >
+                                    {unread() > 99 ? "99+" : unread()}
+                                  </span>
+                                </Show>
+                              </span>
+                            </span>
+                          </Show>
+                        </span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
           </Show>
         </div>
       </aside>
 
-      <main class="chat-thread">
+      <main
+        class={`chat-thread${dragOverThread() ? " drag-over" : ""}`}
+        onDragEnter={handleThreadDragEnter}
+        onDragOver={handleThreadDragOver}
+        onDragLeave={handleThreadDragLeave}
+        onDrop={handleThreadDrop}
+      >
+        <Show when={dragOverThread()}>
+          <div class="thread-drop-overlay" data-testid="thread-drop-overlay">
+            <div class="thread-drop-card">{dict().dropFilesHint}</div>
+          </div>
+        </Show>
         <Show
           when={activeConv()}
           fallback={
@@ -2382,19 +3439,110 @@ export function App() {
                   </span>
                 </div>
                 <span class="bar-spacer" />
-                <Show when={conv().kind === "Dm" && otherMembers().length > 1}>
+                <div class="thread-header-actions">
                   <button
                     type="button"
-                    class="ns-btn ns-btn-tonal"
-                    id="dmToGroupBtn"
-                    onClick={() =>
-                      openNewGroupModal(conv().participantUserHexes || [])
-                    }
+                    class={`ns-icon-btn${threadSearchOpen() ? " active" : ""}`}
+                    data-testid="thread-search-toggle-btn"
+                    title={dict().searchMessages}
+                    aria-label={dict().searchMessages}
+                    aria-pressed={threadSearchOpen()}
+                    onClick={() => {
+                      if (threadSearchOpen()) closeThreadSearch();
+                      else openThreadSearch();
+                    }}
                   >
-                    {dict().addMemberGroup}
+                    <SearchIcon size={15} />
                   </button>
-                </Show>
+                  <Show when={conv().kind === "Dm" && otherMembers().length > 1}>
+                    <button
+                      type="button"
+                      class="ns-btn ns-btn-tonal"
+                      id="dmToGroupBtn"
+                      onClick={() =>
+                        openNewGroupModal(conv().participantUserHexes || [])
+                      }
+                    >
+                      {dict().addMemberGroup}
+                    </button>
+                  </Show>
+                </div>
               </div>
+
+              <Show when={threadSearchOpen()}>
+                <div class="thread-search-bar" data-testid="thread-search-bar">
+                  <SearchIcon size={14} class="thread-search-icon" />
+                  <input
+                    ref={threadSearchInputEl}
+                    type="search"
+                    class="thread-search-input"
+                    data-testid="thread-search-input"
+                    placeholder={dict().searchMessagesPlaceholder}
+                    aria-label={dict().searchMessagesPlaceholder}
+                    value={threadSearchQuery()}
+                    onInput={(e) => handleThreadSearchInput(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        jumpToSearchMatchAt(
+                          threadSearchIdx() + (e.shiftKey ? -1 : 1),
+                        );
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        closeThreadSearch();
+                      }
+                    }}
+                  />
+                  <Show when={threadSearchQuery().trim().length > 0}>
+                    <span
+                      class="thread-search-count"
+                      data-testid="thread-search-count"
+                    >
+                      {threadSearchMatches().length > 0
+                        ? dict().searchMatchCount(
+                            Math.min(
+                              threadSearchIdx() + 1,
+                              threadSearchMatches().length,
+                            ),
+                            threadSearchMatches().length,
+                          )
+                        : dict().searchNoMatches}
+                    </span>
+                  </Show>
+                  <button
+                    type="button"
+                    class="ns-icon-btn thread-search-nav-btn"
+                    data-testid="thread-search-prev-btn"
+                    title={dict().searchPrevMatch}
+                    aria-label={dict().searchPrevMatch}
+                    disabled={threadSearchMatches().length === 0}
+                    onClick={() => jumpToSearchMatchAt(threadSearchIdx() - 1)}
+                  >
+                    <ArrowUpIcon size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    class="ns-icon-btn thread-search-nav-btn"
+                    data-testid="thread-search-next-btn"
+                    title={dict().searchNextMatch}
+                    aria-label={dict().searchNextMatch}
+                    disabled={threadSearchMatches().length === 0}
+                    onClick={() => jumpToSearchMatchAt(threadSearchIdx() + 1)}
+                  >
+                    <ArrowDownIcon size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    class="ns-icon-btn thread-search-nav-btn"
+                    data-testid="thread-search-close-btn"
+                    title={dict().closeSearch}
+                    aria-label={dict().closeSearch}
+                    onClick={closeThreadSearch}
+                  >
+                    <XIcon size={14} />
+                  </button>
+                </div>
+              </Show>
 
               <Show when={errorMsg()}>
                 {(err) => (
@@ -2450,10 +3598,15 @@ export function App() {
                     receipts={() => receiptsByConv()[conv().conversationId]}
                     selfHex={selfHex}
                     canSend={canSendInActive}
+                    canManageSpace={canManageActiveSpace}
                     hasOlderMessages={activeHasOlderMessages}
                     loadingOlderMessages={activeLoadingOlderMessages}
                     openPickerMsgId={openPickerMsgId}
                     isDark={() => env().isDark}
+                    locale={locale}
+                    knownMentions={knownMentions}
+                    searchQuery={threadSearchQuery}
+                    activeSearchMatchMsgId={activeSearchMatchMsgId}
                     boardRefreshById={boardRefreshById}
                     syncGeneration={syncGeneration}
                     dict={dict}
@@ -2479,6 +3632,18 @@ export function App() {
                     onSetOpenPickerMsgId={(updater) => {
                       setOpenPickerMsgId(updater);
                     }}
+                    onReplyMessage={(targetMsg) => {
+                      startReplyToMessage(targetMsg);
+                    }}
+                    onEditMessage={(targetMsg) => {
+                      startEditMessage(targetMsg);
+                    }}
+                    onDeleteMessage={(targetConv, targetMsg) => {
+                      requestDeleteMessage(targetConv, targetMsg);
+                    }}
+                    onOpenExternalUrl={(url) => {
+                      openExternalUrl(url);
+                    }}
                     onOpenAttachmentPreview={(targetConv, targetMsg, att, hint) => {
                       openAttachmentPreview(targetConv, targetMsg, att, hint);
                     }}
@@ -2494,6 +3659,12 @@ export function App() {
                     onDismissDraft={(clientMessageId) => {
                       dismissDraft(clientMessageId);
                     }}
+                    onStickStateChange={(sticking) => {
+                      setActiveThreadSticking(sticking);
+                      if (sticking) {
+                        maybeMarkConversationRead(conv(), activeMessages());
+                      }
+                    }}
                     onRegisterApi={(api) => {
                       threadApi = api;
                     }}
@@ -2508,86 +3679,280 @@ export function App() {
               </Show>
 
               <div class="composer-wrap">
-                <Show when={activeCorruptAttachmentName() !== null}>
-                  <div class="pending-att-bar">
-                    <span class="ns-pill ns-pill-warn">
-                      {activeCorruptAttachmentName()
-                        ? `${activeCorruptAttachmentName()} · ${dict().draftAttachmentCorruptShort}`
-                        : dict().draftAttachmentCorruptShort}
-                    </span>
-                    <button
-                      type="button"
-                      class="ns-btn ns-btn-text"
-                      onClick={clearActivePendingAttachment}
-                    >
-                      {dict().removeAttachment}
-                    </button>
+                <Show when={mentionCandidates().length > 0}>
+                  <div
+                    class="mention-popover"
+                    data-testid="mention-popover"
+                    role="listbox"
+                    aria-label={dict().mentionMembersLabel}
+                  >
+                    <For each={mentionCandidates()}>
+                      {(cand, idx) => (
+                        <button
+                          type="button"
+                          role="option"
+                          class={`mention-option${idx() === clampedMentionIdx() ? " active" : ""}`}
+                          data-testid="mention-option"
+                          aria-selected={idx() === clampedMentionIdx()}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            selectMentionCandidate(cand);
+                          }}
+                        >
+                          <MemberAvatar
+                            userHex={cand.userHex}
+                            name={cand.displayName}
+                            src={memberAvatarUrl(cand.userHex, conv().parentSpaceHex)}
+                            size={22}
+                          />
+                          <span class="mention-option-info">
+                            <span class="mention-option-name ns-truncate">
+                              {cand.insertLabel}
+                            </span>
+                            <span class="mention-option-fp ns-mono">
+                              {cand.shortHex}
+                            </span>
+                          </span>
+                          <span class="ns-pill">
+                            {dict().roleLabels[cand.role] || cand.role}
+                          </span>
+                        </button>
+                      )}
+                    </For>
                   </div>
                 </Show>
-                <Show when={pendingAttachment()}>
-                  {(att) => (
-                    <Show
-                      when={isAudioFileName(att().name)}
-                      fallback={
+
+                <Show when={activeEditing()}>
+                  {(ed) => (
+                    <div
+                      class="composer-context-banner editing"
+                      data-testid="composer-edit-banner"
+                    >
+                      <EditIcon size={14} class="composer-context-icon" />
+                      <div class="composer-context-copy">
+                        <span class="composer-context-title">
+                          {dict().editingMessage}
+                        </span>
+                        <span class="composer-context-excerpt ns-truncate">
+                          {formatMessagePreviewText(
+                            ed().message,
+                            previewTextLabels(),
+                            90,
+                          )}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        class="chat-banner-dismiss"
+                        data-testid="cancel-edit-btn"
+                        title={dict().cancel}
+                        aria-label={dict().cancel}
+                        onClick={cancelEditMessage}
+                      >
+                        <XIcon size={14} />
+                      </button>
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={activeReplyTo()}>
+                  {(reply) => {
+                    const replyAuthor = () => {
+                      const hex = reply().authorUserHex.trim().toLowerCase();
+                      return selfHex() && hex === selfHex()
+                        ? dict().you
+                        : memberDisplay(hex).fullLabel;
+                    };
+                    return (
+                      <div
+                        class="composer-context-banner replying"
+                        data-testid="composer-reply-banner"
+                      >
+                        <CornerUpLeftIcon size={14} class="composer-context-icon" />
+                        <div class="composer-context-copy">
+                          <span class="composer-context-title">
+                            {dict().replyingTo(replyAuthor())}
+                          </span>
+                          <span class="composer-context-excerpt ns-truncate">
+                            {reply().excerpt || "…"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          class="chat-banner-dismiss"
+                          data-testid="cancel-reply-btn"
+                          title={dict().cancel}
+                          aria-label={dict().cancel}
+                          onClick={clearActiveReplyTo}
+                        >
+                          <XIcon size={14} />
+                        </button>
+                      </div>
+                    );
+                  }}
+                </Show>
+
+                <Show when={uploadProgress()}>
+                  {(prog) => {
+                    const currentFile = () =>
+                      prog().files[prog().currentIndex] ?? prog().files[0];
+                    const doneCount = () =>
+                      prog().files.filter((f) => f.status === "done").length;
+                    return (
+                      <div
+                        class="upload-progress-banner"
+                        data-testid="upload-progress-bar"
+                      >
+                        <div class="upload-progress-top">
+                          <span class="upload-progress-label ns-truncate">
+                            {dict().uploadingFiles(
+                              Math.min(doneCount() + 1, prog().files.length),
+                              prog().files.length,
+                            )}
+                            {currentFile() ? ` · ${currentFile()!.name}` : ""}
+                          </span>
+                          <span class="upload-progress-pct ns-mono">
+                            {`${prog().overallPercent}%`}
+                          </span>
+                          <button
+                            type="button"
+                            class="ns-btn ns-btn-text upload-cancel-btn"
+                            data-testid="cancel-upload-btn"
+                            onClick={cancelActiveUpload}
+                          >
+                            {dict().cancelUpload}
+                          </button>
+                        </div>
+                        <div
+                          class="upload-progress-track"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={prog().overallPercent}
+                        >
+                          <div
+                            class="upload-progress-fill"
+                            style={{ width: `${prog().overallPercent}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  }}
+                </Show>
+
+                <Show when={pendingAttachments().length > 0}>
+                  <div
+                    class={`pending-att-queue${pendingAttachments().length > 1 ? " multi" : ""}`}
+                    data-testid="pending-attachments-queue"
+                  >
+                    <For each={pendingAttachments()}>
+                      {(attItem, idx) => (
                         <Show
-                          when={isImageFileName(att().name)}
+                          when={attItem.kind === "ready" ? attItem.file : null}
                           fallback={
                             <div class="pending-att-bar">
-                              <FileAttachmentCard
-                                fileName={att().name}
-                                sizeBytes={att().bytes.byteLength}
-                                previewMode={true}
-                                onPreview={() => openPendingDraftPreview(att())}
-                                onDiscard={clearActivePendingAttachment}
-                                labels={fileCardLabels()}
-                              />
+                              <span class="ns-pill ns-pill-warn">
+                                {attItem.kind === "corrupt" && attItem.name
+                                  ? `${attItem.name} · ${dict().draftAttachmentCorruptShort}`
+                                  : dict().draftAttachmentCorruptShort}
+                              </span>
+                              <button
+                                type="button"
+                                class="ns-btn ns-btn-text"
+                                onClick={() => removePendingAttachmentAt(idx())}
+                              >
+                                {dict().removeAttachment}
+                              </button>
                             </div>
                           }
                         >
-                          <div class="pending-att-bar">
-                            <ImageCard
-                              cacheKey={`draft:${att().name}:${att().bytes.byteLength}`}
-                              fileName={att().name}
-                              sizeBytes={att().bytes.byteLength}
-                              inlineBytes={att().bytes}
-                              previewMode={true}
-                              onOpen={(hint) =>
-                                openPendingDraftPreview(att(), hint)
+                          {(att) => (
+                            <Show
+                              when={isAudioFileName(att().name)}
+                              fallback={
+                                <Show
+                                  when={isImageFileName(att().name)}
+                                  fallback={
+                                    <div class="pending-att-bar">
+                                      <FileAttachmentCard
+                                        fileName={att().name}
+                                        sizeBytes={att().bytes.byteLength}
+                                        previewMode={true}
+                                        onPreview={() =>
+                                          openPendingDraftPreview(att())
+                                        }
+                                        onDiscard={() =>
+                                          removePendingAttachmentAt(idx())
+                                        }
+                                        labels={fileCardLabels()}
+                                      />
+                                    </div>
+                                  }
+                                >
+                                  <div class="pending-att-bar">
+                                    <ImageCard
+                                      cacheKey={`draft:${idx()}:${att().name}:${att().bytes.byteLength}`}
+                                      fileName={att().name}
+                                      sizeBytes={att().bytes.byteLength}
+                                      inlineBytes={att().bytes}
+                                      previewMode={true}
+                                      onOpen={(hint) =>
+                                        openPendingDraftPreview(att(), hint)
+                                      }
+                                      onDiscard={() =>
+                                        removePendingAttachmentAt(idx())
+                                      }
+                                      labels={imageLabels()}
+                                    />
+                                  </div>
+                                </Show>
                               }
-                              onDiscard={clearActivePendingAttachment}
-                              labels={imageLabels()}
-                            />
-                          </div>
+                            >
+                              <div
+                                class="voice-preview-tray"
+                                data-testid="voice-preview-tray"
+                              >
+                                <div class="voice-preview-label">
+                                  <span>
+                                    {isVoiceMessageFileName(att().name)
+                                      ? dict().voicePreviewLabel
+                                      : dict().audioPreviewLabel}
+                                  </span>
+                                  <Show
+                                    when={att().name
+                                      .toLowerCase()
+                                      .endsWith(".wav")}
+                                  >
+                                    <span class="ns-mono">
+                                      {dict().voiceFormatTag}
+                                    </span>
+                                  </Show>
+                                </div>
+                                <AudioCard
+                                  fileName={att().name}
+                                  sizeBytes={att().bytes.byteLength}
+                                  inlineBytes={att().bytes}
+                                  previewMode={true}
+                                  onDiscard={() =>
+                                    removePendingAttachmentAt(idx())
+                                  }
+                                  labels={audioLabels()}
+                                />
+                              </div>
+                            </Show>
+                          )}
                         </Show>
-                      }
-                    >
-                      <div class="voice-preview-tray" data-testid="voice-preview-tray">
-                        <div class="voice-preview-label">
-                          <span>
-                            {isVoiceMessageFileName(att().name)
-                              ? dict().voicePreviewLabel
-                              : dict().audioPreviewLabel}
-                          </span>
-                          <Show when={att().name.toLowerCase().endsWith(".wav")}>
-                            <span class="ns-mono">{dict().voiceFormatTag}</span>
-                          </Show>
-                        </div>
-                        <AudioCard
-                          fileName={att().name}
-                          sizeBytes={att().bytes.byteLength}
-                          inlineBytes={att().bytes}
-                          previewMode={true}
-                          onDiscard={clearActivePendingAttachment}
-                          labels={audioLabels()}
-                        />
-                      </div>
-                    </Show>
-                  )}
+                      )}
+                    </For>
+                  </div>
                 </Show>
+
                 <Show
                   when={recording()}
                   fallback={
-                    <div class="composer-bar">
+                    <div
+                      class={`composer-bar${activeEditing() ? " editing" : ""}`}
+                    >
                       <div class="composer-insert-wrap">
                         <Show when={insertMenuOpen()}>
                           <div
@@ -2602,7 +3967,11 @@ export function App() {
                               class="composer-insert-item"
                               id="attachBtn"
                               data-testid="insert-attach-file-btn"
-                              disabled={!canSendInActive() || sending()}
+                              disabled={
+                                !canSendInActive() ||
+                                sending() ||
+                                Boolean(activeEditing())
+                              }
                               onClick={() => {
                                 setInsertMenuOpen(false);
                                 pickAttachment().catch(() => {});
@@ -2630,7 +3999,11 @@ export function App() {
                               class="composer-insert-item"
                               id="recordVoiceBtn"
                               data-testid="record-voice-btn"
-                              disabled={!canSendInActive() || sending()}
+                              disabled={
+                                !canSendInActive() ||
+                                sending() ||
+                                Boolean(activeEditing())
+                              }
                               onClick={() => {
                                 setInsertMenuOpen(false);
                                 startVoiceRecording().catch(() => {});
@@ -2660,7 +4033,11 @@ export function App() {
                               class="composer-insert-item"
                               id="newBoardBtn"
                               data-testid="new-board-btn"
-                              disabled={!canSendInActive() || sending()}
+                              disabled={
+                                !canSendInActive() ||
+                                sending() ||
+                                Boolean(activeEditing())
+                              }
                               onClick={() => {
                                 setInsertMenuOpen(false);
                                 setCreateModal({
@@ -2701,7 +4078,11 @@ export function App() {
                           aria-label={dict().insertMenuLabel}
                           aria-haspopup="menu"
                           aria-expanded={insertMenuOpen()}
-                          disabled={!canSendInActive() || sending()}
+                          disabled={
+                            !canSendInActive() ||
+                            sending() ||
+                            Boolean(activeEditing())
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
                             setInsertMenuOpen((v) => !v);
@@ -2723,20 +4104,79 @@ export function App() {
                         </button>
                       </div>
                       <textarea
+                        ref={composerInputEl}
                         id="composerInput"
                         class="composer-input"
                         rows={1}
                         placeholder={dict().composerPlaceholder}
-                        disabled={!canSendInActive() || sending()}
+                        disabled={
+                          !canSendInActive() ||
+                          sending() ||
+                          Boolean(activeEditing()?.busy)
+                        }
                         value={composerText()}
                         onInput={(e) => {
                           const el = e.currentTarget;
-                          el.style.height = "auto";
-                          el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
-                          handleComposerInput(el.value);
+                          syncComposerHeight(el);
+                          handleComposerInput(
+                            el.value,
+                            el.selectionStart ?? el.value.length,
+                          );
+                        }}
+                        onClick={(e) => {
+                          setComposerCursorPos(
+                            e.currentTarget.selectionStart ??
+                              e.currentTarget.value.length,
+                          );
+                        }}
+                        onKeyUp={(e) => {
+                          if (
+                            e.key !== "ArrowUp" &&
+                            e.key !== "ArrowDown" &&
+                            e.key !== "Enter" &&
+                            e.key !== "Tab" &&
+                            e.key !== "Escape"
+                          ) {
+                            setComposerCursorPos(
+                              e.currentTarget.selectionStart ??
+                                e.currentTarget.value.length,
+                            );
+                          }
                         }}
                         onPaste={handleComposerPaste}
                         onKeyDown={(e) => {
+                          const cands = mentionCandidates();
+                          const activeQ = activeMentionQuery();
+                          if (cands.length > 0 && activeQ && !e.isComposing) {
+                            if (e.key === "ArrowDown") {
+                              e.preventDefault();
+                              setMentionSelectedIdx(
+                                (cur) => (cur + 1) % cands.length,
+                              );
+                              return;
+                            }
+                            if (e.key === "ArrowUp") {
+                              e.preventDefault();
+                              setMentionSelectedIdx(
+                                (cur) => (cur - 1 + cands.length) % cands.length,
+                              );
+                              return;
+                            }
+                            if (e.key === "Enter" || e.key === "Tab") {
+                              e.preventDefault();
+                              const chosen = cands[clampedMentionIdx()];
+                              if (chosen) selectMentionCandidate(chosen);
+                              return;
+                            }
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setMentionDismissedKey(
+                                `${activeQ.start}:${activeQ.query}`,
+                              );
+                              return;
+                            }
+                          }
                           if (
                             e.key === "Enter" &&
                             !e.shiftKey &&
@@ -2757,31 +4197,60 @@ export function App() {
                         type="button"
                         class="composer-send-btn"
                         id="sendBtn"
-                        title={sending() ? dict().sending : dict().send}
-                        aria-label={sending() ? dict().sending : dict().send}
-                        disabled={
-                          !canSendInActive() ||
-                          sending() ||
-                          (!composerText().trim() && !pendingAttachment())
+                        title={
+                          activeEditing()
+                            ? dict().saveEdit
+                            : sending()
+                              ? dict().sending
+                              : dict().send
                         }
+                        aria-label={
+                          activeEditing()
+                            ? dict().saveEdit
+                            : sending()
+                              ? dict().sending
+                              : dict().send
+                        }
+                        disabled={(() => {
+                          if (!canSendInActive() || sending()) return true;
+                          const ed = activeEditing();
+                          if (ed) {
+                            if (ed.busy) return true;
+                            const hasAtts =
+                              ed.message.content.kind === "text" &&
+                              ed.message.content.attachments.length > 0;
+                            return !ed.text.trim() && !hasAtts;
+                          }
+                          return (
+                            !composerText().trim() &&
+                            readyPendingAttachments().length === 0
+                          );
+                        })()}
                         onClick={() => {
                           submitComposer().catch(() => {});
                         }}
                       >
-                        <svg
-                          width="16"
-                          height="16"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2.3"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          aria-hidden="true"
+                        <Show
+                          when={activeEditing()}
+                          fallback={
+                            <svg
+                              width="16"
+                              height="16"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="2.3"
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M12 19V5" />
+                              <path d="m5 12 7-7 7 7" />
+                            </svg>
+                          }
                         >
-                          <path d="M12 19V5" />
-                          <path d="m5 12 7-7 7 7" />
-                        </svg>
+                          <CheckIcon size={16} />
+                        </Show>
                       </button>
                     </div>
                   }
@@ -2859,6 +4328,34 @@ export function App() {
           )}
         </Show>
       </main>
+
+      <PromptModal
+        mode="confirm"
+        open={Boolean(deleteConfirm())}
+        destructive={true}
+        title={dict().deleteMessageTitle}
+        body={(() => {
+          const pending = deleteConfirm();
+          if (!pending) return dict().deleteMessageBody;
+          const excerpt = formatMessagePreviewText(
+            pending.message,
+            previewTextLabels(),
+            80,
+          );
+          return excerpt
+            ? `${dict().deleteMessageBody}\n\n“${excerpt}”`
+            : dict().deleteMessageBody;
+        })()}
+        confirmLabel={dict().deleteMessageConfirm}
+        cancelLabel={dict().cancel}
+        onResult={(confirmed) => {
+          if (confirmed) {
+            confirmDeleteMessage().catch(() => {});
+          } else {
+            setDeleteConfirm(null);
+          }
+        }}
+      />
 
       <PromptModal
         mode="prompt"

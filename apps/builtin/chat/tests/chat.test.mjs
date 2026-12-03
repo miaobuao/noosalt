@@ -4,14 +4,30 @@ import { collectTransferables } from "../../../../packages/sdk/src/transferables
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   MAX_MESSAGE_PAGE_LIMIT,
+  MAX_REPLY_EXCERPT_CHARS,
+  applyMentionSelection,
+  buildMessageReplyRef,
+  canEditMessage,
+  canRedactMessage,
   clampMessageLimit,
+  computeConversationActivitySummary,
+  countUnreadMessages,
+  detectActiveMentionQuery,
+  extractMentionedUserHexes,
+  filterConversationsByQuery,
+  filterMentionCandidates,
   findExistingUnblockedDm,
   findLatestPeerMessage,
+  findMatchingMessageIds,
   findOwnReactionEvent,
   formatByteSize,
+  formatConversationListTime,
+  formatDateDividerLabel,
+  formatMessagePreviewText,
   formatReactionMonthBucket,
   generateClientMessageId,
   groupConversations,
+  localCalendarDayKey,
   mergeConversationMessage,
   mergeConversationMessages,
   mergeReactionEventsForMessages,
@@ -21,24 +37,34 @@ import {
   reactionTokenKey,
   resolveConversationDisplayTitle,
   resolveEffectiveDeliveryStatus,
+  sanitizeMessageReplyRef,
   sanitizeReactionToken,
   shortHex,
   slugifyChannelName,
   sortMessagesChronologically,
+  splitSearchHighlight,
+  tokenizeMessageBody,
 } from "../src/chatModel.ts";
 import {
+  READ_WATERMARKS_PATH,
   appendConversationMessage,
   createPrivateConversation,
   createSpaceChannel,
+  editConversationMessage,
   listAllConversations,
   listConversationMessages,
   listConversationMessagesPage,
   listDirectMessageSpaces,
   listReactionsForMessages,
+  loadLocalReadWatermarks,
   readConversationReceipts,
+  redactConversationMessage,
+  saveLocalReadWatermark,
   upsertConversationReaction,
   writeConversationReadReceipt,
 } from "../src/chatStore.ts";
+import { chatEn } from "../src/locales/en.ts";
+import { chatZh } from "../src/locales/zh.ts";
 import {
   streamReadAttachmentBytes,
   streamSaveAttachment,
@@ -58,13 +84,16 @@ import {
 } from "../src/audioCodec.ts";
 import {
   DRAFTS_DIR,
+  MAX_PENDING_ATTACHMENTS,
   commitOutgoingSendIntent,
   deleteComposerDraft,
   deleteFailedDraft,
   hasDraftContent,
   loadAllPersistedDrafts,
+  normalizeDraftAttachments,
   saveComposerDraft,
   saveFailedDraft,
+  withDraftAttachments,
 } from "../src/draftStore.ts";
 import {
   AUTO_LOAD_OLDER_THRESHOLD_PX,
@@ -2151,4 +2180,581 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
     (err) => err && err.code === "StorageVersionTooNew",
   );
   assert.equal(await fs.readText(receiptPath), v2Receipt);
+});
+
+test("chatEn and chatZh export identical top-level locale keys", () => {
+  const enKeys = Object.keys(chatEn).sort();
+  const zhKeys = Object.keys(chatZh).sort();
+  assert.deepEqual(enKeys, zhKeys);
+});
+
+test("editConversationMessage and redactConversationMessage enforce permissions, preserve reply/attachments, and retry once on Conflict", async () => {
+  const alice = "aa".repeat(32);
+  const bob = "bb".repeat(32);
+  const spaceHex = "11".repeat(32);
+  const fs = createMemoryChatFs(alice);
+  const conv = {
+    conversationId: "channel:general",
+    kind: "SpaceChannel",
+    parentSpaceHex: spaceHex,
+    rootPath: `/spaces/${spaceHex}/data/Chats/general`,
+    title: "#general",
+    participantUserHexes: [alice, bob],
+    createdAtMs: 1,
+  };
+  await fs.mkdir(conv.rootPath);
+
+  const replyRef = {
+    messageId: "m_orig_0",
+    authorUserHex: bob,
+    excerpt: "Please check the architecture notes",
+  };
+  const sent = await appendConversationMessage(fs, conv, {
+    clientMessageId: "m_edit_1",
+    body: "Initial draft",
+    replyTo: replyRef,
+    mentions: [bob],
+    attachments: [
+      {
+        name: "diagram.png",
+        path: `${conv.rootPath}/attachments/m_edit_1_diagram.png`,
+        size: 512,
+      },
+    ],
+  });
+  assert.ok(sent.subkeyOwnerHex && sent.subkeyNonceHex);
+  assert.equal(sent.activeRecordHexes?.length, 1);
+  assert.deepEqual(sent.replyTo, replyRef);
+  assert.deepEqual(sent.mentions, [bob]);
+
+  // Permission checks
+  assert.equal(canEditMessage(sent, alice), true);
+  assert.equal(canEditMessage(sent, bob), false);
+  assert.equal(canRedactMessage(sent, alice, false), true);
+  assert.equal(canRedactMessage(sent, bob, false), false);
+  assert.equal(canRedactMessage(sent, bob, true), true);
+
+  await assert.rejects(
+    () =>
+      editConversationMessage(fs, conv, {
+        targetMessage: sent,
+        body: "Hijacked edit",
+        selfUserHex: bob,
+      }),
+    (err) => err && err.code === "PermissionDenied",
+  );
+
+  // Author edits own message cleanly
+  const edited1 = await editConversationMessage(fs, conv, {
+    targetMessage: sent,
+    body: "Revised draft with @Bob",
+    selfUserHex: alice,
+    mentions: [bob],
+  });
+  assert.equal(edited1.messageId, "m_edit_1");
+  assert.equal(edited1.sentAtMs, sent.sentAtMs);
+  assert.ok(typeof edited1.editedAtMs === "number" && edited1.editedAtMs >= sent.sentAtMs);
+  assert.equal(edited1.content.kind, "text");
+  assert.equal(edited1.content.body, "Revised draft with @Bob");
+  assert.deepEqual(edited1.replyTo, replyRef);
+  assert.equal(edited1.content.attachments[0]?.path, `${conv.rootPath}/attachments/m_edit_1_diagram.png`);
+
+  // Verify wire attachment path stayed relative (no /spaces/<hex>/ prefix!)
+  const rawAfterEdit = fs.logs.get(`${conv.rootPath}/messages`) ?? [];
+  const wireEdited = JSON.parse(new TextDecoder().decode(rawAfterEdit[0].body));
+  assert.equal(wireEdited.content.attachments[0].path, "attachments/m_edit_1_diagram.png");
+  assert.equal(wireEdited.editedAtMs, edited1.editedAtMs);
+  assert.deepEqual(wireEdited.replyTo, replyRef);
+
+  // Stale-parent Conflict on edit auto-refreshes from log and retries once cleanly!
+  const edited2 = await editConversationMessage(fs, conv, {
+    targetMessage: { ...sent, activeRecordHexes: ["stale_tip_hex"] },
+    body: "Recovered after conflict",
+    selfUserHex: alice,
+  });
+  assert.equal(edited2.content.kind, "text");
+  assert.equal(edited2.content.body, "Recovered after conflict");
+  assert.ok((edited2.editedAtMs ?? 0) > (edited1.editedAtMs ?? 0));
+
+  // Empty body edit rejected when message has no attachments
+  const textOnly = await appendConversationMessage(fs, conv, {
+    clientMessageId: "m_text_only",
+    body: "Plain text",
+  });
+  await assert.rejects(
+    () =>
+      editConversationMessage(fs, conv, {
+        targetMessage: textOnly,
+        body: "   ",
+        selfUserHex: alice,
+      }),
+    (err) => err && err.code === "InvalidInput",
+  );
+
+  // Non-author non-manager cannot redact
+  await assert.rejects(
+    () =>
+      redactConversationMessage(fs, conv, {
+        targetMessage: edited2,
+        selfUserHex: bob,
+        canManageSpace: false,
+      }),
+    (err) => err && err.code === "PermissionDenied",
+  );
+
+  // Space manager can redact another user's message, even with stale parent tip (retries once!)
+  const redactedByMgr = await redactConversationMessage(fs, conv, {
+    targetMessage: { ...edited2, activeRecordHexes: ["stale_tip_for_redact"] },
+    selfUserHex: bob,
+    canManageSpace: true,
+  });
+  assert.equal(redactedByMgr.messageId, "m_edit_1");
+
+  // Author can redact own message
+  const redactedByAuthor = await redactConversationMessage(fs, conv, {
+    targetMessage: textOnly,
+    selfUserHex: alice,
+    canManageSpace: false,
+  });
+  assert.equal(redactedByAuthor.messageId, "m_text_only");
+
+  // Reloading skips redacted entries cleanly
+  const remaining = await listConversationMessages(fs, conv, 50, alice);
+  assert.equal(remaining.length, 0);
+});
+
+test("sanitizeMessageReplyRef and buildMessageReplyRef bound excerpt length and reject malformed inputs", () => {
+  assert.equal(sanitizeMessageReplyRef(null), null);
+  assert.equal(sanitizeMessageReplyRef({ messageId: "", authorUserHex: "aa", excerpt: "hi" }), null);
+  assert.equal(sanitizeMessageReplyRef({ messageId: "m1\nbad", authorUserHex: "aa", excerpt: "hi" }), null);
+  assert.equal(sanitizeMessageReplyRef({ messageId: "m1", authorUserHex: "aa bb", excerpt: "hi" }), null);
+
+  const longExcerpt = `Line 1\n\t  ${"a".repeat(260)}`;
+  const cleaned = sanitizeMessageReplyRef({
+    messageId: "  m_42 ",
+    authorUserHex: "  AA11 ",
+    excerpt: longExcerpt,
+  });
+  assert.ok(cleaned);
+  assert.equal(cleaned.messageId, "m_42");
+  assert.equal(cleaned.authorUserHex, "aa11");
+  assert.ok(cleaned.excerpt.length <= MAX_REPLY_EXCERPT_CHARS);
+  assert.ok(cleaned.excerpt.endsWith("…"));
+  assert.ok(!cleaned.excerpt.includes("\n"));
+
+  const imgRef = buildMessageReplyRef(
+    {
+      messageId: "m_img",
+      recordHex: "01".repeat(32),
+      authorUserHex: "BB".repeat(32),
+      sentAtMs: 1000,
+      content: {
+        kind: "text",
+        body: "",
+        attachments: [{ name: "shot.png", path: "/data/Chats/general/attachments/shot.png", size: 10 }],
+      },
+      deliveryStatus: "Delivered",
+    },
+    { image: "[图片]" },
+  );
+  assert.equal(imgRef.excerpt, "[图片]");
+  assert.equal(imgRef.authorUserHex, "bb".repeat(32));
+});
+
+test("@mention detection, candidate filtering, insertion, extraction, and body link/mention tokenization work accurately", () => {
+  const aliceHex = "11".repeat(32);
+  const bobHex = "22".repeat(32);
+  const carolHex = "33".repeat(32);
+  const members = [
+    { userHex: aliceHex, role: "Owner", displayName: "Alice Lin", hasSpaceNameOverride: false, hasSpaceAvatarOverride: false },
+    { userHex: bobHex, role: "Editor", displayName: "Bob", localAlias: "Bobby", hasSpaceNameOverride: false, hasSpaceAvatarOverride: false },
+    { userHex: carolHex, role: "Viewer", displayName: "张伟", hasSpaceNameOverride: false, hasSpaceAvatarOverride: false },
+  ];
+
+  // Trigger detection
+  assert.deepEqual(detectActiveMentionQuery("@bo", 3), { start: 0, end: 3, query: "bo" });
+  assert.deepEqual(detectActiveMentionQuery("Hello @张", 8), { start: 6, end: 8, query: "张" });
+  assert.deepEqual(detectActiveMentionQuery("Hi @", 4), { start: 3, end: 4, query: "" });
+  assert.equal(detectActiveMentionQuery("alice@example.com", 10), null);
+  assert.equal(detectActiveMentionQuery("Hello @bob world", 16), null);
+
+  // Candidate filtering ranks others before self and matches alias/displayName/shortHex
+  const allCands = filterMentionCandidates(members, "", aliceHex);
+  assert.equal(allCands.length, 3);
+  assert.equal(allCands[2]?.userHex, aliceHex);
+  assert.equal(allCands[2]?.isSelf, true);
+
+  const bobCands = filterMentionCandidates(members, "bobby", aliceHex);
+  assert.equal(bobCands.length, 1);
+  assert.equal(bobCands[0]?.userHex, bobHex);
+  assert.equal(bobCands[0]?.insertLabel, "Bobby");
+
+  // Selection insertion
+  const applied = applyMentionSelection("Hey @bo check this", { start: 4, end: 7 }, "Bobby");
+  assert.equal(applied.text, "Hey @Bobby check this");
+  assert.equal(applied.nextCursor, 11);
+
+  // Mention extraction
+  const mentioned = extractMentionedUserHexes("Ping @Bobby and @张伟 please", members);
+  assert.deepEqual(mentioned.sort(), [bobHex, carolHex].sort());
+
+  // Rich body tokenization: links (balanced parens, stripped trailing punct), known mentions, self-mention, email safety
+  const badProto = `${"java"}${"script:"}alert(1)`;
+  const body = `Hey @Alice Lin and @Bobby, see https://en.wikipedia.org/wiki/Rust_(lang) and (https://example.com/a?x=1). Mail me@example.com or ${badProto}`;
+  const segments = tokenizeMessageBody(body, {
+    knownMentions: [
+      { label: "Alice Lin", userHex: aliceHex },
+      { label: "Bobby", userHex: bobHex },
+    ],
+    selfUserHex: aliceHex,
+  });
+
+  const mentions = segments.filter((s) => s.kind === "mention");
+  assert.equal(mentions.length, 2);
+  assert.equal(mentions[0]?.text, "@Alice Lin");
+  assert.equal(mentions[0]?.isSelf, true);
+  assert.equal(mentions[1]?.text, "@Bobby");
+  assert.equal(mentions[1]?.isSelf, false);
+
+  const links = segments.filter((s) => s.kind === "link");
+  assert.deepEqual(
+    links.map((l) => l.url),
+    [
+      "https://en.wikipedia.org/wiki/Rust_(lang)",
+      "https://example.com/a?x=1",
+    ],
+  );
+  // Email address and unsafe scheme stayed plain text
+  assert.equal(
+    segments.some((s) => s.kind === "mention" && s.text.includes("example.com")),
+    false,
+  );
+  assert.equal(
+    segments.some((s) => s.kind === "link" && s.url.startsWith("java")),
+    false,
+  );
+
+  // Search highlight splitting & matching
+  const hl = splitSearchHighlight("Hello World world", "world");
+  assert.deepEqual(hl, [
+    { text: "Hello ", hit: false },
+    { text: "World", hit: true },
+    { text: " ", hit: false },
+    { text: "world", hit: true },
+  ]);
+  const searchableMsgs = [
+    {
+      messageId: "m1",
+      recordHex: "01",
+      authorUserHex: aliceHex,
+      sentAtMs: 1000,
+      content: { kind: "text", body: "Deploy release notes", attachments: [] },
+      deliveryStatus: "Delivered",
+    },
+    {
+      messageId: "m2",
+      recordHex: "02",
+      authorUserHex: bobHex,
+      sentAtMs: 2000,
+      content: { kind: "board", boardId: "b1", title: "Release Plan", bundlePath: "/x", background: "dot" },
+      deliveryStatus: "Delivered",
+    },
+  ];
+  assert.deepEqual(findMatchingMessageIds(searchableMsgs, "release"), ["m1", "m2"]);
+});
+
+test("date dividers, unread counts, previews, read watermarks, latest-activity sorting, and sidebar search work together", async () => {
+  const alice = "aa".repeat(32);
+  const bob = "bb".repeat(32);
+  const day1Late = new Date(2026, 10, 20, 23, 59, 30).getTime();
+  const day2Early = new Date(2026, 10, 21, 0, 0, 10).getTime();
+  const day2Later = new Date(2026, 10, 21, 12, 30, 0).getTime();
+
+  assert.notEqual(localCalendarDayKey(day1Late), localCalendarDayKey(day2Early));
+  assert.equal(
+    formatDateDividerLabel(day2Later, day2Later, "en", { today: "Today", yesterday: "Yesterday" }),
+    "Today",
+  );
+  assert.equal(
+    formatDateDividerLabel(day1Late, day2Later, "zh", { today: "今天", yesterday: "昨天" }),
+    "昨天",
+  );
+  assert.equal(
+    formatConversationListTime(day1Late, day2Later, "en", { yesterday: "Yesterday" }),
+    "Yesterday",
+  );
+
+  // Midnight boundary breaks message grouping even within 40 seconds and inserts 2 date dividers
+  const crossDayMsgs = [
+    {
+      messageId: "m_d1",
+      recordHex: "01",
+      authorUserHex: bob,
+      sentAtMs: day1Late,
+      content: { kind: "text", body: "Almost midnight", attachments: [] },
+      deliveryStatus: "Delivered",
+    },
+    {
+      messageId: "m_d2",
+      recordHex: "02",
+      authorUserHex: bob,
+      sentAtMs: day2Early,
+      content: { kind: "text", body: "Happy new day", attachments: [] },
+      deliveryStatus: "Delivered",
+    },
+  ];
+  const rowsWithDates = buildChatThreadRows({
+    conversationId: "channel:general",
+    messages: crossDayMsgs,
+    failedDrafts: [],
+    selfUserHex: alice,
+    hasOlderMessages: false,
+    includeDateDividers: true,
+  });
+  assert.deepEqual(
+    rowsWithDates.map((r) => r.kind),
+    ["dateDivider", "message", "dateDivider", "message"],
+  );
+  assert.equal(rowsWithDates[1].isLastInGroup, true);
+  assert.equal(rowsWithDates[3].isGrouped, false);
+  assert.equal(estimateChatThreadRowHeight(rowsWithDates[0], 0, 0), 38);
+
+  // Previews for text/image/voice/file/board/recalled
+  assert.equal(
+    formatMessagePreviewText({
+      messageId: "p1",
+      recordHex: "01",
+      authorUserHex: bob,
+      sentAtMs: 1,
+      content: {
+        kind: "text",
+        body: "",
+        attachments: [{ name: "voice-20261120-120000.wav", path: "/x", size: 100 }],
+      },
+      deliveryStatus: "Delivered",
+    }),
+    "[Voice]",
+  );
+  assert.equal(
+    formatMessagePreviewText({
+      messageId: "p2",
+      recordHex: "02",
+      authorUserHex: bob,
+      sentAtMs: 2,
+      content: { kind: "board", boardId: "b1", title: "Roadmap", bundlePath: "/x", background: "dot" },
+      deliveryStatus: "Delivered",
+    }),
+    "[Board] Roadmap",
+  );
+  assert.equal(
+    formatMessagePreviewText({
+      messageId: "p3",
+      recordHex: "03",
+      authorUserHex: bob,
+      sentAtMs: 3,
+      redacted: true,
+      content: { kind: "text", body: "hidden", attachments: [] },
+      deliveryStatus: "Delivered",
+    }),
+    "[Recalled]",
+  );
+
+  // Unread counting skips self and respects read watermark
+  const mixedMsgs = [
+    { messageId: "u1", recordHex: "1", authorUserHex: bob, sentAtMs: 100, content: { kind: "text", body: "one", attachments: [] }, deliveryStatus: "Delivered" },
+    { messageId: "u2", recordHex: "2", authorUserHex: alice, sentAtMs: 200, content: { kind: "text", body: "two", attachments: [] }, deliveryStatus: "Pending" },
+    { messageId: "u3", recordHex: "3", authorUserHex: bob, sentAtMs: 300, content: { kind: "text", body: "three", attachments: [] }, deliveryStatus: "Delivered" },
+    { messageId: "u4", recordHex: "4", authorUserHex: bob, sentAtMs: 400, content: { kind: "text", body: "four", attachments: [] }, deliveryStatus: "Delivered" },
+  ];
+  assert.equal(countUnreadMessages(mixedMsgs, alice, null), 3);
+  assert.equal(countUnreadMessages(mixedMsgs, alice, { upToMessageId: "u1", upToSentAtMs: 100 }), 2);
+  assert.equal(countUnreadMessages(mixedMsgs, alice, { upToMessageId: "u4", upToSentAtMs: 400 }), 0);
+
+  const chGen = { conversationId: "channel:general", kind: "SpaceChannel", parentSpaceHex: "sp", rootPath: "/data/Chats/general", title: "#general", participantUserHexes: [alice, bob], createdAtMs: 10 };
+  const chAlpha = { conversationId: "channel:alpha", kind: "SpaceChannel", parentSpaceHex: "sp", rootPath: "/data/Chats/alpha", title: "#alpha", participantUserHexes: [alice, bob], createdAtMs: 20 };
+  const chZeta = { conversationId: "channel:zeta", kind: "SpaceChannel", parentSpaceHex: "sp", rootPath: "/data/Chats/zeta", title: "#zeta", participantUserHexes: [alice, bob], createdAtMs: 30 };
+  const dmOld = { conversationId: "priv:dm1", kind: "Dm", domainHex: "dm1", parentSpaceHex: "sp", rootPath: "/domains/dm1", title: "Alice", participantUserHexes: [alice, bob], createdAtMs: 100, parentAccessBlocked: false, removedParticipantHexes: [] };
+  const dmNew = { conversationId: "priv:dm2", kind: "Dm", domainHex: "dm2", parentSpaceHex: "sp", rootPath: "/domains/dm2", title: "Bob", participantUserHexes: [alice, bob], createdAtMs: 50, parentAccessBlocked: false, removedParticipantHexes: [] };
+
+  const summaryZeta = computeConversationActivitySummary({
+    conv: chZeta,
+    messages: mixedMsgs,
+    selfUserHex: alice,
+    readWatermark: { upToMessageId: "u1", upToSentAtMs: 100 },
+    isActiveAtBottom: false,
+  });
+  assert.equal(summaryZeta.unreadCount, 2);
+  assert.equal(summaryZeta.lastMessagePreview, "four");
+  assert.equal(summaryZeta.lastActivityAtMs, 400);
+
+  const sorted = groupConversations([chAlpha, chZeta, chGen, dmOld, dmNew], {
+    "channel:general": { lastActivityAtMs: 10 },
+    "channel:alpha": { lastActivityAtMs: 100 },
+    "channel:zeta": { lastActivityAtMs: 500 },
+    "priv:dm1": { lastActivityAtMs: 200 },
+    "priv:dm2": { lastActivityAtMs: 900 },
+  });
+  assert.deepEqual(
+    sorted.channels.map((c) => c.conversationId),
+    ["channel:general", "channel:zeta", "channel:alpha"],
+  );
+  assert.deepEqual(
+    sorted.dms.map((c) => c.conversationId),
+    ["priv:dm2", "priv:dm1"],
+  );
+
+  // Sidebar conversation filtering matches title or last-message preview
+  const filtered = filterConversationsByQuery([chGen, chZeta, dmNew], "roadmap", {
+    getTitle: (c) => c.title,
+    getPreview: (c) => (c.conversationId === "channel:zeta" ? "[Board] Roadmap" : ""),
+  });
+  assert.deepEqual(
+    filtered.map((c) => c.conversationId),
+    ["channel:zeta"],
+  );
+
+  // Local read watermarks persistence is monotonic and fails closed on schema_version: 2
+  const fs = createMemoryChatFs(alice);
+  await saveLocalReadWatermark(fs, "sp:channel:zeta", { upToMessageId: "u3", upToSentAtMs: 300 });
+  await saveLocalReadWatermark(fs, "sp:channel:zeta", { upToMessageId: "u1", upToSentAtMs: 100 });
+  const loadedWms = await loadLocalReadWatermarks(fs);
+  assert.deepEqual(loadedWms["sp:channel:zeta"], { upToMessageId: "u3", upToSentAtMs: 300 });
+
+  await fs.writeText(
+    READ_WATERMARKS_PATH,
+    JSON.stringify({ schema_version: 2, watermarks: {}, updatedAtMs: 1 }),
+  );
+  await assert.rejects(
+    () => saveLocalReadWatermark(fs, "sp:channel:zeta", { upToMessageId: "u9", upToSentAtMs: 900 }),
+    (err) => err && err.code === "StorageVersionTooNew",
+  );
+});
+
+test("multi-attachment draftStore queue and streamUploadAttachment progress + AbortController cancel work cleanly", async () => {
+  const fs = createMemoryChatFs();
+  const convId = "channel:multi";
+  const f1 = { name: "a.png", bytes: new Uint8Array([1, 2, 3, 4, 5]) };
+  const f2 = { name: "b.pdf", bytes: new Uint8Array([10, 20, 30, 40, 50, 60]) };
+  const f3 = { name: "c.txt", bytes: new Uint8Array([7, 8, 9]) };
+  const replyTo = { messageId: "m_ref", authorUserHex: "aa".repeat(32), excerpt: "Quoted line" };
+
+  const draft = withDraftAttachments(
+    { text: "Three files", attachment: { kind: "none" }, replyTo },
+    [
+      { kind: "ready", file: f1 },
+      { kind: "ready", file: f2 },
+      { kind: "ready", file: f3 },
+    ],
+  );
+  assert.equal(normalizeDraftAttachments(draft).length, 3);
+  await saveComposerDraft(fs, convId, draft, 4);
+
+  const reloaded = await loadAllPersistedDrafts(fs);
+  const restored = reloaded.composerByConv[convId];
+  assert.ok(restored);
+  assert.equal(restored.text, "Three files");
+  assert.deepEqual(restored.replyTo, replyTo);
+  const restoredAtts = normalizeDraftAttachments(restored);
+  assert.equal(restoredAtts.length, 3);
+  assert.deepEqual(Array.from(restoredAtts[0].file.bytes), [1, 2, 3, 4, 5]);
+  assert.deepEqual(Array.from(restoredAtts[1].file.bytes), [10, 20, 30, 40, 50, 60]);
+  assert.deepEqual(Array.from(restoredAtts[2].file.bytes), [7, 8, 9]);
+
+  // Removing middle attachment cleans up its obsolete chunk files on save
+  const shrunk = withDraftAttachments(restored, [restoredAtts[0], restoredAtts[2]]);
+  await saveComposerDraft(fs, convId, shrunk, 4);
+  const reloadedShrunk = await loadAllPersistedDrafts(fs);
+  const shrunkAtts = normalizeDraftAttachments(reloadedShrunk.composerByConv[convId]);
+  assert.equal(shrunkAtts.length, 2);
+  assert.deepEqual(
+    shrunkAtts.map((a) => a.file.name),
+    ["a.png", "c.txt"],
+  );
+
+  // Caps at MAX_PENDING_ATTACHMENTS
+  const tooMany = Array.from({ length: MAX_PENDING_ATTACHMENTS + 4 }, (_, i) => ({
+    kind: "ready",
+    file: { name: `f${i}.bin`, bytes: new Uint8Array([i]) },
+  }));
+  assert.equal(
+    normalizeDraftAttachments(withDraftAttachments({ text: "", attachment: { kind: "none" } }, tooMany)).length,
+    MAX_PENDING_ATTACHMENTS,
+  );
+
+  // streamUploadAttachment emits monotonic onProgress, disambiguates duplicate names via fileIndex, and aborts cleanly
+  const sessions = new Map();
+  let seq = 1;
+  let abortedSessions = 0;
+  const uploadFs = {
+    async mkdir() {},
+    async beginWrite(path) {
+      const id = `u_${seq++}`;
+      sessions.set(id, { path, total: 0 });
+      return { sessionId: id, maxChunkBytes: 4, chunkBytesHint: 3 };
+    },
+    async writeChunk(sessionId, _off, data, opts) {
+      if (opts?.signal?.aborted) {
+        const err = new Error("cancelled");
+        err.code = "Cancelled";
+        throw err;
+      }
+      const s = sessions.get(sessionId);
+      s.total += data.byteLength;
+      return { sessionId, receivedBytes: s.total };
+    },
+    async commitWrite(sessionId) {
+      sessions.delete(sessionId);
+      return "v1";
+    },
+    async abortWrite(sessionId) {
+      abortedSessions += 1;
+      sessions.delete(sessionId);
+    },
+  };
+
+  const seenPercents = [];
+  const up0 = await streamUploadAttachment(
+    uploadFs,
+    "/data/Chats/general",
+    "m_multi",
+    { name: "photo.png", bytes: new Uint8Array(10) },
+    {
+      fileIndex: 0,
+      onProgress: (p) => seenPercents.push(p.percent),
+    },
+  );
+  const up1 = await streamUploadAttachment(
+    uploadFs,
+    "/data/Chats/general",
+    "m_multi",
+    { name: "photo.png", bytes: new Uint8Array(6) },
+    { fileIndex: 1 },
+  );
+  assert.equal(up0.path, "/data/Chats/general/attachments/m_multi_photo.png");
+  assert.equal(up1.path, "/data/Chats/general/attachments/m_multi_1_photo.png");
+  assert.equal(seenPercents[0], 0);
+  assert.equal(seenPercents[seenPercents.length - 1], 100);
+  for (let i = 1; i < seenPercents.length; i += 1) {
+    assert.ok(seenPercents[i] >= seenPercents[i - 1], `progress must be monotonic: ${JSON.stringify(seenPercents)}`);
+  }
+
+  // Abort mid-upload cancels and triggers abortWrite
+  const ac = new AbortController();
+  await assert.rejects(
+    () =>
+      streamUploadAttachment(
+        uploadFs,
+        "/data/Chats/general",
+        "m_abort",
+        { name: "big.bin", bytes: new Uint8Array(12) },
+        {
+          signal: ac.signal,
+          onProgress: (p) => {
+            if (p.loadedBytes > 0) ac.abort();
+          },
+        },
+      ),
+    (err) => err && err.code === "Cancelled",
+  );
+  assert.equal(abortedSessions, 1);
 });
