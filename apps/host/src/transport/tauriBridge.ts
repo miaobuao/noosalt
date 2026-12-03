@@ -189,6 +189,10 @@ export class TauriHostBridge implements HostBridge {
     await tauriInvoke("host_clear_origin_data", { origin });
   }
 
+  async openExternalUrl(url: string): Promise<void> {
+    await tauriInvoke("open_external_url", { url });
+  }
+
   async teardownForAccountSwitch(): Promise<void> {
     await tauriInvoke("host_switch_account_teardown");
   }

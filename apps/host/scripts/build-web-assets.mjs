@@ -186,12 +186,13 @@ function emitHashedAsset(srcPath, targetDir, stem, ext) {
   return { outName, outPath, hash };
 }
 
-function generateServiceWorker(buildId, precacheUrls) {
+function generateServiceWorker(buildId, corePrecacheUrls, runtimeCacheUrls) {
   const swSource = `'use strict';
 const BUILD_ID = ${JSON.stringify(buildId)};
 const CACHE_NAME = 'space-host-' + BUILD_ID;
-const PRECACHE_URLS = ${JSON.stringify(precacheUrls, null, 2)};
-const PRECACHE_SET = new Set(PRECACHE_URLS);
+const CORE_PRECACHE_URLS = ${JSON.stringify(corePrecacheUrls, null, 2)};
+const CORE_PRECACHE_SET = new Set(CORE_PRECACHE_URLS);
+const RUNTIME_CACHE_SET = new Set(${JSON.stringify(runtimeCacheUrls, null, 2)});
 const NON_SPA_PREFIXES = ['/pkg/', '/sys-apps/', '/assets/', '/icons/'];
 
 const PRECACHE_CONCURRENCY = 6;
@@ -215,13 +216,13 @@ async function fetchForPrecache(url) {
   }
 }
 
-async function precacheAllAtomic() {
+async function precacheCoreAtomic() {
   const cache = await caches.open(CACHE_NAME);
   let cursor = 0;
   try {
-    const workers = Array.from({ length: Math.min(PRECACHE_CONCURRENCY, PRECACHE_URLS.length) }, async () => {
-      while (cursor < PRECACHE_URLS.length) {
-        const url = PRECACHE_URLS[cursor++];
+    const workers = Array.from({ length: Math.min(PRECACHE_CONCURRENCY, CORE_PRECACHE_URLS.length) }, async () => {
+      while (cursor < CORE_PRECACHE_URLS.length) {
+        const url = CORE_PRECACHE_URLS[cursor++];
         const response = await fetchForPrecache(url);
         await cache.put(url, response);
       }
@@ -234,7 +235,7 @@ async function precacheAllAtomic() {
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(precacheAllAtomic());
+  event.waitUntil(precacheCoreAtomic());
 });
 
 self.addEventListener('activate', (event) => {
@@ -283,11 +284,17 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (PRECACHE_SET.has(url.pathname)) {
+  if (CORE_PRECACHE_SET.has(url.pathname) || RUNTIME_CACHE_SET.has(url.pathname)) {
     event.respondWith(
-      caches.open(CACHE_NAME).then((cache) =>
-        cache.match(url.pathname).then((hit) => hit || fetch(req))
-      )
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const hit = await cache.match(url.pathname);
+        if (hit) return hit;
+        const res = await fetch(req);
+        if (res && res.ok) {
+          cache.put(url.pathname, res.clone()).catch(() => {});
+        }
+        return res;
+      })
     );
   }
 });
@@ -441,11 +448,19 @@ function main() {
   };
   writeFileSync(path.join(distDir, "version.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
-  // 7. Emit atomic precache PWA Service Worker
-  const precacheUrls = Array.from(new Set(["/", "/version.json", ...allUrls])).sort();
-  generateServiceWorker(buildId, precacheUrls);
+  // 7. Emit split PWA Service Worker: compact atomic core shell precache +
+  //    on-demand runtime caching for lazy /sys-apps/* and space_shell_wasm chunks.
+  const isLazyRuntimeUrl = (u) =>
+    (u.startsWith("/sys-apps/") && !u.startsWith("/sys-apps/workbench/")) ||
+    u.startsWith("/pkg/space_shell_wasm");
+  const allCacheable = Array.from(new Set(["/", "/version.json", ...allUrls])).sort();
+  const corePrecacheUrls = allCacheable.filter((u) => !isLazyRuntimeUrl(u));
+  const runtimeCacheUrls = allCacheable.filter((u) => isLazyRuntimeUrl(u));
+  generateServiceWorker(buildId, corePrecacheUrls, runtimeCacheUrls);
 
-  console.log(`Built Web PWA host bundle (${buildId}): ${precacheUrls.length} cached assets.`);
+  console.log(
+    `Built Web PWA host bundle (${buildId}): ${corePrecacheUrls.length} core precached + ${runtimeCacheUrls.length} runtime-cached assets.`,
+  );
 }
 
 main();

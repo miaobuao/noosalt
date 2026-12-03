@@ -1676,7 +1676,7 @@ export function App() {
                           </h2>
                           <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
                             <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-                              <div class="min-w-0 flex-1 space-y-1">
+                              <div class="min-w-[12.5rem] flex-1 space-y-1">
                                 <div class="flex flex-wrap items-center gap-2">
                                   <span class="text-[0.8438rem] font-medium text-ui-ink">
                                     {dict().recoveryBackupTitle}
@@ -1764,6 +1764,23 @@ export function App() {
                         </div>
                       );
                     })()}
+
+                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ui-border bg-ui-surface-low/50 px-4 py-3.5">
+                      <div class="min-w-[12.5rem] flex-1 space-y-0.5">
+                        <div class="text-[0.8438rem] font-semibold text-ui-ink">
+                          {dict().safeModeTitle}
+                        </div>
+                        <p class="m-0 text-xs text-ui-muted">{dict().safeModeHint}</p>
+                      </div>
+                      <NsButton
+                        variant="outlined"
+                        size="sm"
+                        data-testid="settings-open-safe-mode-btn"
+                        onClick={() => void invokeSecurityAction("safe_mode")}
+                      >
+                        {dict().safeModeAction}
+                      </NsButton>
+                    </div>
 
                     <div class="rounded-2xl border border-ui-border bg-ui-surface-low/50 p-3">
                       <NsButton

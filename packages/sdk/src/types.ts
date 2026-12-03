@@ -523,7 +523,8 @@ export type HostSecurityAction =
   | "devices_pairing"
   | "export_recovery"
   | "rename_account"
-  | "remove_account";
+  | "remove_account"
+  | "safe_mode";
 
 export type HostKeySecurityTier =
   | "softwareMemory"
@@ -1122,7 +1123,7 @@ export interface SetPermissionByHostRequest {
 }
 
 export type SysOpenResult =
-  | { status: "opened"; mime: string; targetName: string }
+  | { status: "opened"; mime: string; targetName: string; url?: string }
   | { status: "no_handler"; mime: string; targetName: string }
   | { status: "cancelled" };
 
@@ -1183,6 +1184,7 @@ export interface SpaceGrantInfo {
   expiresAtUnixSecs: number | null;
   uses: number;
   lifecycle: GrantLifecycle;
+  canShowCode?: boolean;
 }
 
 export type GrantRevokeResult =
@@ -1703,7 +1705,7 @@ export interface SpaceKernelApi {
   };
   sys: {
     open: (
-      path: string,
+      target: string | { url: string },
       opts?: { action?: "view" | "edit"; forceChooser?: boolean; signal?: AbortSignal },
     ) => Promise<SysOpenResult>;
     launchTarget: () => OpenTarget | null;
@@ -1916,6 +1918,10 @@ export interface SpaceKernelApi {
       signal?: AbortSignal;
     }) => Promise<InviteCreateResult>;
     listGrants: (opts?: CallOptions & { spaceHex?: string }) => Promise<SpaceGrantInfo[]>;
+    showInviteCode: (
+      grantIdHex: string,
+      opts?: CallOptions & { spaceHex?: string },
+    ) => Promise<{ status: "shown" | "unavailable" }>;
     revokeGrant: (
       grantIdHex: string,
       opts?: CallOptions & { spaceHex?: string },

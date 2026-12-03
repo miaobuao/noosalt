@@ -343,25 +343,26 @@ export function App() {
       return true;
     }
 
-    // Primary cross-platform Alt shortcuts
+    // Primary cross-platform Alt+Shift shortcuts (leaves bare Alt+D/B/F/T/W free for bash readline)
     if (!ev.altKey || ev.ctrlKey || ev.metaKey) return false;
 
-    if (code === "KeyT" && !ev.shiftKey) {
+    if (code === "KeyT" && ev.shiftKey) {
       createNewTab();
       return true;
     }
-    if (code === "KeyW" && !ev.shiftKey) {
+    if (code === "KeyW" && ev.shiftKey) {
       closePaneById(targetPane);
       return true;
     }
-    if (code === "KeyD") {
-      splitActiveOrTargetPane(
-        ev.shiftKey ? "vertical" : "horizontal",
-        targetPane,
-      );
+    if (code === "KeyD" && ev.shiftKey) {
+      splitActiveOrTargetPane("horizontal", targetPane);
       return true;
     }
-    if (code === "KeyZ" && !ev.shiftKey) {
+    if (code === "KeyS" && ev.shiftKey) {
+      splitActiveOrTargetPane("vertical", targetPane);
+      return true;
+    }
+    if (code === "KeyZ" && ev.shiftKey) {
       toggleZoom(targetPane);
       return true;
     }
@@ -428,10 +429,30 @@ export function App() {
         ev.stopPropagation();
       }
     };
+    const onWindowPaste = (ev: ClipboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable) &&
+        !target.classList.contains("xterm-helper-textarea")
+      ) {
+        return;
+      }
+      const text = ev.clipboardData?.getData("text/plain");
+      if (!text) return;
+      const s = activeSession();
+      if (!s) return;
+      ev.preventDefault();
+      s.pasteText(text);
+    };
     window.addEventListener("keydown", onWindowKeyDown);
+    window.addEventListener("paste", onWindowPaste);
 
     onCleanup(() => {
       window.removeEventListener("keydown", onWindowKeyDown);
+      window.removeEventListener("paste", onWindowPaste);
       offEnv();
       for (const s of sessions.values()) {
         s.dispose();
@@ -441,13 +462,13 @@ export function App() {
   });
 
   const shortcutItems = createMemo(() => [
-    { keys: "Alt + T", label: dict().scNewTab },
-    { keys: "Alt + W", label: dict().scClosePane },
-    { keys: "Alt + D", label: dict().scSplitRight },
-    { keys: "Alt + ⇧ + D", label: dict().scSplitDown },
+    { keys: "Alt + ⇧ + T", label: dict().scNewTab },
+    { keys: "Alt + ⇧ + W", label: dict().scClosePane },
+    { keys: "Alt + ⇧ + D", label: dict().scSplitRight },
+    { keys: "Alt + ⇧ + S", label: dict().scSplitDown },
     { keys: "Alt + ←↑↓→", label: dict().scFocusPane },
     { keys: "Alt + [ / ]", label: dict().scSwitchTab },
-    { keys: "Alt + Z", label: dict().scZoomPane },
+    { keys: "Alt + ⇧ + Z", label: dict().scZoomPane },
     { keys: "Alt + = / - / 0", label: dict().scFontSize },
     { keys: "Ctrl + ⇧ + C/V", label: dict().scCopyPaste },
   ]);
@@ -524,7 +545,7 @@ export function App() {
           <NsIconButton
             size="sm"
             id="newTabBtn"
-            title={`${dict().newTab} (Alt+T)`}
+            title={`${dict().newTab} (Alt+Shift+T)`}
             aria-label={dict().newTab}
             onClick={() => createNewTab()}
           >
@@ -580,7 +601,7 @@ export function App() {
                 activeTab().zoomedPaneId
                   ? dict().unzoomPane
                   : dict().zoomPane
-              } (Alt+Z)`}
+              } (Alt+Shift+Z)`}
               aria-label={
                 activeTab().zoomedPaneId
                   ? dict().unzoomPane
@@ -605,7 +626,7 @@ export function App() {
           <NsIconButton
             size="sm"
             id="splitRightBtn"
-            title={`${dict().splitRight} (Alt+D)`}
+            title={`${dict().splitRight} (Alt+Shift+D)`}
             aria-label={dict().splitRight}
             onClick={() => splitActiveOrTargetPane("horizontal")}
           >
@@ -615,7 +636,7 @@ export function App() {
           <NsIconButton
             size="sm"
             id="splitDownBtn"
-            title={`${dict().splitDown} (Alt+Shift+D)`}
+            title={`${dict().splitDown} (Alt+Shift+S)`}
             aria-label={dict().splitDown}
             onClick={() => splitActiveOrTargetPane("vertical")}
           >

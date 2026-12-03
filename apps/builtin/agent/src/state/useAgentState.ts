@@ -2629,7 +2629,7 @@ export function useAgentState() {
     const onGlobalKeyDown = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       const keyLow = ev.key.toLowerCase();
-      if ((ev.metaKey || ev.ctrlKey) && keyLow === "k") {
+      if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && keyLow === "k") {
         ev.preventDefault();
         setPaletteOpen((v) => !v);
         return;

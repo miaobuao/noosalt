@@ -6,7 +6,7 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Strict-Transport-Security: max-age=31536000; includeSubDomains
-  Permissions-Policy: geolocation=(), camera=(), usb=(), payment=(), interest-cohort=(), microphone=(self)
+  Permissions-Policy: geolocation=(), camera=(self), usb=(), payment=(), interest-cohort=(), microphone=(self)
 
 /
   Cache-Control: no-cache

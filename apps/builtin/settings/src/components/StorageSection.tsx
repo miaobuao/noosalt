@@ -203,10 +203,19 @@ function SpaceAvatar(props: { space: HostSpaceStorage; size?: "sm" | "md" }) {
   );
 }
 
-function LargeItemRow(props: { item: HostLargeFile; showSpaceBadge?: boolean }) {
+function LargeItemRow(props: {
+  item: HostLargeFile;
+  showSpaceBadge?: boolean;
+  copiedKey: string | null;
+  copyLabel: string;
+  copiedLabel: string;
+  onCopy: (key: string, value: string) => void;
+}) {
   const isAppData = () => props.item.category === "app_data";
+  const copyKey = () => `large-file:${props.item.spaceHex}:${props.item.path}`;
+  const isCopied = () => props.copiedKey === copyKey();
   return (
-    <div class="flex items-center justify-between gap-3 px-4 py-3">
+    <div class="group flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-ui-surface-high/45">
       <div class="flex min-w-0 flex-1 items-center gap-3">
         <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-ui-surface-container/85 text-ui-muted">
           <Show
@@ -232,9 +241,22 @@ function LargeItemRow(props: { item: HostLargeFile; showSpaceBadge?: boolean }) 
           </div>
         </div>
       </div>
-      <span class="shrink-0 text-[0.8125rem] font-semibold text-ui-ink tabular-nums">
-        {formatStorageBytes(props.item.sizeBytes)}
-      </span>
+      <div class="flex shrink-0 items-center gap-2">
+        <span class="text-[0.8125rem] font-semibold text-ui-ink tabular-nums">
+          {formatStorageBytes(props.item.sizeBytes)}
+        </span>
+        <button
+          type="button"
+          class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-transparent bg-transparent text-ui-muted transition hover:border-ui-border hover:bg-ui-surface hover:text-ui-ink"
+          title={isCopied() ? props.copiedLabel : props.copyLabel}
+          aria-label={isCopied() ? props.copiedLabel : props.copyLabel}
+          onClick={() => props.onCopy(copyKey(), props.item.path)}
+        >
+          <Show when={isCopied()} fallback={<CopyIcon size={13} />}>
+            <CheckIcon size={13} class="text-ui-success" />
+          </Show>
+        </button>
+      </div>
     </div>
   );
 }
@@ -754,7 +776,15 @@ export function StorageSection(props: StorageSectionProps) {
                     >
                       <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/60">
                         <For each={sp().largestFiles}>
-                          {(item) => <LargeItemRow item={item} />}
+                          {(item) => (
+                            <LargeItemRow
+                              item={item}
+                              copiedKey={props.copiedKey}
+                              copyLabel={props.dict.storageCopyPath}
+                              copiedLabel={props.dict.copied}
+                              onCopy={props.onCopy}
+                            />
+                          )}
                         </For>
                         <Show
                           when={
@@ -886,7 +916,16 @@ export function StorageSection(props: StorageSectionProps) {
               >
                 <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/60">
                   <For each={largeFilesDisplayList()}>
-                    {(item) => <LargeItemRow item={item} showSpaceBadge />}
+                    {(item) => (
+                      <LargeItemRow
+                        item={item}
+                        showSpaceBadge
+                        copiedKey={props.copiedKey}
+                        copyLabel={props.dict.storageCopyPath}
+                        copiedLabel={props.dict.copied}
+                        onCopy={props.onCopy}
+                      />
+                    )}
                   </For>
                 </div>
               </Show>

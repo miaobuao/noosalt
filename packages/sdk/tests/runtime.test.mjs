@@ -1952,3 +1952,69 @@ test("fs.getReadUrl returns handle-backed Native URL or null on Web", async () =
   );
   assert.equal(await harness.api.fs.getReadUrl(12), null);
 });
+
+test("sys.open forwards external URL object target and file path targets cleanly", async () => {
+  const harness = createMockRuntimeHarness();
+  const port = createMockPort("sys-open");
+  harness.win.dispatch("message", {
+    source: harness.parentWindow,
+    data: { type: "spacekernel:init", meta: { pid: 12, appId: "sys.markdown" } },
+    ports: [port],
+  });
+  await harness.api.ready();
+
+  const seen = [];
+  const origPost = port.postMessage.bind(port);
+  port.postMessage = (payload, transfers) => {
+    origPost(payload, transfers);
+    seen.push(payload);
+    queueMicrotask(() => {
+      if (payload.method === "sys.open" && payload.params.url) {
+        port.respond({
+          id: payload.id,
+          ok: true,
+          result: {
+            status: "opened",
+            mime: "text/uri-list",
+            targetName: payload.params.url,
+            url: payload.params.url,
+          },
+        });
+      } else if (payload.method === "sys.open") {
+        port.respond({
+          id: payload.id,
+          ok: true,
+          result: {
+            status: "opened",
+            mime: "text/markdown",
+            targetName: "readme.md",
+          },
+        });
+      }
+    });
+  };
+
+  const urlRes = await harness.api.sys.open({ url: "https://example.com/guide" });
+  assert.deepEqual(urlRes, {
+    status: "opened",
+    mime: "text/uri-list",
+    targetName: "https://example.com/guide",
+    url: "https://example.com/guide",
+  });
+  assert.deepEqual(seen[0].params, { url: "https://example.com/guide" });
+
+  const fileRes = await harness.api.sys.open("/data/readme.md", {
+    action: "view",
+    forceChooser: true,
+  });
+  assert.deepEqual(fileRes, {
+    status: "opened",
+    mime: "text/markdown",
+    targetName: "readme.md",
+  });
+  assert.deepEqual(seen[1].params, {
+    path: "/data/readme.md",
+    action: "view",
+    forceChooser: true,
+  });
+});

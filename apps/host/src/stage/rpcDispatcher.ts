@@ -1,4 +1,8 @@
-import type { HostUiModalsDelegate, InviteAudience } from "../modals/modalTypes.ts";
+import type {
+  CreatedInvitation,
+  HostUiModalsDelegate,
+  InviteAudience,
+} from "../modals/modalTypes.ts";
 import {
   type AccountsWorkspace,
   type ClientErrorCode,
@@ -28,6 +32,7 @@ import {
   type StorageOverview,
   type FsMountInfo,
 } from "../transport/types.ts";
+import { validateExternalUrl } from "./externalUrl.ts";
 import type { WebAudioCaptureController } from "./webAudioCapture.ts";
 import type { WebPickedFileStore } from "./webHostFiles.ts";
 import { effectiveHttpPort, parseSafeHttpRequest, type WebHostHttpProxy } from "./webHttpProxy.ts";
@@ -97,6 +102,24 @@ const SRV_CONTROL_METHODS = new Set([
   "srv.emit",
   "srv.ack",
 ]);
+
+/**
+ * Trusted Host-side session cache of recently created Space invitation bundles,
+ * keyed by `${nodeId}:${invitationHex}`. Secrets remain strictly inside the Host shell
+ * so Members can trigger a trusted re-display modal without ever receiving `bundleHex`.
+ */
+const hostInviteBundleCache = new Map<string, CreatedInvitation>();
+
+export function clearCachedInviteBundlesForNode(nodeId?: number): void {
+  if (nodeId === undefined) {
+    hostInviteBundleCache.clear();
+    return;
+  }
+  const prefix = `${nodeId}:`;
+  for (const key of Array.from(hostInviteBundleCache.keys())) {
+    if (key.startsWith(prefix)) hostInviteBundleCache.delete(key);
+  }
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let out = "";
@@ -1460,11 +1483,15 @@ export async function dispatchKernelRpc(
           },
           { hostApprovalId: approvalId },
         )) as Record<string, unknown>;
-        return {
+        const created: CreatedInvitation = {
           invitationHex: String(body.invitationHex ?? ""),
           domainHex: String(body.domainHex ?? ""),
           bundleHex: String(body.bundleHex ?? ""),
         };
+        if (created.invitationHex && created.bundleHex) {
+          hostInviteBundleCache.set(`${nodeId}:${created.invitationHex.toLowerCase()}`, created);
+        }
+        return created;
       },
     });
     if (!result) return { status: "cancelled" };
@@ -1479,13 +1506,60 @@ export async function dispatchKernelRpc(
   if (method === "members.listGrants") {
     requireCapability(proc, "srv:connect:kernel.domains.governance@1");
     const spaceHex = optionalTrimmedString(params.spaceHex);
-    return callKernelServiceJson(
+    const raw = (await callKernelServiceJson(
       ctx,
       pid,
       "kernel.domains.governance@1",
       "listGrants",
       spaceHex ? { spaceHex } : {},
-    );
+    )) as Array<Record<string, unknown>>;
+    if (!Array.isArray(raw)) return raw;
+    return raw.map((g) => {
+      const grantIdHex = String(g.grantIdHex ?? "").toLowerCase();
+      const isActive = g.lifecycle === "active";
+      const key = `${nodeId}:${grantIdHex}`;
+      if (!isActive && hostInviteBundleCache.has(key)) {
+        hostInviteBundleCache.delete(key);
+      }
+      return {
+        ...g,
+        canShowCode: isActive && hostInviteBundleCache.has(key),
+      };
+    });
+  }
+  if (method === "members.showInviteCode") {
+    requireCapability(proc, "srv:connect:kernel.domains.governance@1");
+    const grantIdHex = requireString(params, "grantIdHex").trim().toLowerCase();
+    const requestedSpaceHex = optionalTrimmedString(params.spaceHex);
+    const space = resolveGovernableSpace(ctx, requestedSpaceHex);
+    const cached = hostInviteBundleCache.get(`${nodeId}:${grantIdHex}`);
+    if (!cached) {
+      return { status: "unavailable" };
+    }
+    const grants = (await callKernelServiceJson(
+      ctx,
+      pid,
+      "kernel.domains.governance@1",
+      "listGrants",
+      requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {},
+    )) as Array<Record<string, unknown>>;
+    const match = Array.isArray(grants)
+      ? grants.find((g) => String(g.grantIdHex ?? "").toLowerCase() === grantIdHex)
+      : null;
+    if (!match || match.lifecycle !== "active") {
+      hostInviteBundleCache.delete(`${nodeId}:${grantIdHex}`);
+      return { status: "unavailable" };
+    }
+    await ctx.uiModals.showTrustedInvite({
+      spaceName: space.name,
+      requestedRole: parseInviteRole(match.role ?? "Editor"),
+      audience: parseInviteAudience(match.audience),
+      expiresAtUnixSecs:
+        typeof match.expiresAtUnixSecs === "number" ? match.expiresAtUnixSecs : null,
+      existingInvitation: cached,
+      onConfirm: async () => cached,
+    });
+    return { status: "shown" };
   }
   if (
     method === "members.revokeGrant" ||
@@ -1503,6 +1577,7 @@ export async function dispatchKernelRpc(
 
     if (method === "members.revokeGrant") {
       const grantIdHex = requireString(params, "grantIdHex");
+      hostInviteBundleCache.delete(`${nodeId}:${grantIdHex.trim().toLowerCase()}`);
       kernelMethod = "revokeGrant";
       payload = { grantIdHex };
       confirmReq = { kind: "revoke_grant", spaceName: space.name, grantIdHex };
@@ -1816,6 +1891,30 @@ export async function dispatchKernelRpc(
   }
 
   if (method === "sys.open") {
+    if (typeof params.url === "string") {
+      const validated = validateExternalUrl(params.url);
+      const confirmed = await ctx.uiModals.confirmExternalUrl({
+        appName: resolveAppDisplayName(proc, pid),
+        url: validated.url,
+        displayHost: validated.displayHost,
+        protocol: validated.protocol,
+      });
+      if (!confirmed) {
+        return { status: "cancelled" };
+      }
+      if (bridge.kind === "tauri" && bridge.openExternalUrl) {
+        await bridge.openExternalUrl(validated.url);
+      } else if (typeof window !== "undefined") {
+        window.open(validated.url, "_blank", "noopener,noreferrer");
+      }
+      return {
+        status: "opened",
+        mime: "text/uri-list",
+        targetName: validated.url,
+        url: validated.url,
+      };
+    }
+
     requireCapability(proc, "srv:connect:kernel.portal.open@1");
     const wbPid = ctx.getWorkbenchPid();
     if (wbPid === null) {
@@ -2385,6 +2484,7 @@ export async function dispatchKernelRpc(
       "export_recovery",
       "rename_account",
       "remove_account",
+      "safe_mode",
     ]);
     let secContract: string;
     let reqCap: string;

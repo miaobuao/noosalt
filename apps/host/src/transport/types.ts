@@ -635,6 +635,7 @@ export interface HostBridge {
     env: Record<string, unknown>;
   }): Promise<void>;
   clearOriginData?(origin: string): Promise<void>;
+  openExternalUrl?(url: string): Promise<void>;
   teardownForAccountSwitch?(): Promise<void>;
   replyNativeUiRpc?(args: {
     requestId: string;
@@ -646,4 +647,5 @@ export interface HostBridge {
   onNativeSafeMode?(handler: () => void): Promise<() => void>;
   onNativeUiRpc?(handler: (req: NativeUiRpcRequest) => void): Promise<() => void>;
   onVersionMismatch?(handler: (latestBuildId: string) => void): () => void;
+  releaseForHandover?(): void;
 }

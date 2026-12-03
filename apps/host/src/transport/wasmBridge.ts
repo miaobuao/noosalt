@@ -267,6 +267,17 @@ export class WasmHostBridge implements HostBridge {
     };
   }
 
+  releaseForHandover(): void {
+    for (const [, pending] of this.pendingCalls) {
+      pending.reject(new HostClientError("Cancelled", "workspace handed over to another tab"));
+    }
+    this.pendingCalls.clear();
+    this.subscriptions.clear();
+    this.worker?.terminate();
+    this.worker = null;
+    this.initPromise = null;
+  }
+
   dispose(): void {
     if (this.versionPollTimer !== null) {
       clearInterval(this.versionPollTimer);

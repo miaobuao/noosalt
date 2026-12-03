@@ -595,7 +595,7 @@ export function HostStage(props: HostStageProps) {
       iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-downloads");
     }
     iframe.setAttribute("referrerpolicy", "no-referrer");
-    iframe.setAttribute("allow", "microphone 'none'");
+    iframe.setAttribute("allow", "microphone 'none'; camera 'none'; clipboard-read; clipboard-write");
     iframe.setAttribute("data-surface-id", args.surfaceId);
     iframe.setAttribute("data-app-id", args.appId);
     iframe.setAttribute("data-role", args.isWorkbench ? "wm" : "window");

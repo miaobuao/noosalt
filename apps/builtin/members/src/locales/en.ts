@@ -29,6 +29,7 @@ export const membersEn = {
   createInvite: "Create Invite",
   grantsTitle: "Issued Invitations",
   noGrants: "No active invitations yet.",
+  showInviteCode: "Show code",
   revoke: "Revoke",
   grantStatusActive: "Active",
   grantStatusRevoked: "Revoked",

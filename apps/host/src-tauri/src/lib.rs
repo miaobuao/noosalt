@@ -842,6 +842,76 @@ mod native_app {
         }
     }
 
+    fn validate_external_url(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("external URL is required".to_owned());
+        }
+        if trimmed.len() > 4096 {
+            return Err("external URL exceeds maximum length".to_owned());
+        }
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("external URL contains invalid control characters".to_owned());
+        }
+        let parsed = url::Url::parse(trimmed).map_err(|_| "invalid external URL".to_owned())?;
+        match parsed.scheme() {
+            "http" | "https" => {
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(
+                        "external URLs with embedded credentials are not allowed".to_owned()
+                    );
+                }
+                if parsed.host_str().is_none_or(str::is_empty) {
+                    return Err("external URL host is required".to_owned());
+                }
+            }
+            "mailto" => {
+                if parsed.path().trim().is_empty() {
+                    return Err("mailto URL recipient is required".to_owned());
+                }
+            }
+            other => {
+                return Err(format!("unsupported external URL scheme '{other}'"));
+            }
+        }
+        Ok(parsed.into())
+    }
+
+    #[tauri::command]
+    fn open_external_url(url: String) -> Result<(), String> {
+        let normalized = validate_external_url(&url)?;
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&normalized)
+                .spawn()
+                .map_err(|e| format!("open external URL: {e}"))?;
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&normalized)
+                .spawn()
+                .map_err(|e| format!("open external URL: {e}"))?;
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("rundll32")
+                .arg("url.dll,FileProtocolHandler")
+                .arg(&normalized)
+                .spawn()
+                .map_err(|e| format!("open external URL: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = normalized;
+            Err("external URL opening is not supported on this platform".to_owned())
+        }
+    }
+
     #[tauri::command]
     fn host_clear_origin_data(app: AppHandle, _origin: String) -> Result<(), String> {
         clear_webview_browsing_data(&app)
@@ -1250,6 +1320,7 @@ mod native_app {
                 origin_close_surface,
                 origin_push_event,
                 origin_update_tokens,
+                open_external_url,
                 host_clear_origin_data,
                 host_switch_account_teardown,
                 host_rpc_ui_reply,
@@ -1334,6 +1405,41 @@ mod native_app {
 
         if let Err(err) = builder.run(tauri::generate_context!()) {
             let _ = err;
+        }
+    }
+
+    #[cfg(test)]
+    mod external_url_tests {
+        use super::validate_external_url;
+
+        #[test]
+        fn accepts_safe_http_https_and_mailto_urls() {
+            assert_eq!(
+                validate_external_url("https://example.com/docs?q=1&b=2").unwrap(),
+                "https://example.com/docs?q=1&b=2"
+            );
+            assert_eq!(
+                validate_external_url("http://127.0.0.1:8080/path").unwrap(),
+                "http://127.0.0.1:8080/path"
+            );
+            assert_eq!(
+                validate_external_url("mailto:alice@example.com").unwrap(),
+                "mailto:alice@example.com"
+            );
+        }
+
+        #[test]
+        fn rejects_unsafe_schemes_credentials_and_control_chars() {
+            assert!(validate_external_url("javascript:alert(1)").is_err());
+            assert!(validate_external_url("file:///etc/passwd").is_err());
+            assert!(validate_external_url("data:text/html,hi").is_err());
+            assert!(validate_external_url("https://user:pass@example.com").is_err());
+            assert!(validate_external_url("https://example.com/\nfoo").is_err());
+            assert!(validate_external_url("mailto:").is_err());
+            assert!(
+                validate_external_url(&format!("https://example.com/{}", "a".repeat(4100)))
+                    .is_err()
+            );
         }
     }
 }
