@@ -271,13 +271,25 @@ test("Media Viewer streams moov-at-end MP4 via MSE inside opaque sandbox, plays 
   await sleep(300);
   assert.equal((await counter.textContent())?.trim(), `2 / ${expectedMediaCount}`);
 
-  // Narrow split tablet check: toolbar must not overflow horizontally
+  // Narrow split tablet check: toolbar must not overflow horizontally and Files tile corner actions stay above thumbnails
   await page.setViewportSize({ width: 768, height: 900 });
   await sleep(300);
   const toolbarOverflow = await audioMvFrame.locator('[data-testid="media-viewer-toolbar"]').evaluate((el) => {
     return el.scrollWidth - el.clientWidth;
   });
   assert(toolbarOverflow <= 1, `Expected zero narrow-pane toolbar overflow, got ${toolbarOverflow}px`);
+
+  await filesFrame.getByRole("button", { name: "gallery-a.png" }).first().hover();
+  await sleep(200);
+  const cornerBtnTopmost = await filesFrame
+    .locator('[data-open-with="gallery-a.png"]')
+    .first()
+    .evaluate((btn) => {
+      const r = btn.getBoundingClientRect();
+      const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return Boolean(topEl && (topEl === btn || btn.contains(topEl)));
+    });
+  assert.equal(cornerBtnTopmost, true, "Expected Files tile corner action button to paint above thumbnail");
 
   assert.deepEqual(pageErrors, [], `Uncaught pageerror(s): ${pageErrors.join("; ")}`);
   assert.deepEqual(consoleErrors, [], `Console error(s): ${consoleErrors.join("; ")}`);
