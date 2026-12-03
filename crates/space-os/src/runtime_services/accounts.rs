@@ -454,17 +454,39 @@ pub(crate) fn validate_network_preferences(
         ));
     }
 
+    let offline_sync_cache_mb = input.offline_sync_cache_mb;
+    if !(super::model::MIN_OFFLINE_SYNC_CACHE_MB..=super::model::MAX_OFFLINE_SYNC_CACHE_MB)
+        .contains(&offline_sync_cache_mb)
+    {
+        return Err(ClientError::invalid_input(format!(
+            "offline_sync_cache_mb must be between {} and {}",
+            super::model::MIN_OFFLINE_SYNC_CACHE_MB,
+            super::model::MAX_OFFLINE_SYNC_CACHE_MB
+        )));
+    }
+    let assist_offline_sync = if cfg!(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    )) {
+        input.assist_offline_sync
+    } else {
+        false
+    };
+
     Ok(NetworkPreferences {
         use_official_relays: input.use_official_relays,
         custom_relay_urls,
         manifest_url,
         enable_lan_discovery: input.enable_lan_discovery,
+        assist_offline_sync,
+        offline_sync_cache_mb,
     })
 }
 
 impl WireValue for NetworkPreferences {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(4);
+        encoder.array(6);
         encoder.boolean(self.use_official_relays);
         encoder.array(self.custom_relay_urls.len() as u64);
         for url in &self.custom_relay_urls {
@@ -472,10 +494,12 @@ impl WireValue for NetworkPreferences {
         }
         encode_opt_text(encoder, self.manifest_url.as_deref());
         encoder.boolean(self.enable_lan_discovery);
+        encoder.boolean(self.assist_offline_sync);
+        encoder.unsigned(u64::from(self.offline_sync_cache_mb));
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(4)?;
+        decoder.array(6)?;
         let use_official_relays = decoder.boolean()?;
         let url_len = decoder.bounded_array_len_max(MAX_CUSTOM_RELAY_URLS)?;
         let mut custom_relay_urls = Vec::with_capacity(url_len);
@@ -494,11 +518,21 @@ impl WireValue for NetworkPreferences {
             return Err(DecodeError::InvalidValue);
         }
         let enable_lan_discovery = decoder.boolean()?;
+        let assist_offline_sync = decoder.boolean()?;
+        let offline_sync_cache_mb =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if !(super::model::MIN_OFFLINE_SYNC_CACHE_MB..=super::model::MAX_OFFLINE_SYNC_CACHE_MB)
+            .contains(&offline_sync_cache_mb)
+        {
+            return Err(DecodeError::InvalidValue);
+        }
         Ok(Self {
             use_official_relays,
             custom_relay_urls,
             manifest_url,
             enable_lan_discovery,
+            assist_offline_sync,
+            offline_sync_cache_mb,
         })
     }
 }
@@ -1700,6 +1734,8 @@ mod tests {
                     custom_relay_urls: vec!["https://relay.example.com:8443".to_owned()],
                     manifest_url: Some("https://manifest.example.com/net.json".to_owned()),
                     enable_lan_discovery: false,
+                    assist_offline_sync: true,
+                    offline_sync_cache_mb: 1024,
                 },
             },
         )

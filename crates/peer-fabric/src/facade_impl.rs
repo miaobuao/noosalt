@@ -101,6 +101,7 @@ impl FabricCeremonies for FabricNode {
             }
             if let Ok(mut guard) = self.ceremonies.lock() {
                 guard.issued_invitation_secrets.clear();
+                guard.pending_invitations.clear();
                 guard.recovery_assist_secrets.clear();
                 guard.approver_pairings.clear();
                 guard.enrollee_pairing = None;
@@ -130,6 +131,11 @@ impl FabricCeremonies for FabricNode {
                 reason = "best-effort hydration of persisted invitation secrets on unlock"
             )]
             let _ = self.hydrate_issued_invitation_secrets().await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort hydration of persisted pending invitations on unlock"
+            )]
+            let _ = self.hydrate_pending_invitations().await;
             for domain in self.node.list_domains()? {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -609,11 +615,14 @@ impl FabricCeremonies for FabricNode {
         invitation_id: InvitationId,
     ) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
-            let mut guard = self
-                .ceremonies
-                .lock()
-                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
-            guard.pending_invitations.remove(&invitation_id);
+            {
+                let mut guard = self
+                    .ceremonies
+                    .lock()
+                    .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                guard.pending_invitations.remove(&invitation_id);
+            }
+            self.persist_pending_invitations().await?;
             Ok(())
         })
     }
@@ -764,8 +773,19 @@ impl FabricDataPlane for FabricNode {
             }
 
             {
+                let forgotten_buckets: BTreeSet<crate::drop::DropBucketId> = self
+                    .drop
+                    .lock()
+                    .map(|st| {
+                        st.bucket_domain_map
+                            .iter()
+                            .filter(|(_, d)| target_set.contains(*d))
+                            .map(|(&b, _)| b)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut subs = self.drop_subscriptions.lock().await;
-                subs.retain(|_, sub| !sub.domain_buckets.keys().any(|d| target_set.contains(d)));
+                subs.retain(|_, sub| !sub.buckets.iter().any(|b| forgotten_buckets.contains(b)));
             }
 
             if let Ok(mut gates) = self.domain_control_gates.lock() {
@@ -1012,11 +1032,12 @@ impl FabricDataPlane for FabricNode {
             }
             let controls = self.node.domain_control_records(child_domain)?;
             let root_object = dom.domain_roots().iter().next().copied();
-            let custodians: Vec<EndpointId> = self
-                .state
-                .lock()
-                .map(|st| st.known_peers.iter().copied().collect())
-                .unwrap_or_default();
+            let mut custodians: Vec<EndpointId> = self.blind_anchors_snapshot();
+            for ep in self.known_peers_snapshot() {
+                if !custodians.contains(&ep) {
+                    custodians.push(ep);
+                }
+            }
             for member in members {
                 if dom.effective_role(member, parent_state.as_ref()).is_none() {
                     continue;
@@ -1679,8 +1700,8 @@ impl FabricNode {
             let mut secret_bytes = Zeroizing::new([0u8; 32]);
             self.node.env().fill_random(&mut *secret_bytes);
             (PhaseSecret::from_bytes(*secret_bytes), true)
-        } else if let Some(existing) = existing_prev_secret {
-            (existing, false)
+        } else if let Some(ref existing) = existing_prev_secret {
+            (existing.clone(), false)
         } else {
             let mut secret_bytes = Zeroizing::new([0u8; 32]);
             self.node.env().fill_random(&mut *secret_bytes);
@@ -1771,6 +1792,7 @@ impl FabricNode {
             key_dist_payload,
             &dev,
         );
+        let new_control_for_drop = record.clone();
         staged_seal_chunks.push(record);
         let new_head = self
             .node
@@ -1821,28 +1843,51 @@ impl FabricNode {
             && total_recipients <= KEY_DIST_INLINE_MAX_RECIPIENTS
         {
             const PHASE_SECRET_DROP_CUSTODIAN_K: usize = 3;
+            let drop_parent = parent_domain.unwrap_or(domain);
             let known_peers = self.known_peers_snapshot();
-            if !known_peers.is_empty() {
-                let drop_parent = parent_domain.unwrap_or(domain);
+            let has_anchors = !self.blind_anchors_snapshot().is_empty();
+            if has_anchors || !known_peers.is_empty() {
+                // For root-Space phase rotation, deliver to the PREVIOUS phase's user inbox so
+                // offline members (still subscribed to the previous phase) receive the new secret
+                // and seamlessly migrate! For managed child rotation, use parent's current secret.
+                let inbox_phase_secret = if parent_domain.is_none() {
+                    existing_prev_secret
+                        .clone()
+                        .unwrap_or_else(|| rotated_secret.clone())
+                } else {
+                    parent_state
+                        .as_ref()
+                        .and_then(|ps| {
+                            self.node
+                                .domain_phase_secret(drop_parent, ps.head())
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| rotated_secret.clone())
+                };
                 let controls = self.node.domain_control_records(domain)?;
                 let payload = UserDropPayloadV1::PhaseSecretUpdate {
                     domain,
                     domain_controls: controls,
-                    phase_secrets: BTreeMap::from([(new_head, rotated_secret)]),
+                    phase_secrets: BTreeMap::from([(new_head, rotated_secret.clone())]),
                 };
                 for &member in &after_members {
                     if member == dev.user_id() {
-                        continue;
+                        let own_devices = self
+                            .node
+                            .user_active_device_hpke_keys(member)
+                            .unwrap_or_default();
+                        if own_devices.len() <= 1 {
+                            continue;
+                        }
                     }
-                    let bucket = crate::drop::derive_user_drop_bucket(drop_parent, member);
+                    let bucket = crate::drop::derive_user_drop_bucket(
+                        drop_parent,
+                        &inbox_phase_secret,
+                        member,
+                    );
                     let mut target_custodians: Vec<EndpointId> = self
-                        .discover_drop_custodians_for_domain(
-                            drop_parent,
-                            domain,
-                            bucket,
-                            PHASE_SECRET_DROP_CUSTODIAN_K,
-                        )
-                        .unwrap_or_default()
+                        .discover_blind_drop_custodians(bucket, PHASE_SECRET_DROP_CUSTODIAN_K)
                         .into_iter()
                         .map(|c| c.endpoint)
                         .collect();
@@ -1860,9 +1905,10 @@ impl FabricNode {
                             reason = "best-effort async HPKE phase secret drop fan-out; online Sync also distributes rotated secrets"
                         )]
                         let _ = self
-                            .send_user_drop_hpke(
+                            .send_user_drop_hpke_with_secret(
                                 custodian,
                                 drop_parent,
+                                &inbox_phase_secret,
                                 member,
                                 &payload,
                                 DropTtlMs::default_ttl(),
@@ -1871,6 +1917,21 @@ impl FabricNode {
                     }
                 }
             }
+        }
+        if !self.blind_anchors_snapshot().is_empty()
+            && let Some(fabric) = self.weak_self().upgrade()
+        {
+            let secret_for_drop = rotated_secret.clone();
+            drop(n0_future::task::spawn(async move {
+                fabric
+                    .replicate_domain_control_to_blind_drop(
+                        domain,
+                        &secret_for_drop,
+                        new_control_for_drop,
+                    )
+                    .await;
+                fabric.reconcile_drop_subscriptions().await;
+            }));
         }
         #[expect(
             clippy::let_underscore_must_use,

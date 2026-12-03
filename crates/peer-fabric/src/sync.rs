@@ -435,15 +435,6 @@ impl FabricNode {
                 }
                 Ok(PeerLinkResp::FetchChunks { chunks })
             }
-            PeerLinkReq::DropPut {
-                parent_domain,
-                bucket,
-                envelope,
-                ttl_ms,
-            } => {
-                self.handle_drop_put_request(peer, parent_domain, bucket, *envelope, ttl_ms)
-                    .await
-            }
             PeerLinkReq::FetchKeyShard {
                 domain,
                 phase,

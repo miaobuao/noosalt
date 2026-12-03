@@ -3133,4 +3133,131 @@ export const CODE_SECURITY_MUTATIONS = [
       'recovery::tests::short_password_and_explicit_unencrypted_plaintext_backup_roundtrip',
     ],
   },
+  {
+    id: 'blind-drop-mailbox-id-binding-bypass',
+    layer: 'peer-fabric',
+    invariant: 'BlindCipherEnvelopeV1::verify_self_certifying MUST reject envelopes whose mailbox_id does not equal BLAKE3(write_vk, read_vk)',
+    file: 'crates/peer-fabric/src/drop/envelope.rs',
+    before: `        if derive_blind_mailbox_id(self.write_vk, self.read_vk) != self.mailbox_id {
+            return false;
+        }`,
+    after: `        if false && derive_blind_mailbox_id(self.write_vk, self.read_vk) != self.mailbox_id {
+            return false;
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'blind_drop_mailbox_id_binding_and_sub_challenge_auth_enforcement',
+    ],
+  },
+  {
+    id: 'blind-drop-first-write-pow-bypass',
+    layer: 'peer-fabric',
+    invariant: 'handle_blind_drop_put_stream MUST require valid first-write BLAKE3 PoW before creating a new mailbox entry',
+    file: 'crates/peer-fabric/src/drop/custodian_runtime.rs',
+    before: `        if bucket_count == 0
+            && pow_bits > 0
+            && !verify_first_write_pow(bucket, envelope.write_vk, envelope.pow_nonce, pow_bits)
+        {
+            return Ok(BlindDropPutResp::PowRequired {
+                min_difficulty_bits: pow_bits,
+            });
+        }`,
+    after: `        if false
+            && bucket_count == 0
+            && pow_bits > 0
+            && !verify_first_write_pow(bucket, envelope.write_vk, envelope.pow_nonce, pow_bits)
+        {
+            return Ok(BlindDropPutResp::PowRequired {
+                min_difficulty_bits: pow_bits,
+            });
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'blind_drop_first_write_pow_fifo_ring_and_global_lru_eviction',
+    ],
+  },
+  {
+    id: 'blind-drop-draining-put-bypass',
+    layer: 'peer-fabric',
+    invariant: 'reject_put_for_mode MUST refuse new BlindDrop puts with Draining while custodian is draining',
+    file: 'crates/peer-fabric/src/drop/custodian_runtime.rs',
+    before: `fn reject_put_for_mode(mode: BlindDropCustodianMode) -> Option<BlindDropPutResp> {
+    match mode {
+        BlindDropCustodianMode::Off => Some(BlindDropPutResp::Rejected),
+        BlindDropCustodianMode::Draining => Some(BlindDropPutResp::Draining),
+        BlindDropCustodianMode::Active => None,
+    }
+}`,
+    after: `fn reject_put_for_mode(mode: BlindDropCustodianMode) -> Option<BlindDropPutResp> {
+    match mode {
+        BlindDropCustodianMode::Off => Some(BlindDropPutResp::Rejected),
+        BlindDropCustodianMode::Draining | BlindDropCustodianMode::Active => None,
+    }
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'blind_anchor_draining_mode_and_off_mode_transition',
+    ],
+  },
+  {
+    id: 'blind-drop-sub-auth-verify-bypass',
+    layer: 'peer-fabric',
+    invariant: 'handle_blind_drop_subscribe_stream MUST verify each BlindDropSubItem read_sig against challenge_nonce',
+    file: 'crates/peer-fabric/src/drop/custodian_runtime.rs',
+    before: `        for sub in &req.subscriptions {
+            if !unique_buckets.insert(sub.mailbox_id) || !sub.verify(challenge_nonce) {
+                self.reject_drop_subscribe_stream(stream.as_ref()).await;
+                return Ok(());
+            }
+        }`,
+    after: `        let _ = challenge_nonce;
+        for sub in &req.subscriptions {
+            if !unique_buckets.insert(sub.mailbox_id) {
+                self.reject_drop_subscribe_stream(stream.as_ref()).await;
+                return Ok(());
+            }
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'blind_drop_mailbox_id_binding_and_sub_challenge_auth_enforcement',
+    ],
+  },
+  {
+    id: 'invitation-claim-read-vk-sig-bypass',
+    layer: 'replica-kernel',
+    invariant: 'DomainInvitationV1::signable_bytes MUST authenticate claim_read_vk so intermediaries cannot hijack offline invite claims',
+    file: 'crates/replica-kernel/src/ceremony.rs',
+    before: `        enc.option(claim_read_vk.as_ref());`,
+    after: `        let _ = claim_read_vk;
+        enc.option(None::<&Ed25519PublicKey>);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'offline_invitation_async_loop_across_reboots_and_multi_use_isolation',
+    ],
+  },
 ];

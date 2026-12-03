@@ -21,7 +21,7 @@ use node_substrate::{
 use peer_fabric::{
     AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy,
     DropTtlMs, FabricDataPlane, FabricEvent, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
-    derive_domain_drop_bucket,
+    derive_domain_blind_mailbox,
 };
 
 struct SplitMix64(u64);
@@ -235,11 +235,12 @@ async fn drop_custodian_quota_expiry_wall_clock_and_reboot_chaos_dst() {
             .expect("c sync");
         bob.fab.sync_with_peer(alice.ep, dom).await.expect("b sync");
 
-        // Tight per-uploader & total quota to trigger real `DropQuotaExceeded` + expiry recovery!
-        let quota = DropQuotaPolicy::Explicit {
-            max_total_bytes: 2_400,
-            max_per_uploader_bytes: 2_000,
-            max_envelope_bytes: 1_500,
+        // Tight per-mailbox & total strict quota to trigger real `QuotaExceeded` + expiry recovery!
+        let quota = DropQuotaPolicy::StrictExplicit {
+            max_total_bytes: 2_800,
+            max_per_mailbox_bytes: 2_400,
+            max_envelope_bytes: 1_800,
+            pow_difficulty_bits: 12,
         };
         cust.fab.configure_drop_quota(quota);
 
@@ -249,7 +250,13 @@ async fn drop_custodian_quota_expiry_wall_clock_and_reboot_chaos_dst() {
             .expect("ds")
             .expect("some")
             .head();
-        let bucket = derive_domain_drop_bucket(dom, phase_head);
+        let phase_secret = alice
+            .local
+            .domain_phase_secret(dom, phase_head)
+            .expect("sec")
+            .expect("some");
+        let keys = derive_domain_blind_mailbox(dom, &phase_secret);
+        let bucket = keys.mailbox_id;
         bob.fab.register_drop_bucket_domain(bucket, dom);
 
         let spec = ObjectGenesisV1 {
@@ -308,7 +315,7 @@ async fn drop_custodian_quota_expiry_wall_clock_and_reboot_chaos_dst() {
                     let active_before = cust.fab.custodian_active_bytes().expect("ab");
                     let decision = alice
                         .fab
-                        .drop_put(cust.ep, dom, bucket, env_msg.clone(), ttl_ms)
+                        .drop_put(cust.ep, &keys, env_msg.clone(), ttl_ms)
                         .await
                         .expect("drop put");
                     match decision {
@@ -321,8 +328,8 @@ async fn drop_custodian_quota_expiry_wall_clock_and_reboot_chaos_dst() {
                             last_seen_seq = seq.get();
                             let active_after = cust.fab.custodian_active_bytes().expect("aa");
                             assert!(
-                                active_after <= 2_400,
-                                "custodian active_bytes exceeded quota {active_after} > 2400 (seed={seed})"
+                                active_after <= 2_800,
+                                "custodian active_bytes exceeded quota {active_after} > 2800 (seed={seed})"
                             );
                             assert!(active_after >= active_before);
                             accepted_envelopes.push(env_msg);
@@ -342,13 +349,7 @@ async fn drop_custodian_quota_expiry_wall_clock_and_reboot_chaos_dst() {
                     let count_before = cust.fab.custodian_stored_count(bucket);
                     let res = alice
                         .fab
-                        .drop_put(
-                            cust.ep,
-                            dom,
-                            bucket,
-                            dup,
-                            DropTtlMs::new(45_000).expect("45s"),
-                        )
+                        .drop_put(cust.ep, &keys, dup, DropTtlMs::new(45_000).expect("45s"))
                         .await
                         .expect("dup put");
                     if let DropPutDecision::Accepted { seq, .. } = res {
@@ -519,7 +520,13 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
             .expect("ds")
             .expect("some")
             .head();
-        let bucket = derive_domain_drop_bucket(dom, phase_head);
+        let phase_secret = alice
+            .local
+            .domain_phase_secret(dom, phase_head)
+            .expect("sec")
+            .expect("some");
+        let keys = derive_domain_blind_mailbox(dom, &phase_secret);
+        let bucket = keys.mailbox_id;
         bob.fab.register_drop_bucket_domain(bucket, dom);
 
         // Create object with External blob chunk on Alice & sync to Bob.
@@ -562,7 +569,7 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
         // Anchor Bob's Drop cursor at seq=1 via initial live subscription.
         let sub_h = bob
             .fab
-            .subscribe_drop(cust.ep, dom, vec![bucket])
+            .subscribe_drop(cust.ep, vec![keys.clone()])
             .await
             .expect("sub 1");
         let rid1 = alice
@@ -590,8 +597,7 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
             .fab
             .drop_put(
                 cust.ep,
-                dom,
-                bucket,
+                &keys,
                 DropEnvelopeV1::DomainRecord(rec1),
                 DropTtlMs::new(10_000).expect("ttl"),
             )
@@ -666,7 +672,7 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
             };
             let _ = alice
                 .fab
-                .drop_put(cust.ep, dom, bucket, DropEnvelopeV1::DomainRecord(rec), ttl)
+                .drop_put(cust.ep, &keys, DropEnvelopeV1::DomainRecord(rec), ttl)
                 .await
                 .expect("dpk");
         }
@@ -688,7 +694,7 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
         let mut bob_events = bob.fab.watch();
         let sub_h2 = bob
             .fab
-            .subscribe_drop(cust.ep, dom, vec![bucket])
+            .subscribe_drop(cust.ep, vec![keys.clone()])
             .await
             .expect("sub 2");
         let mut saw_gap_event = false;
@@ -829,7 +835,13 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
         .expect("ds")
         .expect("some")
         .head();
-    let bucket = derive_domain_drop_bucket(dom, phase_head);
+    let phase_secret = alice
+        .local
+        .domain_phase_secret(dom, phase_head)
+        .expect("sec")
+        .expect("some");
+    let keys = derive_domain_blind_mailbox(dom, &phase_secret);
+    let bucket = keys.mailbox_id;
     bob.fab.register_drop_bucket_domain(bucket, dom);
 
     let spec = ObjectGenesisV1 {
@@ -851,7 +863,7 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
     // 1. seq=1 has LONG TTL (60s); Bob receives it via subscribe_drop -> cursor = 1.
     let sub1 = bob
         .fab
-        .subscribe_drop(cust.ep, dom, vec![bucket])
+        .subscribe_drop(cust.ep, vec![keys.clone()])
         .await
         .expect("sub1");
     let rid1 = alice
@@ -880,8 +892,7 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
         .fab
         .drop_put(
             cust.ep,
-            dom,
-            bucket,
+            &keys,
             DropEnvelopeV1::DomainRecord(rec1),
             DropTtlMs::new(60_000).expect("60s"),
         )
@@ -918,8 +929,7 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
         .fab
         .drop_put(
             cust.ep,
-            dom,
-            bucket,
+            &keys,
             DropEnvelopeV1::DomainRecord(rec2),
             DropTtlMs::new(5_000).expect("5s"),
         )
@@ -938,7 +948,7 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
     let mut bob_events = bob.fab.watch();
     let sub2 = bob
         .fab
-        .subscribe_drop(cust.ep, dom, vec![bucket])
+        .subscribe_drop(cust.ep, vec![keys.clone()])
         .await
         .expect("sub2");
     let mut saw_gap = false;
@@ -1031,7 +1041,13 @@ async fn drop_custodian_indeterminate_commit_recover_from_store_preserves_seq_an
         .expect("ds")
         .expect("some")
         .head();
-    let bucket = derive_domain_drop_bucket(dom, phase_head);
+    let phase_secret = alice
+        .local
+        .domain_phase_secret(dom, phase_head)
+        .expect("sec")
+        .expect("some");
+    let keys = derive_domain_blind_mailbox(dom, &phase_secret);
+    let bucket = keys.mailbox_id;
 
     let spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.log@1").expect("t"),
@@ -1092,8 +1108,7 @@ async fn drop_custodian_indeterminate_commit_recover_from_store_preserves_seq_an
         .fab
         .drop_put(
             cust.ep,
-            dom,
-            bucket,
+            &keys,
             DropEnvelopeV1::DomainRecord(rec1),
             DropTtlMs::new(60_000).expect("60s"),
         )
@@ -1125,8 +1140,7 @@ async fn drop_custodian_indeterminate_commit_recover_from_store_preserves_seq_an
         .fab
         .drop_put(
             cust.ep,
-            dom,
-            bucket,
+            &keys,
             DropEnvelopeV1::DomainRecord(rec2),
             DropTtlMs::new(60_000).expect("60s"),
         )

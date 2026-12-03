@@ -145,7 +145,11 @@ async fn live_seq_gap_recovery_does_not_deadlock_on_drop_recv_gate() {
 
     // Reconnect Alice <-> Bob and map bucket -> domain on Bob; simulate live seq=2 gap!
     hub.set_partition(alice_ep, bob_ep, false);
-    let bucket = derive_domain_drop_bucket(domain, dom.head());
+    let dom_secret = alice_local
+        .domain_phase_secret(domain, dom.head())
+        .expect("sec")
+        .expect("some");
+    let bucket = derive_domain_drop_bucket(domain, &dom_secret);
     let custodian = EndpointId::from_bytes([0xCC; 32]);
     bob_fab.add_peer(alice_ep);
     bob_fab.register_drop_bucket_domain(bucket, domain);

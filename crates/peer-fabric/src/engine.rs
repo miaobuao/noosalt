@@ -29,7 +29,7 @@ use tokio::sync::{
 
 use crate::ceremonies::CeremonyRuntimeState;
 use crate::direct::DirectStreamRegistry;
-use crate::drop::{DropBucketId, DropSubsystemState};
+use crate::drop::{BlindDropCustodianMode, BlindDropStreamKind, DropBucketId, DropSubsystemState};
 use crate::facade::FabricEvent;
 pub use crate::obligations::SyncObligationEntry;
 use crate::wire::{
@@ -734,10 +734,10 @@ impl Drop for InFlightBlobFetchGuard {
     }
 }
 
-/// One multiplexed custodian Drop subscription stream covering all active parent domains for a
+/// One multiplexed custodian `BlindDrop::Subscribe` stream covering all active mailboxes on a
 /// single custodian endpoint.
 pub(crate) struct ActiveDropSubscription {
-    pub(crate) domain_buckets: BTreeMap<AccessDomainId, Vec<DropBucketId>>,
+    pub(crate) buckets: BTreeSet<DropBucketId>,
     pub(crate) alive: Arc<AtomicBool>,
     pub(crate) _handle: AbortOnDropHandle<()>,
 }
@@ -829,7 +829,8 @@ pub struct FabricNode {
     pub(crate) ceremonies: Mutex<CeremonyRuntimeState>,
     pub(crate) direct_listeners: Arc<Mutex<DirectStreamRegistry>>,
     pub(crate) stream_cancellations: Arc<Mutex<StreamCancellationRegistry>>,
-    session_shutdown_tx: watch::Sender<u64>,
+    pub(crate) session_shutdown_tx: watch::Sender<u64>,
+    pub(crate) blind_drop_mode_tx: watch::Sender<BlindDropCustodianMode>,
     #[cfg(not(target_arch = "wasm32"))]
     stream_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -944,6 +945,12 @@ impl FabricNode {
         }
 
         let (session_shutdown_tx, _) = watch::channel(0u64);
+        let initial_drop_mode = if caps.storage_class == crate::wire::StorageClass::Ephemeral {
+            BlindDropCustodianMode::Off
+        } else {
+            BlindDropCustodianMode::Active
+        };
+        let (blind_drop_mode_tx, _) = watch::channel(initial_drop_mode);
         let fabric = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
             node,
@@ -954,6 +961,7 @@ impl FabricNode {
             direct_listeners: Arc::new(Mutex::new(DirectStreamRegistry::default())),
             stream_cancellations: Arc::new(Mutex::new(StreamCancellationRegistry::default())),
             session_shutdown_tx,
+            blind_drop_mode_tx,
             #[cfg(not(target_arch = "wasm32"))]
             stream_task_aborts: Arc::new(Mutex::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
@@ -985,6 +993,11 @@ impl FabricNode {
             reason = "store may boot locked/uninitialized; unlock() hydrates secrets once unlocked"
         )]
         let _ = fabric.hydrate_issued_invitation_secrets().await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "store may boot locked/uninitialized; unlock() hydrates pending invitations once unlocked"
+        )]
+        let _ = fabric.hydrate_pending_invitations().await;
 
         for domain in fabric.node.list_domains()? {
             fabric.join_domain_topic(domain).await?;
@@ -1187,15 +1200,6 @@ impl FabricNode {
             peer_requires_write,
             local_requires_write,
         )
-    }
-
-    /// Registers a multi-domain stream cancellation handle (e.g. multiplexed `DropSubscribe`).
-    pub(crate) fn register_multi_domain_stream_cancel(
-        &self,
-        peer: DeviceRef,
-        domains: Vec<AccessDomainId>,
-    ) -> (watch::Receiver<bool>, StreamCancelGuard) {
-        self.register_stream_cancel_inner(peer, domains, None, false, false)
     }
 
     fn register_stream_cancel_inner(
@@ -1759,6 +1763,28 @@ impl FabricNode {
                 conn.close().await;
                 res.map(|()| None)
             }
+            ConnectionPreambleV1::BlindDrop(kind) => {
+                drop(preauth_permit);
+                let pool = match kind {
+                    BlindDropStreamKind::Put => InboundPoolKind::ControlRpc,
+                    BlindDropStreamKind::Subscribe => InboundPoolKind::LongStream,
+                };
+                let Some((_permit, _peer_guard)) =
+                    self.try_acquire_inbound_pool(pool, peer_endpoint)
+                else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                let res = match kind {
+                    BlindDropStreamKind::Put => self.handle_blind_drop_put_stream(stream0).await,
+                    BlindDropStreamKind::Subscribe => {
+                        self.handle_blind_drop_subscribe_stream(stream0).await
+                    }
+                };
+                conn.close().await;
+                res.map(|()| None)
+            }
             ConnectionPreambleV1::Session(client_auth) => {
                 // Identity & version oracle protection: fail closed SILENTLY (0 response bytes)
                 // when the local node is locked/uninitialized/self-retired, the claimed client
@@ -2105,16 +2131,6 @@ impl FabricNode {
                     return Ok(());
                 };
                 self.serve_rpc_loop(peer_device, &session, stream, true)
-                    .await
-            }
-            StreamOpenHeaderV1::DropSubscribe { domains } => {
-                let Some((_permit, _peer_guard)) =
-                    self.try_acquire_inbound_pool(InboundPoolKind::LongStream, peer_endpoint)
-                else {
-                    stream.close().await;
-                    return Ok(());
-                };
-                self.handle_drop_subscribe_stream(peer_device, stream, domains)
                     .await
             }
             StreamOpenHeaderV1::Direct(open) => {
@@ -2650,7 +2666,7 @@ mod tests {
         store
             .commit_batch(vec![KvWriteOp::Put {
                 ns: KvNamespace::Fabric(FabricBucket::DropSeq as u8),
-                key: vec![0xAA; 64],
+                key: vec![0xAA; 32],
                 value: Bytes::from_static(b"not-a-valid-seq"),
             }])
             .await
@@ -2669,7 +2685,7 @@ mod tests {
             .commit_batch(vec![
                 KvWriteOp::Delete {
                     ns: KvNamespace::Fabric(FabricBucket::DropSeq as u8),
-                    key: vec![0xAA; 64],
+                    key: vec![0xAA; 32],
                 },
                 KvWriteOp::Put {
                     ns: KvNamespace::Fabric(FabricBucket::Obligations as u8),

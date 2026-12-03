@@ -301,8 +301,15 @@ impl FabricNode {
                     reason = "gossip broadcast is best-effort; durable SyncObligation guarantees convergence"
                 )]
                 let _ = self
-                    .broadcast_gossip_frame(domain, &GossipFrameV1::RecordPushFull(signed))
+                    .broadcast_gossip_frame(domain, &GossipFrameV1::RecordPushFull(signed.clone()))
                     .await;
+                if !self.blind_anchors_snapshot().is_empty()
+                    && let Some(fabric) = self.weak_self().upgrade()
+                {
+                    drop(n0_future::task::spawn(async move {
+                        fabric.replicate_record_to_blind_drop(domain, signed).await;
+                    }));
+                }
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"

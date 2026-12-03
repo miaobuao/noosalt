@@ -181,6 +181,11 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             key_security_tier: map_key_security_tier(status.key_security_tier),
             has_sealed_root: status.has_sealed_root,
             recovery_backup_exported_at_ms: status.recovery_backup_exported_at_ms,
+            can_assist_offline_sync: cfg!(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            )),
         })
     })
     .await

@@ -160,6 +160,7 @@ pub struct NodeStatus {
     pub key_security_tier: KeySecurityTierKind,
     pub has_sealed_root: bool,
     pub recovery_backup_exported_at_ms: Option<u64>,
+    pub can_assist_offline_sync: bool,
 }
 
 /// Category tag for an individual large file entry in the local storage overview.
@@ -1127,6 +1128,9 @@ pub struct HostAssetInfo {
 
 pub const MAX_CUSTOM_RELAY_URLS: usize = 16;
 pub const MAX_NETWORK_URL_BYTES: usize = 512;
+pub const MIN_OFFLINE_SYNC_CACHE_MB: u32 = 64;
+pub const MAX_OFFLINE_SYNC_CACHE_MB: u32 = 8192;
+pub const DEFAULT_OFFLINE_SYNC_CACHE_MB: u32 = 512;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1135,6 +1139,8 @@ pub struct NetworkPreferences {
     pub custom_relay_urls: Vec<String>,
     pub manifest_url: Option<String>,
     pub enable_lan_discovery: bool,
+    pub assist_offline_sync: bool,
+    pub offline_sync_cache_mb: u32,
 }
 
 impl Default for NetworkPreferences {
@@ -1144,6 +1150,8 @@ impl Default for NetworkPreferences {
             custom_relay_urls: Vec::new(),
             manifest_url: None,
             enable_lan_discovery: true,
+            assist_offline_sync: false,
+            offline_sync_cache_mb: DEFAULT_OFFLINE_SYNC_CACHE_MB,
         }
     }
 }

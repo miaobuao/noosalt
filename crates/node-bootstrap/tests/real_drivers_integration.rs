@@ -32,7 +32,7 @@ use node_substrate::{
 use peer_fabric::{
     DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel, EphemeralPayload,
     EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, FabricEvent, SPACEKERNEL_ALPN,
-    StorageClass, UserDropPayloadV1, derive_domain_drop_bucket, derive_user_drop_bucket,
+    StorageClass, UserDropPayloadV1, derive_domain_blind_mailbox, derive_user_blind_mailbox,
 };
 use space_vfs::VfsPath;
 
@@ -544,7 +544,12 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .expect("real QUIC send_user_drop_hpke");
     assert!(matches!(inv_dec, DropPutDecision::Accepted { .. }));
 
-    let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head());
+    let child_secret = alice
+        .local
+        .domain_phase_secret(child_domain, child_state.head())
+        .expect("child sec")
+        .expect("some");
+    let child_keys = derive_domain_blind_mailbox(child_domain, &child_secret);
     let child_recs = alice
         .local
         .domain_records_async(child_domain)
@@ -555,8 +560,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             .fabric
             .drop_put(
                 cust_ep,
-                parent_domain,
-                child_bucket,
+                &child_keys,
                 DropEnvelopeV1::DomainRecord(rec.clone()),
                 DropTtlMs::new(60_000).expect("ttl"),
             )
@@ -577,11 +581,24 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     // COMPLETELY SHUT DOWN ALICE!
     alice.shutdown().await;
 
-    // Bob connects ONLY to Custodian over real QUIC `subscribe_drop` and recovers Alice's secret file!
-    let bob_user_bucket = derive_user_drop_bucket(parent_domain, bob_user.user_id());
+    // Bob connects ONLY to Custodian over real QUIC `subscribe_drop` (first receiving the child
+    // domain invite + secret via Bob's user inbox, then pulling the child domain records)!
+    let parent_head = bob
+        .local
+        .domain_state(parent_domain)
+        .expect("parent")
+        .expect("some")
+        .head();
+    let parent_secret = bob
+        .local
+        .domain_phase_secret(parent_domain, parent_head)
+        .expect("parent sec")
+        .expect("some");
+    let bob_user_keys =
+        derive_user_blind_mailbox(parent_domain, &parent_secret, bob_user.user_id());
     let sub = bob
         .fabric
-        .subscribe_drop(cust_ep, parent_domain, vec![bob_user_bucket, child_bucket])
+        .subscribe_drop(cust_ep, vec![bob_user_keys, child_keys])
         .await
         .expect("real QUIC subscribe_drop");
 

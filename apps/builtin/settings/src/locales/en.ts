@@ -264,6 +264,12 @@ export const settingsEn = {
   networkLanDiscoveryLabel: "Local network discovery",
   networkLanDiscoveryHint:
     "Discover nearby devices on the same Wi-Fi or local network for direct transfers (desktop and mobile apps; inactive in web browsers).",
+  networkAssistOfflineSyncLabel: "Assist offline network sync",
+  networkAssistOfflineSyncHint:
+    "Temporarily cache end-to-end encrypted data for offline devices in the network. This device cannot read any cached content or see which Spaces it belongs to.",
+  networkAssistCacheLimitLabel: "Offline sync cache limit",
+  networkAssistCacheLimitHint:
+    "Automatically evicts oldest cached items when full; disabling drains existing items cleanly.",
   networkCustomRelaysTitle: "Custom Relay Servers",
   networkCustomRelaysHint:
     "Add HTTPS relay URLs to use alongside or instead of the default relays.",

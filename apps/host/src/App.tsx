@@ -132,6 +132,8 @@ const DEFAULT_PREFS: ClientPreferences = {
     customRelayUrls: [],
     manifestUrl: null,
     enableLanDiscovery: true,
+    assistOfflineSync: false,
+    offlineSyncCacheMb: 512,
   },
 };
 

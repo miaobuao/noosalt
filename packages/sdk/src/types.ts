@@ -586,6 +586,8 @@ export interface HostNetworkPreferences {
   customRelayUrls: string[];
   manifestUrl: string | null;
   enableLanDiscovery: boolean;
+  assistOfflineSync: boolean;
+  offlineSyncCacheMb: number;
 }
 
 export interface HostNetworkPreferencesPatch {
@@ -593,6 +595,8 @@ export interface HostNetworkPreferencesPatch {
   customRelayUrls?: string[];
   manifestUrl?: string | null;
   enableLanDiscovery?: boolean;
+  assistOfflineSync?: boolean;
+  offlineSyncCacheMb?: number;
 }
 
 export interface HostPreferencesState {
@@ -625,6 +629,7 @@ export interface HostNodeStatus {
   keySecurityTier?: HostKeySecurityTier;
   hasSealedRoot?: boolean;
   recoveryBackupExportedAtMs?: number | null;
+  canAssistOfflineSync?: boolean;
   storagePersistence?: HostStoragePersistence;
 }
 

@@ -143,32 +143,33 @@ fn drop_ttl_and_protocol_flags_full_domain_safety() {
 #[kani::proof]
 fn drop_quota_policy_and_bucket_range_64bit_invariants() {
     let avail_opt: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
-    let (total_default, uploader_default) =
-        DropQuotaPolicy::ElasticDefault.effective_limits(avail_opt);
-    assert!(uploader_default <= total_default);
+    let (total_default, mailbox_default) = DropQuotaPolicy::default().effective_limits(avail_opt);
+    assert!(mailbox_default <= total_default);
     if let Some(avail) = avail_opt {
         if avail <= DEFAULT_DROP_DISK_FLOOR_BYTES {
             assert_eq!(total_default, 0);
-            assert_eq!(uploader_default, 0);
+            assert_eq!(mailbox_default, 0);
         } else {
             assert!(total_default <= (avail - DEFAULT_DROP_DISK_FLOOR_BYTES) / 4);
         }
     }
 
     let max_total: u64 = kani::any();
-    let max_uploader: u64 = kani::any();
-    let policy = DropQuotaPolicy::Explicit {
+    let max_mailbox: u64 = kani::any();
+    let policy = DropQuotaPolicy::StrictExplicit {
         max_total_bytes: max_total,
-        max_per_uploader_bytes: max_uploader,
+        max_per_mailbox_bytes: max_mailbox,
         max_envelope_bytes: 1024,
+        pow_difficulty_bits: 12,
     };
-    let (eff_total, eff_uploader) = policy.effective_limits(avail_opt);
+    let (eff_total, eff_mailbox) = policy.effective_limits(avail_opt);
     assert!(eff_total <= max_total);
-    assert!(eff_uploader <= max_uploader);
+    assert!(eff_mailbox <= max_mailbox);
+    assert!(eff_mailbox <= eff_total);
     if let Some(avail) = avail_opt {
         let headroom = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
         assert!(eff_total <= headroom);
-        assert!(eff_uploader <= headroom);
+        assert!(eff_mailbox <= headroom);
     }
 
     let a: u64 = kani::any();

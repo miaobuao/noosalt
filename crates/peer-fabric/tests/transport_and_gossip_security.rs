@@ -29,7 +29,7 @@ use peer_fabric::{
     EphemeralChannel, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies,
     FabricDataPlane, FabricError, FabricEvent, FabricNode, GossipFrameV1,
     MAX_DIRECT_STREAM_FRAME_BYTES, PeerCaps, PeerLinkServerHandshake, ProtocolFlags,
-    SPACEKERNEL_ALPN, StorageClass, derive_domain_drop_bucket,
+    SPACEKERNEL_ALPN, StorageClass, derive_domain_blind_mailbox,
 };
 
 type JoinedBootstrapLog = Arc<Mutex<Vec<(TopicId, Vec<EndpointId>)>>>;
@@ -1175,14 +1175,16 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
     bob.net.reset_counts();
     bob.fab.run_drop_maintenance_tick().await;
     assert_eq!(
-        bob.net.connect_count(),
-        0,
-        "reconcile_drop_subscriptions must reuse existing PeerSession"
+        bob.net.open_bi_count_to(cust.ep),
+        1,
+        "TWO parent domains on the same custodian MUST share ONE multiplexed BlindDrop::Subscribe stream!"
     );
+    // Repeated maintenance tick with unchanged mailboxes MUST keep reusing the single live stream.
+    bob.fab.run_drop_maintenance_tick().await;
     assert_eq!(
         bob.net.open_bi_count_to(cust.ep),
         1,
-        "TWO parent domains on the same custodian MUST share ONE multiplexed DropSubscribe stream!"
+        "Unchanged mailbox set must NOT reopen BlindDrop::Subscribe streams"
     );
 
     // Silence direct gossip between Alice & Bob so records arrive STRICTLY through Custodian's DropSubscribe stream.
@@ -1227,14 +1229,18 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
             .expect("ds")
             .expect("some")
             .head();
-        let bucket = derive_domain_drop_bucket(dom, phase);
+        let phase_secret = alice
+            .local
+            .domain_phase_secret(dom, phase)
+            .expect("sec")
+            .expect("some");
+        let keys = derive_domain_blind_mailbox(dom, &phase_secret);
         for rec in alice.local.domain_records_async(dom).await.expect("recs") {
             let dec = alice
                 .fab
                 .drop_put(
                     cust.ep,
-                    dom,
-                    bucket,
+                    &keys,
                     DropEnvelopeV1::DomainRecord(rec),
                     DropTtlMs::new(60_000).expect("ttl"),
                 )
@@ -1269,10 +1275,10 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
     }
     assert!(
         converged,
-        "Bob MUST receive live Drops for BOTH dom1 and dom2 over ONE multiplexed DropSubscribe stream"
+        "Bob MUST receive live Drops for BOTH dom1 and dom2 over ONE multiplexed BlindDrop::Subscribe stream"
     );
 
-    // Revoke Bob from dom1 and sync revocation to Custodian -> Custodian tears down Bob's live subscription!
+    // Revoke Bob from dom1 -> mandatory key rotation immediately rotates dom1's BlindDrop mailbox keys!
     alice
         .fab
         .apply_domain_control(
@@ -1283,37 +1289,34 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
         )
         .await
         .expect("revoke bob dom1");
-    cust.fab
-        .sync_with_peer(alice.ep, dom1)
-        .await
-        .expect("cust learns revocation");
-    // Give the cancelled stream loop a tick to observe cancellation and tear down, then verify
-    // Custodian's active subscriber count dropped to 0!
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    // Also verify a subsequent re-subscribe attempt by Bob for revoked dom1 fails Unauthorized!
+    let dom1_new_head = alice
+        .local
+        .domain_state(dom1)
+        .expect("ds")
+        .expect("some")
+        .head();
+    let dom1_new_secret = alice
+        .local
+        .domain_phase_secret(dom1, dom1_new_head)
+        .expect("sec")
+        .expect("some");
+    let dom1_new_keys = derive_domain_blind_mailbox(dom1, &dom1_new_secret);
+
+    // Bob does NOT know dom1_new_secret -> forging a read key for dom1_new_keys.mailbox_id fails Unauthorized!
+    let mut forged_dom1_keys =
+        peer_fabric::BlindMailboxKeys::from_seeds([0x91; 32], [0x92; 32], [0x93; 32]);
+    forged_dom1_keys.mailbox_id = dom1_new_keys.mailbox_id;
     let revoked_sub = bob
         .fab
-        .subscribe_drop(
-            cust.ep,
-            dom1,
-            vec![derive_domain_drop_bucket(
-                dom1,
-                alice
-                    .local
-                    .domain_state(dom1)
-                    .expect("ds")
-                    .expect("some")
-                    .head(),
-            )],
-        )
+        .subscribe_drop(cust.ep, vec![forged_dom1_keys])
         .await;
     assert!(
         matches!(revoked_sub, Err(FabricError::Unauthorized)),
-        "revoked member must be rejected from re-subscribing to Drop on dom1"
+        "revoked member without rotated PhaseSecret MUST be rejected from subscribing to new dom1 mailbox"
     );
 
-    // Partial revocation isolation: Bob STILL hasn't learned locally of dom1 revocation,
-    // yet running maintenance MUST reconnect DropSubscribe for surviving dom2 without starving it!
+    // Partial revocation isolation: Bob's surviving dom2 mailbox continues receiving live Drops
+    // with ZERO head-of-line teardown!
     bob.fab.run_drop_maintenance_tick().await;
     let spec2 = ObjectGenesisV1 {
         type_id: TypeId::new("core.note@1").expect("t"),
@@ -1350,7 +1353,12 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
         .expect("ds")
         .expect("some")
         .head();
-    let bucket2 = derive_domain_drop_bucket(dom2, phase2);
+    let phase2_secret = alice
+        .local
+        .domain_phase_secret(dom2, phase2)
+        .expect("sec2")
+        .expect("some");
+    let keys2 = derive_domain_blind_mailbox(dom2, &phase2_secret);
     for rec in alice
         .local
         .domain_records_async(dom2)
@@ -1363,8 +1371,7 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
             .fab
             .drop_put(
                 cust.ep,
-                dom2,
-                bucket2,
+                &keys2,
                 DropEnvelopeV1::DomainRecord(rec),
                 DropTtlMs::new(60_000).expect("ttl"),
             )

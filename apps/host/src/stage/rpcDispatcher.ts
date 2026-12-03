@@ -2151,6 +2151,14 @@ export async function dispatchKernelRpc(
         rawNet && typeof rawNet.enableLanDiscovery === "boolean"
           ? rawNet.enableLanDiscovery
           : cur.network.enableLanDiscovery,
+      assistOfflineSync:
+        rawNet && typeof rawNet.assistOfflineSync === "boolean"
+          ? rawNet.assistOfflineSync
+          : cur.network.assistOfflineSync,
+      offlineSyncCacheMb:
+        rawNet && typeof rawNet.offlineSyncCacheMb === "number"
+          ? Math.max(64, Math.min(8192, Math.round(rawNet.offlineSyncCacheMb)))
+          : cur.network.offlineSyncCacheMb,
     };
     const nextLocale = localeFromWire(params.locale) ?? cur.locale;
     const next: ClientPreferences = {
@@ -2272,6 +2280,7 @@ export async function dispatchKernelRpc(
       keySecurityTier: status?.keySecurityTier,
       hasSealedRoot: status?.hasSealedRoot ?? false,
       recoveryBackupExportedAtMs: status?.recoveryBackupExportedAtMs ?? null,
+      canAssistOfflineSync: status?.canAssistOfflineSync ?? false,
       storagePersistence,
     };
   }

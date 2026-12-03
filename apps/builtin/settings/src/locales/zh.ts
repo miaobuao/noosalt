@@ -252,6 +252,12 @@ export const settingsZh: SettingsDict = {
   networkLanDiscoveryLabel: "局域网设备发现",
   networkLanDiscoveryHint:
     "自动发现同一 Wi-Fi 或局域网内的协作设备并优先高速直连（适用于桌面与移动端应用，网页端不生效）。",
+  networkAssistOfflineSyncLabel: "协助网络离线同步",
+  networkAssistOfflineSyncHint:
+    "允许本机临时缓存网络中其他设备的端到端加密离线消息，本机无法解密内容，也无法识别其所属空间。",
+  networkAssistCacheLimitLabel: "离线同步缓存上限",
+  networkAssistCacheLimitHint:
+    "达到上限时自动淘汰最旧缓存；关闭后将平滑排空已存数据，不再接收新缓存。",
   networkCustomRelaysTitle: "自定义中继服务器",
   networkCustomRelaysHint:
     "添加自建或团队部署的 HTTPS 中继地址，可与默认中继共用或单独使用。",

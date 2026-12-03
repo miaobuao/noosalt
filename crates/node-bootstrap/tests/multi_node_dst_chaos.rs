@@ -26,7 +26,7 @@ use peer_fabric::{
     AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropTtlMs, EphemeralChannel,
     EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies, FabricDataPlane,
     FabricEvent, FabricNode, GrantAudience, PeerCaps, ProtocolFlags, SpaceId, StorageClass,
-    derive_domain_drop_bucket,
+    derive_domain_blind_mailbox,
 };
 use space_os::SpaceOs;
 use space_os::vfs::SpaceVfsBackend;
@@ -382,7 +382,12 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             .expect("initial sync");
     }
 
-    let bucket = derive_domain_drop_bucket(domain, dom.head());
+    let dom_secret = nodes[0]
+        .local
+        .domain_phase_secret(domain, dom.head())
+        .expect("sec")
+        .expect("some");
+    let drop_keys = derive_domain_blind_mailbox(domain, &dom_secret);
     let custodian_ep = nodes[4].endpoint;
     let mut active_partitions: BTreeSet<(usize, usize)> = BTreeSet::new();
     let oracle_cfg = ClusterOracleConfig {
@@ -469,8 +474,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                         .fabric
                         .drop_put(
                             custodian_ep,
-                            domain,
-                            bucket,
+                            &drop_keys,
                             DropEnvelopeV1::DomainRecord(rec.clone()),
                             DropTtlMs::new(3_000).expect("ttl"),
                         )

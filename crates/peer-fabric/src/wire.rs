@@ -12,9 +12,7 @@ use node_substrate::{
     SchemaVersion, SignedRecordV1, UserControlRecordV1, UserId, WireValue, verify_ed25519,
 };
 
-use crate::drop::{
-    DEFAULT_DROP_TTL_MS, DropBucketId, DropEnvelopeV1, DropSubscribeCursor, MAX_DROP_TTL_MS,
-};
+use crate::drop::{BlindDropStreamKind, DEFAULT_DROP_TTL_MS, DropBucketId, MAX_DROP_TTL_MS};
 
 /// Single unified point-to-point QUIC ALPN for all ceremonies, control RPCs, bulk blob transfers,
 /// multiplexed Drop subscriptions, and generic non-persisted direct streams.
@@ -30,9 +28,7 @@ pub const MAX_EPHEMERAL_CHANNEL_BYTES: usize = 128;
 pub const MAX_GOSSIP_WANT_HAVE_CHUNKS: usize = 16;
 /// Hard frame payload cap for generic non-persisted `Direct` streams (1 MiB).
 pub const MAX_DIRECT_STREAM_FRAME_BYTES: usize = 1024 * 1024;
-/// Maximum parent domains multiplexed on one custodian `DropSubscribe` stream.
-pub const MAX_DROP_DOMAINS_PER_STREAM: usize = 64;
-/// Maximum total buckets multiplexed across all domains on one custodian `DropSubscribe` stream.
+/// Maximum total mailboxes multiplexed on one custodian `BlindDrop::Subscribe` stream.
 pub const MAX_DROP_BUCKETS_PER_STREAM: usize = 512;
 
 const DEFAULT_MAX_FRAME_BYTES: NonZeroU32 = match NonZeroU32::new(48 * 1024) {
@@ -307,11 +303,13 @@ impl WireValue for CeremonyKindV1 {
 }
 
 /// First frame sent by the initiator on Stream #0 of every `SPACEKERNEL_ALPN` connection,
-/// separating unauthenticated bootstrap ceremonies from connection-level mutual Ed25519 sessions.
+/// separating unauthenticated bootstrap ceremonies, connection-level mutual Ed25519 sessions,
+/// and Space-agnostic self-certifying `BlindDrop` streams.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConnectionPreambleV1 {
     Ceremony(CeremonyKindV1),
     Session(Box<HandshakeAuth>),
+    BlindDrop(BlindDropStreamKind),
 }
 
 impl WireValue for ConnectionPreambleV1 {
@@ -327,6 +325,10 @@ impl WireValue for ConnectionPreambleV1 {
                 encoder.unsigned(1);
                 auth.encode(encoder);
             }
+            Self::BlindDrop(kind) => {
+                encoder.unsigned(2);
+                kind.encode(encoder);
+            }
         }
     }
 
@@ -336,6 +338,7 @@ impl WireValue for ConnectionPreambleV1 {
         match decoder.unsigned()? {
             0 => Ok(Self::Ceremony(CeremonyKindV1::decode(decoder)?)),
             1 => Ok(Self::Session(Box::new(HandshakeAuth::decode(decoder)?))),
+            2 => Ok(Self::BlindDrop(BlindDropStreamKind::decode(decoder)?)),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -452,52 +455,14 @@ impl WireValue for DirectStreamAcceptV1 {
     }
 }
 
-/// One parent domain's bucket subscriptions multiplexed onto a single custodian `DropSubscribe` stream.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DropDomainSubscription {
-    pub parent_domain: AccessDomainId,
-    pub subscriptions: Vec<DropSubscribeCursor>,
-}
-
-impl WireValue for DropDomainSubscription {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(3);
-        SchemaVersion.encode(encoder);
-        self.parent_domain.encode(encoder);
-        encoder.array(self.subscriptions.len() as u64);
-        for sub in &self.subscriptions {
-            sub.encode(encoder);
-        }
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
-        SchemaVersion::decode(decoder)?;
-        let parent_domain = AccessDomainId::decode(decoder)?;
-        let n = decoder.bounded_array_len_max(256)?;
-        let mut subscriptions = Vec::with_capacity(n);
-        for _ in 0..n {
-            subscriptions.push(DropSubscribeCursor::decode(decoder)?);
-        }
-        Ok(Self {
-            parent_domain,
-            subscriptions,
-        })
-    }
-}
-
 /// First frame sent on every post-handshake bidirectional stream multiplexed over an authenticated
 /// `SPACEKERNEL_ALPN` connection, classifying its traffic pool strictly before request dispatch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamOpenHeaderV1 {
-    /// Short-lived control/sync/DropPut RPC stream (`TrafficClass::ControlRpc`).
+    /// Short-lived control/sync RPC stream (`TrafficClass::ControlRpc`).
     ControlRpc,
     /// Pipelined bulk blob chunk transfer stream (`TrafficClass::BulkTransfer`).
     BulkTransfer,
-    /// Long-lived custodian Drop push stream multiplexing 1..=64 parent domains (`TrafficClass::LongStream`).
-    DropSubscribe {
-        domains: Vec<DropDomainSubscription>,
-    },
     /// Long-lived non-persisted direct bidirectional stream (`TrafficClass::LongStream`).
     Direct(DirectStreamOpenV1),
 }
@@ -515,15 +480,6 @@ impl WireValue for StreamOpenHeaderV1 {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
             }
-            Self::DropSubscribe { domains } => {
-                encoder.array(3);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(2);
-                encoder.array(domains.len() as u64);
-                for d in domains {
-                    d.encode(encoder);
-                }
-            }
             Self::Direct(open) => {
                 encoder.array(3);
                 SchemaVersion.encode(encoder);
@@ -540,23 +496,6 @@ impl WireValue for StreamOpenHeaderV1 {
         match (tag, len) {
             (0, 2) => Ok(Self::ControlRpc),
             (1, 2) => Ok(Self::BulkTransfer),
-            (2, 3) => {
-                let n = decoder.bounded_array_len_max(MAX_DROP_DOMAINS_PER_STREAM)?;
-                if n == 0 {
-                    return Err(DecodeError::InvalidValue);
-                }
-                let mut domains = Vec::with_capacity(n);
-                let mut total_buckets = 0usize;
-                for _ in 0..n {
-                    let sub = DropDomainSubscription::decode(decoder)?;
-                    total_buckets = total_buckets.saturating_add(sub.subscriptions.len());
-                    if total_buckets > MAX_DROP_BUCKETS_PER_STREAM {
-                        return Err(DecodeError::LimitExceeded);
-                    }
-                    domains.push(sub);
-                }
-                Ok(Self::DropSubscribe { domains })
-            }
             (3, 3) => Ok(Self::Direct(DirectStreamOpenV1::decode(decoder)?)),
             _ => Err(DecodeError::InvalidValue),
         }
@@ -1362,12 +1301,6 @@ pub enum PeerLinkReq {
         domain: AccessDomainId,
         chunk_ids: Vec<BlobChunkId>,
     },
-    DropPut {
-        parent_domain: AccessDomainId,
-        bucket: DropBucketId,
-        envelope: Box<DropEnvelopeV1>,
-        ttl_ms: DropTtlMs,
-    },
     /// One Negentropy / RBSR range-reconciliation round over `domain` within `aoi`.
     Reconcile {
         domain: AccessDomainId,
@@ -1426,7 +1359,6 @@ impl PeerLinkReq {
             | Self::FetchKeyShard { domain, .. }
             | Self::FetchPhaseSecrets { domain, .. } => Some(*domain),
             Self::SyncControls { .. }
-            | Self::DropPut { .. }
             | Self::RequestManagementHandover { .. }
             | Self::CommitManagementHandover => None,
         }
@@ -1475,20 +1407,6 @@ impl WireValue for PeerLinkReq {
                 for id in chunk_ids {
                     id.encode(encoder);
                 }
-            }
-            Self::DropPut {
-                parent_domain,
-                bucket,
-                envelope,
-                ttl_ms,
-            } => {
-                encoder.array(6);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(2);
-                parent_domain.encode(encoder);
-                bucket.encode(encoder);
-                envelope.encode(encoder);
-                ttl_ms.encode(encoder);
             }
             Self::Reconcile {
                 domain,
@@ -1616,12 +1534,6 @@ impl WireValue for PeerLinkReq {
                 }
                 Ok(Self::FetchChunks { domain, chunk_ids })
             }
-            (2, 6) => Ok(Self::DropPut {
-                parent_domain: AccessDomainId::decode(decoder)?,
-                bucket: DropBucketId::decode(decoder)?,
-                envelope: Box::new(DropEnvelopeV1::decode(decoder)?),
-                ttl_ms: DropTtlMs::decode(decoder)?,
-            }),
             (4, 5) => Ok(Self::Reconcile {
                 domain: AccessDomainId::decode(decoder)?,
                 aoi: ObjectScope::decode(decoder)?,
@@ -1709,13 +1621,6 @@ pub enum PeerLinkResp {
         chunks: Vec<(BlobChunkId, Vec<u8>)>,
     },
     Unauthorized,
-    DropPutOk {
-        ack: Box<DurableAckV1>,
-        seq: NonZeroU64,
-        custodian_boot_epoch: NonZeroU64,
-    },
-    DropQuotaExceeded,
-    DropRejected,
     Reconcile {
         message: Option<ReconcileMessageV1>,
         request_ids: Vec<RecordId>,
@@ -1788,28 +1693,6 @@ impl WireValue for PeerLinkResp {
                 encoder.array(2);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(2);
-            }
-            Self::DropPutOk {
-                ack,
-                seq,
-                custodian_boot_epoch,
-            } => {
-                encoder.array(5);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(3);
-                ack.encode(encoder);
-                encoder.unsigned(seq.get());
-                encoder.unsigned(custodian_boot_epoch.get());
-            }
-            Self::DropQuotaExceeded => {
-                encoder.array(2);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(4);
-            }
-            Self::DropRejected => {
-                encoder.array(2);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(5);
             }
             Self::Reconcile {
                 message,
@@ -1973,14 +1856,6 @@ impl WireValue for PeerLinkResp {
                 Ok(Self::FetchChunks { chunks })
             }
             (2, 2) => Ok(Self::Unauthorized),
-            (3, 5) => Ok(Self::DropPutOk {
-                ack: Box::new(DurableAckV1::decode(decoder)?),
-                seq: NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?,
-                custodian_boot_epoch: NonZeroU64::new(decoder.unsigned()?)
-                    .ok_or(DecodeError::InvalidValue)?,
-            }),
-            (4, 2) => Ok(Self::DropQuotaExceeded),
-            (5, 2) => Ok(Self::DropRejected),
             (6, 5) => {
                 let message = decoder.option()?;
                 let nr = decoder.bounded_array_len_max(MAX_RECONCILE_RESP_IDS)?;

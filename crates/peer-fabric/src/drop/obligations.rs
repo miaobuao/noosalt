@@ -8,8 +8,8 @@ use node_substrate::{
 };
 
 use super::{
-    CustodianCoverage, DropBucketId, DropCandidate, DropEnvelopeV1, DropPutDecision,
-    OfflineDeliveryObligation, OfflineDeliveryState, select_drop_custodians,
+    BlindMailboxKeys, CustodianCoverage, DropBucketId, DropCandidate, DropEnvelopeV1,
+    DropPutDecision, OfflineDeliveryObligation, OfflineDeliveryState, select_drop_custodians,
 };
 use crate::engine::FabricBucket;
 use crate::wire::{
@@ -76,6 +76,7 @@ impl crate::engine::FabricNode {
     pub async fn fulfill_offline_obligation_via_drop(
         &self,
         obligation_id: RecordId,
+        keys: &BlindMailboxKeys,
         envelope: DropEnvelopeV1,
         ttl_ms: DropTtlMs,
         candidates: &[DropCandidate],
@@ -83,6 +84,9 @@ impl crate::engine::FabricNode {
         let initial = self.offline_obligation(obligation_id).ok_or_else(|| {
             crate::engine::FabricError::Transport("unknown offline obligation".into())
         })?;
+        if keys.mailbox_id != initial.bucket {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
         if matches!(initial.state, OfflineDeliveryState::RecipientDelivered) {
             return Ok(initial.state);
         }
@@ -98,13 +102,7 @@ impl crate::engine::FabricNode {
         let mut newly_acquired: BTreeMap<EndpointId, CustodianCoverage> = BTreeMap::new();
         for cand in selected {
             if let Ok(DropPutDecision::Accepted { ack, .. }) = self
-                .drop_put(
-                    cand.endpoint,
-                    initial.parent_domain,
-                    initial.bucket,
-                    envelope.clone(),
-                    ttl_ms,
-                )
+                .drop_put(cand.endpoint, keys, envelope.clone(), ttl_ms)
                 .await
             {
                 let mono_now = self.node.env().monotonic_ms();

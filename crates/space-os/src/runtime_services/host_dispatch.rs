@@ -147,6 +147,10 @@ struct NetworkPreferencesInput {
     manifest_url: Option<String>,
     #[serde(default = "default_true")]
     enable_lan_discovery: bool,
+    #[serde(default)]
+    assist_offline_sync: bool,
+    #[serde(default = "default_offline_sync_cache_mb")]
+    offline_sync_cache_mb: u32,
 }
 
 impl Default for NetworkPreferencesInput {
@@ -156,12 +160,18 @@ impl Default for NetworkPreferencesInput {
             custom_relay_urls: Vec::new(),
             manifest_url: None,
             enable_lan_discovery: true,
+            assist_offline_sync: false,
+            offline_sync_cache_mb: super::model::DEFAULT_OFFLINE_SYNC_CACHE_MB,
         }
     }
 }
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_offline_sync_cache_mb() -> u32 {
+    super::model::DEFAULT_OFFLINE_SYNC_CACHE_MB
 }
 
 #[derive(Deserialize)]
@@ -980,6 +990,8 @@ async fn dispatch_accounts_and_node(
                     custom_relay_urls: p.preferences.network.custom_relay_urls,
                     manifest_url: p.preferences.network.manifest_url,
                     enable_lan_discovery: p.preferences.network.enable_lan_discovery,
+                    assist_offline_sync: p.preferences.network.assist_offline_sync,
+                    offline_sync_cache_mb: p.preferences.network.offline_sync_cache_mb,
                 },
             };
             let out = accounts::update_client_preferences(p.root_dir, prefs).await?;

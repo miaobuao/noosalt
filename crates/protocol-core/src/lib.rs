@@ -44,10 +44,10 @@ pub use crypto::{
 pub use error::{CoreError, DecodeError};
 pub use ids::{
     AccessDomainId, BlobChunkId, BoundedCanonicalSet, ByteOrderedId, CanonicalSet,
-    ChunkFingerprint, ContentHash, DeviceId, DeviceRef, DomainControlId, Ed25519Signature,
-    Ed25519VerifyingId, EndpointId, GroupId, HpkePublicKey, IdentityProfileId, InvitationId,
-    ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId, RecordId,
-    RecoveryCardId, RecoveryPublicKey, SpaceId, SubkeyId, TopicId, TypeId, UserId,
+    ChunkFingerprint, ContentHash, DeviceId, DeviceRef, DomainControlId, Ed25519PublicKey,
+    Ed25519Signature, Ed25519VerifyingId, EndpointId, GroupId, HpkePublicKey, IdentityProfileId,
+    InvitationId, ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId,
+    RecordId, RecoveryCardId, RecoveryPublicKey, SpaceId, SubkeyId, TopicId, TypeId, UserId,
 };
 pub use net::{is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6};
 pub use reconcile::{
