@@ -27,11 +27,14 @@ mod native_app {
     use space_os::runtime_services::host;
     use space_os::runtime_services::host_dispatch::dispatch_host_command;
     use space_os::runtime_services::model::{
-        LaunchOriginKind, LaunchedProcessInfo, TargetKindInfo,
+        CommittedOpenOutcome, LaunchOriginKind, LaunchedProcessInfo, OpenActionKind,
+        OpenTargetInfo, ProcessKindInfo, SaveBindingSpec, TargetKindInfo,
     };
     #[cfg(desktop)]
     use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
     use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+    #[cfg(desktop)]
+    use tauri::{LogicalPosition, LogicalSize, WindowEvent};
     use tokio::sync::oneshot;
 
     use crate::http_proxy::TargetAuthorizer;
@@ -44,7 +47,7 @@ mod native_app {
 
     struct HostState {
         ports: Arc<AllowedLoopbackPorts>,
-        origins: Arc<Mutex<HashMap<u64, LocalOriginServerHandle>>>,
+        origins: Arc<Mutex<HashMap<(u64, u64), LocalOriginServerHandle>>>,
         event_subs: Mutex<HashMap<String, Arc<AtomicBool>>>,
         pending_ui_rpcs: PendingUiRpcMap,
         next_sub_id: AtomicU64,
@@ -65,7 +68,7 @@ mod native_app {
             }
         }
 
-        fn make_ui_rpc_callback(&self, app: AppHandle) -> UiRpcCallback {
+        fn make_ui_rpc_callback(&self, app: AppHandle, node_id: u64) -> UiRpcCallback {
             let pending = Arc::clone(&self.pending_ui_rpcs);
             let counter = Arc::new(AtomicU64::new(
                 self.next_ui_rpc_id.fetch_add(1_000_000, Ordering::Relaxed),
@@ -89,6 +92,7 @@ mod native_app {
                         "host://rpc-ui",
                         json!({
                             "requestId": request_id,
+                            "nodeId": node_id,
                             "pid": pid,
                             "method": method,
                             "paramsJson": params_json,
@@ -155,7 +159,27 @@ mod native_app {
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
+    struct CommitOpenReq {
+        node_id: u64,
+        caller_pid: u64,
+        desktop_pid: u64,
+        path: String,
+        action: OpenActionKind,
+        target_app_id: String,
+        #[serde(default)]
+        target_source_space_hex: Option<String>,
+        #[serde(default)]
+        save_binding: Option<SaveBindingSpec>,
+        tokens: BTreeMap<String, String>,
+        is_dark: bool,
+        env: Value,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct UpdateTokensReq {
+        #[serde(default)]
+        node_id: Option<u64>,
         tokens: BTreeMap<String, String>,
         is_dark: bool,
         env: Value,
@@ -188,6 +212,20 @@ mod native_app {
     struct SpawnedInstanceWire {
         launched: Option<SpawnedSurfaceWire>,
         event_json: String,
+    }
+
+    #[derive(Serialize)]
+    #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+    enum CommittedOpenNativeOutcome {
+        ReusedExisting { pid: u64 },
+        SpawnedNew(Box<SpawnedSurfaceWire>),
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CommittedOpenNativeWire {
+        outcome: CommittedOpenNativeOutcome,
+        target: OpenTargetInfo,
     }
 
     fn main_window_frame_ancestors(app: &AppHandle) -> String {
@@ -225,11 +263,21 @@ mod native_app {
         state: &HostState,
         node_id: u64,
         process: LaunchedProcessInfo,
+        launch_target: Option<OpenTargetInfo>,
         design: OriginDesignState,
     ) -> Result<SpawnedSurfaceWire, String> {
-        let sdk_js_bytes = host::read_sys_asset("/sys/sdk/spacekernel.js".to_owned())
-            .await
-            .map_err(|e| e.message)?;
+        let pid = process.pid;
+        if process.kind != ProcessKindInfo::Gui {
+            drop(host::proc_kill(node_id, pid).await);
+            return Err("refusing to mount GUI origin for non-GUI process".to_owned());
+        }
+        let sdk_js_bytes = match host::read_sys_asset("/sys/sdk/spacekernel.js".to_owned()).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                drop(host::proc_kill(node_id, pid).await);
+                return Err(e.message);
+            }
+        };
         let ui_kit_css_bytes = if process.ui_kit {
             host::read_sys_asset("/sys/sdk/ui.css".to_owned())
                 .await
@@ -237,22 +285,28 @@ mod native_app {
         } else {
             None
         };
-        let pid = process.pid;
-        let handle = start_local_origin_server(
+        let handle = match start_local_origin_server(
             Arc::clone(&state.ports),
             LocalOriginConfig {
                 node_id,
                 process,
+                launch_target,
                 frame_ancestors: main_window_frame_ancestors(app),
                 sdk_js_bytes,
                 ui_kit_css_bytes,
                 design,
-                ui_rpc: state.make_ui_rpc_callback(app.clone()),
+                ui_rpc: state.make_ui_rpc_callback(app.clone(), node_id),
                 http_auth: TargetAuthorizer::Kernel { node_id, pid },
             },
         )
         .await
-        .map_err(|e| e.message)?;
+        {
+            Ok(h) => h,
+            Err(e) => {
+                drop(host::proc_kill(node_id, pid).await);
+                return Err(e.message);
+            }
+        };
 
         let wire = SpawnedSurfaceWire {
             process: handle.summary.clone(),
@@ -261,11 +315,20 @@ mod native_app {
             port: handle.port,
         };
 
-        let prev = match state.origins.lock() {
-            Ok(mut guard) => guard.insert(pid, handle),
-            Err(_) => {
-                handle.shutdown();
-                return Err("origin server registry lock poisoned".to_owned());
+        let insert_res = {
+            match state.origins.lock() {
+                Ok(mut guard) => Ok(guard.insert((node_id, pid), handle)),
+                Err(_) => {
+                    handle.shutdown();
+                    Err("origin server registry lock poisoned".to_owned())
+                }
+            }
+        };
+        let prev = match insert_res {
+            Ok(prev) => prev,
+            Err(err) => {
+                drop(host::proc_kill(node_id, pid).await);
+                return Err(err);
             }
         };
         if let Some(old) = prev {
@@ -343,6 +406,7 @@ mod native_app {
             None => None,
         };
 
+        let target_node_id = params.get("nodeId").and_then(Value::as_u64);
         let revoke_http_pid = if matches!(
             command.as_str(),
             "permissions_revoke_self" | "permissions_set_by_host" | "permissions_commit_approval"
@@ -354,21 +418,59 @@ mod native_app {
 
         match dispatch_host_command(&command, params, binary).await {
             Ok(resp) => {
-                if command == "permissions_set_by_host" || command == "permissions_commit_approval"
+                if command == "close_node" {
+                    if let Some(closed_node_id) = target_node_id {
+                        let handles: Vec<LocalOriginServerHandle> = {
+                            let mut guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
+                            let keys: Vec<(u64, u64)> = guard
+                                .keys()
+                                .copied()
+                                .filter(|(nid, _)| *nid == closed_node_id)
+                                .collect();
+                            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+                        };
+                        for handle in handles {
+                            handle.shutdown();
+                        }
+                    }
+                } else if command == "proc_kill" {
+                    if let Some(nid) = target_node_id
+                        && let Some(killed_arr) = resp.result.as_array()
+                    {
+                        let handles: Vec<LocalOriginServerHandle> = {
+                            let mut guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
+                            killed_arr
+                                .iter()
+                                .filter_map(Value::as_u64)
+                                .filter_map(|pid| guard.remove(&(nid, pid)))
+                                .collect()
+                        };
+                        for handle in handles {
+                            handle.shutdown();
+                        }
+                    }
+                } else if command == "permissions_set_by_host"
+                    || command == "permissions_commit_approval"
                 {
                     let guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pid) = revoke_http_pid {
-                        if let Some(origin) = guard.get(&pid) {
+                    if let (Some(nid), Some(pid)) = (target_node_id, revoke_http_pid) {
+                        if let Some(origin) = guard.get(&(nid, pid)) {
                             origin.abort_active_http_streams();
+                        }
+                    } else if let Some(nid) = target_node_id {
+                        for ((origin_nid, _), origin) in guard.iter() {
+                            if *origin_nid == nid {
+                                origin.abort_active_http_streams();
+                            }
                         }
                     } else {
                         for origin in guard.values() {
                             origin.abort_active_http_streams();
                         }
                     }
-                } else if let Some(pid) = revoke_http_pid {
+                } else if let (Some(nid), Some(pid)) = (target_node_id, revoke_http_pid) {
                     let guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(origin) = guard.get(&pid) {
+                    if let Some(origin) = guard.get(&(nid, pid)) {
                         origin.abort_active_http_streams();
                     }
                 }
@@ -420,7 +522,7 @@ mod native_app {
             // binary payloads never cross Tauri IPC or get JSON-serialized as byte arrays.
             if let Ok(guard) = origins.lock() {
                 batch.service_events.retain(|sev| {
-                    let Some(handle) = guard.get(&sev.pid) else {
+                    let Some(handle) = guard.get(&(node_id, sev.pid)) else {
                         return true;
                     };
                     let data: Value = if sev.event_json.trim().is_empty() {
@@ -442,7 +544,7 @@ mod native_app {
                     false
                 });
                 batch.vfs_watch_events.retain(|wev| {
-                    let Some(handle) = guard.get(&wev.pid) else {
+                    let Some(handle) = guard.get(&(node_id, wev.pid)) else {
                         return true;
                     };
                     handle.push_event(
@@ -500,6 +602,7 @@ mod native_app {
             &state,
             req.node_id,
             process,
+            None,
             OriginDesignState {
                 tokens: req.tokens,
                 is_dark: req.is_dark,
@@ -536,6 +639,7 @@ mod native_app {
                     &state,
                     req.node_id,
                     proc_info,
+                    None,
                     OriginDesignState {
                         tokens: req.tokens,
                         is_dark: req.is_dark,
@@ -554,10 +658,57 @@ mod native_app {
     }
 
     #[tauri::command]
-    fn origin_close_surface(_app: AppHandle, state: State<'_, HostState>, pid: u64) {
+    async fn origin_commit_open(
+        app: AppHandle,
+        state: State<'_, HostState>,
+        req: CommitOpenReq,
+    ) -> Result<CommittedOpenNativeWire, String> {
+        let committed = host::sys_commit_open(
+            req.node_id,
+            req.caller_pid,
+            req.desktop_pid,
+            req.path,
+            req.action,
+            req.target_app_id,
+            req.target_source_space_hex,
+            req.save_binding,
+        )
+        .await
+        .map_err(|e| e.message)?;
+
+        let outcome = match committed.outcome {
+            CommittedOpenOutcome::ReusedExisting { pid } => {
+                CommittedOpenNativeOutcome::ReusedExisting { pid }
+            }
+            CommittedOpenOutcome::SpawnedNew(proc_info) => {
+                let surface = mount_origin_for_process(
+                    &app,
+                    &state,
+                    req.node_id,
+                    *proc_info,
+                    Some(committed.target.clone()),
+                    OriginDesignState {
+                        tokens: req.tokens,
+                        is_dark: req.is_dark,
+                        env: req.env,
+                    },
+                )
+                .await?;
+                CommittedOpenNativeOutcome::SpawnedNew(Box::new(surface))
+            }
+        };
+
+        Ok(CommittedOpenNativeWire {
+            outcome,
+            target: committed.target,
+        })
+    }
+
+    #[tauri::command]
+    fn origin_close_surface(_app: AppHandle, state: State<'_, HostState>, node_id: u64, pid: u64) {
         let removed = {
             let mut guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&pid)
+            guard.remove(&(node_id, pid))
         };
         if let Some(handle) = removed {
             handle.shutdown();
@@ -567,6 +718,7 @@ mod native_app {
     #[tauri::command]
     fn origin_push_event(
         state: State<'_, HostState>,
+        node_id: u64,
         pid: u64,
         event_name: String,
         payload_json: String,
@@ -576,7 +728,7 @@ mod native_app {
         let Ok(guard) = state.origins.lock() else {
             return;
         };
-        if let Some(handle) = guard.get(&pid) {
+        if let Some(handle) = guard.get(&(node_id, pid)) {
             handle.push_event(&event_name, payload);
         }
     }
@@ -591,8 +743,10 @@ mod native_app {
         let Ok(guard) = state.origins.lock() else {
             return;
         };
-        for handle in guard.values() {
-            handle.update_design(design.clone());
+        for ((origin_nid, _), handle) in guard.iter() {
+            if req.node_id.is_none_or(|nid| nid == *origin_nid) {
+                handle.update_design(design.clone());
+            }
         }
     }
 
@@ -781,6 +935,7 @@ mod native_app {
             LocalOriginConfig {
                 node_id: 0,
                 process,
+                launch_target: None,
                 frame_ancestors: main_window_frame_ancestors(&app),
                 sdk_js_bytes: probe_sdk.as_bytes().to_vec(),
                 ui_kit_css_bytes: None,
@@ -806,7 +961,9 @@ mod native_app {
         });
         match state.origins.lock() {
             Ok(mut guard) => {
-                guard.insert(999_001, handle);
+                if let Some(old) = guard.insert((0, 999_001), handle) {
+                    old.shutdown();
+                }
             }
             Err(_) => {
                 handle.shutdown();
@@ -831,6 +988,138 @@ mod native_app {
             app.exit(0);
         }
         Ok(())
+    }
+
+    #[cfg(desktop)]
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PersistedWindowGeometry {
+        width: f64,
+        height: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+        #[serde(default)]
+        maximized: bool,
+    }
+
+    #[cfg(desktop)]
+    fn window_state_path(app: &AppHandle) -> Option<PathBuf> {
+        let dir = app.path().app_data_dir().ok()?;
+        Some(dir.join("window-state.json"))
+    }
+
+    #[cfg(desktop)]
+    fn load_window_geometry(app: &AppHandle) -> Option<PersistedWindowGeometry> {
+        let path = window_state_path(app)?;
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: PersistedWindowGeometry = serde_json::from_str(&raw).ok()?;
+        if !parsed.width.is_finite()
+            || !parsed.height.is_finite()
+            || parsed.width < 360.0
+            || parsed.height < 560.0
+            || parsed.width > 16_384.0
+            || parsed.height > 16_384.0
+        {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    #[cfg(desktop)]
+    fn save_window_geometry(app: &AppHandle, win: &tauri::WebviewWindow) {
+        let Some(path) = window_state_path(app) else {
+            return;
+        };
+        let Ok(scale) = win.scale_factor() else {
+            return;
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let maximized = win.is_maximized().unwrap_or(false);
+        let Ok(size) = win.inner_size() else {
+            return;
+        };
+        let logical_size: LogicalSize<f64> = size.to_logical(scale);
+        if logical_size.width < 360.0 || logical_size.height < 560.0 {
+            return;
+        }
+        let pos = win.outer_position().ok().map(|p| {
+            let lp: LogicalPosition<f64> = p.to_logical(scale);
+            (lp.x, lp.y)
+        });
+        let geom = PersistedWindowGeometry {
+            width: logical_size.width.round(),
+            height: logical_size.height.round(),
+            x: pos.map(|(x, _)| x.round()),
+            y: pos.map(|(_, y)| y.round()),
+            maximized,
+        };
+        if let Some(parent) = path.parent() {
+            drop(std::fs::create_dir_all(parent));
+        }
+        if let Ok(json_bytes) = serde_json::to_vec(&geom) {
+            drop(std::fs::write(path, json_bytes));
+        }
+    }
+
+    #[cfg(desktop)]
+    fn build_desktop_menu(
+        app: &tauri::App,
+        product_name: &str,
+    ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+        let safe_mode_item = MenuItemBuilder::with_id("safe-mode", "Safe Mode")
+            .accelerator("CmdOrCtrl+Shift+Alt+R")
+            .build(app)?;
+        let edit_menu = SubmenuBuilder::new(app, "Edit")
+            .undo()
+            .redo()
+            .separator()
+            .cut()
+            .copy()
+            .paste()
+            .select_all()
+            .build()?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let app_menu = SubmenuBuilder::new(app, product_name)
+                .about(None)
+                .separator()
+                .item(&safe_mode_item)
+                .separator()
+                .services()
+                .separator()
+                .hide()
+                .hide_others()
+                .show_all()
+                .separator()
+                .quit()
+                .build()?;
+            let window_menu = SubmenuBuilder::new(app, "Window")
+                .minimize()
+                .close_window()
+                .build()?;
+            MenuBuilder::new(app)
+                .item(&app_menu)
+                .item(&edit_menu)
+                .item(&window_menu)
+                .build()
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = product_name;
+            let workspace_menu = SubmenuBuilder::new(app, "Workspace")
+                .item(&safe_mode_item)
+                .separator()
+                .quit()
+                .build()?;
+            MenuBuilder::new(app)
+                .item(&workspace_menu)
+                .item(&edit_menu)
+                .build()
+        }
     }
 
     #[cfg(desktop)]
@@ -864,6 +1153,7 @@ mod native_app {
                 host_unsubscribe_events,
                 origin_spawn_workbench,
                 origin_spawn_instance,
+                origin_commit_open,
                 origin_close_surface,
                 origin_push_event,
                 origin_update_tokens,
@@ -874,32 +1164,67 @@ mod native_app {
                 host_write_selftest_report,
             ])
             .setup(move |app| {
-                #[cfg(desktop)]
-                {
-                    let safe_mode_item = MenuItemBuilder::with_id("safe-mode", "Safe Mode")
-                        .accelerator("CmdOrCtrl+Shift+Alt+R")
-                        .build(app)?;
-                    let submenu = SubmenuBuilder::new(app, "Workspace")
-                        .item(&safe_mode_item)
-                        .build()?;
-                    let menu = MenuBuilder::new(app).item(&submenu).build()?;
-                    drop(app.set_menu(menu));
-                }
-
-                let nav_ports_main = Arc::clone(&nav_ports);
                 let window_title = app
                     .config()
                     .product_name
                     .as_deref()
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or("Space");
-                let win = WebviewWindowBuilder::new(app, "main", initial_url)
+
+                #[cfg(desktop)]
+                {
+                    let menu = build_desktop_menu(app, window_title)?;
+                    drop(app.set_menu(menu));
+                }
+
+                let nav_ports_main = Arc::clone(&nav_ports);
+                #[cfg(desktop)]
+                let saved_geom = load_window_geometry(app.handle());
+                #[cfg(desktop)]
+                let (init_w, init_h) = saved_geom
+                    .as_ref()
+                    .map(|g| (g.width, g.height))
+                    .unwrap_or((1280.0, 800.0));
+                #[cfg(not(desktop))]
+                let (init_w, init_h) = (1280.0, 800.0);
+
+                let mut win_builder = WebviewWindowBuilder::new(app, "main", initial_url)
                     .title(window_title)
-                    .inner_size(1280.0, 800.0)
+                    .inner_size(init_w, init_h)
                     .min_inner_size(360.0, 560.0)
                     .on_navigation(move |url| nav_ports_main.is_allowed_navigation_url(url))
-                    .on_new_window(|_url, _| tauri::webview::NewWindowResponse::Deny)
-                    .build()?;
+                    .on_new_window(|_url, _| tauri::webview::NewWindowResponse::Deny);
+
+                #[cfg(desktop)]
+                if let Some(ref g) = saved_geom
+                    && let (Some(x), Some(y)) = (g.x, g.y)
+                    && x.is_finite()
+                    && y.is_finite()
+                    && (-4000.0..=16_000.0).contains(&x)
+                    && (-4000.0..=16_000.0).contains(&y)
+                {
+                    win_builder = win_builder.position(x, y);
+                }
+
+                let win = win_builder.build()?;
+                #[cfg(desktop)]
+                {
+                    if saved_geom.as_ref().is_some_and(|g| g.maximized) {
+                        drop(win.maximize());
+                    }
+                    let app_for_geom = app.handle().clone();
+                    let win_for_geom = win.clone();
+                    win.on_window_event(move |event| {
+                        if matches!(
+                            event,
+                            WindowEvent::Resized(_)
+                                | WindowEvent::Moved(_)
+                                | WindowEvent::CloseRequested { .. }
+                        ) {
+                            save_window_geometry(&app_for_geom, &win_for_geom);
+                        }
+                    });
+                }
                 // Clear any residual WebView storage from prior sessions before mounting app surfaces.
                 win.clear_all_browsing_data()?;
 
