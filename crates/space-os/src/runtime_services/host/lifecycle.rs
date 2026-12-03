@@ -36,14 +36,25 @@ pub async fn open_node(
     bind_addr: Option<String>,
     no_relay: bool,
 ) -> Result<u64, ClientError> {
-    open_node_with_binding(data_dir, key_file, bind_addr, no_relay, None).await
+    open_node_with_binding(
+        data_dir,
+        None,
+        key_file,
+        bind_addr,
+        no_relay,
+        NetworkPreferences::default(),
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn open_node_with_binding(
     data_dir: String,
+    root_dir: Option<String>,
     key_file: Option<String>,
     bind_addr: Option<String>,
     no_relay: bool,
+    network: NetworkPreferences,
     account_binding: Option<AccountBinding>,
 ) -> Result<u64, ClientError> {
     run_on_runtime(async move {
@@ -51,9 +62,11 @@ pub(crate) async fn open_node_with_binding(
         let opened = driver
             .open_node(OpenNodeRequest {
                 data_dir,
+                root_dir,
                 key_file,
                 bind_addr,
                 no_relay,
+                network,
             })
             .await?;
         let sys = driver.shared_sys_tree()?;
@@ -83,6 +96,7 @@ pub(crate) async fn open_node_with_binding(
                 close_tx: tokio::sync::watch::channel(false).0,
                 fabric,
                 shutdown: Mutex::new(Some(opened.shutdown)),
+                reconcile_network: opened.reconcile_network,
             },
         );
         Ok(id)

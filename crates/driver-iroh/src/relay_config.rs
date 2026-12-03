@@ -81,9 +81,57 @@ pub enum RelayPolicy {
     /// Merge validated custom relays with optional official default relays using iroh's
     /// native latency-based `RelayMap` selection.
     Custom(CustomRelayPolicy),
+    /// Disable all relays and official discovery (direct/LAN-only on native targets).
+    Disabled,
 }
 
 impl RelayPolicy {
+    /// Builds a policy from persisted client network settings plus optional verified manifest relays.
+    pub fn from_user_settings(
+        use_official_relays: bool,
+        custom_urls_raw: &[String],
+        manifest_relays: &[RelayUrl],
+    ) -> Result<Self, HalError> {
+        let mut combined = Vec::new();
+        for raw in custom_urls_raw {
+            combined.push(parse_single_relay_url(raw)?);
+        }
+        for url in manifest_relays {
+            combined.push(url.clone());
+        }
+        if combined.is_empty() {
+            return Ok(if use_official_relays {
+                Self::PresetDefault
+            } else {
+                Self::Disabled
+            });
+        }
+        Ok(Self::Custom(CustomRelayPolicy::new(
+            combined,
+            use_official_relays,
+        )?))
+    }
+
+    /// Returns whether official infrastructure (`presets::N0` relays + Pkarr/DNS discovery)
+    /// is permitted under this policy.
+    pub fn include_default_infrastructure(&self) -> Result<bool, HalError> {
+        match self {
+            Self::RuntimeEnv => Self::from_runtime_env()?.include_default_infrastructure(),
+            Self::PresetDefault => Ok(true),
+            Self::Custom(custom) => Ok(custom.include_default()),
+            Self::Disabled => Ok(false),
+        }
+    }
+
+    /// Resolves the concrete set of relay URLs active at endpoint bind time.
+    pub fn resolved_relay_urls(&self) -> Result<Vec<RelayUrl>, HalError> {
+        match self.resolve_iroh_relay_mode()? {
+            None | Some(RelayMode::Default) => Ok(RelayMode::Default.relay_map().urls()),
+            Some(RelayMode::Staging) => Ok(RelayMode::Staging.relay_map().urls()),
+            Some(RelayMode::Disabled) => Ok(Vec::new()),
+            Some(RelayMode::Custom(map)) => Ok(map.urls()),
+        }
+    }
     /// Resolves the runtime (native) or compile-time (WASM / fallback) relay policy.
     pub fn from_runtime_env() -> Result<Self, HalError> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -136,6 +184,7 @@ impl RelayPolicy {
             Self::RuntimeEnv => Self::from_runtime_env()?.resolve_iroh_relay_mode(),
             Self::PresetDefault => Ok(None),
             Self::Custom(custom) => Ok(Some(custom.to_iroh_relay_mode())),
+            Self::Disabled => Ok(Some(RelayMode::Disabled)),
         }
     }
 }
@@ -153,6 +202,34 @@ fn parse_include_default(raw: Option<&str>) -> Result<bool, HalError> {
     }
 }
 
+/// Validates and parses a single `http`/`https` relay URL without userinfo, query, or fragment.
+pub fn parse_single_relay_url(raw: &str) -> Result<RelayUrl, HalError> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return Err(HalError::Net("relay url must not be empty".into()));
+    }
+    if entry.contains('?') || entry.contains('#') {
+        return Err(HalError::Net(format!(
+            "relay url '{entry}' must not contain query or fragment components"
+        )));
+    }
+    let url: RelayUrl = entry
+        .parse()
+        .map_err(|e| HalError::Net(format!("invalid relay url '{entry}': {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(HalError::Net(format!(
+            "invalid relay url scheme '{}': expected http or https",
+            url.scheme()
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(HalError::Net(format!(
+            "invalid relay url '{entry}': userinfo is not allowed"
+        )));
+    }
+    Ok(url)
+}
+
 fn parse_custom_urls(raw: Option<&str>) -> Result<Vec<RelayUrl>, HalError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
@@ -165,26 +242,7 @@ fn parse_custom_urls(raw: Option<&str>) -> Result<Vec<RelayUrl>, HalError> {
                 "{ENV_CUSTOM_IROH_RELAY_URLS} contains an empty entry at position {idx}"
             )));
         }
-        if entry.contains('?') || entry.contains('#') {
-            return Err(HalError::Net(format!(
-                "{ENV_CUSTOM_IROH_RELAY_URLS}[{idx}] must not contain query or fragment components"
-            )));
-        }
-        let url: RelayUrl = entry
-            .parse()
-            .map_err(|e| HalError::Net(format!("invalid relay url '{entry}': {e}")))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(HalError::Net(format!(
-                "invalid relay url scheme '{}': expected http or https",
-                url.scheme()
-            )));
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(HalError::Net(format!(
-                "invalid relay url '{entry}': userinfo is not allowed"
-            )));
-        }
-        urls.push(url);
+        urls.push(parse_single_relay_url(entry)?);
     }
     Ok(urls)
 }

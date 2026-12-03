@@ -309,6 +309,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             alpns: BTreeSet::from([AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn")]),
             secret_key_bytes: None,
             transport_mode: IrohTransportMode::DirectOnly { bind_addr: None },
+            enable_lan_discovery: false,
         },
     };
 

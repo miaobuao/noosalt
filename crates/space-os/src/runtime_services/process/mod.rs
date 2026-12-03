@@ -488,6 +488,30 @@ impl ProcessManager {
         Ok(to_kill)
     }
 
+    /// Tears down all existing `ProcessKind::Gui` processes (and their descendants) and resets
+    /// the GUI instance registry so a newly attached/reloaded frontend workbench starts cleanly.
+    /// Background `ProcessKind::Service` units remain running untouched.
+    pub fn reset_gui_session(&self) -> Result<Vec<u64>, VfsError> {
+        let gui_pids: Vec<u64> = {
+            let map = self
+                .processes
+                .read()
+                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            map.values()
+                .filter(|p| p.kind == ProcessKind::Gui)
+                .map(|p| p.pid)
+                .collect()
+        };
+        let mut killed = Vec::new();
+        for pid in gui_pids {
+            killed.extend(self.kill_process(pid)?);
+        }
+        if let Ok(mut instances) = self.instances.write() {
+            instances.reset_session_instances();
+        }
+        Ok(killed)
+    }
+
     pub fn list_processes(&self) -> Result<Vec<ProcessSummary>, VfsError> {
         let map = self
             .processes

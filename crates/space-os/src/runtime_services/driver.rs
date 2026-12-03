@@ -3,23 +3,29 @@ use std::sync::{Arc, OnceLock};
 use peer_fabric::{FabricFacade, FabricFuture};
 
 use super::error::ClientError;
+use super::model::NetworkPreferences;
 use super::sys_tree::SysTree;
 
 /// Request passed from `space-os` to the composition root (`node-bootstrap`) to open a node.
 #[derive(Clone, Debug)]
 pub struct OpenNodeRequest {
     pub data_dir: String,
+    pub root_dir: Option<String>,
     pub key_file: Option<String>,
     pub bind_addr: Option<String>,
     pub no_relay: bool,
+    pub network: NetworkPreferences,
 }
 
 pub type ShutdownHook = Box<dyn FnOnce() -> FabricFuture<'static, ()> + Send>;
+pub type NetworkReconcileHook =
+    Arc<dyn Fn(NetworkPreferences) -> FabricFuture<'static, Result<(), ClientError>> + Send + Sync>;
 
 /// Live node handle returned by [`PlatformRuntimeDriver::open_node`].
 pub struct OpenedPlatformNode {
     pub fabric: Arc<dyn FabricFacade>,
     pub shutdown: ShutdownHook,
+    pub reconcile_network: Option<NetworkReconcileHook>,
 }
 
 /// Narrow platform boundary implemented once by `node-bootstrap` (composition root) so

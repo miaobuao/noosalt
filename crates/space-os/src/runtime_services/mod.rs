@@ -46,10 +46,11 @@ use crate::projectors::{SpaceName, TYPE_CORE_DIR};
 use crate::vfs::{SpaceVfsBackend, ensure_volume_layout};
 
 pub use driver::{
-    OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, platform_driver,
-    register_platform_driver,
+    NetworkReconcileHook, OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver,
+    platform_driver, register_platform_driver,
 };
 pub use error::{ClientError, ClientErrorCode};
+pub use model::NetworkPreferences;
 pub use sys_tree::{LazySysBackend, SysAssetFetcher, SysAssetFuture, SysAssetMeta, SysTree};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

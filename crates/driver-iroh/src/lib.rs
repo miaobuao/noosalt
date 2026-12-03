@@ -13,6 +13,9 @@
 //! Strictly domain-agnostic: zero identity handshakes, zero `PeerCaps`, zero `AccessDomain`,
 //! zero hardcoded L3 ALPNs, and zero business or replication protocol knowledge.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lan_discovery;
+pub mod network_manifest;
 mod relay_config;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,20 +29,30 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::stream::StreamExt;
 use iroh::RelayMode;
+pub use iroh::RelayUrl;
 use iroh::address_lookup::memory::MemoryLookup;
 #[cfg(target_os = "android")]
 pub use iroh::dns::install_android_jni_context;
 use iroh::endpoint::{Connection, ReadExactError, RecvStream, SendStream, VarInt, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, SecretKey};
 use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions};
 use n0_future::task::{AbortOnDropHandle, spawn};
+pub use network_manifest::{
+    ENV_NETWORK_MANIFEST_PUBKEYS, ENV_NETWORK_MANIFEST_URL, ManifestError, ManifestTrustRoot,
+    NetworkManifest, default_manifest_url_from_env, resolve_manifest_with_fallback,
+    sign_network_manifest, validate_manifest_fetch_url,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use network_manifest::{
+    fetch_and_verify_manifest, read_cached_manifest, write_cached_manifest,
+};
 use node_substrate::hal::{
     AlpnId, ByteStream, EndpointId, HalError, HalFuture, MeshEvent, RawConnection, RawNetPort,
     TopicId,
 };
 pub use relay_config::{
     CustomRelayPolicy, ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT, ENV_CUSTOM_IROH_RELAY_URLS,
-    RelayPolicy,
+    RelayPolicy, parse_single_relay_url,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use zeroize::Zeroizing;
@@ -138,9 +151,21 @@ pub struct IrohDriverConfig {
     /// Native transport relay & socket binding mode.
     #[cfg(not(target_arch = "wasm32"))]
     pub transport_mode: IrohTransportMode,
+    /// Native IPv4 LAN multicast discovery toggle (disabled by default in `DirectOnly` tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub enable_lan_discovery: bool,
     /// Web/WASM relay selection policy (browsers always require relay transport).
     #[cfg(target_arch = "wasm32")]
     pub relay_policy: RelayPolicy,
+}
+
+/// Summary returned by [`IrohNetDriver::reconcile_relays`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelayReconcileReport {
+    pub added: Vec<RelayUrl>,
+    pub removed: Vec<RelayUrl>,
+    pub retained_fallback: Vec<RelayUrl>,
+    pub active: Vec<RelayUrl>,
 }
 
 impl IrohDriverConfig {
@@ -159,11 +184,33 @@ impl IrohDriverConfig {
         no_relay: bool,
         secret_key_bytes: Zeroizing<[u8; 32]>,
     ) -> Result<Self, HalError> {
+        let policy = RelayPolicy::from_runtime_env()?;
+        Self::for_platform_with_policy(
+            required_alpns,
+            bind_addr,
+            no_relay,
+            policy,
+            true,
+            secret_key_bytes,
+        )
+    }
+
+    /// Builds a platform-ready config with an explicit [`RelayPolicy`] and LAN discovery setting.
+    pub fn for_platform_with_policy(
+        required_alpns: &[&[u8]],
+        bind_addr: Option<&str>,
+        no_relay: bool,
+        relay_policy: RelayPolicy,
+        enable_lan_discovery: bool,
+        secret_key_bytes: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, HalError> {
         let mut cfg = Self {
             alpns: BTreeSet::new(),
             secret_key_bytes: Some(EndpointSecretSeed::from_zeroizing(secret_key_bytes)),
             #[cfg(not(target_arch = "wasm32"))]
             transport_mode: IrohTransportMode::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            enable_lan_discovery,
             #[cfg(target_arch = "wasm32")]
             relay_policy: RelayPolicy::RuntimeEnv,
         };
@@ -177,26 +224,26 @@ impl IrohDriverConfig {
                 ),
                 None => None,
             };
-            cfg.transport_mode = if no_relay {
+            cfg.transport_mode = if no_relay || matches!(relay_policy, RelayPolicy::Disabled) {
                 IrohTransportMode::DirectOnly {
                     bind_addr: parsed_addr,
                 }
             } else {
                 IrohTransportMode::RelayEnabled {
                     bind_addr: parsed_addr,
-                    relay_policy: RelayPolicy::from_runtime_env()?,
+                    relay_policy,
                 }
             };
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = bind_addr;
-            if no_relay {
+            let _ = (bind_addr, enable_lan_discovery);
+            if no_relay || matches!(relay_policy, RelayPolicy::Disabled) {
                 return Err(HalError::Net(
-                    "Web runtime requires relay connectivity".into(),
+                    "Web runtime requires at least one enabled relay".into(),
                 ));
             }
-            cfg.relay_policy = RelayPolicy::from_runtime_env()?;
+            cfg.relay_policy = relay_policy;
         }
         Ok(cfg)
     }
@@ -281,6 +328,8 @@ pub struct IrohNetDriver {
     endpoint: Endpoint,
     local_id: EndpointId,
     relay_enabled: bool,
+    official_infrastructure_enabled: bool,
+    active_relays: AsyncMutex<BTreeSet<RelayUrl>>,
     memory_lookup: MemoryLookup,
     gossip: Gossip,
     state: Arc<Mutex<DriverState>>,
@@ -289,6 +338,8 @@ pub struct IrohNetDriver {
     inbound_rx: AsyncMutex<mpsc::Receiver<Arc<dyn RawConnection>>>,
     #[cfg(not(target_arch = "wasm32"))]
     dns_check_sem: Arc<Semaphore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    _lan_discovery_task: Option<AbortOnDropHandle<()>>,
     _accept_task: AbortOnDropHandle<()>,
 }
 
@@ -304,8 +355,9 @@ impl IrohNetDriver {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (builder, relay_enabled) = {
-            let (mut b, relay_enabled) = match config.transport_mode {
+        let (builder, relay_enabled, official_infrastructure_enabled, initial_relays) = {
+            let (mut b, relay_enabled, official_infra, initial_relays) = match config.transport_mode
+            {
                 IrohTransportMode::DirectOnly { bind_addr } => {
                     let bind =
                         bind_addr.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
@@ -316,13 +368,23 @@ impl IrohNetDriver {
                             .bind_addr(bind)
                             .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?,
                         false,
+                        false,
+                        Vec::new(),
                     )
                 }
                 IrohTransportMode::RelayEnabled {
                     bind_addr,
                     ref relay_policy,
                 } => {
-                    let mut b = Endpoint::builder(presets::N0);
+                    let include_official = relay_policy.include_default_infrastructure()?;
+                    let initial_relays = relay_policy.resolved_relay_urls()?;
+                    // When official infrastructure is disabled, use `presets::Minimal` so
+                    // iroh does not publish to or resolve via `n0.computer` / `iroh.link`.
+                    let mut b = if include_official {
+                        Endpoint::builder(presets::N0)
+                    } else {
+                        Endpoint::builder(presets::Minimal)
+                    };
                     let mut relay_enabled = true;
                     if let Some(relay_mode) = relay_policy.resolve_iroh_relay_mode()? {
                         relay_enabled = !matches!(relay_mode, RelayMode::Disabled);
@@ -334,18 +396,29 @@ impl IrohNetDriver {
                             .bind_addr(bind)
                             .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?;
                     }
-                    (b, relay_enabled)
+                    (b, relay_enabled, include_official, initial_relays)
                 }
             };
             if let Some(ref secret) = config.secret_key_bytes {
                 b = b.secret_key(SecretKey::from_bytes(secret.expose_secret()));
             }
-            (b.alpns(alpn_bytes), relay_enabled)
+            (
+                b.alpns(alpn_bytes),
+                relay_enabled,
+                official_infra,
+                initial_relays,
+            )
         };
 
         #[cfg(target_arch = "wasm32")]
-        let (builder, relay_enabled) = {
-            let mut b = Endpoint::builder(presets::N0);
+        let (builder, relay_enabled, official_infrastructure_enabled, initial_relays) = {
+            let include_official = config.relay_policy.include_default_infrastructure()?;
+            let initial_relays = config.relay_policy.resolved_relay_urls()?;
+            let mut b = if include_official {
+                Endpoint::builder(presets::N0)
+            } else {
+                Endpoint::builder(presets::Minimal)
+            };
             let mut relay_enabled = true;
             if let Some(relay_mode) = config.relay_policy.resolve_iroh_relay_mode()? {
                 relay_enabled = !matches!(relay_mode, RelayMode::Disabled);
@@ -354,7 +427,12 @@ impl IrohNetDriver {
             if let Some(ref secret) = config.secret_key_bytes {
                 b = b.secret_key(SecretKey::from_bytes(secret.expose_secret()));
             }
-            (b.alpns(alpn_bytes), relay_enabled)
+            (
+                b.alpns(alpn_bytes),
+                relay_enabled,
+                include_official,
+                initial_relays,
+            )
         };
 
         let endpoint = builder
@@ -390,10 +468,26 @@ impl IrohNetDriver {
             run_accept_loop(accept_ep, accept_gossip, accept_state, inbound_tx).await;
         }));
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let lan_discovery_task = if config.enable_lan_discovery {
+            config.secret_key_bytes.as_ref().map(|seed| {
+                lan_discovery::spawn_lan_discovery(
+                    endpoint.clone(),
+                    *seed.expose_secret(),
+                    local_id,
+                    memory_lookup.clone(),
+                )
+            })
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             endpoint,
             local_id,
             relay_enabled,
+            official_infrastructure_enabled,
+            active_relays: AsyncMutex::new(initial_relays.into_iter().collect()),
             memory_lookup,
             gossip,
             state,
@@ -402,8 +496,91 @@ impl IrohNetDriver {
             inbound_rx: AsyncMutex::new(inbound_rx),
             #[cfg(not(target_arch = "wasm32"))]
             dns_check_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_CHECKS)),
+            #[cfg(not(target_arch = "wasm32"))]
+            _lan_discovery_task: lan_discovery_task,
             _accept_task: accept_task,
         }))
+    }
+
+    /// Returns whether official infrastructure (`presets::N0`) was enabled when this endpoint bound.
+    pub fn official_infrastructure_enabled(&self) -> bool {
+        self.official_infrastructure_enabled
+    }
+
+    /// Hot-reconciles active relays on a running endpoint using add-then-verify-then-remove:
+    /// inserts newly desired relays first, verifies reachability before retiring the currently
+    /// active home relay, and retains the active home relay as fallback if no new relay connects.
+    pub async fn reconcile_relays(
+        &self,
+        desired: &[RelayUrl],
+    ) -> Result<RelayReconcileReport, HalError> {
+        if !self.relay_enabled {
+            return Err(HalError::Net(
+                "cannot reconcile relays while relay transport is disabled".into(),
+            ));
+        }
+        let desired_set: BTreeSet<RelayUrl> = desired.iter().cloned().collect();
+        if desired_set.is_empty() {
+            return Err(HalError::Net(
+                "refusing to remove all relays from a relay-enabled endpoint".into(),
+            ));
+        }
+
+        let mut active = self.active_relays.lock().await;
+        let mut added = Vec::new();
+        for url in &desired_set {
+            if !active.contains(url) {
+                let cfg = Arc::new(RelayConfig::from(url.clone()));
+                let _ = self.endpoint.insert_relay(url.clone(), cfg).await;
+                active.insert(url.clone());
+                added.push(url.clone());
+            }
+        }
+
+        let to_remove: Vec<RelayUrl> = active
+            .iter()
+            .filter(|u| !desired_set.contains(*u))
+            .cloned()
+            .collect();
+
+        let current_home: BTreeSet<RelayUrl> = self.endpoint.addr().relay_urls().cloned().collect();
+        let home_is_retiring =
+            !current_home.is_empty() && current_home.iter().all(|u| !desired_set.contains(u));
+
+        let mut can_drop_home = !home_is_retiring;
+        if home_is_retiring {
+            for _ in 0..10 {
+                if self
+                    .endpoint
+                    .addr()
+                    .relay_urls()
+                    .any(|u| desired_set.contains(u))
+                {
+                    can_drop_home = true;
+                    break;
+                }
+                n0_future::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+
+        let mut removed = Vec::new();
+        let mut retained_fallback = Vec::new();
+        for url in to_remove {
+            if !can_drop_home && current_home.contains(&url) {
+                retained_fallback.push(url);
+                continue;
+            }
+            let _ = self.endpoint.remove_relay(&url).await;
+            active.remove(&url);
+            removed.push(url);
+        }
+
+        Ok(RelayReconcileReport {
+            added,
+            removed,
+            retained_fallback,
+            active: active.iter().cloned().collect(),
+        })
     }
 
     /// Returns this endpoint's live dialable [`EndpointAddr`] (direct IPs + relay info).
@@ -1358,6 +1535,7 @@ mod tests {
             alpns: BTreeSet::from([test_alpn.clone()]),
             secret_key_bytes: None,
             transport_mode: IrohTransportMode::DirectOnly { bind_addr: None },
+            enable_lan_discovery: false,
         };
         let a = IrohNetDriver::bind(cfg.clone()).await.expect("bind a");
         let b = IrohNetDriver::bind(cfg).await.expect("bind b");
@@ -1542,6 +1720,7 @@ mod tests {
                 bind_addr: None,
                 relay_policy: RelayPolicy::RuntimeEnv,
             },
+            enable_lan_discovery: false,
         };
         let a = IrohNetDriver::bind(probe_cfg.clone())
             .await
@@ -1626,5 +1805,37 @@ mod tests {
         server_conn.close().await;
         a.close().await;
         b.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_only_policy_disables_official_infra_and_reconciles_relays() {
+        let initial_url: RelayUrl = "https://relay-old.example.invalid".parse().expect("url");
+        let next_url: RelayUrl = "https://relay-new.example.invalid".parse().expect("url");
+        let policy = RelayPolicy::Custom(
+            CustomRelayPolicy::new(vec![initial_url.clone()], false).expect("policy"),
+        );
+        let cfg = IrohDriverConfig {
+            alpns: BTreeSet::from([AlpnId::try_from_bytes(b"test/reconcile/1").expect("alpn")]),
+            secret_key_bytes: None,
+            transport_mode: IrohTransportMode::RelayEnabled {
+                bind_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                relay_policy: policy,
+            },
+            enable_lan_discovery: false,
+        };
+        let drv = IrohNetDriver::bind(cfg).await.expect("bind");
+        assert!(!drv.official_infrastructure_enabled());
+
+        assert!(drv.reconcile_relays(&[]).await.is_err());
+
+        let report = drv
+            .reconcile_relays(std::slice::from_ref(&next_url))
+            .await
+            .expect("reconcile");
+        assert_eq!(report.added, vec![next_url.clone()]);
+        assert_eq!(report.removed, vec![initial_url]);
+        assert_eq!(report.active, vec![next_url]);
+
+        drv.close().await;
     }
 }

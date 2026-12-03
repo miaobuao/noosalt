@@ -748,6 +748,15 @@ impl InstanceRegistry {
         };
         Some((instance_id, surface_id, ev))
     }
+
+    /// Closes every active or dormant instance when a fresh graphical workbench attaches after
+    /// a frontend reload/reconnect, while keeping monotonic counters and `retired_pids` intact.
+    pub fn reset_session_instances(&mut self) {
+        let ids: Vec<InstanceId> = self.instances.keys().cloned().collect();
+        for id in ids {
+            let _ = self.close_instance(&id, InstanceCloseReason::UserClosed);
+        }
+    }
 }
 
 #[cfg(test)]

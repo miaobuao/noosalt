@@ -624,7 +624,7 @@ pub async fn proc_spawn_workbench(
     target: TargetKindInfo,
 ) -> Result<LaunchedProcessInfo, ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let status = fabric
             .status()
             .await
@@ -634,6 +634,12 @@ pub async fn proc_spawn_workbench(
                 ClientErrorCode::PermissionDenied,
                 "node is locked",
             ));
+        }
+        let stale_gui_pids = pm
+            .reset_gui_session()
+            .map_err(|e| ClientError::from_vfs("reset gui session", &e))?;
+        if !stale_gui_pids.is_empty() {
+            cleanup_killed_pids(node_id, fabric.as_ref(), &streaming, &stale_gui_pids).await;
         }
         let launched = pm
             .spawn_workbench(map_target_kind(target))
