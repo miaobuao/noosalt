@@ -10,30 +10,32 @@
 //! Thin Composition Root (`< 300 LoC`): wires peripheral drivers strictly
 //! upward through `L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`. Zero business logic.
 
-use driver_iroh::{IrohDriverConfig, IrohNetDriver, ManifestTrustRoot, RelayPolicy, RelayUrl};
+use driver_iroh::{
+    IrohDriverConfig, IrohNetDriver, ManifestTrustRoot, RelayPolicy, RelayUrl,
+    default_volunteer_directory_url_from_env, fetch_directory_snapshot,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use driver_iroh::{
-    ManifestError, default_manifest_url_from_env, default_volunteer_directory_url_from_env,
-    fetch_and_verify_manifest, fetch_volunteer_cards_cbor, post_volunteer_heartbeat_cbor,
-    read_cached_manifest, write_cached_manifest,
+    ManifestError, default_manifest_url_from_env, fetch_and_verify_manifest,
+    post_volunteer_heartbeat_cbor, read_cached_directory_snapshot, read_cached_manifest,
+    write_cached_directory_snapshot, write_cached_manifest,
 };
 use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
 pub use driver_keyhost::NativeKeyMode;
 use driver_storage as st;
-#[cfg(not(target_arch = "wasm32"))]
-use n0_future::task::spawn;
-use n0_future::{task::AbortOnDropHandle, time::sleep};
+use n0_future::{
+    task::{AbortOnDropHandle, spawn},
+    time::sleep,
+};
 use node_substrate::{
     DeviceIdentity, LocalNode,
     hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
 };
 use peer_fabric::{
-    BlindDropCustodianMode, FABRIC_ALPNS, FabricDataPlane, FabricFacade, FabricFuture, FabricNode,
-    PeerCaps, ProtocolFlags, StorageClass,
+    BlindDropCustodianMode, BlindVolunteerCardV1, FABRIC_ALPNS, FabricDataPlane, FabricFacade,
+    FabricFuture, FabricNode, PeerCaps, ProtocolFlags, StorageClass, WireValue,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use peer_fabric::{BlindVolunteerCardV1, WireValue};
 #[cfg(not(target_arch = "wasm32"))]
 use space_os::runtime_services::ClientErrorCode;
 use space_os::{
@@ -47,7 +49,7 @@ use space_os::{
 use std::path::PathBuf;
 use std::{
     num::NonZeroU32,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
@@ -196,20 +198,41 @@ impl space_os::runtime_services::SysAssetFetcher for WebFetcher {
     }
 }
 
-fn resolve_relay_policy_for_network(
+fn combine_extra_relays(
     network: &NetworkPreferences,
     manifest_relays: &[RelayUrl],
+    directory_relays: &[RelayUrl],
+) -> Vec<RelayUrl> {
+    let mut out = Vec::with_capacity(manifest_relays.len() + directory_relays.len());
+    for url in manifest_relays {
+        if !out.contains(url) {
+            out.push(url.clone());
+        }
+    }
+    if network.use_official_relays {
+        for url in directory_relays {
+            if !out.contains(url) {
+                out.push(url.clone());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_relay_policy_for_network(
+    network: &NetworkPreferences,
+    extra_relays: &[RelayUrl],
 ) -> Result<RelayPolicy, ClientError> {
     if network.use_official_relays
         && network.custom_relay_urls.is_empty()
-        && manifest_relays.is_empty()
+        && extra_relays.is_empty()
     {
         return RelayPolicy::from_runtime_env().map_err(herr("relay policy"));
     }
     RelayPolicy::from_user_settings(
         network.use_official_relays,
         &network.custom_relay_urls,
-        manifest_relays,
+        extra_relays,
     )
     .map_err(herr("relay policy"))
 }
@@ -269,12 +292,35 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             #[cfg(target_arch = "wasm32")]
             let cached_manifest: Option<driver_iroh::NetworkManifest> = None;
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let directory_cache_path = req
+                .root_dir
+                .as_deref()
+                .map(|r| PathBuf::from(r).join("directory-snapshot-cache.json"));
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let cached_directory = directory_cache_path
+                .as_deref()
+                .and_then(|path| read_cached_directory_snapshot(path).ok())
+                .flatten();
+            #[cfg(target_arch = "wasm32")]
+            let cached_directory: Option<driver_iroh::DirectorySnapshot> = None;
+
             let initial_manifest_relays = cached_manifest
                 .as_ref()
                 .map(|m| m.relays().to_vec())
                 .unwrap_or_default();
+            let initial_directory_relays = cached_directory
+                .as_ref()
+                .map(|d| d.relays.clone())
+                .unwrap_or_default();
+            let initial_extra_relays = combine_extra_relays(
+                &req.network,
+                &initial_manifest_relays,
+                &initial_directory_relays,
+            );
             let relay_policy =
-                resolve_relay_policy_for_network(&req.network, &initial_manifest_relays)?;
+                resolve_relay_policy_for_network(&req.network, &initial_extra_relays)?;
 
             let cfg = IrohDriverConfig::for_platform_with_policy(
                 &FABRIC_ALPNS,
@@ -294,10 +340,11 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             } else {
                 StorageClass::Durable
             };
-            #[cfg(not(target_arch = "wasm32"))]
             let mut node = boot_iroh(store, kp, cfg, None, cls).await?;
-            #[cfg(target_arch = "wasm32")]
-            let node = boot_iroh(store, kp, cfg, None, cls).await?;
+
+            let shared_network_prefs = Arc::new(RwLock::new(req.network.clone()));
+            let shared_manifest_relays = Arc::new(RwLock::new(initial_manifest_relays));
+            let shared_directory_relays = Arc::new(RwLock::new(initial_directory_relays));
 
             // Enforce platform BlindDrop custodian policy and wire initial manifest blind anchors.
             if cfg!(any(
@@ -319,6 +366,16 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 node.fabric
                     .set_blind_anchors(m.blind_anchors().iter().copied());
             }
+            if let Some(cached_dir) = cached_directory {
+                let decoded: Vec<BlindVolunteerCardV1> = cached_dir
+                    .volunteer_cards_cbor
+                    .into_iter()
+                    .filter_map(|raw| BlindVolunteerCardV1::from_canonical_bytes(&raw).ok())
+                    .collect();
+                if !decoded.is_empty() {
+                    let _ = node.fabric.ingest_external_volunteer_cards(decoded).await;
+                }
+            }
 
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(iroh_drv) = node.iroh.as_ref().map(Arc::clone)
@@ -332,7 +389,9 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             {
                 let roots = trust_roots.clone();
                 let cache_path = manifest_cache_path.clone();
-                let net_snapshot = req.network.clone();
+                let net_prefs_for_manifest = Arc::clone(&shared_network_prefs);
+                let manifest_relays_state = Arc::clone(&shared_manifest_relays);
+                let dir_relays_for_manifest = Arc::clone(&shared_directory_relays);
                 let fabric_for_manifest = Arc::clone(&node.fabric);
                 let initial_seq = cached_manifest.as_ref().map(|m| m.seq());
                 node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
@@ -349,8 +408,25 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                             }
                             fabric_for_manifest
                                 .set_blind_anchors(fresh.blind_anchors().iter().copied());
+                            let next_manifest_relays = fresh.relays().to_vec();
+                            if let Ok(mut guard) = manifest_relays_state.write() {
+                                *guard = next_manifest_relays.clone();
+                            }
+                            let current_net = net_prefs_for_manifest
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let current_dir_relays = dir_relays_for_manifest
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let extra_relays = combine_extra_relays(
+                                &current_net,
+                                &next_manifest_relays,
+                                &current_dir_relays,
+                            );
                             if let Ok(policy) =
-                                resolve_relay_policy_for_network(&net_snapshot, fresh.relays())
+                                resolve_relay_policy_for_network(&current_net, &extra_relays)
                                 && let Ok(urls) = policy.resolved_relay_urls()
                                 && !urls.is_empty()
                                 && iroh_drv.reconcile_relays(&urls).await.is_err()
@@ -363,17 +439,65 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 })));
             }
 
-            #[cfg(not(target_arch = "wasm32"))]
             if !req.no_relay
                 && let Some(dir_url) = default_volunteer_directory_url_from_env()
             {
-                // 1. Cold-start & periodic read-only fetch for ALL native platforms (Desktop, Mobile, CLI).
+                // 1. Cold-start & periodic read-only fetch for ALL platforms (Desktop, Mobile, CLI, Web/WASM).
+                //    Single CDN-cached GET /v1/volunteers.json delivers both D1-managed relays and volunteers.
                 let fetch_url = dir_url.clone();
                 let fabric_for_fetch = Arc::clone(&node.fabric);
+                let iroh_for_dir = node.iroh.as_ref().map(Arc::clone);
+                let net_prefs_for_dir = Arc::clone(&shared_network_prefs);
+                let manifest_relays_for_dir = Arc::clone(&shared_manifest_relays);
+                let dir_relays_state = Arc::clone(&shared_directory_relays);
+                #[cfg(not(target_arch = "wasm32"))]
+                let dir_cache_path = directory_cache_path.clone();
                 node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
                     loop {
-                        if let Ok(raw_cards) = fetch_volunteer_cards_cbor(&fetch_url).await {
-                            let decoded: Vec<BlindVolunteerCardV1> = raw_cards
+                        if let Ok((raw_json, snapshot)) = fetch_directory_snapshot(&fetch_url).await
+                        {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(ref p) = dir_cache_path
+                                && write_cached_directory_snapshot(p, &raw_json).is_err()
+                            {
+                                // Keep in-memory update even if cache write fails transiently.
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            let _ = &raw_json;
+
+                            let next_dir_relays = snapshot.relays;
+                            if let Ok(mut guard) = dir_relays_state.write() {
+                                *guard = next_dir_relays.clone();
+                            }
+                            if let Some(ref iroh_drv) = iroh_for_dir {
+                                let current_net = net_prefs_for_dir
+                                    .read()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
+                                if current_net.use_official_relays {
+                                    let current_manifest_relays = manifest_relays_for_dir
+                                        .read()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default();
+                                    let extra_relays = combine_extra_relays(
+                                        &current_net,
+                                        &current_manifest_relays,
+                                        &next_dir_relays,
+                                    );
+                                    if let Ok(policy) = resolve_relay_policy_for_network(
+                                        &current_net,
+                                        &extra_relays,
+                                    ) && let Ok(urls) = policy.resolved_relay_urls()
+                                        && !urls.is_empty()
+                                        && iroh_drv.reconcile_relays(&urls).await.is_err()
+                                    {
+                                        // Keep existing active relays on transient reconcile error.
+                                    }
+                                }
+                            }
+
+                            let decoded: Vec<BlindVolunteerCardV1> = snapshot
+                                .volunteer_cards_cbor
                                 .into_iter()
                                 .filter_map(|raw| {
                                     BlindVolunteerCardV1::from_canonical_bytes(&raw).ok()
@@ -390,6 +514,7 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 })));
 
                 // 2. Opt-in volunteer heartbeat strictly for Desktop & CLI (NEVER Mobile/Web).
+                #[cfg(not(target_arch = "wasm32"))]
                 if !cfg!(any(target_os = "android", target_os = "ios")) {
                     let hb_url = dir_url;
                     let fabric_for_hb = Arc::clone(&node.fabric);
@@ -434,13 +559,22 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 #[cfg(not(target_arch = "wasm32"))]
                 let cache_path = manifest_cache_path.clone();
                 let roots = trust_roots.clone();
+                let net_prefs_state = Arc::clone(&shared_network_prefs);
+                let manifest_relays_state = Arc::clone(&shared_manifest_relays);
+                let dir_relays_state = Arc::clone(&shared_directory_relays);
                 Arc::new(move |next_net: NetworkPreferences| {
                     let drv = Arc::clone(&drv);
                     let fabric_for_net = Arc::clone(&fabric_for_net);
                     #[cfg(not(target_arch = "wasm32"))]
                     let cache_path = cache_path.clone();
                     let roots = roots.clone();
+                    let net_prefs_state = Arc::clone(&net_prefs_state);
+                    let manifest_relays_state = Arc::clone(&manifest_relays_state);
+                    let dir_relays_state = Arc::clone(&dir_relays_state);
                     Box::pin(async move {
+                        if let Ok(mut guard) = net_prefs_state.write() {
+                            *guard = next_net.clone();
+                        }
                         if cfg!(any(
                             target_arch = "wasm32",
                             target_os = "android",
@@ -496,7 +630,16 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                         }
                         #[cfg(target_arch = "wasm32")]
                         let _ = &roots;
-                        let policy = resolve_relay_policy_for_network(&next_net, &manifest_relays)?;
+                        if let Ok(mut guard) = manifest_relays_state.write() {
+                            *guard = manifest_relays.clone();
+                        }
+                        let current_dir_relays = dir_relays_state
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let extra_relays =
+                            combine_extra_relays(&next_net, &manifest_relays, &current_dir_relays);
+                        let policy = resolve_relay_policy_for_network(&next_net, &extra_relays)?;
                         let urls = policy
                             .resolved_relay_urls()
                             .map_err(herr("resolve relays"))?;
