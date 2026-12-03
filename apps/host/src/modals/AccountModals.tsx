@@ -18,6 +18,7 @@ function accountDisplayLabel(acct: AccountSessionInfo, idx: number): string {
 export interface AccountSwitcherDialogProps {
   open: boolean;
   workspace: AccountsWorkspace | null;
+  activeAccountIsManagementHost?: boolean;
   messages: HostMessageDict;
   onClose: () => void;
   onSwitchAccount: (accountId: string) => Promise<void>;
@@ -239,6 +240,12 @@ export function AccountSwitcherDialog(props: AccountSwitcherDialogProps) {
 
       <RemoveAccountDialog
         open={removingAcct() !== null}
+        account={removingAcct()}
+        isManagementHost={
+          removingAcct() !== null &&
+          removingAcct()?.accountId === props.workspace?.activeAccountId &&
+          Boolean(props.activeAccountIsManagementHost)
+        }
         messages={props.messages}
         onClose={() => setRemovingAcct(null)}
         onConfirm={async () => {
@@ -343,6 +350,8 @@ export function RenameAccountDialog(props: RenameAccountDialogProps) {
 
 export interface RemoveAccountDialogProps {
   open: boolean;
+  account?: AccountSessionInfo | null;
+  isManagementHost?: boolean;
   messages: HostMessageDict;
   onClose: () => void;
   onConfirm: () => Promise<void>;
@@ -394,9 +403,43 @@ export function RemoveAccountDialog(props: RemoveAccountDialogProps) {
         </>
       }
     >
-      <p class="text-sm leading-relaxed" style={{ color: "var(--ui-muted)" }}>
-        {props.messages.removeAccountBody}
-      </p>
+      <div class="space-y-3">
+        <Show when={props.account}>
+          {(acct) => (
+            <div
+              data-testid="remove-account-target"
+              class="rounded-xl border px-3.5 py-2.5 text-sm space-y-0.5"
+              style={{
+                background: "var(--ui-surface-low)",
+                "border-color": "var(--ui-border)",
+              }}
+            >
+              <div class="font-semibold truncate">{accountDisplayLabel(acct(), 0)}</div>
+              <Show when={acct().label?.trim() && acct().identity?.userHex}>
+                <div class="host-mono text-xs truncate" style={{ color: "var(--ui-muted)" }}>
+                  {shortHex(acct().identity!.userHex)}
+                </div>
+              </Show>
+            </div>
+          )}
+        </Show>
+        <Show when={props.isManagementHost}>
+          <div
+            role="alert"
+            data-testid="remove-account-host-warning"
+            class="rounded-xl px-3.5 py-2.5 text-sm font-medium leading-relaxed"
+            style={{
+              background: "var(--ui-error-container)",
+              color: "var(--ui-on-error-container)",
+            }}
+          >
+            {props.messages.removeAccountHostWarning}
+          </div>
+        </Show>
+        <p class="text-sm leading-relaxed" style={{ color: "var(--ui-muted)" }}>
+          {props.messages.removeAccountBody}
+        </p>
+      </div>
     </TopLayerDialog>
   );
 }

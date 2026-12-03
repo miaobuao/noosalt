@@ -66,8 +66,10 @@ import {
   type ClientPreferences,
   type HostAssetInfo,
   HostClientError,
+  type InvitationClaimedInfo,
   type NodeStatus,
   type OpenResolutionInfo,
+  type PendingInvitationInfo,
   type SpaceInfo,
 } from "./transport/types.ts";
 
@@ -83,6 +85,29 @@ function detectInitialSafeMode(): boolean {
     );
   } catch {
     return false;
+  }
+}
+
+function clearSafeModeUrlMarkers(): void {
+  try {
+    const url = new URL(window.location.href);
+    let changed = false;
+    for (const key of ["safe_mode", "session_rescue"]) {
+      if (url.searchParams.has(key)) {
+        url.searchParams.delete(key);
+        changed = true;
+      }
+    }
+    if (url.hash === "#session-rescue" || url.hash.includes("safe_mode=1")) {
+      url.hash = "";
+      changed = true;
+    }
+    if (changed) {
+      const next = `${url.pathname}${url.search}${url.hash}` || "/";
+      window.history.replaceState(null, "", next);
+    }
+  } catch {
+    // Ignore history errors in restricted environments.
   }
 }
 
@@ -113,9 +138,14 @@ export function App() {
   const [nodeId, setNodeId] = createSignal<number | null>(null);
   const [nodeStatus, setNodeStatus] = createSignal<NodeStatus | null>(null);
   const [spaces, setSpaces] = createSignal<SpaceInfo[]>([]);
+  const [pendingInvitations, setPendingInvitations] = createSignal<PendingInvitationInfo[]>([]);
+  const [activeIsManagementHost, setActiveIsManagementHost] = createSignal(false);
   const [hostAssets, setHostAssets] = createSignal<Record<string, HostAssetInfo>>({});
   const [preferences, setPreferences] = createSignal<ClientPreferences>(DEFAULT_PREFS);
   const [safeMode, setSafeMode] = createSignal(detectInitialSafeMode());
+  const [rescueSession, setRescueSession] = createSignal(false);
+  const [lockedError, setLockedError] = createSignal<string | null>(null);
+  const [unlocking, setUnlocking] = createSignal(false);
   const [systemDark, setSystemDark] = createSignal(detectSystemDark());
   const [viewport, setViewport] = createSignal({
     width: window.innerWidth || 1280,
@@ -245,8 +275,10 @@ export function App() {
   createEffect(() => {
     applyTokensToDocument(tokens(), isDark());
     if (bridge.kind === "tauri" && bridge.updateNativeTokens) {
+      const activeNodeId = nodeId();
       void bridge
         .updateNativeTokens({
+          ...(activeNodeId !== null ? { nodeId: activeNodeId } : {}),
           tokens: tokens(),
           isDark: isDark(),
           env: appEnv(),
@@ -255,6 +287,19 @@ export function App() {
     }
   });
 
+  const refreshPendingInvitations = async (activeNodeId: number): Promise<void> => {
+    try {
+      const list = (
+        await bridge.invoke<PendingInvitationInfo[]>("list_pending_invitations", {
+          nodeId: activeNodeId,
+        })
+      ).result;
+      setPendingInvitations(list);
+    } catch {
+      setPendingInvitations([]);
+    }
+  };
+
   const refreshNodeState = async (activeNodeId: number): Promise<SpaceInfo[]> => {
     const status = (await bridge.invoke<NodeStatus>("node_status", { nodeId: activeNodeId })).result;
     setNodeStatus(status);
@@ -262,8 +307,21 @@ export function App() {
       const spaceList = (await bridge.invoke<SpaceInfo[]>("list_spaces", { nodeId: activeNodeId }))
         .result;
       setSpaces(spaceList);
+      try {
+        const devices = (
+          await bridge.invoke<Array<{ isLocal: boolean; status: string }>>("list_devices", {
+            nodeId: activeNodeId,
+          })
+        ).result;
+        setActiveIsManagementHost(
+          devices.some((d) => d.isLocal && d.status === "managementHost"),
+        );
+      } catch {
+        setActiveIsManagementHost(false);
+      }
       return spaceList;
     }
+    setActiveIsManagementHost(false);
     setSpaces([]);
     return [];
   };
@@ -570,7 +628,34 @@ export function App() {
     });
   });
 
-  const isIdentityUnlocked = createMemo(() => nodeStatus()?.identity.kind === "unlocked");
+  const identityKind = createMemo(() => nodeStatus()?.identity.kind ?? null);
+  const isIdentityUnlocked = createMemo(() => identityKind() === "unlocked");
+  const isIdentityUninitialized = createMemo(() => identityKind() === "uninitialized");
+  const isIdentityLocked = createMemo(() => identityKind() === "locked");
+
+  const handleExitSafeMode = () => {
+    setSafeMode(false);
+    setRescueSession(false);
+    clearSafeModeUrlMarkers();
+    if (nodeId() === null || nodeStatus() === null) {
+      void bootWorkspace();
+    }
+  };
+
+  const handleRetryUnlock = async () => {
+    const activeId = nodeId();
+    if (activeId === null || unlocking()) return;
+    setUnlocking(true);
+    setLockedError(null);
+    try {
+      await bridge.invoke("unlock_node", { nodeId: activeId });
+      await refreshNodeState(activeId);
+    } catch (err) {
+      setLockedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnlocking(false);
+    }
+  };
 
   return (
     <div class="w-full h-full relative" data-host-runtime={bridge.kind}>
@@ -678,16 +763,90 @@ export function App() {
           rootDir={workspace()?.rootDir ?? rootDir()}
           nodeStatus={nodeStatus()}
           messages={messages()}
-          onExitSafeMode={() => {
+          onExitSafeMode={handleExitSafeMode}
+          onEnterRescueSession={() => {
             setSafeMode(false);
-            if (window.location.search.includes("safe_mode=1")) {
-              window.history.replaceState(null, "", "/");
-            }
+            setRescueSession(true);
           }}
         />
       </Show>
 
-      <Show when={bootState() === "ready" && !safeMode() && !isIdentityUnlocked() && nodeId() !== null}>
+      <Show
+        when={bootState() === "ready" && !safeMode() && isIdentityLocked() && nodeId() !== null}
+      >
+        <div
+          data-testid="locked-account-screen"
+          class="w-full h-dvh flex flex-col items-center justify-center px-6"
+          style={{ background: "var(--ui-bg)", color: "var(--ui-ink)" }}
+        >
+          <div
+            class="w-full max-w-md rounded-2xl border p-6 space-y-4"
+            style={{
+              background: "var(--ui-surface)",
+              "border-color": "var(--ui-border)",
+              "box-shadow": "var(--ui-shadow-md)",
+            }}
+          >
+            <h1 class="text-lg font-semibold">{messages().lockedTitle}</h1>
+            <p class="text-sm leading-relaxed" style={{ color: "var(--ui-muted)" }}>
+              {messages().lockedSubtitle}
+            </p>
+            <Show when={lockedError()}>
+              <p
+                role="alert"
+                class="text-sm rounded-xl px-3.5 py-2.5 break-words"
+                style={{
+                  background: "var(--ui-error-container)",
+                  color: "var(--ui-on-error-container)",
+                }}
+              >
+                {lockedError()}
+              </p>
+            </Show>
+            <div class="flex flex-wrap justify-end gap-2.5">
+              <Show when={(workspace()?.accounts.length ?? 0) > 1}>
+                <button
+                  type="button"
+                  class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
+                  style={{ "border-color": "var(--ui-border)" }}
+                  onClick={() => setAccountSwitcherOpen(true)}
+                >
+                  {messages().switchAccount}
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
+                style={{ "border-color": "var(--ui-border)" }}
+                onClick={() => setSafeMode(true)}
+              >
+                {messages().openSafeMode}
+              </button>
+              <button
+                type="button"
+                disabled={unlocking()}
+                class="px-4 h-9 rounded-xl text-sm font-semibold cursor-pointer disabled:opacity-50"
+                style={{
+                  background: "var(--ui-primary)",
+                  color: "var(--ui-on-primary)",
+                }}
+                onClick={() => void handleRetryUnlock()}
+              >
+                {messages().lockedRetry}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Show>
+
+      <Show
+        when={
+          bootState() === "ready" &&
+          !safeMode() &&
+          isIdentityUninitialized() &&
+          nodeId() !== null
+        }
+      >
         <OnboardingScreen
           bridge={bridge}
           nodeId={nodeId()!}
@@ -715,49 +874,84 @@ export function App() {
         />
       </Show>
 
-      <Show when={bootState() === "ready" && !safeMode() && isIdentityUnlocked() && nodeId() !== null}>
-        <Show when={nodeId()} keyed>
-          {(activeNodeId) => (
-            <HostStage
-              bridge={bridge}
-              nodeId={activeNodeId}
-              rootDir={rootDir()}
-              workspace={workspace()}
-              inert={hasActiveTopModal()}
-              safeMode={false}
-              isDark={isDark()}
-              effectiveUiScale={effectiveUiScale()}
-              tokens={tokens()}
-              appEnv={appEnv()}
-              preferences={preferences()}
-              spaces={spaces()}
-              nodeStatus={nodeStatus()}
-              onUpdatePreferences={handleUpdatePreferences}
-              onSpacesDirty={async () => refreshNodeState(activeNodeId)}
-              onHostAssetUpdated={(slot, asset) => {
-                setHostAssets((prev) => {
-                  const cur = prev[slot] ?? null;
-                  if (asset === null && cur === null) return prev;
-                  if (
-                    asset !== null &&
-                    cur !== null &&
-                    cur.revision === asset.revision &&
-                    cur.sizeBytes === asset.sizeBytes &&
-                    cur.mime === asset.mime &&
-                    cur.fileName === asset.fileName
-                  ) {
-                    return prev;
-                  }
-                  const next = { ...prev };
-                  if (asset) next[slot] = asset;
-                  else delete next[slot];
-                  return next;
-                });
+      <Show
+        when={bootState() === "ready" && !safeMode() && isIdentityUnlocked() && nodeId() !== null}
+      >
+        <Show when={rescueSession()}>
+          <div
+            data-testid="rescue-session-banner"
+            class="fixed top-2.5 left-1/2 -translate-x-1/2 z-[9998] flex items-center gap-3 px-4 py-1.5 rounded-full border text-xs font-semibold"
+            style={{
+              background: "var(--ui-error-container)",
+              color: "var(--ui-on-error-container)",
+              "border-color": "var(--ui-border)",
+              "box-shadow": "var(--ui-shadow-md)",
+            }}
+          >
+            <span>{messages().safeModeBanner}</span>
+            <button
+              type="button"
+              class="px-2.5 h-6 rounded-full text-xs font-semibold cursor-pointer"
+              style={{
+                background: "var(--ui-surface)",
+                color: "var(--ui-ink)",
               }}
-              onSafeModeTriggered={() => setSafeMode(true)}
-              uiModals={uiModals}
-            />
-          )}
+              onClick={handleExitSafeMode}
+            >
+              {messages().returnNormalSession}
+            </button>
+          </div>
+        </Show>
+        <Show
+          when={
+            nodeId() !== null ? `${nodeId()}-${rescueSession() ? "rescue" : "normal"}` : null
+          }
+          keyed
+        >
+          {(_stageKey) => {
+            const activeNodeId = nodeId()!;
+            return (
+              <HostStage
+                bridge={bridge}
+                nodeId={activeNodeId}
+                rootDir={rootDir()}
+                workspace={workspace()}
+                inert={hasActiveTopModal()}
+                safeMode={rescueSession()}
+                isDark={isDark()}
+                effectiveUiScale={effectiveUiScale()}
+                tokens={tokens()}
+                appEnv={appEnv()}
+                preferences={preferences()}
+                spaces={spaces()}
+                nodeStatus={nodeStatus()}
+                onUpdatePreferences={handleUpdatePreferences}
+                onSpacesDirty={async () => refreshNodeState(activeNodeId)}
+                onHostAssetUpdated={(slot, asset) => {
+                  setHostAssets((prev) => {
+                    const cur = prev[slot] ?? null;
+                    if (asset === null && cur === null) return prev;
+                    if (
+                      asset !== null &&
+                      cur !== null &&
+                      cur.revision === asset.revision &&
+                      cur.sizeBytes === asset.sizeBytes &&
+                      cur.mime === asset.mime &&
+                      cur.fileName === asset.fileName
+                    ) {
+                      return prev;
+                    }
+                    const next = { ...prev };
+                    if (asset) next[slot] = asset;
+                    else delete next[slot];
+                    return next;
+                  });
+                }}
+                onSafeModeTriggered={() => setSafeMode(true)}
+                uiModals={uiModals}
+              />
+            );
+          }}
         </Show>
       </Show>
 
@@ -765,6 +959,7 @@ export function App() {
       <PermissionGrantDialog
         request={permPrompt()?.request ?? null}
         spaces={spaces()}
+        locale={resolvedLocale()}
         messages={messages()}
         onDecide={(res) => {
           const cur = permPrompt();
@@ -776,6 +971,7 @@ export function App() {
 
       <HostPermissionConfirmDialog
         request={hostPermConfirm()?.request ?? null}
+        locale={resolvedLocale()}
         messages={messages()}
         onResolve={(ok) => {
           const cur = hostPermConfirm();
@@ -788,6 +984,7 @@ export function App() {
       <PackageApprovalDialog
         request={packagePrompt()?.request ?? null}
         spaces={spaces()}
+        locale={resolvedLocale()}
         messages={messages()}
         onResolve={(res) => {
           const cur = packagePrompt();
@@ -871,12 +1068,29 @@ export function App() {
       <JoinSpaceDialog
         open={joinSpaceOpen()}
         messages={messages()}
+        pendingInvitations={pendingInvitations()}
         onClose={() => setJoinSpaceOpen(false)}
-        onSubmit={async (bundleHex) => {
+        onRefreshPending={async () => {
+          const nid = nodeId();
+          if (nid !== null) await refreshPendingInvitations(nid);
+        }}
+        onDismissPending={async (invitationHex) => {
           const nid = nodeId();
           if (nid === null) return;
-          await bridge.invoke("claim_invitation", { nodeId: nid, bundleHex });
+          await bridge.invoke("cancel_pending_invitation", { nodeId: nid, invitationHex });
+        }}
+        onSubmit={async (bundleHex) => {
+          const nid = nodeId();
+          if (nid === null) return null;
+          const claimed = (
+            await bridge.invoke<InvitationClaimedInfo>("claim_invitation", {
+              nodeId: nid,
+              bundleHex,
+            })
+          ).result;
           await refreshNodeState(nid);
+          await refreshPendingInvitations(nid);
+          return claimed;
         }}
       />
 
@@ -896,6 +1110,7 @@ export function App() {
       <AccountSwitcherDialog
         open={accountSwitcherOpen()}
         workspace={workspace()}
+        activeAccountIsManagementHost={activeIsManagementHost()}
         messages={messages()}
         onClose={() => setAccountSwitcherOpen(false)}
         onSwitchAccount={handleSwitchAccount}
@@ -918,6 +1133,8 @@ export function App() {
 
       <RemoveAccountDialog
         open={directRemoveOpen()}
+        account={activeAccount()}
+        isManagementHost={activeIsManagementHost()}
         messages={messages()}
         onClose={() => setDirectRemoveOpen(false)}
         onConfirm={async () => {

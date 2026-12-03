@@ -6,11 +6,13 @@ import {
   type ClientPreferences,
   type CommittedOpenInfo,
   type DeviceInfo,
+  type DomainSyncProgressInfo,
   type GrantableRoleKind,
   type HostAssetInfo,
   type HostBridge,
   HostClientError,
   type LaunchedProcessSummary,
+  type NativeCommittedOpenResult,
   type NodeStatus,
   type OpenResolutionInfo,
   type OpenTargetInfo,
@@ -37,6 +39,9 @@ export interface RpcHostContext {
   getWorkbenchPid: () => number | null;
   getWorkspace: () => AccountsWorkspace | null;
   getPreferences: () => ClientPreferences;
+  getTokens: () => Record<string, string>;
+  getIsDark: () => boolean;
+  getAppEnv: () => Record<string, unknown>;
   getEffectiveUiScale: () => number;
   updatePreferences: (next: ClientPreferences) => Promise<ClientPreferences>;
   getSpaces: () => SpaceInfo[];
@@ -53,10 +58,19 @@ export interface RpcHostContext {
     httpRevoked: boolean,
   ) => void;
   onProcessesKilled: (pids: number[]) => Promise<void>;
-  onChildOpened: (args: {
-    callerPid: number;
-    committed: CommittedOpenInfo;
-  }) => Promise<void>;
+  onChildOpened: (
+    args:
+      | {
+          kind: "web";
+          callerPid: number;
+          committed: CommittedOpenInfo;
+        }
+      | {
+          kind: "native";
+          callerPid: number;
+          committed: NativeCommittedOpenResult;
+        },
+  ) => Promise<void>;
   onHostAssetUpdated?: (slot: string, asset: HostAssetInfo | null) => void;
   onWorkerReady?: (pid: number) => void;
   onWorkerCallEnded?: (pid: number) => void;
@@ -1767,6 +1781,28 @@ export async function dispatchKernelRpc(
       targetSourceSpaceHex = choice.sourceSpaceHex;
       saveBinding = choice.saveBinding ?? null;
     }
+    if (bridge.kind === "tauri" && bridge.commitNativeOpen) {
+      const committed = await bridge.commitNativeOpen({
+        nodeId,
+        callerPid: pid,
+        desktopPid: wbPid,
+        path: resolution.path,
+        action: resolution.action,
+        targetAppId,
+        targetSourceSpaceHex,
+        saveBinding,
+        tokens: ctx.getTokens(),
+        isDark: ctx.getIsDark(),
+        env: ctx.getAppEnv(),
+      });
+      await ctx.onChildOpened({ kind: "native", callerPid: pid, committed });
+      return {
+        status: "opened",
+        mime: resolution.mime,
+        targetName: committed.target.name,
+      };
+    }
+
     const committed = (
       await bridge.invoke<CommittedOpenInfo>("sys_commit_open", {
         nodeId,
@@ -1780,7 +1816,7 @@ export async function dispatchKernelRpc(
       })
     ).result;
 
-    await ctx.onChildOpened({ callerPid: pid, committed });
+    await ctx.onChildOpened({ kind: "web", callerPid: pid, committed });
     return {
       status: "opened",
       mime: resolution.mime,
@@ -2116,11 +2152,17 @@ export async function dispatchKernelRpc(
   }
   if (method === "host.getNodeStatus") {
     requireCapability(proc, "srv:connect:kernel.host.node@1");
-    const status = ctx.getNodeStatus();
+    let status = ctx.getNodeStatus();
+    try {
+      status = (await bridge.invoke<NodeStatus>("node_status", { nodeId })).result;
+    } catch {
+      // Fall back to cached node status snapshot if live query fails.
+    }
     const ws = ctx.getWorkspace();
     const activeAcct = ws?.accounts.find((a) => a.accountId === ws.activeAccountId) ?? null;
     let devices: DeviceInfo[] = [];
     let pendingPairingsCount = 0;
+    let progressList: DomainSyncProgressInfo[] = [];
     try {
       devices = (await bridge.invoke<DeviceInfo[]>("list_devices", { nodeId })).result;
     } catch {
@@ -2134,12 +2176,43 @@ export async function dispatchKernelRpc(
     } catch {
       pendingPairingsCount = 0;
     }
+    try {
+      progressList = (
+        await bridge.invoke<DomainSyncProgressInfo[]>("list_domain_sync_progress", { nodeId })
+      ).result;
+    } catch {
+      progressList = [];
+    }
+    const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const connectedPeers = status?.connectedPeers ?? 0;
+    const knownPeers = status?.knownPeers ?? 0;
+    const hasReachableAddr = (status?.addrs.length ?? 0) > 0;
+    const online = !browserOffline && (connectedPeers > 0 || hasReachableAddr);
+    const syncing =
+      !browserOffline &&
+      progressList.some(
+        (p) =>
+          p.phase === "syncingMetadata" ||
+          p.phase === "syncingBodies" ||
+          p.phase === "connecting",
+      );
+    const connectivityState = browserOffline
+      ? "offline"
+      : connectedPeers > 0
+        ? "reachable"
+        : hasReachableAddr || knownPeers > 0
+          ? "known"
+          : "unknown";
     return {
       accountLabel: activeAcct?.label ?? status?.defaultDisplayName ?? null,
       userHex: status?.identity.kind === "unlocked" ? status.identity.userHex : null,
       localAccountCount: ws?.accounts.length ?? 1,
-      online: true,
-      syncing: false,
+      online,
+      syncing,
+      connectivityState,
+      connectedPeers,
+      knownPeers,
+      syncProgress: progressList,
       dataDir: ctx.rootDir,
       deviceHex: status?.identity.kind === "unlocked" ? status.identity.deviceHex : null,
       endpointHex: status?.endpointHex ?? null,
@@ -2272,7 +2345,6 @@ export async function dispatchKernelRpc(
       "devices_pairing",
       "rename_account",
       "remove_account",
-      "lock",
     ]);
     let secContract: string;
     let reqCap: string;

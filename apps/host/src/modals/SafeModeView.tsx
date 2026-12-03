@@ -15,6 +15,7 @@ export interface SafeModeViewProps {
   nodeStatus: NodeStatus | null;
   messages: HostMessageDict;
   onExitSafeMode: () => void;
+  onEnterRescueSession?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -32,7 +33,9 @@ function formatBytes(bytes: number): string {
 export function SafeModeView(props: SafeModeViewProps) {
   const [overview, setOverview] = createSignal<StorageOverview | null>(null);
   const [busy, setBusy] = createSignal(false);
-  const [feedback, setFeedback] = createSignal<string | null>(null);
+  const [feedback, setFeedback] = createSignal<{ kind: "info" | "error"; text: string } | null>(
+    null,
+  );
 
   const loadOverview = async () => {
     if (props.nodeId === null) return;
@@ -58,25 +61,36 @@ export function SafeModeView(props: SafeModeViewProps) {
       const res = await props.bridge.invoke<StorageReclaimResult>("reclaim_storage", {
         nodeId: props.nodeId,
       });
-      setFeedback(`${props.messages.safeModeActionDone} (${formatBytes(res.result.freedBytes)})`);
+      setFeedback({
+        kind: "info",
+        text: `${props.messages.safeModeActionDone} (${formatBytes(res.result.freedBytes)})`,
+      });
       await loadOverview();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setBusy(false);
     }
   };
 
   const handleRepair = async () => {
+    if (props.nodeId === null) return;
     setBusy(true);
     setFeedback(null);
     try {
       await props.bridge.invoke("recover_node_storage", {
-        dataDir: props.rootDir,
+        nodeId: props.nodeId,
       });
-      setFeedback(props.messages.safeModeActionDone);
+      setFeedback({ kind: "info", text: props.messages.repairSuccess });
+      await loadOverview();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setBusy(false);
     }
@@ -194,22 +208,32 @@ export function SafeModeView(props: SafeModeViewProps) {
         </div>
 
         <Show when={feedback()}>
-          <div
-            class="rounded-xl px-4 py-3 text-sm"
-            style={{
-              background: "var(--ui-primary-container)",
-              color: "var(--ui-on-primary-container)",
-            }}
-          >
-            {feedback()}
-          </div>
+          {(fb) => (
+            <div
+              role={fb().kind === "error" ? "alert" : "status"}
+              data-testid={fb().kind === "error" ? "safe-mode-error" : "safe-mode-feedback"}
+              class="rounded-xl px-4 py-3 text-sm break-words"
+              style={{
+                background:
+                  fb().kind === "error"
+                    ? "var(--ui-error-container)"
+                    : "var(--ui-primary-container)",
+                color:
+                  fb().kind === "error"
+                    ? "var(--ui-on-error-container)"
+                    : "var(--ui-on-primary-container)",
+              }}
+            >
+              {fb().text}
+            </div>
+          )}
         </Show>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <div class="flex flex-wrap items-center gap-2.5">
+        <div class="space-y-4 pt-1">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <button
               type="button"
-              class="inline-flex items-center gap-2 px-4 h-10 rounded-xl text-sm font-medium border cursor-pointer disabled:opacity-50"
+              class="inline-flex items-center justify-center gap-1.5 px-3 h-10 rounded-xl text-[0.8125rem] font-medium whitespace-nowrap border cursor-pointer disabled:opacity-50"
               style={{
                 "border-color": "var(--ui-border)",
                 background: "var(--ui-surface-low)",
@@ -217,38 +241,67 @@ export function SafeModeView(props: SafeModeViewProps) {
               onClick={() => void handleReclaim()}
               disabled={busy() || props.nodeId === null}
             >
-              <Trash2 size={15} />
-              <span>{props.messages.safeModeReclaim}</span>
+              <Trash2 size={14} class="shrink-0" />
+              <span class="truncate">{props.messages.safeModeReclaim}</span>
             </button>
 
             <button
               type="button"
-              class="inline-flex items-center gap-2 px-4 h-10 rounded-xl text-sm font-medium border cursor-pointer disabled:opacity-50"
+              data-testid="safe-mode-repair"
+              class="inline-flex items-center justify-center gap-1.5 px-3 h-10 rounded-xl text-[0.8125rem] font-medium whitespace-nowrap border cursor-pointer disabled:opacity-50"
               style={{
                 "border-color": "var(--ui-border)",
                 background: "var(--ui-surface-low)",
               }}
               onClick={() => void handleRepair()}
-              disabled={busy()}
+              disabled={busy() || props.nodeId === null}
             >
-              <Wrench size={15} />
-              <span>{props.messages.safeModeRepair}</span>
+              <Wrench size={14} class="shrink-0" />
+              <span class="truncate">{props.messages.safeModeRepair}</span>
             </button>
+
+            <Show
+              when={
+                props.onEnterRescueSession &&
+                props.nodeId !== null &&
+                props.nodeStatus?.identity.kind === "unlocked"
+              }
+            >
+              <button
+                type="button"
+                data-testid="safe-mode-rescue-session"
+                class="inline-flex items-center justify-center gap-1.5 px-3 h-10 rounded-xl text-[0.8125rem] font-medium whitespace-nowrap border cursor-pointer disabled:opacity-50"
+                style={{
+                  "border-color": "var(--ui-border)",
+                  background: "var(--ui-surface-low)",
+                }}
+                onClick={() => props.onEnterRescueSession?.()}
+                disabled={busy()}
+              >
+                <ShieldAlert size={14} class="shrink-0" />
+                <span class="truncate">{props.messages.safeModeRescueSession}</span>
+              </button>
+            </Show>
           </div>
 
-          <button
-            type="button"
-            data-testid="safe-mode-exit"
-            class="inline-flex items-center gap-2 px-5 h-10 rounded-xl text-sm font-semibold cursor-pointer"
-            style={{
-              background: "var(--ui-primary)",
-              color: "var(--ui-on-primary)",
-            }}
-            onClick={props.onExitSafeMode}
+          <div
+            class="flex items-center justify-end border-t pt-4"
+            style={{ "border-color": "var(--ui-border)" }}
           >
-            <RefreshCw size={15} />
-            <span>{props.messages.safeModeExit}</span>
-          </button>
+            <button
+              type="button"
+              data-testid="safe-mode-exit"
+              class="inline-flex items-center justify-center gap-2 px-5 h-10 rounded-xl text-sm font-semibold cursor-pointer w-full sm:w-auto"
+              style={{
+                background: "var(--ui-primary)",
+                color: "var(--ui-on-primary)",
+              }}
+              onClick={props.onExitSafeMode}
+            >
+              <RefreshCw size={15} />
+              <span>{props.messages.safeModeExit}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

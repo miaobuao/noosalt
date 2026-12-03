@@ -593,15 +593,73 @@ export function DevicesPairingDialog(props: DevicesPairingDialogProps) {
           </>
         }
       >
-        <p class="text-sm leading-relaxed" style={{ color: "var(--ui-muted)" }}>
-          {confirmState()?.kind === "approve"
-            ? props.messages.approveDeviceBody
-            : confirmState()?.kind === "reject"
-              ? props.messages.rejectPairingBody
-              : confirmState()?.kind === "handover"
-                ? props.messages.takeoverHostBody
-                : props.messages.retireDeviceBody}
-        </p>
+        <div class="space-y-3">
+          <p class="text-sm leading-relaxed" style={{ color: "var(--ui-muted)" }}>
+            {confirmState()?.kind === "approve"
+              ? props.messages.approveDeviceBody
+              : confirmState()?.kind === "reject"
+                ? props.messages.rejectPairingBody
+                : confirmState()?.kind === "delete"
+                  ? props.messages.deletePairingBody
+                  : confirmState()?.kind === "handover"
+                    ? props.messages.takeoverHostBody
+                    : props.messages.retireDeviceBody}
+          </p>
+          <Show
+            when={
+              confirmState()?.kind === "approve" ||
+              confirmState()?.kind === "retire" ||
+              confirmState()?.kind === "reject" ||
+              confirmState()?.kind === "delete"
+            }
+          >
+            <div
+              data-testid="pairing-confirm-target-id"
+              class="rounded-xl border px-3.5 py-2.5 text-xs space-y-1.5"
+              style={{
+                background: "var(--ui-surface-low)",
+                "border-color": "var(--ui-border)",
+              }}
+            >
+              <Show
+                when={
+                  confirmState()?.kind === "approve"
+                    ? (confirmState() as { kind: "approve"; deviceHex: string }).deviceHex
+                    : confirmState()?.kind === "retire"
+                      ? (confirmState() as { kind: "retire"; deviceHex: string }).deviceHex
+                      : null
+                }
+              >
+                {(devHex) => (
+                  <div class="flex items-center justify-between gap-3">
+                    <span style={{ color: "var(--ui-muted)" }}>
+                      {props.messages.deviceIdLabel}
+                    </span>
+                    <span class="host-mono font-medium">{formatGroupedHex(devHex())}</span>
+                  </div>
+                )}
+              </Show>
+              <Show
+                when={
+                  confirmState()?.kind === "approve" ||
+                  confirmState()?.kind === "reject" ||
+                  confirmState()?.kind === "delete"
+                    ? (confirmState() as { ceremonyHex: string }).ceremonyHex
+                    : null
+                }
+              >
+                {(cerHex) => (
+                  <div class="flex items-center justify-between gap-3">
+                    <span style={{ color: "var(--ui-muted)" }}>
+                      {props.messages.pairingIdLabel}
+                    </span>
+                    <span class="host-mono font-medium">{formatGroupedHex(cerHex())}</span>
+                  </div>
+                )}
+              </Show>
+            </div>
+          </Show>
+        </div>
       </TopLayerDialog>
     </>
   );

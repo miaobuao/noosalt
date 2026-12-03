@@ -7,6 +7,7 @@ import type {
   SpaceMountBindingInput,
 } from "../transport/types.ts";
 import type { PackageApprovalRequest, PackageApprovalResult } from "./modalTypes.ts";
+import { describeCapability, resolveLocalizedAppName } from "./permissionLabels.ts";
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
 
 function isMountCapability(cap: string): boolean {
@@ -15,11 +16,22 @@ function isMountCapability(cap: string): boolean {
 
 function defaultSpaceBindingForMount(
   cap: string,
+  sourceSpaceHex: string | null | undefined,
   personalSpaceHex: string | null,
+  spaces: SpaceInfo[],
 ): SpaceBindingInfo {
   const pathPart = cap.replace(/^vfs:mount:(?:ro|rw):/, "");
   if (pathPart.startsWith("/data/.config/") && personalSpaceHex) {
     return { kind: "selected", spaceHexes: [personalSpaceHex] };
+  }
+  if (sourceSpaceHex && spaces.some((s) => s.spaceHex === sourceSpaceHex)) {
+    return { kind: "selected", spaceHexes: [sourceSpaceHex] };
+  }
+  if (personalSpaceHex && spaces.some((s) => s.spaceHex === personalSpaceHex)) {
+    return { kind: "selected", spaceHexes: [personalSpaceHex] };
+  }
+  if (spaces.length > 0) {
+    return { kind: "selected", spaceHexes: [spaces[0]!.spaceHex] };
   }
   return { kind: "all" };
 }
@@ -27,6 +39,7 @@ function defaultSpaceBindingForMount(
 export interface PackageApprovalDialogProps {
   request: PackageApprovalRequest | null;
   spaces: SpaceInfo[];
+  locale: "en" | "zh";
   messages: HostMessageDict;
   onResolve: (result: PackageApprovalResult | null) => void;
 }
@@ -46,10 +59,17 @@ export function PackageApprovalDialog(props: PackageApprovalDialogProps) {
     }
     const caps: Record<string, boolean> = {};
     const bindings: Record<string, SpaceBindingInfo> = {};
+    const existingGrants = new Set(req.summary.grantedCapabilities ?? []);
     for (const c of req.summary.requestedCapabilities) {
-      caps[c] = true;
+      const desc = describeCapability(c, props.locale);
+      caps[c] = req.isUpdate ? existingGrants.has(c) || !desc.highRisk : !desc.highRisk;
       if (isMountCapability(c)) {
-        bindings[c] = defaultSpaceBindingForMount(c, req.personalSpaceHex);
+        bindings[c] = defaultSpaceBindingForMount(
+          c,
+          req.summary.sourceSpaceHex,
+          req.personalSpaceHex,
+          props.spaces,
+        );
       }
     }
     setCheckedCaps(caps);
@@ -59,7 +79,7 @@ export function PackageApprovalDialog(props: PackageApprovalDialogProps) {
   const appDisplayName = () => {
     const s = props.request?.summary;
     if (!s) return "";
-    return s.name.en || Object.values(s.name)[0] || s.appId;
+    return resolveLocalizedAppName(s.name, props.locale, s.appId);
   };
 
   const toggleCap = (cap: string) => {
@@ -181,6 +201,7 @@ export function PackageApprovalDialog(props: PackageApprovalDialogProps) {
                   {(cap) => {
                     const checked = () => Boolean(checkedCaps()[cap]);
                     const binding = () => mountBindings()[cap] ?? { kind: "all" as const };
+                    const capDesc = () => describeCapability(cap, props.locale);
                     return (
                       <div
                         class="rounded-xl border p-3 space-y-2"
@@ -196,9 +217,30 @@ export function PackageApprovalDialog(props: PackageApprovalDialogProps) {
                             checked={checked()}
                             onChange={() => toggleCap(cap)}
                           />
-                          <span class="host-mono text-xs break-all" style={{ color: "var(--ui-ink)" }}>
-                            {cap}
-                          </span>
+                          <div class="min-w-0 flex-1 space-y-0.5">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="text-xs font-medium" style={{ color: "var(--ui-ink)" }}>
+                                {capDesc().label}
+                              </span>
+                              <Show when={capDesc().highRisk}>
+                                <span
+                                  class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                  style={{
+                                    background: "var(--ui-error-container)",
+                                    color: "var(--ui-on-error-container)",
+                                  }}
+                                >
+                                  {props.messages.highRiskOptionalBadge}
+                                </span>
+                              </Show>
+                            </div>
+                            <div
+                              class="host-mono text-[11px] break-all"
+                              style={{ color: "var(--ui-muted)" }}
+                            >
+                              {cap}
+                            </div>
+                          </div>
                         </label>
 
                         <Show when={checked() && isMountCapability(cap) && props.spaces.length > 0}>

@@ -1,5 +1,9 @@
-import { createEffect, createSignal, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import type { HostMessageDict } from "../i18n/en.ts";
+import type {
+  InvitationClaimedInfo,
+  PendingInvitationInfo,
+} from "../transport/types.ts";
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
 
 export interface CreateSpaceDialogProps {
@@ -103,7 +107,10 @@ export function CreateSpaceDialog(props: CreateSpaceDialogProps) {
 export interface JoinSpaceDialogProps {
   open: boolean;
   messages: HostMessageDict;
-  onSubmit: (bundleHex: string) => Promise<void>;
+  pendingInvitations?: PendingInvitationInfo[];
+  onSubmit: (bundleHex: string) => Promise<InvitationClaimedInfo | null>;
+  onDismissPending?: (invitationHex: string) => Promise<void>;
+  onRefreshPending?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -111,12 +118,15 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
   const [bundle, setBundle] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  const [notice, setNotice] = createSignal<string | null>(null);
 
   createEffect(() => {
     if (props.open) {
       setBundle("");
       setBusy(false);
       setError(null);
+      setNotice(null);
+      void props.onRefreshPending?.();
     }
   });
 
@@ -126,9 +136,22 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
     if (!clean || busy()) return;
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
-      await props.onSubmit(clean);
-      props.onClose();
+      const res = await props.onSubmit(clean);
+      if (!res || res.phase === "admitted") {
+        props.onClose();
+        return;
+      }
+      if (res.phase === "pendingHost") {
+        setBundle("");
+        const spaceHint = res.hintSpaceName ? ` (${res.hintSpaceName})` : "";
+        setNotice(`${props.messages.joinPendingHost}${spaceHint}`);
+        await props.onRefreshPending?.();
+      } else {
+        setError(props.messages.joinRejected);
+        await props.onRefreshPending?.();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -173,27 +196,123 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
         </>
       }
     >
-      <form id="join-space-form" class="space-y-3" onSubmit={handleSubmit}>
-        <textarea
-          rows={4}
-          autofocus
-          aria-label={props.messages.joinSpacePlaceholder}
-          placeholder={props.messages.joinSpacePlaceholder}
-          value={bundle()}
-          onInput={(e) => setBundle(e.currentTarget.value)}
-          class="w-full p-3 rounded-xl border text-xs host-mono resize-none"
-          style={{
-            background: "var(--ui-surface-low)",
-            "border-color": "var(--ui-border)",
-            color: "var(--ui-ink)",
-          }}
-        />
-        <Show when={error()}>
-          <p class="text-xs" style={{ color: "var(--ui-error)" }}>
-            {error()}
-          </p>
+      <div class="space-y-4">
+        <form id="join-space-form" class="space-y-3" onSubmit={handleSubmit}>
+          <textarea
+            rows={4}
+            autofocus
+            aria-label={props.messages.joinSpacePlaceholder}
+            placeholder={props.messages.joinSpacePlaceholder}
+            value={bundle()}
+            onInput={(e) => setBundle(e.currentTarget.value)}
+            class="w-full p-3 rounded-xl border text-xs host-mono resize-none"
+            style={{
+              background: "var(--ui-surface-low)",
+              "border-color": "var(--ui-border)",
+              color: "var(--ui-ink)",
+            }}
+          />
+          <Show when={notice()}>
+            <div
+              role="status"
+              data-testid="join-space-pending-notice"
+              class="rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
+              style={{
+                background: "var(--ui-primary-container)",
+                color: "var(--ui-on-primary-container)",
+              }}
+            >
+              {notice()}
+            </div>
+          </Show>
+          <Show when={error()}>
+            <div
+              role="alert"
+              data-testid="join-space-error"
+              class="rounded-xl px-3.5 py-2.5 text-xs leading-relaxed break-words"
+              style={{
+                background: "var(--ui-error-container)",
+                color: "var(--ui-on-error-container)",
+              }}
+            >
+              {error()}
+            </div>
+          </Show>
+        </form>
+
+        <Show when={(props.pendingInvitations?.length ?? 0) > 0}>
+          <div class="space-y-2 pt-1 border-t" style={{ "border-color": "var(--ui-border)" }}>
+            <div class="text-xs font-semibold" style={{ color: "var(--ui-muted)" }}>
+              {props.messages.pendingInvitationsTitle}
+            </div>
+            <div class="space-y-2 max-h-48 overflow-y-auto">
+              <For each={props.pendingInvitations ?? []}>
+                {(item) => (
+                  <div
+                    data-testid="pending-invitation-item"
+                    class="rounded-xl border px-3 py-2.5 flex items-center justify-between gap-3 text-xs"
+                    style={{
+                      background: "var(--ui-surface-low)",
+                      "border-color": "var(--ui-border)",
+                    }}
+                  >
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="font-medium truncate">
+                        {item.hintSpaceName || `${item.domainHex.slice(0, 12)}…`}
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <span
+                          class="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                          style={{
+                            background:
+                              item.phase === "rejected"
+                                ? "var(--ui-error-container)"
+                                : "var(--ui-primary-container)",
+                            color:
+                              item.phase === "rejected"
+                                ? "var(--ui-on-error-container)"
+                                : "var(--ui-on-primary-container)",
+                          }}
+                        >
+                          {item.phase === "rejected"
+                            ? props.messages.pendingInvitationRejected
+                            : props.messages.pendingInvitationWaiting}
+                        </span>
+                        <span class="host-mono" style={{ color: "var(--ui-muted)" }}>
+                          {item.invitationHex.slice(0, 8)}
+                        </span>
+                      </div>
+                    </div>
+                    <Show when={props.onDismissPending}>
+                      <button
+                        type="button"
+                        disabled={busy()}
+                        class="px-2.5 h-7 rounded-lg text-xs font-medium border shrink-0 cursor-pointer disabled:opacity-50"
+                        style={{
+                          "border-color": "var(--ui-border)",
+                          background: "var(--ui-surface)",
+                          color: "var(--ui-ink)",
+                        }}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await props.onDismissPending?.(item.invitationHex);
+                            await props.onRefreshPending?.();
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        {props.messages.dismissAction}
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </div>
         </Show>
-      </form>
+      </div>
     </TopLayerDialog>
   );
 }

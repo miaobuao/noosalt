@@ -5,11 +5,14 @@ import {
   type AccountsWorkspace,
   type ClientPreferences,
   type CommittedOpenInfo,
+  type DomainSyncProgressInfo,
   type HostAssetInfo,
   type HostBridge,
   HostClientError,
   type LaunchedProcessInfo,
   type LaunchedProcessSummary,
+  type NativeCommittedOpenResult,
+  type NativeSpawnedSurface,
   type NativeUiRpcRequest,
   type NodeStatus,
   type OpenTargetInfo,
@@ -166,6 +169,53 @@ export function HostStage(props: HostStageProps) {
   let globalShortcuts: GlobalShortcutSpec[] = [
     { id: "escape", key: "Escape", meta: false, ctrl: false, alt: false, shift: false },
   ];
+  const backCapablePids = new Set<number>();
+  let backSentinelArmed = false;
+
+  function readSafeAreaInsets(): { top: number; right: number; bottom: number; left: number } {
+    try {
+      const style = window.getComputedStyle(document.documentElement);
+      const parsePx = (prop: string): number => {
+        const raw = style.getPropertyValue(prop).trim();
+        const num = Number.parseFloat(raw);
+        return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
+      };
+      return {
+        top: parsePx("--host-sai-top"),
+        right: parsePx("--host-sai-right"),
+        bottom: parsePx("--host-sai-bottom"),
+        left: parsePx("--host-sai-left"),
+      };
+    } catch {
+      return { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+  }
+
+  function syncBackHistorySentinel(): void {
+    try {
+      const shouldArm = backCapablePids.size > 0;
+      if (shouldArm && !backSentinelArmed) {
+        window.history.pushState({ spacekernelBackGuard: true }, "", window.location.href);
+        backSentinelArmed = true;
+      } else if (!shouldArm) {
+        backSentinelArmed = false;
+      }
+    } catch {
+      // Ignore history restrictions in opaque/sandboxed frames.
+    }
+  }
+
+  function triggerSystemBack(): void {
+    if (disposed || props.inert || workbenchPid === null) return;
+    const grant = compositor.issueWmInteractiveGrant();
+    pushEventToPid(workbenchPid, "compositor-event", {
+      payload: {
+        kind: "system_back_triggered",
+        grantId: grant.id,
+        controlEpoch: compositor.getControlEpoch(),
+      },
+    });
+  }
 
   const webShell = new WebShellService(() => props.bridge.getManifest?.());
   const webHttpProxy = new WebHostHttpProxy();
@@ -189,7 +239,7 @@ export function HostStage(props: HostStageProps) {
     return {
       width,
       height,
-      safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+      safeArea: readSafeAreaInsets(),
       formFactor,
       viewportRevision: compositor.getViewportRevision(),
       controlEpoch: compositor.getControlEpoch(),
@@ -271,7 +321,7 @@ export function HostStage(props: HostStageProps) {
     const surface = surfacesByPid.get(pid);
     if (surface) {
       if (surface.mode === "tauri") {
-        void props.bridge.pushNativeEvent?.(pid, eventName, payload).catch(() => {});
+        void props.bridge.pushNativeEvent?.(props.nodeId, pid, eventName, payload).catch(() => {});
         return;
       }
       if (surface.port) {
@@ -361,6 +411,8 @@ export function HostStage(props: HostStageProps) {
     if (!existing) return;
     surfacesById.delete(surfaceId);
     surfacesByPid.delete(existing.pid);
+    backCapablePids.delete(existing.pid);
+    syncBackHistorySentinel();
     if (existing.attachNonce) {
       pendingWebByNonce.delete(existing.attachNonce);
     }
@@ -379,7 +431,7 @@ export function HostStage(props: HostStageProps) {
     existing.iframe.srcdoc = "";
     existing.iframe.remove();
     if (existing.mode === "tauri") {
-      await props.bridge.closeNativeSurface?.(existing.pid).catch(() => {});
+      await props.bridge.closeNativeSurface?.(props.nodeId, existing.pid).catch(() => {});
     }
   }
 
@@ -698,10 +750,70 @@ export function HostStage(props: HostStageProps) {
     stageRootEl.appendChild(iframe);
   }
 
-  async function handleChildOpened(args: {
-    callerPid: number;
-    committed: CommittedOpenInfo;
-  }): Promise<void> {
+  async function reclaimSpawnedGuiProcess(pid: number, isNative: boolean): Promise<void> {
+    if (isNative) {
+      await props.bridge.closeNativeSurface?.(props.nodeId, pid).catch(() => {});
+    }
+    await props.bridge.invoke("proc_kill", { nodeId: props.nodeId, pid }).catch(() => {});
+  }
+
+  async function mountGuiSurface(
+    spec:
+      | {
+          mode: "tauri";
+          surfaceId: string;
+          nativeSurface: NativeSpawnedSurface;
+          isWorkbench: boolean;
+          launchTarget?: OpenTargetInfo | null;
+        }
+      | {
+          mode: "web";
+          surfaceId: string;
+          process: LaunchedProcessInfo;
+          isWorkbench: boolean;
+          launchTarget?: OpenTargetInfo | null;
+        },
+  ): Promise<boolean> {
+    if (props.bridge.kind === "tauri" && spec.mode !== "tauri") {
+      await reclaimSpawnedGuiProcess(spec.process.pid, false);
+      throw new HostClientError(
+        "Internal",
+        "refusing to mount opaque srcdoc surface on native runtime",
+      );
+    }
+    if (disposed || !stageRootEl) {
+      const pid = spec.mode === "tauri" ? spec.nativeSurface.process.pid : spec.process.pid;
+      await reclaimSpawnedGuiProcess(pid, spec.mode === "tauri");
+      return false;
+    }
+    if (spec.mode === "tauri") {
+      await mountNativeSurface(
+        spec.surfaceId,
+        spec.nativeSurface.process,
+        spec.nativeSurface.launchUrl,
+        spec.nativeSurface.origin,
+        spec.isWorkbench,
+        spec.launchTarget,
+      );
+      return true;
+    }
+    await mountWebSurface(spec.surfaceId, spec.process, spec.isWorkbench, spec.launchTarget);
+    return true;
+  }
+
+  async function handleChildOpened(
+    args:
+      | {
+          kind: "web";
+          callerPid: number;
+          committed: CommittedOpenInfo;
+        }
+      | {
+          kind: "native";
+          callerPid: number;
+          committed: NativeCommittedOpenResult;
+        },
+  ): Promise<void> {
     const { callerPid, committed } = args;
     const isNew = committed.outcome.kind === "spawnedNew";
     let surfaceId: string;
@@ -709,20 +821,46 @@ export function HostStage(props: HostStageProps) {
     let procSummary: LaunchedProcessSummary;
 
     if (committed.outcome.kind === "spawnedNew") {
-      const launched = committed.outcome.value;
-      procSummary = summarizeProcess(launched);
-      surfaceId = `surf-${launched.pid}`;
-      instanceId = `inst-${launched.pid}`;
-      instanceIdBySurfaceId.set(surfaceId, instanceId);
-      surfaceIdByInstanceId.set(instanceId, surfaceId);
-      initialTargetBySurfaceId.set(surfaceId, committed.target);
-      await mountWebSurface(surfaceId, launched, false, committed.target);
+      if (args.kind === "native") {
+        const nativeSurface = args.committed.outcome.value as NativeSpawnedSurface;
+        procSummary = nativeSurface.process;
+        surfaceId = `surf-${procSummary.pid}`;
+        instanceId = `inst-${procSummary.pid}`;
+        instanceIdBySurfaceId.set(surfaceId, instanceId);
+        surfaceIdByInstanceId.set(instanceId, surfaceId);
+        initialTargetBySurfaceId.set(surfaceId, committed.target);
+        const mounted = await mountGuiSurface({
+          mode: "tauri",
+          surfaceId,
+          nativeSurface,
+          isWorkbench: false,
+          launchTarget: committed.target,
+        });
+        if (!mounted) return;
+      } else {
+        const launched = args.committed.outcome.value as LaunchedProcessInfo;
+        procSummary = summarizeProcess(launched);
+        surfaceId = `surf-${launched.pid}`;
+        instanceId = `inst-${launched.pid}`;
+        instanceIdBySurfaceId.set(surfaceId, instanceId);
+        surfaceIdByInstanceId.set(instanceId, surfaceId);
+        initialTargetBySurfaceId.set(surfaceId, committed.target);
+        const mounted = await mountGuiSurface({
+          mode: "web",
+          surfaceId,
+          process: launched,
+          isWorkbench: false,
+          launchTarget: committed.target,
+        });
+        if (!mounted) return;
+      }
     } else {
       const existing = surfacesByPid.get(committed.outcome.value.pid);
       if (!existing) return;
       surfaceId = existing.surfaceId;
       instanceId = instanceIdBySurfaceId.get(surfaceId) ?? `inst-${existing.pid}`;
       procSummary = existing.process;
+      existing.launchTarget = committed.target;
       initialTargetBySurfaceId.set(surfaceId, committed.target);
       pushEventToPid(existing.pid, "open-target", { target: committed.target });
     }
@@ -770,6 +908,8 @@ export function HostStage(props: HostStageProps) {
       webShell.invalidatePid(pid);
       webHttpProxy.abortAllForPid(pid);
       webAudio.cancel(pid);
+      backCapablePids.delete(pid);
+      syncBackHistorySentinel();
       if (workersByPid.has(pid)) {
         await workerPool.terminateWorker(pid, "process_killed");
       }
@@ -790,15 +930,51 @@ export function HostStage(props: HostStageProps) {
 
   async function broadcastSpacesChanged(): Promise<void> {
     const latestSpaces = await props.onSpacesDirty();
-    const wireSpaces = latestSpaces.map((s) => ({
-      spaceHex: s.spaceHex,
-      name: s.name,
-      role: s.role ?? "Viewer",
-      canWrite: s.role === "Owner" || s.role === "Manager" || s.role === "Editor",
-      isPersonal: s.isPersonal,
-      memberCount: s.memberCount,
-      syncState: "synced",
-    }));
+    let progressByDomain = new Map<string, DomainSyncProgressInfo>();
+    try {
+      const progress = (
+        await props.bridge.invoke<DomainSyncProgressInfo[]>("list_domain_sync_progress", {
+          nodeId: props.nodeId,
+        })
+      ).result;
+      progressByDomain = new Map(progress.map((p) => [p.domainHex.toLowerCase(), p]));
+    } catch {
+      progressByDomain = new Map();
+    }
+    const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const nodeReachable =
+      !browserOffline &&
+      ((props.nodeStatus?.connectedPeers ?? 0) > 0 || (props.nodeStatus?.addrs.length ?? 0) > 0);
+    const wireSpaces = latestSpaces.map((s) => {
+      const prog = progressByDomain.get(s.domainHex.toLowerCase());
+      let syncState: "synced" | "syncing" | "offline" | "idle" = "idle";
+      if (!nodeReachable) {
+        syncState = "offline";
+      } else if (
+        prog &&
+        (prog.phase === "syncingMetadata" ||
+          prog.phase === "syncingBodies" ||
+          prog.phase === "connecting")
+      ) {
+        syncState = "syncing";
+      } else if (prog && (prog.phase === "waitingPeer" || prog.phase === "waitingHost")) {
+        syncState = "offline";
+      } else if (
+        (props.nodeStatus?.connectedPeers ?? 0) > 0 ||
+        (s.isPersonal && s.memberCount <= 1)
+      ) {
+        syncState = "synced";
+      }
+      return {
+        spaceHex: s.spaceHex,
+        name: s.name,
+        role: s.role ?? "Viewer",
+        canWrite: s.role === "Owner" || s.role === "Manager" || s.role === "Editor",
+        isPersonal: s.isPersonal,
+        memberCount: s.memberCount,
+        syncState,
+      };
+    });
     for (const surface of surfacesByPid.values()) {
       if (surface.process.capabilities.includes("srv:connect:kernel.spaces.read@1")) {
         pushEventToPid(surface.pid, "spaces-changed", { spaces: wireSpaces });
@@ -821,6 +997,9 @@ export function HostStage(props: HostStageProps) {
       getWorkbenchPid: () => workbenchPid,
       getWorkspace: () => props.workspace,
       getPreferences: () => props.preferences,
+      getTokens: () => props.tokens,
+      getIsDark: () => props.isDark,
+      getAppEnv: () => props.appEnv,
       getEffectiveUiScale: () => props.effectiveUiScale,
       updatePreferences: props.onUpdatePreferences,
       getSpaces: () => props.spaces,
@@ -955,13 +1134,15 @@ export function HostStage(props: HostStageProps) {
       const instanceId = String(instanceObj.instanceId ?? surfaceId);
       if (nativeRes.launched) {
         procSummary = nativeRes.launched.process;
-        await mountNativeSurface(
+        const mounted = await mountGuiSurface({
+          mode: "tauri",
           surfaceId,
-          procSummary,
-          nativeRes.launched.launchUrl,
-          nativeRes.launched.origin,
-          false,
-        );
+          nativeSurface: nativeRes.launched,
+          isWorkbench: false,
+        });
+        if (!mounted) {
+          throw new HostClientError("Cancelled", "host stage disposed during launch");
+        }
       } else {
         reusedExisting = true;
         const existing = surfacesById.get(surfaceId);
@@ -1017,7 +1198,15 @@ export function HostStage(props: HostStageProps) {
 
     if (res.launched) {
       procSummary = summarizeProcess(res.launched);
-      await mountWebSurface(surfaceId, res.launched, false);
+      const mounted = await mountGuiSurface({
+        mode: "web",
+        surfaceId,
+        process: res.launched,
+        isWorkbench: false,
+      });
+      if (!mounted) {
+        throw new HostClientError("Cancelled", "host stage disposed during launch");
+      }
     } else {
       reusedExisting = true;
       const existing = surfacesById.get(surfaceId);
@@ -1262,6 +1451,13 @@ export function HostStage(props: HostStageProps) {
       return null;
     }
     if (method === "compositor.setCanHandleBack" || method === "nav.setCanGoBack") {
+      const canHandle = Boolean(params.canHandle ?? params.canGoBack ?? params.enabled);
+      if (canHandle) {
+        backCapablePids.add(callerPid);
+      } else {
+        backCapablePids.delete(callerPid);
+      }
+      syncBackHistorySentinel();
       return null;
     }
     if (method === "window.setMeta") {
@@ -1624,15 +1820,14 @@ export function HostStage(props: HostStageProps) {
         isDark: props.isDark,
         env: props.appEnv,
       });
-      if (disposed) return;
+      const mounted = await mountGuiSurface({
+        mode: "tauri",
+        surfaceId: CompositorStateMachine.SEAT_WM,
+        nativeSurface: spawned,
+        isWorkbench: true,
+      });
+      if (!mounted) return;
       workbenchPid = spawned.process.pid;
-      await mountNativeSurface(
-        CompositorStateMachine.SEAT_WM,
-        spawned.process,
-        spawned.launchUrl,
-        spawned.origin,
-        true,
-      );
     } else {
       const wb = (
         await props.bridge.invoke<LaunchedProcessInfo>("proc_spawn_workbench", {
@@ -1640,9 +1835,14 @@ export function HostStage(props: HostStageProps) {
           target: targetKind,
         })
       ).result;
-      if (disposed) return;
+      const mounted = await mountGuiSurface({
+        mode: "web",
+        surfaceId: CompositorStateMachine.SEAT_WM,
+        process: wb,
+        isWorkbench: true,
+      });
+      if (!mounted) return;
       workbenchPid = wb.pid;
-      await mountWebSurface(CompositorStateMachine.SEAT_WM, wb, true);
     }
   }
 
@@ -1691,6 +1891,19 @@ export function HostStage(props: HostStageProps) {
       pushViewportChanged();
     };
     window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    window.visualViewport?.addEventListener("resize", onResize);
+
+    const onPopState = () => {
+      if (backCapablePids.size === 0) {
+        backSentinelArmed = false;
+        return;
+      }
+      backSentinelArmed = false;
+      triggerSystemBack();
+      syncBackHistorySentinel();
+    };
+    window.addEventListener("popstate", onPopState);
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (disposed || props.inert || workbenchPid === null) return;
@@ -1752,6 +1965,18 @@ export function HostStage(props: HostStageProps) {
     void (async () => {
       if (props.bridge.kind === "tauri" && props.bridge.onNativeUiRpc) {
         unlistenNativeUiRpc = await props.bridge.onNativeUiRpc((req: NativeUiRpcRequest) => {
+          if (req.nodeId !== undefined && req.nodeId !== props.nodeId) {
+            return;
+          }
+          if (disposed) {
+            void props.bridge.replyNativeUiRpc?.({
+              requestId: req.requestId,
+              ok: false,
+              errorCode: "Cancelled",
+              errorMessage: "host stage disposed",
+            });
+            return;
+          }
           void (async () => {
             try {
               const result = await dispatchSurfaceRpc(
@@ -1822,6 +2047,9 @@ export function HostStage(props: HostStageProps) {
       clearInterval(containerSweepTimer);
       window.removeEventListener("message", onWindowMessage);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+      window.visualViewport?.removeEventListener("resize", onResize);
+      window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeyDown);
       unlistenNativeUiRpc?.();
       unsubEvents?.();
