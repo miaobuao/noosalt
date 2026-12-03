@@ -17,7 +17,7 @@ export interface ExtractedMotionVideo {
 }
 
 export type ImageAspectClass = "normal" | "tall" | "wide" | "tiny";
-export type MediaKind = "image" | "video" | "unsupported";
+export type MediaKind = "image" | "video" | "audio" | "unsupported";
 export type BackdropMode = "auto" | "dark" | "light";
 
 export type MediaFileCategory =
@@ -53,7 +53,6 @@ export const MAX_INLINE_IMAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_INLINE_VIDEO_BYTES = 64 * 1024 * 1024;
 export const MAX_INLINE_TEXT_BYTES = 256 * 1024;
 export const MAX_VIEWER_IMAGE_BYTES = 64 * 1024 * 1024;
-export const MAX_VIEWER_VIDEO_BYTES = 128 * 1024 * 1024;
 export const MAX_IMAGE_DIMENSION_PX = 65_535;
 
 export const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -79,7 +78,17 @@ export const VIDEO_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".avi": "video/x-msvideo",
 };
 
-const AUDIO_EXTS = new Set([".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus"]);
+export const AUDIO_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".wav": "audio/wav",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".opus": "audio/ogg",
+};
+const AUDIO_EXTS = new Set(Object.keys(AUDIO_MIME_BY_EXT));
 const MARKDOWN_EXTS = new Set([".md", ".markdown", ".mdx"]);
 const PDF_EXTS = new Set([".pdf"]);
 const DOCUMENT_EXTS = new Set([
@@ -276,6 +285,14 @@ export function isVideoFileName(fileName: string): boolean {
   return getVideoMimeType(fileName) !== null;
 }
 
+export function getAudioMimeType(fileName: string): string | null {
+  return AUDIO_MIME_BY_EXT[fileExtOf(fileName)] ?? null;
+}
+
+export function isAudioFileName(fileName: string): boolean {
+  return getAudioMimeType(fileName) !== null;
+}
+
 export function resolveMediaSpec(
   name: string,
   mimeHint?: string | null,
@@ -287,12 +304,18 @@ export function resolveMediaSpec(
   if (VIDEO_MIME_BY_EXT[ext]) {
     return { kind: "video", mime: VIDEO_MIME_BY_EXT[ext] };
   }
+  if (AUDIO_MIME_BY_EXT[ext]) {
+    return { kind: "audio", mime: AUDIO_MIME_BY_EXT[ext] };
+  }
   const cleanMime = String(mimeHint || "").trim().toLowerCase().split(";")[0] ?? "";
   if (cleanMime.startsWith("image/")) {
     return { kind: "image", mime: cleanMime };
   }
   if (cleanMime.startsWith("video/")) {
     return { kind: "video", mime: cleanMime };
+  }
+  if (cleanMime.startsWith("audio/")) {
+    return { kind: "audio", mime: cleanMime };
   }
   return { kind: "unsupported", mime: cleanMime || "application/octet-stream" };
 }

@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@spacekernel/ui": "workspace:*",
+    "mp4box": "^2.6.0",
     "photoswipe": "5.4.4",
     "solid-js": "1.9.20"
   }

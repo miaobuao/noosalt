@@ -55,6 +55,7 @@ export {
   MessageSquare as MessageSquareIcon,
   Minimize2 as CompressIcon,
   MoveHorizontal as MoveHorizontalIcon,
+  Music as MusicIcon,
   Package as PackageIcon,
   PanelLeftClose as PanelLeftCloseIcon,
   PanelLeftOpen as PanelLeftOpenIcon,

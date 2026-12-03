@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  StreamingMediaError,
+  attachStreamingMedia,
+  bufferedAheadSeconds,
   buildImageTransformCss,
+  buildMp4TrackMime,
   classifyFileCategory,
   classifyImageAspect,
   computeBubbleImageBox,
@@ -12,11 +16,14 @@ import {
   formatAspectRatioLabel,
   formatMediaBytes,
   formatShutterSpeed,
+  getAudioMimeType,
   getFileFormatLabel,
   getImageMimeType,
+  isAudioFileName,
   isImageFileName,
   isInlinePreviewableFile,
   isMotionPhotoBytes,
+  isTimeBuffered,
   isVideoFileName,
   looksTextualBytes,
   nextBackdropMode,
@@ -24,6 +31,8 @@ import {
   parseImageDimensionsFromBytes,
   resolveMediaSpec,
   sanitizeImageMeta,
+  selectMp4Tracks,
+  sniffStreamContainer,
   suggestMotionVideoFileName,
 } from "../src/index.ts";
 
@@ -456,4 +465,164 @@ test("computeRgbaHistogram calculates RGB/Luma bins, tonal percentages, and alph
   assert.equal(hist.luma[54], 1); // 0.2126 * 255 ≈ 54
   assert.equal(hist.shadowPct, 67);
   assert.equal(hist.highlightPct, 33);
+});
+
+test("resolveMediaSpec & audio helpers recognize audio extensions and MIME hints", () => {
+  assert.equal(getAudioMimeType("track.mp3"), "audio/mpeg");
+  assert.equal(getAudioMimeType("voice.m4a"), "audio/mp4");
+  assert.equal(getAudioMimeType("master.FLAC"), "audio/flac");
+  assert.equal(isAudioFileName("podcast.opus"), true);
+  assert.equal(isAudioFileName("clip.mp4"), false);
+  assert.deepEqual(resolveMediaSpec("song.mp3"), { kind: "audio", mime: "audio/mpeg" });
+  assert.deepEqual(resolveMediaSpec("lossless.flac"), { kind: "audio", mime: "audio/flac" });
+  assert.deepEqual(resolveMediaSpec("memo", "audio/ogg; codecs=opus"), {
+    kind: "audio",
+    mime: "audio/ogg",
+  });
+});
+
+test("sniffStreamContainer, selectMp4Tracks, and buffer range helpers behave accurately", () => {
+  const ftyp = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  assert.equal(sniffStreamContainer(ftyp, "application/octet-stream"), "mp4");
+
+  const webmHdr = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d, // "webm"
+  ]);
+  assert.equal(sniffStreamContainer(webmHdr, "video/webm"), "webm");
+
+  const mkvHdr = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x88,
+    0x6d, 0x61, 0x74, 0x72, 0x6f, 0x73, 0x6b, 0x61, // "matroska"
+  ]);
+  assert.equal(sniffStreamContainer(mkvHdr, "video/x-matroska"), "other");
+  assert.equal(sniffStreamContainer(new Uint8Array([0x49, 0x44, 0x33]), "audio/mpeg"), "mp3");
+
+  assert.equal(
+    buildMp4TrackMime({ codec: "avc1.64001f", type: "video" }),
+    'video/mp4; codecs="avc1.64001f"',
+  );
+  assert.equal(
+    buildMp4TrackMime({ codec: "mp4a.40.2", type: "audio" }),
+    'audio/mp4; codecs="mp4a.40.2"',
+  );
+
+  const selected = selectMp4Tracks(
+    {
+      videoTracks: [
+        { id: 1, codec: "hev1.bad", type: "video" },
+        { id: 2, codec: "avc1.64001f", type: "video" },
+      ],
+      audioTracks: [{ id: 3, codec: "mp4a.40.2", type: "audio" }],
+    },
+    (mime) => mime.includes("avc1") || mime.includes("mp4a"),
+  );
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0].track.id, 2);
+  assert.equal(selected[1].track.id, 3);
+
+  const ranges = {
+    length: 2,
+    start: (i) => (i === 0 ? 0 : 40),
+    end: (i) => (i === 0 ? 15 : 65),
+  };
+  assert.equal(bufferedAheadSeconds(ranges, 5), 10);
+  assert.equal(bufferedAheadSeconds(ranges, 25), 0);
+  assert.equal(isTimeBuffered(ranges, 10), true);
+  assert.equal(isTimeBuffered(ranges, 25), false);
+  assert.equal(isTimeBuffered(ranges, 50), true);
+});
+
+test("attachStreamingMedia uses Native 206 URL fast-path, Web small Blob, and fails cleanly on huge unstreamable MKV", async () => {
+  const closedHandles = [];
+  const makeFakeEl = () => ({
+    src: "",
+    srcObject: null,
+    paused: false,
+    pause() {
+      this.paused = true;
+    },
+    removeAttribute(attr) {
+      if (attr === "src") this.src = "";
+    },
+    load() {},
+  });
+
+  // 1. Native HTTP 206 fast-path keeps handle open until dispose(), then closes it.
+  const nativeEl = makeFakeEl();
+  const nativeSession = await attachStreamingMedia({
+    vfs: {
+      open: async () => 42,
+      getReadUrl: async (id) => `http://127.0.0.1:45555/_spacekernel/vfs-media/tok/${id}`,
+      readRange: async () => ({ data: new Uint8Array([0]), totalSize: 2_500_000_000, eof: false }),
+      close: async (id) => {
+        closedHandles.push(id);
+      },
+    },
+    path: "/open/h1/movie.mkv",
+    mime: "video/x-matroska",
+    mediaEl: nativeEl,
+  });
+  assert.equal(nativeSession.mode, "native-http");
+  assert.equal(nativeSession.totalSize, 2_500_000_000);
+  assert.equal(nativeEl.src, "http://127.0.0.1:45555/_spacekernel/vfs-media/tok/42");
+  assert.deepEqual(closedHandles, []);
+  nativeSession.dispose();
+  assert.deepEqual(closedHandles, [42]);
+  assert.equal(nativeEl.src, "");
+
+  // 2. Web small audio file uses Blob path and closes handle immediately.
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  const revoked = [];
+  URL.createObjectURL = () => "blob:test-audio-1";
+  URL.revokeObjectURL = (u) => revoked.push(u);
+  try {
+    const audioEl = makeFakeEl();
+    const audioBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00]);
+    const audioSession = await attachStreamingMedia({
+      vfs: {
+        open: async () => 7,
+        getReadUrl: async () => null,
+        readRange: async () => ({ data: audioBytes, totalSize: audioBytes.byteLength, eof: true }),
+        close: async (id) => {
+          closedHandles.push(id);
+        },
+      },
+      path: "/open/h2/clip.wav",
+      mime: "audio/wav",
+      mediaEl: audioEl,
+    });
+    assert.equal(audioSession.mode, "blob");
+    assert.equal(audioEl.src, "blob:test-audio-1");
+    assert.deepEqual(closedHandles, [42, 7]);
+    audioSession.dispose();
+    assert.deepEqual(revoked, ["blob:test-audio-1"]);
+  } finally {
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+
+  // 3. Web huge non-MSE Matroska file fails cleanly with STREAM_UNSUPPORTED and closes handle.
+  const mkvHdr = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x88,
+    0x6d, 0x61, 0x74, 0x72, 0x6f, 0x73, 0x6b, 0x61,
+  ]);
+  await assert.rejects(
+    () =>
+      attachStreamingMedia({
+        vfs: {
+          open: async () => 99,
+          getReadUrl: async () => null,
+          readRange: async () => ({ data: mkvHdr, totalSize: 300 * 1024 * 1024, eof: false }),
+          close: async (id) => {
+            closedHandles.push(id);
+          },
+        },
+        path: "/open/h3/huge.mkv",
+        mime: "video/x-matroska",
+        mediaEl: makeFakeEl(),
+      }),
+    (err) => err instanceof StreamingMediaError && err.code === "STREAM_UNSUPPORTED",
+  );
+  assert.deepEqual(closedHandles, [42, 7, 99]);
 });
