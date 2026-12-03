@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
     VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
-    VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
+    VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy, VfsWriteStream,
 };
 
 /// Enforces strict read-only semantics on any underlying backend.
@@ -74,6 +74,14 @@ impl VfsBackend for ReadOnlyBackend {
         len: u64,
     ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
         self.inner.read_range(path, offset, len)
+    }
+
+    fn begin_write_stream<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
     }
 
     fn write_cas<'a>(
@@ -262,6 +270,19 @@ impl VfsBackend for SubtreeBackend {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read_range(&full, offset, len).await
+        })
+    }
+
+    fn begin_write_stream<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path);
+            self.inner
+                .begin_write_stream(&full, expected_version_hex)
+                .await
         })
     }
 
@@ -498,6 +519,9 @@ impl VfsBackend for SingleFileBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 },
+                Err(VfsError::NotFound) if self.writable => {
+                    return Ok(Vec::new());
+                }
                 Err(e) => return Err(e),
             };
             Ok(vec![entry])
@@ -565,6 +589,27 @@ impl VfsBackend for SingleFileBackend {
                 return Err(VfsError::NotFound);
             }
             self.inner.read_range(&self.target_path, offset, len).await
+        })
+    }
+
+    fn begin_write_stream<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            self.inner
+                .begin_write_stream(&self.target_path, expected_version_hex)
+                .await
         })
     }
 

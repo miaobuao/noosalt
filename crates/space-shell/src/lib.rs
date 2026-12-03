@@ -273,6 +273,14 @@ cat /space/docs/list.txt /space/docs/out.txt
             ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
                 self.0.read(path)
             }
+            fn read_range<'a>(
+                &'a self,
+                path: &'a VfsPath,
+                offset: u64,
+                len: u64,
+            ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+                self.0.read_range(path, offset, len)
+            }
             fn write<'a>(
                 &'a self,
                 _path: &'a VfsPath,

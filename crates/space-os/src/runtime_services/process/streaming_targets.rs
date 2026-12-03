@@ -1,20 +1,15 @@
-use std::sync::Arc;
-
-use peer_fabric::{BlobWriteSessionId, SpaceId};
-use space_vfs::{VfsError, VfsPath, VfsSegment};
+use space_vfs::{VfsError, VfsPath, VfsWriteStream};
 
 use super::AppProcess;
-use crate::vfs::{SpaceStreamingWriteTarget, SpaceVfsBackend};
-
-pub const SAVE_AS_HEADER_SNIFF_BYTES: usize = 4096;
 
 pub enum ProcessStreamingWriteTarget {
-    Space {
-        space_backend: Arc<SpaceVfsBackend>,
-        stream: Box<SpaceStreamingWriteTarget>,
+    /// Direct bounded-memory stream (Space encrypted chunk pipeline or Plan 9 `HostFileBackend`).
+    Stream {
+        stream: Box<dyn VfsWriteStream>,
         mount_revocation_epoch: u64,
     },
-    NonSpaceBuffered {
+    /// Small-backend fallback (`/local`, `/var`, `MemoryBackend`) bounded by `max_small_buffered_bytes`.
+    SmallBuffered {
         vfs_path: VfsPath,
         mount_revocation_epoch: u64,
         buffer: Vec<u8>,
@@ -24,21 +19,14 @@ pub enum ProcessStreamingWriteTarget {
 impl ProcessStreamingWriteTarget {
     pub fn mount_revocation_epoch(&self) -> u64 {
         match self {
-            Self::Space {
+            Self::Stream {
                 mount_revocation_epoch,
                 ..
             }
-            | Self::NonSpaceBuffered {
+            | Self::SmallBuffered {
                 mount_revocation_epoch,
                 ..
             } => *mount_revocation_epoch,
-        }
-    }
-
-    pub fn session_id(&self) -> Option<BlobWriteSessionId> {
-        match self {
-            Self::Space { stream, .. } => Some(stream.session_id()),
-            Self::NonSpaceBuffered { .. } => None,
         }
     }
 
@@ -46,19 +34,11 @@ impl ProcessStreamingWriteTarget {
         &mut self,
         offset: u64,
         chunk: &[u8],
-        max_non_space_bytes: usize,
+        max_small_buffered_bytes: usize,
     ) -> Result<(), VfsError> {
         match self {
-            Self::Space {
-                space_backend,
-                stream,
-                ..
-            } => {
-                space_backend
-                    .feed_streaming_write_chunk(stream, chunk)
-                    .await
-            }
-            Self::NonSpaceBuffered { buffer, .. } => {
+            Self::Stream { stream, .. } => stream.write_chunk(offset, chunk).await,
+            Self::SmallBuffered { buffer, .. } => {
                 if offset != buffer.len() as u64 {
                     return Err(VfsError::Conflict);
                 }
@@ -66,9 +46,9 @@ impl ProcessStreamingWriteTarget {
                     .len()
                     .checked_add(chunk.len())
                     .ok_or_else(|| VfsError::InvalidInput("write exceeds size limit".into()))?;
-                if next_len > max_non_space_bytes {
+                if next_len > max_small_buffered_bytes {
                     return Err(VfsError::InvalidInput(
-                        "non-space write exceeds maximum buffer size".into(),
+                        "buffered write exceeds maximum small-backend limit".into(),
                     ));
                 }
                 buffer.extend_from_slice(chunk);
@@ -88,15 +68,8 @@ impl ProcessStreamingWriteTarget {
             return Err(err);
         }
         match self {
-            Self::Space {
-                space_backend,
-                stream,
-                ..
-            } => space_backend
-                .commit_streaming_write(*stream)
-                .await
-                .map(Some),
-            Self::NonSpaceBuffered {
+            Self::Stream { stream, .. } => stream.commit().await,
+            Self::SmallBuffered {
                 vfs_path, buffer, ..
             } => {
                 proc_ref.namespace.write(&vfs_path, &buffer).await?;
@@ -108,36 +81,8 @@ impl ProcessStreamingWriteTarget {
     /// Consumes this streaming target by value to abort it, preventing post-abort reuse.
     pub async fn abort(self) -> Result<(), VfsError> {
         match self {
-            Self::Space {
-                space_backend,
-                stream,
-                ..
-            } => space_backend.abort_streaming_write(*stream).await,
-            Self::NonSpaceBuffered { .. } => Ok(()),
+            Self::Stream { stream, .. } => stream.abort().await,
+            Self::SmallBuffered { .. } => Ok(()),
         }
-    }
-}
-
-pub struct SaveAsStreamTarget {
-    pub target_space: SpaceId,
-    pub space_backend: Arc<SpaceVfsBackend>,
-    pub target_space_path: VfsPath,
-    pub file_name: VfsSegment,
-    pub stream: SpaceStreamingWriteTarget,
-    pub header_preview: Vec<u8>,
-}
-
-impl SaveAsStreamTarget {
-    pub fn capture_header_bytes(&mut self, chunk: &[u8]) {
-        if self.header_preview.len() >= SAVE_AS_HEADER_SNIFF_BYTES {
-            return;
-        }
-        let remaining = SAVE_AS_HEADER_SNIFF_BYTES - self.header_preview.len();
-        let take = remaining.min(chunk.len());
-        self.header_preview.extend_from_slice(&chunk[..take]);
-    }
-
-    pub async fn abort(self) -> Result<(), VfsError> {
-        self.space_backend.abort_streaming_write(self.stream).await
     }
 }

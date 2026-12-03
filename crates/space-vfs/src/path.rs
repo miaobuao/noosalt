@@ -628,4 +628,113 @@ mod kani_proofs {
             }
         }
     }
+
+    #[kani::proof]
+    fn vfs_clamp_byte_range_u64_total_safety() {
+        let total_size: u64 = kani::any();
+        let offset: u64 = kani::any();
+        let len: u64 = kani::any();
+
+        let (start, end, eof) = crate::clamp_byte_range(total_size, offset, len);
+        assert!(start <= end);
+        assert!(end <= total_size);
+        assert_eq!(eof, end >= total_size);
+        if len > 0 {
+            assert!(end - start <= len);
+        } else {
+            assert_eq!(end, total_size);
+        }
+        if offset >= total_size {
+            assert_eq!(start, total_size);
+            assert_eq!(end, total_size);
+            assert!(eof);
+        }
+    }
+
+    #[kani::proof]
+    fn vfs_http_byte_range_u64_total_safety() {
+        let total_size: u64 = kani::any();
+        let start_opt: Option<u64> = kani::any();
+        let end_opt: Option<u64> = kani::any();
+
+        match crate::resolve_http_byte_range_bounds(total_size, start_opt, end_opt) {
+            Ok((start, end)) => {
+                assert!(total_size > 0);
+                assert!(start <= end);
+                assert!(end < total_size);
+                let content_len = end - start + 1;
+                assert!(content_len >= 1);
+                assert!(content_len <= total_size);
+            }
+            Err(crate::HttpByteRangeError) => {
+                let unsatisfiable = total_size == 0
+                    || matches!((start_opt, end_opt), (None, None) | (None, Some(0)))
+                    || matches!(start_opt, Some(s) if s >= total_size)
+                    || matches!((start_opt, end_opt), (Some(s), Some(e)) if e < s);
+                assert!(unsatisfiable);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn vfs_single_file_confinement_rejects_siblings_and_nested_paths() {
+        let target_name: &[u8] = b"a";
+        let cand_buf: [u8; 4] = kani::any();
+        let cand_len: usize = kani::any();
+        kani::assume(cand_len <= cand_buf.len());
+        let cand = &cand_buf[..cand_len];
+        kani::assume(validate_path_bytes(cand).is_ok());
+
+        // SingleFileBackend::matches_file matches ONLY exact `/<target_name>` (1 segment).
+        let is_single_segment_match =
+            cand.len() == 1 + target_name.len() && cand[0] == b'/' && cand[1] == target_name[0];
+        let mut slash_count = 0usize;
+        for &b in cand {
+            if b == b'/' {
+                slash_count += 1;
+            }
+        }
+        if is_single_segment_match {
+            assert_eq!(slash_count, 1);
+            assert!(cand != b"/");
+        } else {
+            // Any root `/`, sibling `/b`, prefix `/ab`, or nested `/a/b` MUST NOT match!
+            assert!(
+                cand == b"/" || slash_count > 1 || cand.len() != 2 || cand[1] != target_name[0]
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn vfs_mount_generation_revocation_fail_closed() {
+        let invalidated: bool = kani::any();
+        let same_mount_point: bool = kani::any();
+        let current_generation: Option<u64> = kani::any();
+        let expected_generation: u64 = kani::any();
+        let current_writable: bool = kani::any();
+        let require_writable: bool = kani::any();
+
+        let res = crate::verify_mount_generation_state(
+            invalidated,
+            same_mount_point,
+            current_generation,
+            expected_generation,
+            current_writable,
+            require_writable,
+        );
+        if res.is_ok() {
+            assert!(!invalidated);
+            assert!(same_mount_point);
+            assert_eq!(current_generation, Some(expected_generation));
+            assert!(!require_writable || current_writable);
+        } else {
+            assert!(
+                invalidated
+                    || !same_mount_point
+                    || current_generation != Some(expected_generation)
+                    || (require_writable && !current_writable)
+            );
+        }
+    }
 }

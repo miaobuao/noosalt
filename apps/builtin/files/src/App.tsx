@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   SLOT_WORKBENCH_BACKDROP,
+  isSpaceKernelError,
   localizeError,
   setHostBackdropViaService,
   spacekernel,
@@ -12,9 +13,11 @@ import {
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import {
+  DownloadIcon,
   EmptyState,
   FilePlusIcon,
   FolderIcon,
+  FolderInputIcon,
   FolderPlusIcon,
   LayoutGridIcon,
   ListIcon,
@@ -91,6 +94,7 @@ import {
   snapshotDataTransfer,
 } from "./upload/dropExtract";
 import {
+  collectVfsDirectoryEntries,
   runUploadBatch,
   type ConflictResolution,
   type UploadConflictInfo,
@@ -1030,10 +1034,19 @@ export function App() {
     }
   }
 
+  async function revokePickedHandles(handleIds: string[]) {
+    for (const handleId of handleIds) {
+      await spacekernel.permissions
+        .revoke({ kind: "handle", handleId })
+        .catch(() => {});
+    }
+  }
+
   async function importViaHost() {
     if (!canWrite()) return;
     try {
       const picked = await spacekernel.portal.pick({
+        intent: "open",
         kind: "file",
         source: "device",
         multiple: true,
@@ -1041,17 +1054,85 @@ export function App() {
       if (!Array.isArray(picked) || picked.length === 0) return;
       const targetDir = cwd();
       const targetLabel = labelForDir(targetDir);
+      const handleIds = picked.map((p) => p.handleId).filter(Boolean);
       const sources: UploadSource[] = [];
       for (const item of picked) {
         if (!item || !item.displayName || !isValidVfsSegment(item.displayName)) continue;
-        const bytes = await spacekernel.vfs.readBytes(item.path);
+        let size = typeof item.size === "number" && item.size >= 0 ? item.size : 0;
+        if (size === 0) {
+          const st = await spacekernel.vfs.stat(item.path).catch(() => null);
+          if (st?.kind === "File" && typeof st.size === "number" && st.size >= 0) {
+            size = st.size;
+          }
+        }
         sources.push({
-          kind: "bytes",
+          kind: "vfs",
           relativePath: item.displayName,
-          bytes,
+          sourcePath: item.path,
+          size,
         });
       }
-      if (sources.length === 0) return;
+      if (sources.length === 0) {
+        await revokePickedHandles(handleIds);
+        return;
+      }
+
+      enqueueUpload(async () => {
+        try {
+          clearDismissTimer();
+          setUploadExpanded(false);
+          const id = nextUploadId++;
+          const ac = new AbortController();
+          activeUploadAbort = ac;
+          setUploadProgress({
+            id,
+            phase: "uploading",
+            targetDir,
+            targetLabel,
+            totalFiles: sources.length,
+            completedFiles: 0,
+            skippedFiles: 0,
+            failedFiles: 0,
+            totalDirs: 0,
+            createdDirs: 0,
+            totalBytes: sources.reduce(
+              (sum, s) => sum + (s.kind === "vfs" ? s.size : 0),
+              0,
+            ),
+            uploadedBytes: 0,
+            handledBytes: 0,
+            currentName: "",
+            errors: [],
+            tasks: [],
+          });
+          await executeUploadBatch(id, ac, targetDir, targetLabel, [], sources);
+        } finally {
+          await revokePickedHandles(handleIds);
+        }
+      });
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        await showError(err);
+      }
+    }
+  }
+
+  async function importFolderViaHost() {
+    if (!canWrite()) return;
+    try {
+      const picked = await spacekernel.portal.pick({
+        intent: "open",
+        kind: "directory",
+        source: "device",
+      });
+      const rootHandle = picked[0];
+      if (!rootHandle || !rootHandle.path) return;
+      const targetDir = cwd();
+      const targetLabel = labelForDir(targetDir);
+      const folderName =
+        rootHandle.displayName && isValidVfsSegment(rootHandle.displayName)
+          ? rootHandle.displayName
+          : "";
 
       enqueueUpload(async () => {
         clearDismissTimer();
@@ -1061,30 +1142,334 @@ export function App() {
         activeUploadAbort = ac;
         setUploadProgress({
           id,
-          phase: "uploading",
+          phase: "scanning",
           targetDir,
           targetLabel,
-          totalFiles: sources.length,
+          totalFiles: 0,
           completedFiles: 0,
           skippedFiles: 0,
           failedFiles: 0,
           totalDirs: 0,
           createdDirs: 0,
-          totalBytes: sources.reduce(
-            (sum, s) => sum + (s.kind === "bytes" ? s.bytes.byteLength : 0),
-            0,
-          ),
+          totalBytes: 0,
           uploadedBytes: 0,
           handledBytes: 0,
-          currentName: "",
+          currentName: folderName || rootHandle.displayName,
           errors: [],
           tasks: [],
         });
-        await executeUploadBatch(id, ac, targetDir, targetLabel, [], sources);
+        try {
+          const collected = await collectVfsDirectoryEntries(
+            spacekernel.vfs,
+            rootHandle.path,
+            folderName,
+            ac.signal,
+            (fileCount, dirCount) => {
+              setUploadProgress((cur) =>
+                cur && cur.id === id
+                  ? { ...cur, totalFiles: fileCount, totalDirs: dirCount }
+                  : cur,
+              );
+            },
+          );
+          if (ac.signal.aborted) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id ? { ...cur, phase: "cancelled" } : cur,
+            );
+            return;
+          }
+          if (collected.files.length === 0 && collected.directories.length === 0) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id
+                ? {
+                    ...cur,
+                    phase: "error",
+                    errors: [{ path: "", message: dict().uploadNoReadableFiles }],
+                  }
+                : cur,
+            );
+            return;
+          }
+          await executeUploadBatch(
+            id,
+            ac,
+            targetDir,
+            targetLabel,
+            collected.directories,
+            collected.files,
+          );
+        } catch (err) {
+          if (ac.signal.aborted || isSpaceKernelError(err, "Cancelled")) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id ? { ...cur, phase: "cancelled" } : cur,
+            );
+          } else {
+            setUploadProgress((cur) =>
+              cur && cur.id === id
+                ? {
+                    ...cur,
+                    phase: "error",
+                    errors: [
+                      { path: "", message: localizeError(err, locale(), dict().opFailed) },
+                    ],
+                  }
+                : cur,
+            );
+          }
+        } finally {
+          if (activeUploadAbort === ac) {
+            activeUploadAbort = null;
+          }
+          await revokePickedHandles([rootHandle.handleId]);
+        }
       });
     } catch (err) {
-      await showError(err);
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        await showError(err);
+      }
     }
+  }
+
+  async function exportFileToDevice(fullPath: string, name: string, size: number) {
+    try {
+      const picked = await spacekernel.portal.pick({
+        intent: "save",
+        kind: "file",
+        source: "device",
+        suggestedName: name,
+      });
+      const dst = picked[0];
+      if (!dst || !dst.path) return;
+
+      enqueueUpload(async () => {
+        clearDismissTimer();
+        setUploadExpanded(false);
+        const id = nextUploadId++;
+        const ac = new AbortController();
+        activeUploadAbort = ac;
+        const totalSize = Math.max(0, Number(size || 0));
+        setUploadProgress({
+          id,
+          phase: "uploading",
+          targetDir: dst.path,
+          targetLabel: dst.displayName || name,
+          totalFiles: 1,
+          completedFiles: 0,
+          skippedFiles: 0,
+          failedFiles: 0,
+          totalDirs: 0,
+          createdDirs: 0,
+          totalBytes: totalSize,
+          uploadedBytes: 0,
+          handledBytes: 0,
+          currentName: name,
+          errors: [],
+          tasks: [
+            {
+              id: `export:${name}`,
+              kind: "file",
+              relativePath: name,
+              name,
+              totalBytes: totalSize,
+              uploadedBytes: 0,
+              status: "uploading",
+              percent: 5,
+            },
+          ],
+        });
+        try {
+          const res = await spacekernel.vfs.copyStream(fullPath, dst.path, {
+            totalSize,
+            signal: ac.signal,
+            onProgress: (done, total) => {
+              const effTotal = total ?? totalSize;
+              const pct =
+                effTotal > 0 ? Math.min(98, Math.max(5, Math.round((done / effTotal) * 95))) : 50;
+              setUploadProgress((cur) =>
+                cur && cur.id === id
+                  ? {
+                      ...cur,
+                      totalBytes: effTotal,
+                      uploadedBytes: done,
+                      handledBytes: done,
+                      tasks: cur.tasks.map((t) =>
+                        t.kind === "file"
+                          ? { ...t, totalBytes: effTotal, uploadedBytes: done, status: "uploading", percent: pct }
+                          : t,
+                      ),
+                    }
+                  : cur,
+              );
+            },
+          });
+          setUploadProgress((cur) =>
+            cur && cur.id === id
+              ? {
+                  ...cur,
+                  phase: "done",
+                  completedFiles: 1,
+                  totalBytes: res.bytesCopied,
+                  uploadedBytes: res.bytesCopied,
+                  handledBytes: res.bytesCopied,
+                  currentName: "",
+                  tasks: cur.tasks.map((t) =>
+                    t.kind === "file"
+                      ? { ...t, totalBytes: res.bytesCopied, uploadedBytes: res.bytesCopied, status: "done", percent: 100 }
+                      : t,
+                  ),
+                }
+              : cur,
+          );
+          setTransferStatus(dict().exportDone(name));
+          window.setTimeout(() => {
+            setTransferStatus((cur) => (cur === dict().exportDone(name) ? null : cur));
+          }, 3000);
+          clearDismissTimer();
+          dismissTimer = window.setTimeout(() => {
+            if (uploadExpanded()) return;
+            setUploadProgress((prev) => (prev && prev.id === id ? null : prev));
+            dismissTimer = undefined;
+          }, 3500);
+        } catch (err) {
+          if (ac.signal.aborted || isSpaceKernelError(err, "Cancelled")) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id ? { ...cur, phase: "cancelled", currentName: "" } : cur,
+            );
+          } else {
+            const message = localizeError(err, locale(), dict().opFailed);
+            setUploadProgress((cur) =>
+              cur && cur.id === id
+                ? {
+                    ...cur,
+                    phase: "error",
+                    failedFiles: 1,
+                    currentName: "",
+                    errors: [{ path: name, message }],
+                  }
+                : cur,
+            );
+          }
+        } finally {
+          if (activeUploadAbort === ac) {
+            activeUploadAbort = null;
+          }
+          await revokePickedHandles([dst.handleId]);
+        }
+      });
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        await showError(err);
+      }
+    }
+  }
+
+  async function exportFolderToDevice(fullPath: string, folderName: string) {
+    try {
+      const picked = await spacekernel.portal.pick({
+        intent: "save",
+        kind: "directory",
+        source: "device",
+        suggestedName: folderName,
+      });
+      const dst = picked[0];
+      if (!dst || !dst.path) return;
+      const safePrefix = folderName && isValidVfsSegment(folderName) ? folderName : "";
+
+      enqueueUpload(async () => {
+        clearDismissTimer();
+        setUploadExpanded(false);
+        const id = nextUploadId++;
+        const ac = new AbortController();
+        activeUploadAbort = ac;
+        setUploadProgress({
+          id,
+          phase: "scanning",
+          targetDir: dst.path,
+          targetLabel: dst.displayName || folderName,
+          totalFiles: 0,
+          completedFiles: 0,
+          skippedFiles: 0,
+          failedFiles: 0,
+          totalDirs: 0,
+          createdDirs: 0,
+          totalBytes: 0,
+          uploadedBytes: 0,
+          handledBytes: 0,
+          currentName: folderName,
+          errors: [],
+          tasks: [],
+        });
+        try {
+          const collected = await collectVfsDirectoryEntries(
+            spacekernel.vfs,
+            fullPath,
+            safePrefix,
+            ac.signal,
+            (fileCount, dirCount) => {
+              setUploadProgress((cur) =>
+                cur && cur.id === id
+                  ? { ...cur, totalFiles: fileCount, totalDirs: dirCount }
+                  : cur,
+              );
+            },
+          );
+          if (ac.signal.aborted) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id ? { ...cur, phase: "cancelled" } : cur,
+            );
+            return;
+          }
+          await executeUploadBatch(
+            id,
+            ac,
+            dst.path,
+            dst.displayName || folderName,
+            collected.directories,
+            collected.files,
+          );
+        } catch (err) {
+          if (ac.signal.aborted || isSpaceKernelError(err, "Cancelled")) {
+            setUploadProgress((cur) =>
+              cur && cur.id === id ? { ...cur, phase: "cancelled" } : cur,
+            );
+          } else {
+            setUploadProgress((cur) =>
+              cur && cur.id === id
+                ? {
+                    ...cur,
+                    phase: "error",
+                    errors: [
+                      { path: folderName, message: localizeError(err, locale(), dict().opFailed) },
+                    ],
+                  }
+                : cur,
+            );
+          }
+        } finally {
+          if (activeUploadAbort === ac) {
+            activeUploadAbort = null;
+          }
+          await revokePickedHandles([dst.handleId]);
+        }
+      });
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        await showError(err);
+      }
+    }
+  }
+
+  async function exportItemToDevice(item: VfsDirEntry, fullPath: string) {
+    if (item.kind === "Directory") {
+      await exportFolderToDevice(fullPath, item.name);
+      return;
+    }
+    await exportFileToDevice(fullPath, item.name, item.size ?? 0);
+  }
+
+  async function exportCurrentFolderToDevice() {
+    if (!isFilesPartitionPath(cwd())) return;
+    await exportFolderToDevice(cwd(), cwdLabel());
   }
 
   function handleDropOnTarget(
@@ -1621,7 +2006,31 @@ export function App() {
                 >
                   <UploadIcon size={16} strokeWidth={2} />
                 </NsIconButton>
+                <NsIconButton
+                  size="sm"
+                  id="importFolderBtn"
+                  title={dict().importFolder}
+                  aria-label={dict().importFolder}
+                  onClick={() => {
+                    void importFolderViaHost();
+                  }}
+                >
+                  <FolderInputIcon size={16} strokeWidth={2} />
+                </NsIconButton>
               </div>
+              <Show when={isFilesPartitionPath(cwd())}>
+                <NsIconButton
+                  size="sm"
+                  id="exportFolderBtn"
+                  title={dict().exportCurrentFolder}
+                  aria-label={dict().exportCurrentFolder}
+                  onClick={() => {
+                    void exportCurrentFolderToDevice();
+                  }}
+                >
+                  <DownloadIcon size={16} strokeWidth={2} />
+                </NsIconButton>
+              </Show>
             </div>
           </div>
 
@@ -1862,6 +2271,7 @@ export function App() {
       <ContextMenu
         target={contextMenu()}
         canWrite={canWrite()}
+        canExportCurrentFolder={isFilesPartitionPath(cwd())}
         clipboard={clipboard()}
         isPinnedFolder={isPinnedFolder}
         conflictCountFor={(p) => conflictCounts().get(p) ?? 0}
@@ -1874,6 +2284,12 @@ export function App() {
         }}
         onOpenFile={(p, force, it) => {
           void openFileEntry(p, force, it);
+        }}
+        onExportItem={(item, fullPath) => {
+          void exportItemToDevice(item, fullPath);
+        }}
+        onExportCurrentFolder={() => {
+          void exportCurrentFolderToDevice();
         }}
         onSetWallpaper={(p) => {
           void setFileAsWallpaper(p);
@@ -1907,6 +2323,9 @@ export function App() {
         }}
         onImport={() => {
           void importViaHost();
+        }}
+        onImportFolder={() => {
+          void importFolderViaHost();
         }}
       />
 

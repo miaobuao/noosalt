@@ -1,6 +1,5 @@
 import type {
   AppEnv,
-  BeginSaveAsOptions,
   CallOptions,
   CapturedAudioResult,
   CompositorEvent,
@@ -34,7 +33,6 @@ import type {
   PubsubEphemeralEvent,
   PubsubServiceConnection,
   SafeRasterImage,
-  SaveAsStreamSession,
   ServiceEvent,
   SessionMeta,
   SessionSnapshot,
@@ -59,6 +57,8 @@ import type {
   StreamServiceConnection,
   SubjectPermissions,
   VfsBeginWriteOptions,
+  VfsCopyStreamOptions,
+  VfsCopyStreamResult,
   VfsLogEvent,
   VfsLogMutationOp,
   VfsMountInfo,
@@ -2431,6 +2431,78 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         call<string | null>("vfs.commitWrite", { sessionId }, undefined, opts),
       abortWrite: (sessionId: string, opts?: CallOptions) =>
         call<void>("vfs.abortWrite", { sessionId }, undefined, opts),
+      copyStream: async (
+        srcPath: string,
+        dstPath: string,
+        opts?: VfsCopyStreamOptions,
+      ): Promise<VfsCopyStreamResult> => {
+        const signal = opts?.signal;
+        if (signal?.aborted) {
+          throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
+        }
+        const callOpts: CallOptions | undefined = signal ? { signal } : undefined;
+        let expectedTotal =
+          typeof opts?.totalSize === "number" && Number.isFinite(opts.totalSize) && opts.totalSize >= 0
+            ? opts.totalSize
+            : null;
+        if (expectedTotal === null) {
+          try {
+            const st = await api.vfs.stat(srcPath, callOpts);
+            if (typeof st.size === "number" && Number.isFinite(st.size) && st.size >= 0) {
+              expectedTotal = st.size;
+            }
+          } catch {
+            // Optional size hint; readRange reports totalSize on first chunk.
+          }
+        }
+        const readHandle = await api.vfs.open(srcPath, { writable: false, signal });
+        let sessionId: string | null = null;
+        let committed = false;
+        try {
+          const session = await api.vfs.beginWrite(dstPath, {
+            expectedVersionHex: opts?.expectedVersionHex ?? null,
+            totalSize: expectedTotal,
+            signal,
+          });
+          sessionId = session.sessionId;
+          const requestedChunk =
+            typeof opts?.chunkBytes === "number" && opts.chunkBytes > 0
+              ? opts.chunkBytes
+              : session.chunkBytesHint || 512 * 1024;
+          const chunkSize = Math.max(
+            64 * 1024,
+            Math.min(requestedChunk, session.maxChunkBytes || 1024 * 1024),
+          );
+          let offset = 0;
+          let knownTotal = expectedTotal;
+          opts?.onProgress?.(0, knownTotal);
+          while (true) {
+            if (signal?.aborted) {
+              throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
+            }
+            const chunk = await api.vfs.readRange(readHandle, offset, chunkSize, callOpts);
+            if (knownTotal === null && typeof chunk.totalSize === "number") {
+              knownTotal = chunk.totalSize;
+            }
+            if (chunk.data.byteLength > 0) {
+              await api.vfs.writeChunk(session.sessionId, offset, chunk.data, callOpts);
+              offset += chunk.data.byteLength;
+              opts?.onProgress?.(offset, knownTotal);
+            }
+            if (chunk.eof || chunk.data.byteLength === 0) {
+              break;
+            }
+          }
+          const versionHex = await api.vfs.commitWrite(session.sessionId, callOpts);
+          committed = true;
+          return { bytesCopied: offset, versionHex };
+        } finally {
+          if (sessionId !== null && !committed) {
+            await api.vfs.abortWrite(sessionId).catch(() => {});
+          }
+          await api.vfs.close(readHandle).catch(() => {});
+        }
+      },
       close: (handleId, opts) => call("vfs.close", { handleId }, undefined, opts),
       readTips: (path, opts) => call("vfs.readTips", { path }, undefined, opts),
       readVersionBytes: async (path, versionHex, opts) => {
@@ -2587,72 +2659,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           undefined,
           opts,
         ),
-      saveAs: (suggestedName, content, opts) => {
-        const params: Record<string, unknown> = {
-          suggestedName: suggestedName || "untitled.txt",
-        };
-        if (typeof content === "string") {
-          params.text = content;
-        } else if (content instanceof Uint8Array || ArrayBuffer.isView(content)) {
-          params.bytes = toUint8Array(content);
-        } else if (content && typeof content === "object") {
-          if (content.bytes !== undefined) {
-            params.bytes = toUint8Array(content.bytes);
-          } else if (content.text !== undefined) {
-            params.text = content.text;
-          }
-        }
-        const { rest, callOpts } = stripCallOptions(
-          opts as Record<string, unknown> | undefined,
-        );
-        Object.assign(params, rest);
-        return call("sys.saveAs", params, undefined, callOpts);
-      },
-      beginSaveAs: async (suggestedName: string, opts?: BeginSaveAsOptions) => {
-        const { rest, callOpts } = stripCallOptions(
-          opts as Record<string, unknown> | undefined,
-        );
-        const params: Record<string, unknown> = {
-          suggestedName: suggestedName || "untitled.txt",
-        };
-        if (rest.totalSize !== undefined && rest.totalSize !== null) {
-          params.totalSize = rest.totalSize;
-        }
-        const res = await call<SaveAsStreamSession | null>(
-          "sys.beginSaveAs",
-          params,
-          undefined,
-          callOpts,
-        );
-        if (!res) return null;
-        return {
-          sessionId: String(res.sessionId),
-          maxChunkBytes: Number(res.maxChunkBytes),
-          chunkBytesHint: Number(res.chunkBytesHint),
-        };
-      },
-      writeSaveAsChunk: async (
-        sessionId: string,
-        offset: number,
-        data: Uint8Array,
-        opts?: CallOptions,
-      ) => {
-        const chunk = toUint8Array(data).slice();
-        const res = await call<VfsWriteChunkAck>(
-          "sys.writeSaveAsChunk",
-          { sessionId, offset, data: chunk },
-          undefined,
-          opts,
-        );
-        return {
-          sessionId: String(res.sessionId),
-          receivedBytes: Number(res.receivedBytes ?? 0),
-        };
-      },
-      commitSaveAsStream: (sessionId: string, opts?: CallOptions) =>
-        call<OpenTarget>("sys.commitSaveAsStream", { sessionId }, undefined, opts),
-      abortSaveAs: (sessionId: string, opts?: CallOptions) =>
-        call<void>("sys.abortSaveAs", { sessionId }, undefined, opts),
       launchTarget: () => sessionMeta.launchTarget,
     },
     portal: {

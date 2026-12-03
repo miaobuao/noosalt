@@ -8,19 +8,14 @@ use super::mappers::{
     unmap_launch_origin, unmap_open_action,
 };
 use super::{get_node_service_bus, get_node_streaming, get_node_vfs, parse_id_hex, run_on_runtime};
-use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::kernel_services::cleanup_killed_pids;
-use crate::runtime_services::manifest::{GrantedCapability, KernelContract};
 use crate::runtime_services::model::*;
 use crate::runtime_services::open::{MatchTier, OpenDecision as CoreOpenDecision};
 use crate::runtime_services::process::{
     CommittedOpenOutcome as ProcCommittedOpenOutcome, ProcessManager,
 };
-use crate::runtime_services::streaming::{
-    STREAMING_CHUNK_BYTES_HINT, STREAMING_MAX_CHUNK_BYTES, STREAMING_SESSION_IDLE_TIMEOUT_MS,
-    SaveAsWriteSession, StreamingSessionRegistry,
-};
+use crate::runtime_services::streaming::StreamingSessionRegistry;
 
 pub async fn srv_set_contract_binding_by_host(
     node_id: u64,
@@ -170,17 +165,47 @@ pub async fn portal_grant_picked_space_handle(
     .await
 }
 
-pub async fn portal_grant_picked_host_file(
+pub async fn portal_grant_picked_space_save_file(
     node_id: u64,
     pid: u64,
+    space_hex: String,
+    dir_subpath: String,
     file_name: String,
-    bytes: Vec<u8>,
 ) -> Result<PickedHandleOutcomeInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        pm.grant_picked_host_file(pid, &file_name, bytes)
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let target_space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
+        let outcome = pm
+            .grant_picked_space_save_file(pid, target_space, &dir_subpath, &file_name)
             .await
-            .map_err(|e| ClientError::from_vfs("grant picked host file", &e))
+            .map_err(|e| ClientError::from_vfs("grant picked space save file", &e))?;
+        sync_hot_permission_revocations(node_id, fabric.as_ref(), &pm, &streaming, &[pid]).await;
+        Ok(outcome)
+    })
+    .await
+}
+
+/// Trusted native-only portal grant binding a real OS path selected by a platform file dialog.
+/// Intentionally excluded from `host_dispatch.rs` so WebView / remote RPC callers can NEVER
+/// supply raw filesystem paths.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn portal_grant_picked_host_path(
+    node_id: u64,
+    pid: u64,
+    os_path: std::path::PathBuf,
+    kind: HandleResourceKindInfo,
+    writable: bool,
+    allow_create: bool,
+) -> Result<PickedHandleOutcomeInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let parsed_kind = unmap_handle_resource_kind(kind);
+        let outcome = pm
+            .grant_picked_host_path(pid, &os_path, parsed_kind, writable, allow_create)
+            .await
+            .map_err(|e| ClientError::from_vfs("grant picked host path", &e))?;
+        sync_hot_permission_revocations(node_id, fabric.as_ref(), &pm, &streaming, &[pid]).await;
+        Ok(outcome)
     })
     .await
 }
@@ -395,210 +420,6 @@ pub async fn sys_commit_open(
             outcome,
             target: map_open_target(committed.target),
         })
-    })
-    .await
-}
-
-pub async fn sys_commit_save_as(
-    node_id: u64,
-    caller_pid: u64,
-    dir_subpath: String,
-    file_name: String,
-    data: Vec<u8>,
-    target_space_hex: Option<String>,
-) -> Result<OpenTargetInfo, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let target = pm
-            .commit_save_as(
-                caller_pid,
-                &dir_subpath,
-                &file_name,
-                &data,
-                target_space_hex.as_deref(),
-            )
-            .await
-            .map_err(|e| ClientError::from_vfs("save as", &e))?;
-        Ok(map_open_target(target))
-    })
-    .await
-}
-
-pub async fn sys_begin_save_as(
-    node_id: u64,
-    caller_pid: u64,
-    dir_subpath: String,
-    file_name: String,
-    total_size: Option<u64>,
-    target_space_hex: Option<String>,
-) -> Result<SaveAsStreamSessionInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let now_ms = now_epoch_ms();
-        streaming
-            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
-            .await;
-        streaming.ensure_pid_quota(caller_pid)?;
-        let target = pm
-            .begin_save_as_stream(
-                caller_pid,
-                &dir_subpath,
-                &file_name,
-                target_space_hex.as_deref(),
-            )
-            .await
-            .map_err(|e| ClientError::from_vfs("begin save as", &e))?;
-        let session_id = streaming.mint_id(fabric.as_ref(), "saveas");
-        let rollback_sid = target.stream.session_id();
-        if let Err(err) = streaming.insert_save_as(
-            session_id.clone(),
-            node_id,
-            caller_pid,
-            SaveAsWriteSession {
-                expected_total_size: total_size,
-                received_bytes: 0,
-                last_activity_ms: now_ms,
-                target,
-            },
-        ) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "rollback save_as streaming blob write on session insert failure"
-            )]
-            let _ = fabric.abort_blob_write(rollback_sid).await;
-            return Err(err);
-        }
-        Ok(SaveAsStreamSessionInfo {
-            session_id,
-            max_chunk_bytes: STREAMING_MAX_CHUNK_BYTES,
-            chunk_bytes_hint: STREAMING_CHUNK_BYTES_HINT,
-        })
-    })
-    .await
-}
-
-pub async fn sys_write_save_as_chunk(
-    node_id: u64,
-    caller_pid: u64,
-    session_id: String,
-    offset: u64,
-    data: Vec<u8>,
-) -> Result<VfsWriteChunkAckInfo, ClientError> {
-    run_on_runtime(async move {
-        if data.is_empty() || (data.len() as u64) > STREAMING_MAX_CHUNK_BYTES {
-            return Err(ClientError::invalid_input(format!(
-                "chunk length must be between 1 and {STREAMING_MAX_CHUNK_BYTES} bytes"
-            )));
-        }
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let now_ms = now_epoch_ms();
-        streaming
-            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
-            .await;
-        let caller = pm
-            .process(caller_pid)
-            .map_err(|e| ClientError::from_vfs("save as chunk pid", &e))?;
-        if !caller.has_capability(&GrantedCapability::kernel_srv(KernelContract::PortalSaveAs)) {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "permission denied: kernel.portal.save_as@1 required",
-            ));
-        }
-        let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;
-        let mut guard = entry.lock().await;
-        let session = guard.as_mut().ok_or_else(|| {
-            ClientError::not_found(format!("unknown save_as session '{session_id}'"))
-        })?;
-        if offset != session.received_bytes {
-            return Err(ClientError::invalid_input(format!(
-                "offset mismatch: expected {}, got {offset}",
-                session.received_bytes
-            )));
-        }
-        let Some(next_total) = session.received_bytes.checked_add(data.len() as u64) else {
-            return Err(ClientError::invalid_input("save_as write offset overflow"));
-        };
-        if session
-            .expected_total_size
-            .is_some_and(|exp| next_total > exp)
-        {
-            return Err(ClientError::invalid_input(
-                "chunk exceeds declared total_size",
-            ));
-        }
-        session
-            .target
-            .space_backend
-            .feed_streaming_write_chunk(&session.target.stream, &data)
-            .await
-            .map_err(|e| ClientError::from_vfs("save as chunk", &e))?;
-        session.target.capture_header_bytes(&data);
-        session.received_bytes = next_total;
-        session.last_activity_ms = now_ms;
-        Ok(VfsWriteChunkAckInfo {
-            session_id,
-            received_bytes: session.received_bytes,
-        })
-    })
-    .await
-}
-
-pub async fn sys_commit_save_as_stream(
-    node_id: u64,
-    caller_pid: u64,
-    session_id: String,
-) -> Result<OpenTargetInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let now_ms = now_epoch_ms();
-        streaming
-            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
-            .await;
-        let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;
-        let session = {
-            let mut guard = entry.lock().await;
-            let session_ref = guard.as_ref().ok_or_else(|| {
-                ClientError::not_found(format!("unknown save_as session '{session_id}'"))
-            })?;
-            if let Some(exp) = session_ref.expected_total_size
-                && session_ref.received_bytes != exp
-            {
-                return Err(ClientError::invalid_input(format!(
-                    "expected {exp} bytes, received {}",
-                    session_ref.received_bytes
-                )));
-            }
-            let taken = guard.take().ok_or_else(|| {
-                ClientError::not_found(format!("unknown save_as session '{session_id}'"))
-            })?;
-            streaming.remove_save_as_entry(&session_id);
-            taken
-        };
-        let target = pm
-            .commit_save_as_stream(caller_pid, session.target)
-            .await
-            .map_err(|e| ClientError::from_vfs("commit save as stream", &e))?;
-        Ok(map_open_target(target))
-    })
-    .await
-}
-
-pub async fn sys_abort_save_as(
-    node_id: u64,
-    caller_pid: u64,
-    session_id: String,
-) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (_, _, streaming) = get_node_streaming(node_id)?;
-        let entry = streaming.take_save_as(node_id, caller_pid, &session_id)?;
-        let Some(session) = entry.lock().await.take() else {
-            return Ok(());
-        };
-        session
-            .target
-            .abort()
-            .await
-            .map_err(|e| ClientError::from_vfs("abort save as", &e))
     })
     .await
 }

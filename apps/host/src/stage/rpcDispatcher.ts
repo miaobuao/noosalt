@@ -16,7 +16,6 @@ import {
   type NetworkPreferences,
   type NodeStatus,
   type OpenResolutionInfo,
-  type OpenTargetInfo,
   type PackageSummary,
   type PermissionCommitInfo,
   type PermissionDecisionKind,
@@ -30,6 +29,7 @@ import {
   type VfsMountInfo,
 } from "../transport/types.ts";
 import type { WebAudioCaptureController } from "./webAudioCapture.ts";
+import type { WebPickedFileStore } from "./webHostFiles.ts";
 import { effectiveHttpPort, parseSafeHttpRequest, type WebHostHttpProxy } from "./webHttpProxy.ts";
 import type { WebShellService, WebShellVfsBridge } from "./webShellService.ts";
 
@@ -79,6 +79,7 @@ export interface RpcHostContext {
   webShell: WebShellService;
   webHttpProxy: WebHostHttpProxy;
   webAudio: WebAudioCaptureController;
+  webHostFiles: WebPickedFileStore;
 }
 
 const SRV_CONTROL_METHODS = new Set([
@@ -629,37 +630,6 @@ function buildWebShellVfsBridge(ctx: RpcHostContext, pid: number): WebShellVfsBr
   };
 }
 
-function openTargetToWire(target: OpenTargetInfo): Record<string, unknown> {
-  return {
-    handleId: target.handleId,
-    path: target.path,
-    displayPath: target.displayPath,
-    name: target.name,
-    mime: target.mime,
-    action: target.action,
-    writable: target.writable,
-  };
-}
-
-function finishSaveAsTarget(
-  ctx: RpcHostContext,
-  callerPid: number,
-  target: OpenTargetInfo,
-): Record<string, unknown> {
-  const wire = openTargetToWire(target);
-  const wbPid = ctx.getWorkbenchPid();
-  if (wbPid !== null && callerPid !== wbPid) {
-    ctx.pushEventToPid(wbPid, "wm-event", {
-      payload: {
-        kind: "target-updated",
-        pid: callerPid,
-        target: wire,
-      },
-    });
-  }
-  return wire;
-}
-
 async function commitPackageApproval(args: {
   ctx: RpcHostContext;
   pid: number;
@@ -772,32 +742,44 @@ export async function dispatchKernelRpc(
 
   // --- VFS ---
   if (method === "vfs.stat") {
+    const path = String(params.path ?? "/");
+    if (ctx.webHostFiles.isWebPath(path)) {
+      return normalizeVfsStat(await ctx.webHostFiles.stat(pid, path));
+    }
     const raw = (
       await bridge.invoke<Record<string, unknown>>("vfs_stat", {
         nodeId,
         pid,
-        path: String(params.path ?? "/"),
+        path,
       })
     ).result;
     return normalizeVfsStat(raw);
   }
   if (method === "vfs.readdir") {
+    const path = String(params.path ?? "/");
+    if (ctx.webHostFiles.isWebPath(path)) {
+      return (await ctx.webHostFiles.readdir(pid, path)).map(normalizeVfsDirEntry);
+    }
     const raw = (
       await bridge.invoke<Array<Record<string, unknown>>>("vfs_readdir", {
         nodeId,
         pid,
-        path: String(params.path ?? "/"),
+        path,
       })
     ).result;
     return raw.map(normalizeVfsDirEntry);
   }
   if (method === "vfs.read") {
-    const res = await bridge.invoke("vfs_read", {
-      nodeId,
-      pid,
-      path: String(params.path ?? "/"),
-    });
-    const bytes = res.binary ?? new Uint8Array(0);
+    const path = String(params.path ?? "/");
+    const bytes = ctx.webHostFiles.isWebPath(path)
+      ? await ctx.webHostFiles.read(pid, path)
+      : ((
+          await bridge.invoke("vfs_read", {
+            nodeId,
+            pid,
+            path,
+          })
+        ).binary ?? new Uint8Array(0));
     const enc = String(params.encoding ?? "utf8");
     if (enc === "bytes") return { bytes };
     if (enc === "base64") return { base64: bytesToBase64(bytes) };
@@ -806,6 +788,10 @@ export async function dispatchKernelRpc(
   if (method === "vfs.write") {
     const path = requireString(params, "path");
     const data = extractBinaryBytes(params);
+    if (ctx.webHostFiles.isWebPath(path)) {
+      await ctx.webHostFiles.write(pid, path, data);
+      return null;
+    }
     if (params.writePolicy !== undefined && params.writePolicy !== null) {
       await bridge.invoke(
         "vfs_write_with_policy",
@@ -818,22 +804,33 @@ export async function dispatchKernelRpc(
     return null;
   }
   if (method === "vfs.open") {
+    const path = String(params.path ?? "/");
+    const writable = Boolean(params.writable);
+    if (ctx.webHostFiles.isWebPath(path)) {
+      return ctx.webHostFiles.open(pid, path, writable);
+    }
     return (
       await bridge.invoke("vfs_open", {
         nodeId,
         pid,
-        path: String(params.path ?? "/"),
-        writable: Boolean(params.writable),
+        path,
+        writable,
       })
     ).result;
   }
   if (method === "vfs.readRange") {
+    const handleId = Number(params.handleId);
+    const offset = Number(params.offset ?? 0);
+    const len = Number(params.len ?? 0);
+    if (ctx.webHostFiles.isWebReadHandle(handleId)) {
+      return ctx.webHostFiles.readRange(pid, handleId, offset, len);
+    }
     const res = await bridge.invoke<{ totalSize: number; eof: boolean }>("vfs_read_range", {
       nodeId,
       pid,
-      handleId: Number(params.handleId),
-      offset: Number(params.offset ?? 0),
-      len: Number(params.len ?? 0),
+      handleId,
+      offset,
+      len,
     });
     return {
       data: res.binary ?? new Uint8Array(0),
@@ -842,12 +839,21 @@ export async function dispatchKernelRpc(
     };
   }
   if (method === "vfs.close") {
-    await bridge.invoke("vfs_close", { nodeId, pid, handleId: Number(params.handleId) });
+    const handleId = Number(params.handleId);
+    if (ctx.webHostFiles.isWebReadHandle(handleId)) {
+      ctx.webHostFiles.close(pid, handleId);
+      return null;
+    }
+    await bridge.invoke("vfs_close", { nodeId, pid, handleId });
     return null;
   }
   if (method === "vfs.writeCas") {
     const path = requireString(params, "path");
     const data = extractBinaryBytes(params);
+    if (ctx.webHostFiles.isWebPath(path)) {
+      await ctx.webHostFiles.write(pid, path, data);
+      return null;
+    }
     return (
       await bridge.invoke(
         "vfs_write_cas",
@@ -863,46 +869,65 @@ export async function dispatchKernelRpc(
     ).result;
   }
   if (method === "vfs.beginWrite") {
+    const path = requireString(params, "path");
+    const totalSize = typeof params.totalSize === "number" ? params.totalSize : null;
+    if (ctx.webHostFiles.isWebPath(path)) {
+      return ctx.webHostFiles.beginWrite(pid, path, totalSize);
+    }
     return (
       await bridge.invoke("vfs_begin_write", {
         nodeId,
         pid,
-        path: requireString(params, "path"),
+        path,
         expectedVersionHex:
           typeof params.expectedVersionHex === "string" ? params.expectedVersionHex : null,
-        totalSize: typeof params.totalSize === "number" ? params.totalSize : null,
+        totalSize,
       })
     ).result;
   }
   if (method === "vfs.writeChunk") {
+    const sessionId = requireString(params, "sessionId");
+    const offset = Number(params.offset ?? 0);
     const data = extractStreamingChunkBytes(params);
+    if (ctx.webHostFiles.isWebWriteSession(sessionId)) {
+      return ctx.webHostFiles.writeChunk(pid, sessionId, offset, data);
+    }
     return (
       await bridge.invoke(
         "vfs_write_chunk",
         {
           nodeId,
           pid,
-          sessionId: requireString(params, "sessionId"),
-          offset: Number(params.offset ?? 0),
+          sessionId,
+          offset,
         },
         data,
       )
     ).result;
   }
   if (method === "vfs.commitWrite") {
+    const sessionId = requireString(params, "sessionId");
+    if (ctx.webHostFiles.isWebWriteSession(sessionId)) {
+      return ctx.webHostFiles.commitWrite(pid, sessionId);
+    }
     return (
       await bridge.invoke("vfs_commit_write", {
         nodeId,
         pid,
-        sessionId: requireString(params, "sessionId"),
+        sessionId,
       })
     ).result;
   }
   if (method === "vfs.abortWrite") {
+    const sessionId = requireString(params, "sessionId");
+    if (ctx.webHostFiles.isWebWriteSession(sessionId)) {
+      await ctx.webHostFiles.abortWrite(pid, sessionId);
+      return null;
+    }
     await bridge.invoke("vfs_abort_write", {
       nodeId,
       pid,
-      sessionId: requireString(params, "sessionId"),
+      sessionId,
     });
     return null;
   }
@@ -938,10 +963,15 @@ export async function dispatchKernelRpc(
     ).result;
   }
   if (method === "vfs.mkdir") {
+    const path = requireString(params, "path");
+    if (ctx.webHostFiles.isWebPath(path)) {
+      await ctx.webHostFiles.mkdir(pid, path);
+      return null;
+    }
     await bridge.invoke("vfs_mkdir", {
       nodeId,
       pid,
-      path: requireString(params, "path"),
+      path,
       writePolicy: encodeVfsWritePolicy(params.writePolicy),
     });
     return null;
@@ -961,7 +991,7 @@ export async function dispatchKernelRpc(
   }
   if (method === "vfs.mounts") {
     const raw = (await bridge.invoke<VfsMountInfo[]>("vfs_list_mounts", { nodeId, pid })).result;
-    return mountsToWire(raw);
+    return mountsToWire([...raw, ...ctx.webHostFiles.listMountsForPid(pid)]);
   }
   if (method === "vfs.watch") {
     return (
@@ -1622,6 +1652,17 @@ export async function dispatchKernelRpc(
   }
   if (method === "permissions.revoke") {
     const target = parsePermissionTarget(params.target ?? params);
+    if (target.kind === "handle" && ctx.webHostFiles.isWebHandleId(target.handleId)) {
+      ctx.webHostFiles.revokeHandle(pid, target.handleId);
+      if (proc) {
+        const kernelMounts = proc.mounts.filter((m) => m.source !== "device-web");
+        const nextMounts = [...kernelMounts, ...ctx.webHostFiles.listMountsForPid(pid)];
+        ctx.onProcessMountsUpdated(pid, nextMounts, proc.capabilities, false);
+        const meta = ctx.buildSessionMetaForPid(pid);
+        if (meta) ctx.pushEventToPid(pid, "host-update", { meta });
+      }
+      return { state: "prompt", persistence: null, handle: null };
+    }
     const out = (
       await bridge.invoke<PermissionCommitInfo>("permissions_revoke_self", { nodeId, pid, target })
     ).result;
@@ -1670,29 +1711,41 @@ export async function dispatchKernelRpc(
     };
   }
 
-  // --- Portals: portal.pick, sys.open, sys.saveAs* ---
+  // --- Portals: portal.pick(open | save), sys.open ---
   if (method === "portal.pick") {
     requireCapability(proc, "srv:connect:kernel.portal.pick@1");
+    const rawIntent = optionalTrimmedString(params.intent) ?? "open";
+    if (rawIntent !== "open" && rawIntent !== "save") {
+      throw new HostClientError("InvalidInput", 'intent must be "open" or "save"');
+    }
     const rawKind = optionalTrimmedString(params.kind) ?? "file";
     if (rawKind !== "file" && rawKind !== "directory") {
       throw new HostClientError("InvalidInput", 'kind must be "file" or "directory"');
     }
-    const writable = params.writable === true;
+    const writable = rawIntent === "save" ? true : params.writable === true;
     const persistent =
-      "persistent" in params ? params.persistent === true : rawKind === "directory";
-    const multiple = params.multiple === true;
+      rawIntent === "save"
+        ? false
+        : "persistent" in params
+          ? params.persistent === true
+          : rawKind === "directory";
+    const multiple = rawIntent === "save" ? false : params.multiple === true;
     const rawSource = optionalTrimmedString(params.source);
     const source = rawSource === "space" || rawSource === "device" ? rawSource : null;
     const initialSpaceHex = optionalTrimmedString(params.initialSpaceHex);
+    const suggestedName = optionalTrimmedString(params.suggestedName);
 
     const picked = await ctx.uiModals.pickPortalHandles({
+      pid,
       appName: resolveAppDisplayName(proc, pid),
+      intent: rawIntent,
       kind: rawKind,
       writable,
       persistent,
       multiple,
       source,
       initialSpaceHex,
+      suggestedName,
     });
     if (!picked) return [];
 
@@ -1714,19 +1767,30 @@ export async function dispatchKernelRpc(
         )
       ).result;
       handles.push(granted.handle);
-      latestMounts = granted.mounts;
+      latestMounts = [...granted.mounts, ...ctx.webHostFiles.listMountsForPid(pid)];
+    } else if (picked.kind === "spaceSave") {
+      const granted = (
+        await bridge.invoke<{ handle: PickedHandleInfo; mounts: VfsMountInfo[] }>(
+          "portal_grant_picked_space_save_file",
+          {
+            nodeId,
+            pid,
+            spaceHex: picked.spaceHex,
+            dirSubpath: picked.dirSubpath,
+            fileName: picked.fileName,
+          },
+        )
+      ).result;
+      handles.push(granted.handle);
+      latestMounts = [...granted.mounts, ...ctx.webHostFiles.listMountsForPid(pid)];
+    } else if (picked.kind === "deviceNative") {
+      handles.push(...picked.handles);
+      latestMounts = picked.mounts;
     } else {
-      for (const file of picked.files) {
-        const granted = (
-          await bridge.invoke<{ handle: PickedHandleInfo; mounts: VfsMountInfo[] }>(
-            "portal_grant_picked_host_file",
-            { nodeId, pid, fileName: file.name },
-            file.bytes,
-          )
-        ).result;
-        handles.push(granted.handle);
-        latestMounts = granted.mounts;
-      }
+      const granted = ctx.webHostFiles.grantTargets(pid, picked.targets);
+      handles.push(...granted);
+      const kernelMounts = (proc?.mounts ?? []).filter((m) => m.source !== "device-web");
+      latestMounts = [...kernelMounts, ...ctx.webHostFiles.listMountsForPid(pid)];
     }
 
     if (latestMounts && proc) {
@@ -1823,82 +1887,6 @@ export async function dispatchKernelRpc(
       mime: resolution.mime,
       targetName: committed.target.name,
     };
-  }
-
-  if (method === "sys.saveAs") {
-    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
-    const picked = await ctx.uiModals.showSaveAs({
-      suggestedName: optionalTrimmedString(params.suggestedName),
-    });
-    if (!picked) return null;
-    const data = extractBinaryBytes(params);
-    const target = (
-      await bridge.invoke<OpenTargetInfo>(
-        "sys_commit_save_as",
-        {
-          nodeId,
-          callerPid: pid,
-          dirSubpath: picked.dirSubpath,
-          fileName: picked.fileName,
-          targetSpaceHex: picked.spaceHex,
-        },
-        data,
-      )
-    ).result;
-    return finishSaveAsTarget(ctx, pid, target);
-  }
-  if (method === "sys.beginSaveAs") {
-    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
-    const picked = await ctx.uiModals.showSaveAs({
-      suggestedName: optionalTrimmedString(params.suggestedName),
-    });
-    if (!picked) return null;
-    return (
-      await bridge.invoke("sys_begin_save_as", {
-        nodeId,
-        callerPid: pid,
-        dirSubpath: picked.dirSubpath,
-        fileName: picked.fileName,
-        totalSize: typeof params.totalSize === "number" ? params.totalSize : null,
-        targetSpaceHex: picked.spaceHex,
-      })
-    ).result;
-  }
-  if (method === "sys.writeSaveAsChunk") {
-    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
-    const data = extractStreamingChunkBytes(params);
-    return (
-      await bridge.invoke(
-        "sys_write_save_as_chunk",
-        {
-          nodeId,
-          callerPid: pid,
-          sessionId: requireString(params, "sessionId"),
-          offset: Number(params.offset ?? 0),
-        },
-        data,
-      )
-    ).result;
-  }
-  if (method === "sys.commitSaveAsStream") {
-    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
-    const target = (
-      await bridge.invoke<OpenTargetInfo>("sys_commit_save_as_stream", {
-        nodeId,
-        callerPid: pid,
-        sessionId: requireString(params, "sessionId"),
-      })
-    ).result;
-    return finishSaveAsTarget(ctx, pid, target);
-  }
-  if (method === "sys.abortSaveAs") {
-    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
-    await bridge.invoke("sys_abort_save_as", {
-      nodeId,
-      callerPid: pid,
-      sessionId: requireString(params, "sessionId"),
-    });
-    return null;
   }
 
   // --- HTTP Egress Streaming ---

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ReadOnlyBackend, SubtreeBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion,
     VfsLogEvent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind,
-    VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
+    VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy, VfsWriteStream,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -71,6 +71,31 @@ pub struct Namespace {
     next_handle: AtomicU64,
     next_mount_generation: AtomicU64,
     mount_revocation_epoch: AtomicU64,
+}
+
+/// Pure handle-generation & mount-binding validator used by [`Namespace::verify_handle_mount`]
+/// and verified symbolically for all `u64` mount generations.
+pub const fn verify_mount_generation_state(
+    invalidated: bool,
+    same_mount_point: bool,
+    current_generation: Option<u64>,
+    expected_generation: u64,
+    current_writable: bool,
+    require_writable: bool,
+) -> Result<(), VfsError> {
+    if invalidated {
+        return Err(VfsError::SessionInvalidated);
+    }
+    let Some(cur_gen) = current_generation else {
+        return Err(VfsError::NotFound);
+    };
+    if !same_mount_point || cur_gen != expected_generation {
+        return Err(VfsError::NotFound);
+    }
+    if require_writable && !current_writable {
+        return Err(VfsError::ReadOnly);
+    }
+    Ok(())
 }
 
 impl Default for Namespace {
@@ -501,6 +526,29 @@ impl Namespace {
         }
     }
 
+    pub async fn begin_write_stream(
+        &self,
+        path: &VfsPath,
+        expected_version_hex: Option<&str>,
+    ) -> Result<Option<Box<dyn VfsWriteStream>>, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend
+                    .begin_write_stream(&rel_path, expected_version_hex)
+                    .await
+            }
+        }
+    }
+
     pub async fn write_cas(
         &self,
         path: &VfsPath,
@@ -775,16 +823,19 @@ impl Namespace {
         mount_generation: u64,
         require_writable: bool,
     ) -> Result<(), VfsError> {
-        let Some((cur_mp, cur_gen, cur_writable)) = self.mount_generation_at(path) else {
-            return Err(VfsError::NotFound);
+        let cur = self.mount_generation_at(path);
+        let (same_mp, cur_gen, cur_writable) = match cur {
+            Some((mp, g, w)) => (&mp == mount_point, Some(g), w),
+            None => (false, None, false),
         };
-        if &cur_mp != mount_point || cur_gen != mount_generation {
-            return Err(VfsError::NotFound);
-        }
-        if require_writable && !cur_writable {
-            return Err(VfsError::ReadOnly);
-        }
-        Ok(())
+        verify_mount_generation_state(
+            self.is_invalidated(),
+            same_mp,
+            cur_gen,
+            mount_generation,
+            cur_writable,
+            require_writable,
+        )
     }
 
     pub async fn open(&self, path: &VfsPath, writable: bool) -> Result<HandleId, VfsError> {

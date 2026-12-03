@@ -261,9 +261,17 @@ export const zhMessages: HostMessageDict = {
   // File/Folder Picker, Open With, Save As
   chooseFolderFor: "选择文件夹：",
   chooseFileFor: "选择文件：",
+  saveFolderFor: "选择导出目录：",
   sourceSpace: "空间",
   sourceDevice: "本机设备",
+  pickerSpacesHeading: "空间",
+  pickerDeviceHeading: "设备",
+  parentFolderLabel: "上一级目录",
+  loadingEntries: "加载中…",
   browseDeviceFiles: "浏览本机文件…",
+  browseDeviceFolder: "选择本机文件夹…",
+  saveToDeviceFile: "选择本机保存位置…",
+  saveToDeviceFolder: "选择本机导出目录…",
   allFilesRoot: "全部文件",
   folderEmpty: "此文件夹为空",
   allowEditing: "允许编辑",
@@ -279,6 +287,8 @@ export const zhMessages: HostMessageDict = {
   saveAsTitle: "另存为",
   spaceFolderLabel: "空间目录",
   fileNameLabel: "文件名",
+  invalidFileNameError: "请输入有效的文件名，不能包含路径分隔符。",
+  noWritableSpaceError: "当前没有可写的空间。",
 
   // Version update banner
   updateAvailableTitle: "有新版本可用，点击重新加载。",

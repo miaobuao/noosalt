@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runUploadBatch } from "../src/upload/uploadRunner.ts";
+import { collectVfsDirectoryEntries, runUploadBatch } from "../src/upload/uploadRunner.ts";
 
 function createMemoryStreamingVfs({ maxChunkBytes = 4, chunkBytesHint = 3, failAtWrite = null } = {}) {
   const dirs = new Set(["/space"]);
@@ -202,4 +202,87 @@ test("runUploadBatch streams File chunks via File.slice, supports 0-byte files, 
   assert.equal(cancelVfs.abortedSessions.length, 1);
   assert.equal(cancelVfs.sessions.size, 0);
   assert.equal(cancelVfs.files.has("/space/cancel.bin"), false);
+});
+
+test("runUploadBatch streams VFS sources via open/readRange/close without full-file reads and walks directories recursively", async () => {
+  const baseVfs = createMemoryStreamingVfs({ maxChunkBytes: 4, chunkBytesHint: 3 });
+  const openHandles = new Map();
+  const closedHandles = [];
+  let nextHandle = 1;
+  baseVfs.dirs.add("/open/h1");
+  baseVfs.dirs.add("/open/h1/nested");
+  baseVfs.files.set("/open/h1/alpha.bin", new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
+  baseVfs.files.set("/open/h1/nested/beta.txt", new Uint8Array([65, 66, 67]));
+  baseVfs.files.set("/open/h1/empty.bin", new Uint8Array(0));
+
+  const origReaddir = baseVfs.readdir.bind(baseVfs);
+  const vfs = {
+    ...baseVfs,
+    async readdir(path) {
+      const filesHere = await origReaddir(path);
+      const prefix = path.endsWith("/") ? path : `${path}/`;
+      const out = [...filesHere];
+      for (const d of baseVfs.dirs) {
+        if (!d.startsWith(prefix)) continue;
+        const rest = d.slice(prefix.length);
+        if (!rest || rest.includes("/")) continue;
+        out.push({ name: rest, kind: "Directory", size: 0, readonly: true });
+      }
+      return out;
+    },
+    async open(path) {
+      const bytes = baseVfs.files.get(path);
+      assert.ok(bytes !== undefined, `missing source file ${path}`);
+      const h = nextHandle++;
+      openHandles.set(h, bytes);
+      return h;
+    },
+    async readRange(handleId, offset, len) {
+      const bytes = openHandles.get(handleId);
+      assert.ok(bytes !== undefined, `unknown handle ${handleId}`);
+      const end = Math.min(bytes.byteLength, offset + len);
+      return {
+        data: bytes.slice(offset, end),
+        totalSize: bytes.byteLength,
+        eof: end >= bytes.byteLength,
+      };
+    },
+    async close(handleId) {
+      openHandles.delete(handleId);
+      closedHandles.push(handleId);
+    },
+  };
+
+  const walked = await collectVfsDirectoryEntries(
+    vfs,
+    "/open/h1",
+    "export-root",
+    new AbortController().signal,
+  );
+  assert.deepEqual(walked.directories, ["export-root", "export-root/nested"]);
+  assert.equal(walked.files.length, 3);
+
+  const phase = await runUploadBatch({
+    targetDir: "/space",
+    directories: walked.directories,
+    files: walked.files,
+    signal: new AbortController().signal,
+    messages: { dirConflictWithFile: "d", fileConflictWithDir: "f" },
+    resolveConflict: async () => "replace",
+    onProgress: () => {},
+    vfs,
+  });
+
+  assert.equal(phase, "done");
+  assert.deepEqual(
+    Array.from(baseVfs.files.get("/space/export-root/alpha.bin")),
+    [1, 2, 3, 4, 5, 6, 7],
+  );
+  assert.deepEqual(
+    Array.from(baseVfs.files.get("/space/export-root/nested/beta.txt")),
+    [65, 66, 67],
+  );
+  assert.deepEqual(Array.from(baseVfs.files.get("/space/export-root/empty.bin")), []);
+  assert.equal(openHandles.size, 0, "all VFS read handles must be closed");
+  assert.equal(closedHandles.length, 3);
 });

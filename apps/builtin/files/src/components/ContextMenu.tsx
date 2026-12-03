@@ -29,6 +29,7 @@ export interface ClipboardItem {
 export interface ContextMenuProps {
   target: ContextMenuTarget | null;
   canWrite: boolean;
+  canExportCurrentFolder?: boolean;
   clipboard: ClipboardItem | null;
   isPinnedFolder?: (fullPath: string) => boolean;
   conflictCountFor?: (fullPath: string) => number;
@@ -36,6 +37,8 @@ export interface ContextMenuProps {
   onDismiss: () => void;
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean, item: VfsDirEntry) => void;
+  onExportItem: (item: VfsDirEntry, fullPath: string) => void;
+  onExportCurrentFolder: () => void;
   onSetWallpaper: (fullPath: string) => void;
   onResolveConflict: (item: VfsDirEntry, fullPath: string) => void;
   onTogglePinFolder: (fullPath: string, name: string) => void;
@@ -47,6 +50,7 @@ export interface ContextMenuProps {
   onNewFile: () => void;
   onNewFolder: () => void;
   onImport: () => void;
+  onImportFolder: () => void;
 }
 
 type MenuEntry =
@@ -58,14 +62,25 @@ export function ContextMenu(props: ContextMenuProps) {
     const t = props.target;
     if (!t) return [];
     if (t.kind === "background") {
-      if (!props.canWrite) return [];
-      const list: MenuEntry[] = [
-        { kind: "action", label: props.dict.newFile, onSelect: () => props.onNewFile() },
-        { kind: "action", label: props.dict.newFolder, onSelect: () => props.onNewFolder() },
-        { kind: "divider" },
-        { kind: "action", label: props.dict.importFile, onSelect: () => props.onImport() },
-      ];
-      if (props.clipboard) {
+      const list: MenuEntry[] = [];
+      if (props.canWrite) {
+        list.push(
+          { kind: "action", label: props.dict.newFile, onSelect: () => props.onNewFile() },
+          { kind: "action", label: props.dict.newFolder, onSelect: () => props.onNewFolder() },
+          { kind: "divider" },
+          { kind: "action", label: props.dict.importFile, onSelect: () => props.onImport() },
+          { kind: "action", label: props.dict.importFolder, onSelect: () => props.onImportFolder() },
+        );
+      }
+      if (props.canExportCurrentFolder) {
+        if (list.length > 0) list.push({ kind: "divider" });
+        list.push({
+          kind: "action",
+          label: props.dict.exportCurrentFolder,
+          onSelect: () => props.onExportCurrentFolder(),
+        });
+      }
+      if (props.canWrite && props.clipboard) {
         const clip = props.clipboard;
         list.push(
           { kind: "divider" },
@@ -139,6 +154,11 @@ export function ContextMenu(props: ContextMenuProps) {
     if (!isAppendLog && isFilesPartitionPath(fullPath)) {
       list.push(
         { kind: "divider" },
+        {
+          kind: "action",
+          label: props.dict.exportToDevice,
+          onSelect: () => props.onExportItem(item, fullPath),
+        },
         {
           kind: "action",
           label: props.dict.copyItem,

@@ -21,8 +21,6 @@ import type {
   PermissionPromptResult,
   PortalPickRequest,
   PortalPickResult,
-  SaveAsRequest,
-  SaveAsResult,
   TrustedInviteRequest,
   TrustedInviteResult,
 } from "./modals/modalTypes.ts";
@@ -36,8 +34,7 @@ import {
 import {
   OpenWithDialog,
   PortalPickerDialog,
-  SaveAsDialog,
-  triggerBrowserDeviceFilePick,
+  triggerDevicePick,
 } from "./modals/PickerModals.tsx";
 import { RecoveryExportModal } from "./modals/RecoveryExportModal.tsx";
 import { RemoteAuthScreen } from "./modals/RemoteAuthScreen.tsx";
@@ -187,10 +184,6 @@ export function App() {
     resolution: OpenResolutionInfo;
     resolve: (res: OpenWithChoice | null) => void;
   } | null>(null);
-  const [saveAsPrompt, setSaveAsPrompt] = createSignal<{
-    request: SaveAsRequest;
-    resolve: (res: SaveAsResult | null) => void;
-  } | null>(null);
   const [invitePrompt, setInvitePrompt] = createSignal<{
     request: TrustedInviteRequest;
     resolve: (res: TrustedInviteResult | null) => void;
@@ -274,7 +267,6 @@ export function App() {
       packagePrompt() !== null ||
       portalPickPrompt() !== null ||
       openWithPrompt() !== null ||
-      saveAsPrompt() !== null ||
       invitePrompt() !== null ||
       govConfirm() !== null ||
       createSpaceOpen() ||
@@ -532,9 +524,8 @@ export function App() {
         setPackagePrompt({ request, resolve });
       }),
     pickPortalHandles: async (request) => {
-      if (request.kind === "file" && request.source === "device") {
-        const files = await triggerBrowserDeviceFilePick(request.multiple);
-        return files && files.length > 0 ? { kind: "device", files } : null;
+      if (request.source === "device") {
+        return triggerDevicePick(bridge, nodeId(), request);
       }
       return new Promise((resolve) => {
         setPortalPickPrompt({ request, resolve });
@@ -543,10 +534,6 @@ export function App() {
     showOpenWithChooser: (resolution) =>
       new Promise((resolve) => {
         setOpenWithPrompt({ resolution, resolve });
-      }),
-    showSaveAs: (request) =>
-      new Promise((resolve) => {
-        setSaveAsPrompt({ request, resolve });
       }),
     showTrustedInvite: (request) =>
       new Promise((resolve) => {
@@ -1081,18 +1068,6 @@ export function App() {
           const cur = openWithPrompt();
           if (!cur) return;
           setOpenWithPrompt(null);
-          cur.resolve(res);
-        }}
-      />
-
-      <SaveAsDialog
-        request={saveAsPrompt()?.request ?? null}
-        spaces={spaces()}
-        messages={messages()}
-        onResolve={(res) => {
-          const cur = saveAsPrompt();
-          if (!cur) return;
-          setSaveAsPrompt(null);
           cur.resolve(res);
         }}
       />

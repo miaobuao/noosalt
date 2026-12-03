@@ -270,9 +270,17 @@ export const enMessages = {
   // File/Folder Picker, Open With, Save As
   chooseFolderFor: "Choose folder for",
   chooseFileFor: "Choose file for",
+  saveFolderFor: "Choose export folder for",
   sourceSpace: "Space",
   sourceDevice: "This device",
+  pickerSpacesHeading: "Spaces",
+  pickerDeviceHeading: "Device",
+  parentFolderLabel: "Parent folder",
+  loadingEntries: "Loading…",
   browseDeviceFiles: "Browse files on this device…",
+  browseDeviceFolder: "Choose folder on this device…",
+  saveToDeviceFile: "Choose save location on this device…",
+  saveToDeviceFolder: "Choose export folder on this device…",
   allFilesRoot: "All files",
   folderEmpty: "This folder is empty",
   allowEditing: "Allow editing",
@@ -288,6 +296,8 @@ export const enMessages = {
   saveAsTitle: "Save As",
   spaceFolderLabel: "Space Folder",
   fileNameLabel: "File Name",
+  invalidFileNameError: "Enter a valid file name without path separators.",
+  noWritableSpaceError: "No writable Space available.",
 
   // Version update banner
   updateAvailableTitle: "A newer version of this app is ready.",

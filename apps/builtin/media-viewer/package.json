@@ -27,7 +27,7 @@
             "id": "srv:connect",
             "arguments": {
               "contracts": [
-                "kernel.portal.save_as@1"
+                "kernel.portal.pick@1"
               ]
             }
           },

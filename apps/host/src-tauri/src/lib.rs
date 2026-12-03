@@ -12,6 +12,8 @@
 pub mod http_proxy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_origin;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_picker;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_app {
@@ -27,8 +29,9 @@ mod native_app {
     use space_os::runtime_services::host;
     use space_os::runtime_services::host_dispatch::dispatch_host_command;
     use space_os::runtime_services::model::{
-        CommittedOpenOutcome, LaunchOriginKind, LaunchedProcessInfo, OpenActionKind,
-        OpenTargetInfo, ProcessKindInfo, SaveBindingSpec, TargetKindInfo,
+        CommittedOpenOutcome, HandleResourceKindInfo, LaunchOriginKind, LaunchedProcessInfo,
+        OpenActionKind, OpenTargetInfo, PickedHandleInfo, ProcessKindInfo, SaveBindingSpec,
+        TargetKindInfo, VfsMountInfo,
     };
     #[cfg(desktop)]
     use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
@@ -335,6 +338,95 @@ mod native_app {
             old.shutdown();
         }
         Ok(wire)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PickOsHandlesReq {
+        node_id: u64,
+        pid: u64,
+        kind: HandleResourceKindInfo,
+        intent: String,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        suggested_name: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NativePickGrantResultWire {
+        status: &'static str,
+        handles: Vec<PickedHandleInfo>,
+        mounts: Vec<VfsMountInfo>,
+    }
+
+    #[tauri::command]
+    async fn host_pick_and_grant_os_handles(
+        req: PickOsHandlesReq,
+    ) -> Result<NativePickGrantResultWire, String> {
+        use crate::native_picker::{
+            NativePickIntent, NativePickKind, NativePickOutcome, pick_os_paths,
+        };
+
+        let pick_kind = match req.kind {
+            HandleResourceKindInfo::File => NativePickKind::File,
+            HandleResourceKindInfo::Directory => NativePickKind::Directory,
+        };
+        let pick_intent = match req.intent.as_str() {
+            "save" => NativePickIntent::Save,
+            _ => NativePickIntent::Open,
+        };
+        let suggested = req.suggested_name.clone();
+        let multiple = req.multiple;
+        let outcome = tokio::task::spawn_blocking(move || {
+            pick_os_paths(pick_kind, pick_intent, multiple, suggested.as_deref())
+        })
+        .await
+        .map_err(|e| format!("native picker task join failed: {e}"))??;
+
+        let paths = match outcome {
+            NativePickOutcome::Selected(paths) => paths,
+            NativePickOutcome::Cancelled => {
+                return Ok(NativePickGrantResultWire {
+                    status: "cancelled",
+                    handles: Vec::new(),
+                    mounts: Vec::new(),
+                });
+            }
+            NativePickOutcome::Unsupported => {
+                return Ok(NativePickGrantResultWire {
+                    status: "unsupported",
+                    handles: Vec::new(),
+                    mounts: Vec::new(),
+                });
+            }
+        };
+
+        let writable = pick_intent == NativePickIntent::Save;
+        let allow_create =
+            pick_intent == NativePickIntent::Save && pick_kind == NativePickKind::File;
+        let mut handles = Vec::with_capacity(paths.len());
+        let mut mounts = Vec::new();
+        for os_path in paths {
+            let outcome = host::portal_grant_picked_host_path(
+                req.node_id,
+                req.pid,
+                os_path,
+                req.kind,
+                writable,
+                allow_create,
+            )
+            .await
+            .map_err(|e| e.message)?;
+            handles.push(outcome.handle);
+            mounts = outcome.mounts;
+        }
+        Ok(NativePickGrantResultWire {
+            status: "granted",
+            handles,
+            mounts,
+        })
     }
 
     #[tauri::command]
@@ -1149,6 +1241,7 @@ mod native_app {
                 host_init,
                 host_default_root_dir,
                 host_invoke,
+                host_pick_and_grant_os_handles,
                 host_subscribe_events,
                 host_unsubscribe_events,
                 origin_spawn_workbench,

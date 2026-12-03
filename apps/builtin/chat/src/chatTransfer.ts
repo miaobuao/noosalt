@@ -1,8 +1,8 @@
 import {
   SpaceKernelError,
   type CallOptions,
+  type PickedHandle,
   type SpaceKernelApi,
-  type OpenTarget,
 } from "@spacekernel/sdk";
 import type { ChatAttachmentFile } from "./draftStore.ts";
 import {
@@ -54,6 +54,12 @@ export type AttachmentDownloadVfs = Pick<
   SpaceKernelApi["vfs"],
   "open" | "readRange" | "close"
 >;
+
+export type AttachmentSaveVfs = AttachmentDownloadVfs &
+  Pick<
+    SpaceKernelApi["vfs"],
+    "beginWrite" | "writeChunk" | "commitWrite" | "abortWrite"
+  >;
 
 /**
  * Streams an attachment directly into the conversation's VFS `attachments/` folder
@@ -169,28 +175,33 @@ function validateAttachmentReadPath(path: string, conversationRootPath?: string)
 }
 
 /**
- * Streams an attachment from VFS (`open`/`readRange`/`close`) into the host Save-As stream.
+ * Streams an attachment from VFS (`open`/`readRange`/`close`) into a destination chosen via
+ * `portal.pick({ intent: "save" })` using unified VFS streaming writes.
  */
 export async function streamSaveAttachment(
-  vfs: AttachmentDownloadVfs,
-  sys: Pick<
-    SpaceKernelApi["sys"],
-    "beginSaveAs" | "writeSaveAsChunk" | "commitSaveAsStream" | "abortSaveAs"
-  >,
+  vfs: AttachmentSaveVfs,
+  portal: Pick<SpaceKernelApi["portal"], "pick">,
   params: StreamSaveAttachmentParams,
   opts?: CallOptions,
-): Promise<OpenTarget | null> {
+): Promise<PickedHandle | null> {
   throwIfAborted(opts?.signal);
   validateAttachmentReadPath(params.path, params.conversationRootPath);
-  const session = await sys.beginSaveAs(params.fileName, {
+  const picked = await portal.pick({
+    intent: "save",
+    kind: "file",
+    suggestedName: params.fileName,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const dst = picked[0];
+  if (!dst || !dst.path) {
+    return null;
+  }
+  const session = await vfs.beginWrite(dst.path, {
     ...(params.expectedSize !== undefined
       ? { totalSize: params.expectedSize }
       : {}),
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
-  if (!session) {
-    return null;
-  }
   const chunkSize = resolveChunkSize(
     session.chunkBytesHint,
     session.maxChunkBytes,
@@ -207,7 +218,7 @@ export async function streamSaveAttachment(
       const chunk = await vfs.readRange(handleId, offset, chunkSize, opts);
       if (chunk.data.byteLength > 0) {
         throwIfAborted(opts?.signal);
-        await sys.writeSaveAsChunk(session.sessionId, offset, chunk.data, opts);
+        await vfs.writeChunk(session.sessionId, offset, chunk.data, opts);
         offset += chunk.data.byteLength;
       }
       if (chunk.eof) {
@@ -221,12 +232,12 @@ export async function streamSaveAttachment(
       }
     }
     throwIfAborted(opts?.signal);
-    const target = await sys.commitSaveAsStream(session.sessionId, opts);
+    await vfs.commitWrite(session.sessionId, opts);
     committed = true;
-    return target;
+    return dst;
   } catch (err) {
     if (!committed) {
-      await sys.abortSaveAs(session.sessionId).catch(() => {});
+      await vfs.abortWrite(session.sessionId).catch(() => {});
     }
     throw err;
   } finally {

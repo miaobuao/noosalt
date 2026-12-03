@@ -33,6 +33,7 @@ import {
   type SurfaceFrameWire,
 } from "./stageSceneRuntime.ts";
 import { WebAudioCaptureController } from "./webAudioCapture.ts";
+import { WebPickedFileStore } from "./webHostFiles.ts";
 import { WebHostHttpProxy } from "./webHttpProxy.ts";
 import { assembleFlatWebSrcdocHtml, mintRandomHex } from "./webSandbox.ts";
 import { WebShellService } from "./webShellService.ts";
@@ -219,6 +220,7 @@ export function HostStage(props: HostStageProps) {
 
   const webShell = new WebShellService(() => props.bridge.getManifest?.());
   const webHttpProxy = new WebHostHttpProxy();
+  const webHostFiles = new WebPickedFileStore();
   const webAudio = new WebAudioCaptureController(
     (pid, eventName, payload) => pushEventToPid(pid, eventName, payload),
     (pid) => !disposed && surfacesByPid.has(pid),
@@ -418,6 +420,7 @@ export function HostStage(props: HostStageProps) {
     }
     webShell.invalidatePid(existing.pid);
     webHttpProxy.abortAllForPid(existing.pid);
+    webHostFiles.revokeAllForPid(existing.pid);
     webAudio.cancel(existing.pid);
     scene?.unregisterSurface(surfaceId);
     if (existing.port) {
@@ -501,6 +504,7 @@ export function HostStage(props: HostStageProps) {
     pendingWorkersByNonce.delete(existing.attachNonce);
     webShell.invalidatePid(pid);
     webHttpProxy.abortAllForPid(pid);
+    webHostFiles.revokeAllForPid(pid);
 
     if (existing.ctrlPort) {
       try {
@@ -907,6 +911,7 @@ export function HostStage(props: HostStageProps) {
     for (const pid of pids) {
       webShell.invalidatePid(pid);
       webHttpProxy.abortAllForPid(pid);
+      webHostFiles.revokeAllForPid(pid);
       webAudio.cancel(pid);
       backCapablePids.delete(pid);
       syncBackHistorySentinel();
@@ -1038,6 +1043,7 @@ export function HostStage(props: HostStageProps) {
       webShell,
       webHttpProxy,
       webAudio,
+      webHostFiles,
     };
   }
 
@@ -2055,6 +2061,7 @@ export function HostStage(props: HostStageProps) {
       unsubEvents?.();
       webShell.disposeAll();
       webHttpProxy.disposeAll();
+      webHostFiles.disposeAll();
       webAudio.teardown();
       void workerPool.dispose();
       scene?.dispose();

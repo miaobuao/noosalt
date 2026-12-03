@@ -404,6 +404,22 @@ impl VfsBackend for LazySysBackend {
         Box::pin(async move { self.read_lazy(path).await })
     }
 
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let bytes = self.read_lazy(path).await?;
+            let total = bytes.len() as u64;
+            let (start, end, eof) = space_vfs::clamp_byte_range(total, offset, len);
+            let start_idx = usize::try_from(start).unwrap_or(bytes.len());
+            let end_idx = usize::try_from(end).unwrap_or(bytes.len());
+            space_vfs::VfsReadChunk::new(bytes[start_idx..end_idx].to_vec(), total, eof)
+        })
+    }
+
     fn write<'a>(
         &'a self,
         _path: &'a VfsPath,

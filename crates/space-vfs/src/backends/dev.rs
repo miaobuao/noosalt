@@ -1,7 +1,8 @@
 use serde::Serialize;
 
 use crate::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsSegment, VfsStat,
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk,
+    VfsSegment, VfsStat, clamp_byte_range,
 };
 
 #[derive(Serialize)]
@@ -150,6 +151,22 @@ impl VfsBackend for DevBackend {
                 "/session" => Ok(self.session_info_json.clone()),
                 _ => Err(VfsError::NotFound),
             }
+        })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let bytes = self.read(path).await?;
+            let total_size = bytes.len() as u64;
+            let (start, end, eof) = clamp_byte_range(total_size, offset, len);
+            let s = usize::try_from(start).unwrap_or(bytes.len());
+            let e = usize::try_from(end).unwrap_or(bytes.len());
+            VfsReadChunk::new(bytes[s..e].to_vec(), total_size, eof)
         })
     }
 

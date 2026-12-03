@@ -210,7 +210,7 @@ test("enforces one-shot hostPort guard against duplicate init messages", async (
   await callP;
 });
 
-test("strips AbortSignal from RPC params in saveAs, requestMount, and createInvite", async () => {
+test("strips AbortSignal from RPC params in portal.pick (save/open) and createInvite", async () => {
   const { api, win, parentWindow } = createMockRuntimeHarness();
   const port = createMockPort("main");
   win.dispatch("message", {
@@ -220,20 +220,24 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, and createInvi
   });
   await api.ready();
 
-  // 1. sys.saveAs
+  // 1. portal.pick (intent: "save", strips AbortSignal and cancels cleanly)
   const saveAc = new AbortController();
-  const saveP = api.sys.saveAs("note.txt", "hello", {
-    extraFlag: true,
+  const saveP = api.portal.pick({
+    intent: "save",
+    kind: "file",
+    suggestedName: "note.txt",
     signal: saveAc.signal,
   });
   await Promise.resolve();
   assert.equal(port.sent.length, 1);
   assert.equal("signal" in port.sent[0].payload.params, false);
-  assert.equal(port.sent[0].payload.params.extraFlag, true);
+  assert.equal(port.sent[0].payload.method, "portal.pick");
+  assert.equal(port.sent[0].payload.params.intent, "save");
+  assert.equal(port.sent[0].payload.params.suggestedName, "note.txt");
   saveAc.abort();
   await assert.rejects(saveP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
-  // 2. portal.pick (strips AbortSignal and cancels cleanly)
+  // 2. portal.pick (directory, strips AbortSignal and cancels cleanly)
   const pickAc = new AbortController();
   const pickP = api.portal.pick({
     kind: "directory",
@@ -1058,13 +1062,15 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   port.respond({ id: port.sent[3].payload.id, ok: true, result: "ver_1" });
   assert.equal(await commitP, "ver_1");
 
-  const saveBeginP = webApi.sys.beginSaveAs("cancelled.bin");
+  const savePickP = webApi.portal.pick({ intent: "save", kind: "file", suggestedName: "cancelled.bin" });
   await Promise.resolve();
-  assert.equal(port.sent[4].payload.method, "sys.beginSaveAs");
-  port.respond({ id: port.sent[4].payload.id, ok: true, result: null });
-  assert.equal(await saveBeginP, null);
+  assert.equal(port.sent[4].payload.method, "portal.pick");
+  assert.equal(port.sent[4].payload.params.intent, "save");
+  assert.equal(port.sent[4].payload.params.suggestedName, "cancelled.bin");
+  port.respond({ id: port.sent[4].payload.id, ok: true, result: [] });
+  assert.deepEqual(await savePickP, []);
 
-  // 2. Native HTTP streaming VFS & Save-As
+  // 2. Native HTTP streaming VFS & vfs.copyStream
   const seen = [];
   const { api: nativeApi } = createMockRuntimeHarness({
     nativeBoot: {
@@ -1088,7 +1094,30 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
       }
       const parsed = JSON.parse(init.body);
       seen.push({ method: parsed.method, params: parsed.params });
-      if (parsed.method === "vfs.beginWrite" || parsed.method === "sys.beginSaveAs") {
+      if (parsed.method === "vfs.stat") {
+        return new Response(
+          JSON.stringify({ ok: true, result: { path: parsed.params.path, kind: "File", size: 2, readonly: true } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (parsed.method === "vfs.open") {
+        return new Response(JSON.stringify({ ok: true, result: 42 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (parsed.method === "vfs.readRange") {
+        const payload = new Uint8Array([7, 8]);
+        const frame = encodeBinaryRpcFrame(
+          { ok: true, binaryKey: "data", result: { totalSize: 2, eof: true } },
+          payload,
+        );
+        return new Response(frame, {
+          status: 200,
+          headers: { "Content-Type": SPACEKERNEL_FRAME_MIME },
+        });
+      }
+      if (parsed.method === "vfs.beginWrite") {
         return new Response(
           JSON.stringify({
             ok: true,
@@ -1097,22 +1126,11 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-      if (parsed.method === "sys.commitSaveAsStream") {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              handleId: "h-1",
-              path: "/space/out.bin",
-              displayPath: "/out.bin",
-              name: "out.bin",
-              mime: "application/octet-stream",
-              action: "edit",
-              writable: true,
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+      if (parsed.method === "vfs.commitWrite") {
+        return new Response(JSON.stringify({ ok: true, result: "ver_copy_1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       return new Response(JSON.stringify({ ok: true, result: null }), {
         status: 200,
@@ -1127,15 +1145,15 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
   await nativeApi.vfs.writeChunk(vfsNat.sessionId, 0, new Uint8Array([5, 6]));
   await nativeApi.vfs.abortWrite(vfsNat.sessionId);
 
-  const saveNat = await nativeApi.sys.beginSaveAs("out.bin", { totalSize: 2 });
-  assert.ok(saveNat);
-  await nativeApi.sys.writeSaveAsChunk(saveNat.sessionId, 0, new Uint8Array([7, 8]));
-  const savedTarget = await nativeApi.sys.commitSaveAsStream(saveNat.sessionId);
-  assert.equal(savedTarget.name, "out.bin");
-
-  const abortSaveNat = await nativeApi.sys.beginSaveAs("abort.bin");
-  assert.ok(abortSaveNat);
-  await nativeApi.sys.abortSaveAs(abortSaveNat.sessionId);
+  const progressEvents = [];
+  const copied = await nativeApi.vfs.copyStream("/open/h1", "/open/h2", {
+    onProgress: (done, total) => progressEvents.push([done, total]),
+  });
+  assert.deepEqual(copied, { bytesCopied: 2, versionHex: "ver_copy_1" });
+  assert.deepEqual(progressEvents, [
+    [0, 2],
+    [2, 2],
+  ]);
 
   assert.deepEqual(
     seen.map((s) => s.method),
@@ -1143,17 +1161,19 @@ test("streaming VFS and Save-As work over Web MessagePort (safe copies) and Nati
       "vfs.beginWrite",
       "vfs.writeChunk",
       "vfs.abortWrite",
-      "sys.beginSaveAs",
-      "sys.writeSaveAsChunk",
-      "sys.commitSaveAsStream",
-      "sys.beginSaveAs",
-      "sys.abortSaveAs",
+      "vfs.stat",
+      "vfs.open",
+      "vfs.beginWrite",
+      "vfs.readRange",
+      "vfs.writeChunk",
+      "vfs.commitWrite",
+      "vfs.close",
     ],
   );
   assert.equal(seen[1].binaryKey, "data");
   assert.deepEqual(seen[1].payload, [5, 6]);
-  assert.equal(seen[4].binaryKey, "data");
-  assert.deepEqual(seen[4].payload, [7, 8]);
+  assert.equal(seen[7].binaryKey, "data");
+  assert.deepEqual(seen[7].payload, [7, 8]);
 });
 
 test("stageAttachNonce posts upward MessageChannel to window.parent and wires compositor/wm/spaces/lifecycle/nav/host APIs", async () => {

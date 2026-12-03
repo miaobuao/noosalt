@@ -84,9 +84,7 @@ fn validate_directory_relay_url(raw: &str) -> Option<RelayUrl> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 512
-        || trimmed
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
     }
@@ -201,7 +199,9 @@ fn build_http_client() -> Result<reqwest::Client, String> {
 /// Fetches raw snapshot JSON and parses validated relays + volunteer cards from
 /// `GET <base>/v1/volunteers.json` (Native HTTPS via `reqwest`).
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_directory_snapshot(base_url: &str) -> Result<(String, DirectorySnapshot), String> {
+pub async fn fetch_directory_snapshot(
+    base_url: &str,
+) -> Result<(String, DirectorySnapshot), String> {
     let url = build_endpoint_url(base_url, "/v1/volunteers.json")?;
     let client = build_http_client()?;
     let resp = client
@@ -228,8 +228,8 @@ pub async fn fetch_directory_snapshot(base_url: &str) -> Result<(String, Directo
     if bytes.len() > MAX_VOLUNTEER_SNAPSHOT_BYTES {
         return Err("volunteer snapshot body exceeds cap".into());
     }
-    let text =
-        String::from_utf8(bytes.to_vec()).map_err(|_| "volunteer snapshot is not UTF-8".to_owned())?;
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| "volunteer snapshot is not UTF-8".to_owned())?;
     let parsed = parse_directory_snapshot_json(&text)?;
     Ok((text, parsed))
 }
@@ -237,7 +237,9 @@ pub async fn fetch_directory_snapshot(base_url: &str) -> Result<(String, Directo
 /// Fetches raw snapshot JSON and parses validated relays + volunteer cards from
 /// `GET <base>/v1/volunteers.json` (Web/WASM via `globalThis.fetch`).
 #[cfg(target_arch = "wasm32")]
-pub async fn fetch_directory_snapshot(base_url: &str) -> Result<(String, DirectorySnapshot), String> {
+pub async fn fetch_directory_snapshot(
+    base_url: &str,
+) -> Result<(String, DirectorySnapshot), String> {
     use wasm_bindgen::{JsCast, JsValue};
 
     let url = build_endpoint_url(base_url, "/v1/volunteers.json")?;
@@ -281,7 +283,8 @@ pub async fn fetch_directory_snapshot(base_url: &str) -> Result<(String, Directo
         return Err("volunteer snapshot body exceeds cap".into());
     }
     let bytes = arr.to_vec();
-    let text = String::from_utf8(bytes).map_err(|_| "volunteer snapshot is not UTF-8".to_owned())?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| "volunteer snapshot is not UTF-8".to_owned())?;
     let parsed = parse_directory_snapshot_json(&text)?;
     Ok((text, parsed))
 }
@@ -321,8 +324,7 @@ pub fn write_cached_directory_snapshot(
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, raw_json.as_bytes())
         .map_err(|e| format!("write directory snapshot cache temp: {e}"))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("commit directory snapshot cache: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("commit directory snapshot cache: {e}"))?;
     Ok(())
 }
 

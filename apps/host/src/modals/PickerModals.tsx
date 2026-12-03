@@ -1,18 +1,29 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
-import { ArrowUp, File as FileIcon, Folder, Upload } from "lucide-solid";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  ArrowUp,
+  ChevronRight,
+  Download,
+  FileText,
+  FolderOpen,
+  HardDrive,
+  Upload,
+  User,
+  Users,
+} from "lucide-solid";
+import { FileTypeIcon, NsButton, NsIconButton } from "@spacekernel/ui";
 import type { HostMessageDict } from "../i18n/en.ts";
-import type {
-  HostBridge,
-  OpenResolutionInfo,
-  SpaceInfo,
-  SpacePickerEntryInfo,
+import { pickBrowserTargets, sanitizeSuggestedFileName } from "../stage/webHostFiles.ts";
+import {
+  type HostBridge,
+  HostClientError,
+  type OpenResolutionInfo,
+  type SpaceInfo,
+  type SpacePickerEntryInfo,
 } from "../transport/types.ts";
 import type {
   OpenWithChoice,
   PortalPickRequest,
   PortalPickResult,
-  SaveAsRequest,
-  SaveAsResult,
 } from "./modalTypes.ts";
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
 
@@ -31,41 +42,80 @@ function parentPathOf(subpath: string): string {
   return idx <= 0 ? "/" : clean.slice(0, idx);
 }
 
-export async function triggerBrowserDeviceFilePick(
-  multiple: boolean,
-): Promise<Array<{ name: string; bytes: Uint8Array }> | null> {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.multiple = multiple;
-    input.style.position = "fixed";
-    input.style.opacity = "0";
-    input.style.pointerEvents = "none";
-    let settled = false;
-    const finish = (val: Array<{ name: string; bytes: Uint8Array }> | null) => {
-      if (settled) return;
-      settled = true;
-      input.remove();
-      resolve(val);
-    };
-    input.addEventListener("change", () => {
-      void (async () => {
-        const files = Array.from(input.files ?? []);
-        if (files.length === 0) {
-          finish(null);
-          return;
-        }
-        const out: Array<{ name: string; bytes: Uint8Array }> = [];
-        for (const f of files) {
-          out.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
-        }
-        finish(out);
-      })();
+function breadcrumbSegments(subpath: string): Array<{ label: string; path: string }> {
+  const parts = subpath.split("/").filter(Boolean);
+  const out: Array<{ label: string; path: string }> = [];
+  let acc = "";
+  for (const part of parts) {
+    acc += `/${part}`;
+    out.push({ label: part, path: acc });
+  }
+  return out;
+}
+
+function formatCompactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+function spaceDisplayName(sp: SpaceInfo, personalTag: string): string {
+  if (
+    sp.isPersonal &&
+    sp.name.trim().toLowerCase() !== "personal" &&
+    sp.name.trim() !== "个人空间"
+  ) {
+    return `${sp.name} ${personalTag}`;
+  }
+  return sp.name;
+}
+
+export async function triggerDevicePick(
+  bridge: HostBridge,
+  nodeId: number | null,
+  req: PortalPickRequest,
+): Promise<PortalPickResult | null> {
+  if (bridge.kind === "tauri" && bridge.pickNativeOsHandles && nodeId !== null) {
+    const nativeRes = await bridge.pickNativeOsHandles({
+      nodeId,
+      pid: req.pid,
+      kind: req.kind,
+      intent: req.intent,
+      multiple: req.multiple,
+      suggestedName: req.suggestedName ?? null,
     });
-    input.addEventListener("cancel", () => finish(null));
-    document.body.appendChild(input);
-    input.click();
+    if (nativeRes.status === "granted") {
+      return {
+        kind: "deviceNative",
+        handles: nativeRes.handles,
+        mounts: nativeRes.mounts,
+      };
+    }
+    if (nativeRes.status === "cancelled") {
+      return null;
+    }
+    throw new HostClientError(
+      "Unsupported",
+      "Native OS file picker is unavailable on this platform.",
+    );
+  }
+
+  const targets = await pickBrowserTargets({
+    intent: req.intent,
+    kind: req.kind,
+    multiple: req.multiple,
+    writable: req.intent === "save" || req.writable,
+    suggestedName: req.suggestedName,
   });
+  if (!targets || targets.length === 0) return null;
+  return { kind: "deviceWeb", targets };
 }
 
 export interface PortalPickerDialogProps {
@@ -83,9 +133,19 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
   const [currentPath, setCurrentPath] = createSignal("/");
   const [entries, setEntries] = createSignal<SpacePickerEntryInfo[]>([]);
   const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
+  const [fileName, setFileName] = createSignal("untitled.txt");
   const [writable, setWritable] = createSignal(false);
   const [persistent, setPersistent] = createSignal(false);
   const [loading, setLoading] = createSignal(false);
+  const [errorText, setErrorText] = createSignal<string | null>(null);
+
+  const isSave = () => props.request?.intent === "save";
+  const candidateSpaces = () => {
+    if (!isSave()) return props.spaces;
+    return props.spaces.filter(
+      (s) => s.role === "Owner" || s.role === "Manager" || s.role === "Editor",
+    );
+  };
 
   const loadEntries = async (spHex: string, subpath: string) => {
     const nid = props.nodeId;
@@ -108,15 +168,25 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
     const req = props.request;
     if (!req) return;
     setSourceTab(req.source === "device" ? "device" : "space");
-    const def = pickDefaultSpace(props.spaces, req.initialSpaceHex);
+    const availSpaces =
+      req.intent === "save"
+        ? props.spaces.filter(
+            (s) => s.role === "Owner" || s.role === "Manager" || s.role === "Editor",
+          )
+        : props.spaces;
+    const def = pickDefaultSpace(availSpaces, req.initialSpaceHex);
     const spHex = def?.spaceHex ?? "";
     setSpaceHex(spHex);
     setCurrentPath("/");
     setSelectedFilePath(null);
-    setWritable(req.writable);
-    setPersistent(req.persistent);
+    setFileName(sanitizeSuggestedFileName(req.suggestedName));
+    setWritable(req.intent === "save" ? true : req.writable);
+    setPersistent(req.intent === "save" ? false : req.persistent);
+    setErrorText(null);
     if (spHex) {
       void loadEntries(spHex, "/");
+    } else {
+      setEntries([]);
     }
   });
 
@@ -129,269 +199,606 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
   const title = () => {
     const req = props.request;
     if (!req) return "";
+    if (req.intent === "save") {
+      return req.kind === "directory"
+        ? `${props.messages.saveFolderFor} ${req.appName}`
+        : props.messages.saveAsTitle;
+    }
     return req.kind === "directory"
       ? `${props.messages.chooseFolderFor} ${req.appName}`
       : `${props.messages.chooseFileFor} ${req.appName}`;
   };
 
+  const deviceActionLabel = () => {
+    const req = props.request;
+    if (!req) return props.messages.browseDeviceFiles;
+    if (req.intent === "save") {
+      return req.kind === "directory"
+        ? props.messages.saveToDeviceFolder
+        : props.messages.saveToDeviceFile;
+    }
+    return req.kind === "directory"
+      ? props.messages.browseDeviceFolder
+      : props.messages.browseDeviceFiles;
+  };
+
   const canConfirm = () => {
     const req = props.request;
     if (!req || sourceTab() !== "space" || !spaceHex()) return false;
+    if (req.intent === "save") {
+      if (!canWriteInSpace()) return false;
+      if (req.kind === "directory") return true;
+      const trimmed = fileName().trim();
+      return (
+        trimmed.length > 0 &&
+        trimmed !== "." &&
+        trimmed !== ".." &&
+        !trimmed.includes("/") &&
+        !trimmed.includes("\\")
+      );
+    }
     if (req.kind === "directory") return true;
     return selectedFilePath() !== null;
+  };
+
+  const confirmSpaceSelection = () => {
+    const req = props.request;
+    if (!req) return;
+    setErrorText(null);
+    if (!spaceHex()) {
+      setErrorText(props.messages.noWritableSpaceError);
+      return;
+    }
+    if (req.intent === "save" && req.kind === "file") {
+      const name = fileName().trim();
+      if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
+        setErrorText(props.messages.invalidFileNameError);
+        return;
+      }
+      props.onResolve({
+        kind: "spaceSave",
+        spaceHex: spaceHex(),
+        dirSubpath: currentPath(),
+        fileName: name,
+      });
+      return;
+    }
+    const subpath = req.kind === "directory" ? currentPath() : (selectedFilePath() ?? "/");
+    props.onResolve({
+      kind: "space",
+      spaceHex: spaceHex(),
+      subpath,
+      resourceKind: req.kind,
+      writable: (req.intent === "save" || writable()) && canWriteInSpace(),
+      persistent: req.intent === "save" ? false : persistent(),
+    });
+  };
+
+  const confirmLabel = () => {
+    const req = props.request;
+    if (!req) return props.messages.selectFile;
+    if (req.intent === "save" && req.kind === "file") return props.messages.save;
+    return req.kind === "directory"
+      ? props.messages.selectThisFolder
+      : props.messages.selectFile;
+  };
+
+  const breadcrumbs = createMemo(() => breadcrumbSegments(currentPath()));
+
+  const allowDeviceSource = () => {
+    const src = props.request?.source;
+    return src === null || src === undefined || src === "device";
+  };
+
+  const allowSpaceSource = () => props.request?.source !== "device";
+
+  const selectSpaceLocation = (nextHex: string) => {
+    setErrorText(null);
+    setSourceTab("space");
+    if (spaceHex() === nextHex && currentPath() === "/") {
+      return;
+    }
+    setSpaceHex(nextHex);
+    setCurrentPath("/");
+    setSelectedFilePath(null);
+    void loadEntries(nextHex, "/");
+  };
+
+  const navigateToPath = (nextPath: string) => {
+    setErrorText(null);
+    setCurrentPath(nextPath);
+    setSelectedFilePath(null);
+    void loadEntries(spaceHex(), nextPath);
+  };
+
+  const footerSelectionHint = () => {
+    const req = props.request;
+    if (!req || sourceTab() !== "space") return "";
+    const spaceName = activeSpace()?.name ?? "";
+    if (!spaceName) return "";
+    if (req.kind === "directory") {
+      return currentPath() === "/" ? spaceName : `${spaceName}${currentPath()}`;
+    }
+    const sel = selectedFilePath();
+    if (!sel) return "";
+    const leaf = sel.split("/").filter(Boolean).pop() ?? sel;
+    return leaf;
   };
 
   return (
     <TopLayerDialog
       open={props.request !== null}
       wide={true}
+      flushBody={true}
       dismissible={true}
       onClose={() => props.onResolve(null)}
       closeLabel={props.messages.close}
       testId="portal-picker-dialog"
       title={title()}
       footer={
-        <>
-          <button
-            type="button"
-            class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
-            style={{
-              "border-color": "var(--ui-border)",
-              background: "var(--ui-surface)",
-              color: "var(--ui-ink)",
-            }}
-            onClick={() => props.onResolve(null)}
-          >
-            {props.messages.cancel}
-          </button>
-          <Show when={sourceTab() === "space"}>
-            <button
-              type="button"
-              disabled={!canConfirm()}
-              class="px-4 h-9 rounded-xl text-sm font-semibold cursor-pointer disabled:opacity-50"
-              style={{
-                background: "var(--ui-primary)",
-                color: "var(--ui-on-primary)",
-              }}
-              onClick={() => {
-                const req = props.request;
-                if (!req) return;
-                const subpath =
-                  req.kind === "directory" ? currentPath() : (selectedFilePath() ?? "/");
-                props.onResolve({
-                  kind: "space",
-                  spaceHex: spaceHex(),
-                  subpath,
-                  resourceKind: req.kind,
-                  writable: writable() && canWriteInSpace(),
-                  persistent: persistent(),
-                });
-              }}
+        <Show when={props.request}>
+          {(req) => (
+            <Show
+              when={sourceTab() === "space" && isSave() && req().kind === "file"}
+              fallback={
+                <div class="flex items-center justify-between gap-3 w-full">
+                  <div class="min-w-0 flex-1 hidden sm:block">
+                    <Show
+                      when={errorText()}
+                      fallback={
+                        <Show when={footerSelectionHint()}>
+                          <span class="block truncate text-xs text-ui-muted">
+                            {footerSelectionHint()}
+                          </span>
+                        </Show>
+                      }
+                    >
+                      <span class="block truncate text-xs text-ui-error">{errorText()}</span>
+                    </Show>
+                  </div>
+                  <div class="flex items-center justify-end gap-2 shrink-0 ml-auto">
+                    <NsButton variant="outlined" size="md" onClick={() => props.onResolve(null)}>
+                      {props.messages.cancel}
+                    </NsButton>
+                    <Show when={sourceTab() === "space"}>
+                      <NsButton
+                        variant="primary"
+                        size="md"
+                        disabled={!canConfirm()}
+                        onClick={confirmSpaceSelection}
+                      >
+                        {confirmLabel()}
+                      </NsButton>
+                    </Show>
+                  </div>
+                </div>
+              }
             >
-              {props.request?.kind === "directory"
-                ? props.messages.selectThisFolder
-                : props.messages.selectFile}
-            </button>
-          </Show>
-        </>
+              <div class="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full">
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                  <div class="relative flex items-center">
+                    <FileText
+                      size={14}
+                      class="pointer-events-none absolute left-3 text-ui-muted"
+                    />
+                    <input
+                      type="text"
+                      autofocus
+                      aria-label={props.messages.fileNameLabel}
+                      placeholder={props.messages.fileNameLabel}
+                      value={fileName()}
+                      onInput={(e) => {
+                        setFileName(e.currentTarget.value);
+                        setErrorText(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && canConfirm()) {
+                          e.preventDefault();
+                          confirmSpaceSelection();
+                        }
+                      }}
+                      class="w-full h-9 pl-8 pr-3 rounded-ui-control border text-[13px] font-medium transition-colors"
+                      style={{
+                        background: "var(--ui-surface-elevated)",
+                        "border-color": errorText()
+                          ? "var(--ui-error)"
+                          : "var(--ui-outline-variant)",
+                        color: "var(--ui-ink)",
+                      }}
+                    />
+                  </div>
+                  <Show when={errorText()}>
+                    <p class="text-[11px] pl-1 text-ui-error">{errorText()}</p>
+                  </Show>
+                </div>
+                <div class="flex items-center justify-end gap-2 shrink-0">
+                  <NsButton variant="outlined" size="md" onClick={() => props.onResolve(null)}>
+                    {props.messages.cancel}
+                  </NsButton>
+                  <NsButton
+                    variant="primary"
+                    size="md"
+                    disabled={!canConfirm()}
+                    onClick={confirmSpaceSelection}
+                  >
+                    {confirmLabel()}
+                  </NsButton>
+                </div>
+              </div>
+            </Show>
+          )}
+        </Show>
       }
     >
       <Show when={props.request}>
         {(req) => (
-          <div class="space-y-4">
-            <Show when={req().kind === "file" && req().source !== "space"}>
-              <div class="flex gap-2">
-                <button
-                  type="button"
-                  class="px-3.5 h-8 rounded-lg text-xs font-medium border cursor-pointer"
-                  style={{
-                    background:
-                      sourceTab() === "space" ? "var(--ui-primary-container)" : "var(--ui-surface)",
-                    "border-color": "var(--ui-border)",
-                  }}
-                  onClick={() => setSourceTab("space")}
-                >
-                  {props.messages.sourceSpace}
-                </button>
-                <button
-                  type="button"
-                  class="px-3.5 h-8 rounded-lg text-xs font-medium border cursor-pointer"
-                  style={{
-                    background:
-                      sourceTab() === "device" ? "var(--ui-primary-container)" : "var(--ui-surface)",
-                    "border-color": "var(--ui-border)",
-                  }}
-                  onClick={() => setSourceTab("device")}
-                >
-                  {props.messages.sourceDevice}
-                </button>
-              </div>
-            </Show>
-
-            <Show when={sourceTab() === "device"}>
-              <div class="py-8 flex justify-center">
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-2 px-4 h-10 rounded-xl text-sm font-semibold cursor-pointer"
-                  style={{
-                    background: "var(--ui-primary)",
-                    color: "var(--ui-on-primary)",
-                  }}
-                  onClick={async () => {
-                    const files = await triggerBrowserDeviceFilePick(req().multiple);
-                    if (files && files.length > 0) {
-                      props.onResolve({ kind: "device", files });
+          <div class="flex flex-col sm:flex-row h-[360px] sm:h-[380px] min-h-0">
+            {/* Desktop / Tablet Location Sidebar */}
+            <aside
+              class="hidden sm:flex sm:w-[208px] shrink-0 flex-col gap-4 border-r p-2.5 overflow-y-auto"
+              style={{
+                "border-color": "var(--ui-border)",
+                background: "var(--ui-surface-low)",
+              }}
+            >
+              <Show when={allowSpaceSource()}>
+                <div class="space-y-1">
+                  <div class="px-2.5 pt-1 pb-0.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-ui-muted">
+                    {props.messages.pickerSpacesHeading}
+                  </div>
+                  <Show
+                    when={candidateSpaces().length > 0}
+                    fallback={
+                      <p class="px-2.5 py-2 text-xs text-ui-muted">
+                        {props.messages.noWritableSpaceError}
+                      </p>
                     }
-                  }}
-                >
-                  <Upload size={16} />
-                  <span>{props.messages.browseDeviceFiles}</span>
-                </button>
-              </div>
-            </Show>
-
-            <Show when={sourceTab() === "space"}>
-              <Show when={props.spaces.length > 1}>
-                <label class="block space-y-1">
-                  <span class="text-xs font-medium" style={{ color: "var(--ui-muted)" }}>
-                    {props.messages.sourceSpace}
-                  </span>
-                  <select
-                    aria-label={props.messages.sourceSpace}
-                    value={spaceHex()}
-                    onChange={(e) => {
-                      const nextHex = e.currentTarget.value;
-                      setSpaceHex(nextHex);
-                      setCurrentPath("/");
-                      setSelectedFilePath(null);
-                      void loadEntries(nextHex, "/");
-                    }}
-                    class="w-full h-9 px-3 rounded-xl border text-sm"
-                    style={{
-                      background: "var(--ui-surface-low)",
-                      "border-color": "var(--ui-border)",
-                      color: "var(--ui-ink)",
-                    }}
                   >
-                    <For each={props.spaces}>
-                      {(sp) => (
-                        <option value={sp.spaceHex}>
-                          {sp.name}
-                          {sp.isPersonal &&
-                          sp.name.trim().toLowerCase() !== "personal" &&
-                          sp.name.trim() !== "个人空间"
-                            ? ` ${props.messages.personalTag}`
-                            : ""}
-                        </option>
-                      )}
+                    <For each={candidateSpaces()}>
+                      {(sp) => {
+                        const active = () =>
+                          sourceTab() === "space" && spaceHex() === sp.spaceHex;
+                        return (
+                          <button
+                            type="button"
+                            class={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                              active()
+                                ? "bg-ui-primary-container text-ui-on-primary-container font-medium"
+                                : "text-ui-ink/85 hover:bg-ui-surface-high/70"
+                            }`}
+                            onClick={() => selectSpaceLocation(sp.spaceHex)}
+                          >
+                            <Show
+                              when={sp.isPersonal}
+                              fallback={<Users size={15} class="shrink-0 opacity-80" />}
+                            >
+                              <User size={15} class="shrink-0 opacity-80" />
+                            </Show>
+                            <span class="truncate">
+                              {spaceDisplayName(sp, props.messages.personalTag)}
+                            </span>
+                          </button>
+                        );
+                      }}
                     </For>
-                  </select>
-                </label>
+                  </Show>
+                </div>
               </Show>
 
-              <div
-                class="flex items-center gap-2 px-3 py-2 rounded-xl border text-xs"
-                style={{
-                  background: "var(--ui-surface-low)",
-                  "border-color": "var(--ui-border)",
-                }}
-              >
+              <Show when={allowDeviceSource()}>
+                <div class="space-y-1">
+                  <div class="px-2.5 pt-1 pb-0.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-ui-muted">
+                    {props.messages.pickerDeviceHeading}
+                  </div>
+                  <button
+                    type="button"
+                    class={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                      sourceTab() === "device"
+                        ? "bg-ui-primary-container text-ui-on-primary-container font-medium"
+                        : "text-ui-ink/85 hover:bg-ui-surface-high/70"
+                    }`}
+                    onClick={() => {
+                      setErrorText(null);
+                      setSourceTab("device");
+                    }}
+                  >
+                    <HardDrive size={15} class="shrink-0 opacity-80" />
+                    <span class="truncate">{props.messages.sourceDevice}</span>
+                  </button>
+                </div>
+              </Show>
+            </aside>
+
+            {/* Mobile Location Chip Strip */}
+            <div
+              class="flex sm:hidden items-center gap-1.5 px-3 py-2 border-b overflow-x-auto shrink-0"
+              style={{
+                "border-color": "var(--ui-border)",
+                background: "var(--ui-surface-low)",
+              }}
+            >
+              <Show when={allowSpaceSource()}>
+                <For each={candidateSpaces()}>
+                  {(sp) => {
+                    const active = () =>
+                      sourceTab() === "space" && spaceHex() === sp.spaceHex;
+                    return (
+                      <button
+                        type="button"
+                        class={`shrink-0 inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[12px] transition-colors cursor-pointer ${
+                          active()
+                            ? "border-transparent bg-ui-primary-container text-ui-on-primary-container font-medium"
+                            : "border-ui-border bg-ui-surface-elevated text-ui-ink/85"
+                        }`}
+                        onClick={() => selectSpaceLocation(sp.spaceHex)}
+                      >
+                        <Show
+                          when={sp.isPersonal}
+                          fallback={<Users size={12} class="shrink-0 opacity-80" />}
+                        >
+                          <User size={12} class="shrink-0 opacity-80" />
+                        </Show>
+                        <span class="max-w-[120px] truncate">
+                          {spaceDisplayName(sp, props.messages.personalTag)}
+                        </span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </Show>
+              <Show when={allowSpaceSource() && allowDeviceSource() && candidateSpaces().length > 0}>
+                <span
+                  aria-hidden="true"
+                  class="h-3.5 w-px shrink-0"
+                  style={{ background: "var(--ui-border)" }}
+                />
+              </Show>
+              <Show when={allowDeviceSource()}>
                 <button
                   type="button"
-                  disabled={currentPath() === "/"}
-                  class="w-7 h-7 rounded-lg inline-flex items-center justify-center border cursor-pointer disabled:opacity-40"
+                  class={`shrink-0 inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[12px] transition-colors cursor-pointer ${
+                    sourceTab() === "device"
+                      ? "border-transparent bg-ui-primary-container text-ui-on-primary-container font-medium"
+                      : "border-ui-border bg-ui-surface-elevated text-ui-ink/85"
+                  }`}
+                  onClick={() => {
+                    setErrorText(null);
+                    setSourceTab("device");
+                  }}
+                >
+                  <HardDrive size={12} class="shrink-0 opacity-80" />
+                  <span>{props.messages.sourceDevice}</span>
+                </button>
+              </Show>
+            </div>
+
+            {/* Main Right Explorer / Device Pane */}
+            <div class="flex-1 min-w-0 flex flex-col min-h-0 bg-ui-surface-elevated">
+              <Show when={sourceTab() === "device"}>
+                <div class="flex-1 flex flex-col items-center justify-center gap-4 px-6 text-center">
+                  <div
+                    class="w-14 h-14 rounded-2xl flex items-center justify-center"
+                    style={{
+                      background: "var(--ui-primary-container)",
+                      color: "var(--ui-on-primary-container)",
+                    }}
+                  >
+                    <HardDrive size={24} strokeWidth={1.75} />
+                  </div>
+                  <NsButton
+                    variant="primary"
+                    size="md"
+                    onClick={async () => {
+                      setErrorText(null);
+                      try {
+                        const picked = await triggerDevicePick(
+                          props.bridge,
+                          props.nodeId,
+                          req(),
+                        );
+                        if (picked) {
+                          props.onResolve(picked);
+                        }
+                      } catch (err) {
+                        setErrorText(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                  >
+                    <Show when={req().intent === "save"} fallback={<Upload size={15} />}>
+                      <Download size={15} />
+                    </Show>
+                    <span>{deviceActionLabel()}</span>
+                  </NsButton>
+                  <Show when={errorText()}>
+                    <p class="text-xs max-w-sm text-ui-error">{errorText()}</p>
+                  </Show>
+                </div>
+              </Show>
+
+              <Show when={sourceTab() === "space"}>
+                {/* Interactive Breadcrumb Bar */}
+                <div
+                  class="h-11 shrink-0 px-3 flex items-center gap-1.5 border-b"
                   style={{
                     "border-color": "var(--ui-border)",
                     background: "var(--ui-surface)",
                   }}
-                  onClick={() => {
-                    const up = parentPathOf(currentPath());
-                    setCurrentPath(up);
-                    setSelectedFilePath(null);
-                    void loadEntries(spaceHex(), up);
-                  }}
                 >
-                  <ArrowUp size={14} />
-                </button>
-                <span class="host-mono truncate">
-                  {currentPath() === "/" ? props.messages.allFilesRoot : currentPath()}
-                </span>
-              </div>
+                  <NsIconButton
+                    variant="ghost"
+                    size="xs"
+                    disabled={currentPath() === "/"}
+                    aria-label={props.messages.parentFolderLabel}
+                    title={props.messages.parentFolderLabel}
+                    onClick={() => navigateToPath(parentPathOf(currentPath()))}
+                  >
+                    <ArrowUp size={14} />
+                  </NsIconButton>
 
-              <div
-                class="rounded-xl border divide-y max-h-60 overflow-y-auto"
-                style={{
-                  "border-color": "var(--ui-border)",
-                  background: "var(--ui-surface-low)",
-                }}
-              >
-                <Show
-                  when={!loading() && entries().length > 0}
-                  fallback={
-                    <div class="p-6 text-center text-sm" style={{ color: "var(--ui-muted)" }}>
-                      {props.messages.folderEmpty}
-                    </div>
-                  }
-                >
-                  <For each={entries()}>
-                    {(entry) => {
-                      const selected = () => selectedFilePath() === entry.path;
-                      return (
-                        <button
-                          type="button"
-                          class="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-sm cursor-pointer"
-                          style={{
-                            background: selected() ? "var(--ui-primary-container)" : "transparent",
-                            color: "var(--ui-ink)",
-                          }}
-                          onClick={() => {
-                            if (entry.isDir) {
-                              setCurrentPath(entry.path);
-                              setSelectedFilePath(null);
-                              void loadEntries(spaceHex(), entry.path);
-                            } else if (req().kind === "file") {
-                              setSelectedFilePath(entry.path);
-                            }
-                          }}
-                        >
-                          <Show
-                            when={entry.isDir}
-                            fallback={<FileIcon size={16} style={{ color: "var(--ui-muted)" }} />}
+                  <nav class="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto text-[13px]">
+                    <button
+                      type="button"
+                      class={`shrink-0 px-1.5 py-0.5 rounded-md transition-colors cursor-pointer ${
+                        breadcrumbs().length === 0
+                          ? "font-medium text-ui-ink"
+                          : "text-ui-muted hover:text-ui-ink hover:bg-ui-surface-high/60"
+                      }`}
+                      onClick={() => {
+                        if (currentPath() !== "/") navigateToPath("/");
+                      }}
+                    >
+                      {activeSpace()?.name ?? props.messages.allFilesRoot}
+                    </button>
+                    <For each={breadcrumbs()}>
+                      {(seg, idx) => {
+                        const isLast = () => idx() === breadcrumbs().length - 1;
+                        return (
+                          <>
+                            <ChevronRight size={13} class="shrink-0 text-ui-muted/55" />
+                            <button
+                              type="button"
+                              class={`shrink-0 max-w-[160px] truncate px-1.5 py-0.5 rounded-md transition-colors cursor-pointer ${
+                                isLast()
+                                  ? "font-medium text-ui-ink"
+                                  : "text-ui-muted hover:text-ui-ink hover:bg-ui-surface-high/60"
+                              }`}
+                              onClick={() => {
+                                if (!isLast()) navigateToPath(seg.path);
+                              }}
+                            >
+                              {seg.label}
+                            </button>
+                          </>
+                        );
+                      }}
+                    </For>
+                  </nav>
+                </div>
+
+                {/* Scrollable Directory Entries */}
+                <div class="flex-1 min-h-0 overflow-y-auto p-2">
+                  <Show
+                    when={!loading()}
+                    fallback={
+                      <div class="h-full flex items-center justify-center text-xs text-ui-muted">
+                        {props.messages.loadingEntries}
+                      </div>
+                    }
+                  >
+                    <Show
+                      when={entries().length > 0}
+                      fallback={
+                        <div class="h-full flex flex-col items-center justify-center gap-2.5 px-6 text-center">
+                          <div
+                            class="w-11 h-11 rounded-2xl flex items-center justify-center text-ui-muted"
+                            style={{ background: "var(--ui-surface-container)" }}
                           >
-                            <Folder size={16} style={{ color: "var(--ui-primary)" }} />
-                          </Show>
-                          <span class="truncate">{entry.name}</span>
-                        </button>
-                      );
-                    }}
-                  </For>
-                </Show>
-              </div>
+                            <FolderOpen size={20} strokeWidth={1.75} />
+                          </div>
+                          <p class="text-[13px] font-medium text-ui-muted">
+                            {props.messages.folderEmpty}
+                          </p>
+                        </div>
+                      }
+                    >
+                      <div class="space-y-0.5">
+                        <For each={entries()}>
+                          {(entry) => {
+                            const selected = () =>
+                              isSave()
+                                ? !entry.isDir && fileName().trim() === entry.name
+                                : selectedFilePath() === entry.path;
+                            return (
+                              <button
+                                type="button"
+                                class={`w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                                  selected()
+                                    ? "bg-ui-primary-container text-ui-on-primary-container font-medium"
+                                    : "text-ui-ink hover:bg-ui-surface-high/65"
+                                }`}
+                                onClick={() => {
+                                  if (entry.isDir) {
+                                    navigateToPath(entry.path);
+                                  } else if (req().kind === "file") {
+                                    if (isSave()) {
+                                      setFileName(entry.name);
+                                      setErrorText(null);
+                                    } else {
+                                      setSelectedFilePath(entry.path);
+                                      setErrorText(null);
+                                    }
+                                  }
+                                }}
+                                onDblClick={() => {
+                                  if (!isSave() && !entry.isDir && req().kind === "file") {
+                                    setSelectedFilePath(entry.path);
+                                    confirmSpaceSelection();
+                                  }
+                                }}
+                              >
+                                <span class="shrink-0 flex items-center justify-center">
+                                  <FileTypeIcon
+                                    name={entry.name}
+                                    isDir={entry.isDir}
+                                    size={20}
+                                  />
+                                </span>
+                                <span class="truncate flex-1">{entry.name}</span>
+                                <Show
+                                  when={entry.isDir}
+                                  fallback={
+                                    <span class="shrink-0 text-[11px] tabular-nums opacity-65">
+                                      {formatCompactBytes(entry.size)}
+                                    </span>
+                                  }
+                                >
+                                  <ChevronRight size={14} class="shrink-0 opacity-45" />
+                                </Show>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </Show>
+                </div>
 
-              <div class="flex flex-wrap gap-4 pt-1 text-xs">
-                <label class="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={writable() && canWriteInSpace()}
-                    disabled={!canWriteInSpace()}
-                    onChange={(e) => setWritable(e.currentTarget.checked)}
-                  />
-                  <span>
-                    {canWriteInSpace()
-                      ? props.messages.allowEditing
-                      : props.messages.readOnlyInSpace}
-                  </span>
-                </label>
-                <label class="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={persistent()}
-                    onChange={(e) => setPersistent(e.currentTarget.checked)}
-                  />
-                  <span>{props.messages.rememberAcrossRestarts}</span>
-                </label>
-              </div>
-            </Show>
+                {/* Open-Mode Permission Options */}
+                <Show when={!isSave()}>
+                  <div
+                    class="px-3.5 py-2 border-t flex flex-wrap items-center gap-4 text-xs text-ui-muted shrink-0"
+                    style={{
+                      "border-color": "var(--ui-border)",
+                      background: "var(--ui-surface-low)",
+                    }}
+                  >
+                    <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        class="accent-[var(--ui-primary)]"
+                        checked={writable() && canWriteInSpace()}
+                        disabled={!canWriteInSpace()}
+                        onChange={(e) => setWritable(e.currentTarget.checked)}
+                      />
+                      <span>
+                        {canWriteInSpace()
+                          ? props.messages.allowEditing
+                          : props.messages.readOnlyInSpace}
+                      </span>
+                    </label>
+                    <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        class="accent-[var(--ui-primary)]"
+                        checked={persistent()}
+                        onChange={(e) => setPersistent(e.currentTarget.checked)}
+                      />
+                      <span>{props.messages.rememberAcrossRestarts}</span>
+                    </label>
+                  </div>
+                </Show>
+              </Show>
+            </div>
           </div>
         )}
       </Show>
@@ -553,169 +960,6 @@ export function OpenWithDialog(props: OpenWithDialogProps) {
           </div>
         )}
       </Show>
-    </TopLayerDialog>
-  );
-}
-
-export interface SaveAsDialogProps {
-  request: SaveAsRequest | null;
-  spaces: SpaceInfo[];
-  messages: HostMessageDict;
-  onResolve: (result: SaveAsResult | null) => void;
-}
-
-export function SaveAsDialog(props: SaveAsDialogProps) {
-  const [spaceHex, setSpaceHex] = createSignal("");
-  const [dirSubpath, setDirSubpath] = createSignal("/");
-  const [fileName, setFileName] = createSignal("untitled.txt");
-  const [errorText, setErrorText] = createSignal<string | null>(null);
-
-  const writableSpaces = () =>
-    props.spaces.filter(
-      (s) => s.role === "Owner" || s.role === "Manager" || s.role === "Editor",
-    );
-
-  createEffect(() => {
-    const req = props.request;
-    if (!req) return;
-    const def = pickDefaultSpace(writableSpaces(), req.initialSpaceHex);
-    setSpaceHex(def?.spaceHex ?? "");
-    setDirSubpath("/");
-    setFileName(req.suggestedName?.trim() || "untitled.txt");
-    setErrorText(null);
-  });
-
-  const handleSubmit = (ev: Event) => {
-    ev.preventDefault();
-    const dir = dirSubpath().trim();
-    const name = fileName().trim();
-    if (!dir.startsWith("/") || dir.includes("..") || dir.includes("\\")) {
-      setErrorText("Folder must start with / and cannot contain '..' or '\\'.");
-      return;
-    }
-    if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
-      setErrorText("Enter a valid file name without path separators.");
-      return;
-    }
-    if (!spaceHex()) {
-      setErrorText("No writable Space available.");
-      return;
-    }
-    props.onResolve({ spaceHex: spaceHex(), dirSubpath: dir, fileName: name });
-  };
-
-  return (
-    <TopLayerDialog
-      open={props.request !== null}
-      dismissible={true}
-      onClose={() => props.onResolve(null)}
-      closeLabel={props.messages.close}
-      testId="save-as-dialog"
-      title={props.messages.saveAsTitle}
-      footer={
-        <>
-          <button
-            type="button"
-            class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
-            style={{
-              "border-color": "var(--ui-border)",
-              background: "var(--ui-surface)",
-              color: "var(--ui-ink)",
-            }}
-            onClick={() => props.onResolve(null)}
-          >
-            {props.messages.cancel}
-          </button>
-          <button
-            type="button"
-            class="px-4 h-9 rounded-xl text-sm font-semibold cursor-pointer"
-            style={{
-              background: "var(--ui-primary)",
-              color: "var(--ui-on-primary)",
-            }}
-            onClick={(e) => handleSubmit(e)}
-          >
-            {props.messages.save}
-          </button>
-        </>
-      }
-    >
-      <form id="save-as-form" class="space-y-3.5" onSubmit={handleSubmit}>
-        <Show when={writableSpaces().length > 1}>
-          <label class="block space-y-1">
-            <span class="text-xs font-medium" style={{ color: "var(--ui-muted)" }}>
-              {props.messages.sourceSpace}
-            </span>
-            <select
-              aria-label={props.messages.sourceSpace}
-              value={spaceHex()}
-              onChange={(e) => setSpaceHex(e.currentTarget.value)}
-              class="w-full h-10 px-3 rounded-xl border text-sm"
-              style={{
-                background: "var(--ui-surface-low)",
-                "border-color": "var(--ui-border)",
-                color: "var(--ui-ink)",
-              }}
-            >
-              <For each={writableSpaces()}>
-                {(sp) => (
-                  <option value={sp.spaceHex}>
-                    {sp.name}
-                    {sp.isPersonal &&
-                    sp.name.trim().toLowerCase() !== "personal" &&
-                    sp.name.trim() !== "个人空间"
-                      ? ` ${props.messages.personalTag}`
-                      : ""}
-                  </option>
-                )}
-              </For>
-            </select>
-          </label>
-        </Show>
-
-        <label class="block space-y-1">
-          <span class="text-xs font-medium" style={{ color: "var(--ui-muted)" }}>
-            {props.messages.spaceFolderLabel}
-          </span>
-          <input
-            type="text"
-            aria-label={props.messages.spaceFolderLabel}
-            value={dirSubpath()}
-            onInput={(e) => setDirSubpath(e.currentTarget.value)}
-            class="w-full h-10 px-3.5 rounded-xl border text-sm host-mono"
-            style={{
-              background: "var(--ui-surface-low)",
-              "border-color": "var(--ui-border)",
-              color: "var(--ui-ink)",
-            }}
-          />
-        </label>
-
-        <label class="block space-y-1">
-          <span class="text-xs font-medium" style={{ color: "var(--ui-muted)" }}>
-            {props.messages.fileNameLabel}
-          </span>
-          <input
-            type="text"
-            autofocus
-            aria-label={props.messages.fileNameLabel}
-            value={fileName()}
-            onInput={(e) => setFileName(e.currentTarget.value)}
-            class="w-full h-10 px-3.5 rounded-xl border text-sm"
-            style={{
-              background: "var(--ui-surface-low)",
-              "border-color": "var(--ui-border)",
-              color: "var(--ui-ink)",
-            }}
-          />
-        </label>
-
-        <Show when={errorText()}>
-          <p class="text-xs" style={{ color: "var(--ui-error)" }}>
-            {errorText()}
-          </p>
-        </Show>
-      </form>
     </TopLayerDialog>
   );
 }

@@ -231,6 +231,7 @@ impl ProcessManager {
             space_bindings: RwLock::new(grant_snap.space_bindings),
             open_handles: RwLock::new(initial_open_handles),
             durable_handles: RwLock::new(initial_durable_handles),
+            host_handle_revocations: RwLock::new(BTreeMap::new()),
             declared_capabilities: declared_caps,
             capabilities: RwLock::new(granted_caps),
             next_handle_seq: AtomicU64::new(1),
@@ -942,9 +943,9 @@ impl ProcessManager {
                             space_path: h_space_path,
                             resource,
                             ..
-                        } => match target_ref {
-                            Some((td, to)) => resource.domain() == td && resource.object() == to,
-                            None => h_space_path == space_path,
+                        } => match (target_ref, resource) {
+                            (Some((td, to)), Some(res)) => res.domain() == td && res.object() == to,
+                            _ => h_space_path == space_path,
                         },
                         BoundOpenSource::NonSpace => false,
                     };

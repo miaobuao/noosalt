@@ -64,7 +64,6 @@ export const CAP_SRV_PUBSUB = "srv:connect:kernel.pubsub@1" as const;
 export const CAP_SRV_STREAM = "srv:connect:kernel.stream@1" as const;
 export const CAP_SRV_PORTAL_OPEN = "srv:connect:kernel.portal.open@1" as const;
 export const CAP_SRV_PORTAL_PICK = "srv:connect:kernel.portal.pick@1" as const;
-export const CAP_SRV_PORTAL_SAVE_AS = "srv:connect:kernel.portal.save_as@1" as const;
 export const CAP_SRV_PORTAL_SECURITY_SPACE =
   "srv:connect:kernel.portal.security.space@1" as const;
 export const CAP_SRV_PORTAL_SECURITY_ACCOUNT =

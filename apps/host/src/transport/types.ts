@@ -610,6 +610,18 @@ export interface HostBridge {
     isDark: boolean;
     env: Record<string, unknown>;
   }): Promise<NativeCommittedOpenResult>;
+  pickNativeOsHandles?(args: {
+    nodeId: number;
+    pid: number;
+    kind: "file" | "directory";
+    intent: "open" | "save";
+    multiple: boolean;
+    suggestedName?: string | null;
+  }): Promise<{
+    status: "granted" | "cancelled" | "unsupported";
+    handles: PickedHandleInfo[];
+    mounts: VfsMountInfo[];
+  }>;
   closeNativeSurface?(nodeId: number, pid: number): Promise<void>;
   pushNativeEvent?(
     nodeId: number,

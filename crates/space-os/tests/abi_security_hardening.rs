@@ -5263,10 +5263,23 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .expect("query handle");
     assert_eq!(handle_query.state, PermissionStateKind::Granted);
 
-    // 4. Host-OS imported file mounts read-only at `/open/<handle>/<name>` (zero write allowed).
+    // 4. Host-OS picked file mounts via Plan 9 `HostFileBackend` at `/open/<handle>/<name>`:
+    //    strictly read-only when opened RO, zero sibling visibility, bounded-memory range reads,
+    //    and immediate revocation upon unmount; plus single-file Space save-target handle confinement.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "spacekernel-portal-host-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp host dir");
+    let host_file = tmp_dir.join("invoice.txt");
+    let sibling_file = tmp_dir.join("secret_sibling.txt");
+    std::fs::write(&host_file, b"receipt-42").expect("write host file");
+    std::fs::write(&sibling_file, b"top-secret").expect("write sibling");
+
     let imported = alice
         .pm
-        .grant_picked_host_file(pid2, "invoice.txt", b"receipt-42".to_vec())
+        .grant_picked_host_path(pid2, &host_file, HandleResourceKind::File, false, false)
         .await
         .expect("grant host import file");
     assert!(!imported.handle.writable);
@@ -5279,6 +5292,31 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
             .expect("read imported file"),
         b"receipt-42"
     );
+    let range_chunk = p2_ref
+        .namespace
+        .read_range(&VfsPath::parse(&imported.handle.path).unwrap(), 8, 2)
+        .await
+        .expect("read_range on host file");
+    assert_eq!(range_chunk.data(), b"42");
+    assert_eq!(range_chunk.total_size(), 10);
+    assert!(range_chunk.eof());
+    // Sibling in the same OS directory MUST NOT be visible or readable!
+    let imported_root = format!("/open/{}", imported.handle.handle_id);
+    let imported_entries = p2_ref
+        .namespace
+        .readdir(&VfsPath::parse(&imported_root).unwrap())
+        .await
+        .expect("readdir single-file host handle");
+    assert_eq!(imported_entries.len(), 1);
+    assert_eq!(imported_entries[0].name.as_str(), "invoice.txt");
+    assert!(
+        p2_ref
+            .namespace
+            .read(&VfsPath::parse(&format!("{imported_root}/secret_sibling.txt")).unwrap())
+            .await
+            .is_err(),
+        "HostFileBackend single-file handle MUST block sibling access"
+    );
     assert_eq!(
         p2_ref
             .namespace
@@ -5287,6 +5325,98 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
             .expect_err("imported host file must be strictly read-only"),
         VfsError::ReadOnly
     );
+
+    // Writable host save-target handle streams atomically to disk and revokes immediately on unmount.
+    let save_host_file = tmp_dir.join("exported.bin");
+    let save_host = alice
+        .pm
+        .grant_picked_host_path(pid2, &save_host_file, HandleResourceKind::File, true, true)
+        .await
+        .expect("grant host save target");
+    let mut host_stream = p2_ref
+        .begin_streaming_write(&VfsPath::parse(&save_host.handle.path).unwrap(), None)
+        .await
+        .expect("begin host streaming write");
+    host_stream
+        .write_chunk(0, b"streamed-", 16 * 1024 * 1024)
+        .await
+        .expect("chunk 1");
+    host_stream
+        .write_chunk(9, b"payload!", 16 * 1024 * 1024)
+        .await
+        .expect("chunk 2");
+    host_stream
+        .commit(&p2_ref)
+        .await
+        .expect("commit host stream");
+    assert_eq!(
+        std::fs::read(&save_host_file).expect("read exported host file"),
+        b"streamed-payload!"
+    );
+    // Revoke host handle mid-stream -> subsequent chunk/commit MUST fail!
+    let mut revoked_stream = p2_ref
+        .begin_streaming_write(&VfsPath::parse(&save_host.handle.path).unwrap(), None)
+        .await
+        .expect("begin second host stream");
+    revoked_stream
+        .write_chunk(0, b"partial", 16 * 1024 * 1024)
+        .await
+        .expect("chunk before revoke");
+    alice
+        .pm
+        .unmount_transferred_handles(pid2, std::slice::from_ref(&save_host.handle.handle_id));
+    assert!(
+        revoked_stream
+            .write_chunk(7, b"-blocked", 16 * 1024 * 1024)
+            .await
+            .is_err(),
+        "Revoked HostFileBackend MUST reject in-flight streaming write chunks immediately"
+    );
+    let _ = revoked_stream.abort().await;
+    assert_eq!(
+        std::fs::read(&save_host_file).expect("original file untouched after aborted write"),
+        b"streamed-payload!"
+    );
+
+    // Single-file Space save-target handle (`grant_picked_space_save_file`): zero sibling visibility,
+    // atomic streaming write to a brand-new Space file.
+    let space_save = alice
+        .pm
+        .grant_picked_space_save_file(pid2, p2_ref.personal_space, "/", "saved_note.txt")
+        .await
+        .expect("grant space save file");
+    assert!(space_save.handle.writable);
+    let save_root = format!("/open/{}", space_save.handle.handle_id);
+    assert!(
+        p2_ref
+            .namespace
+            .readdir(&VfsPath::parse(&save_root).unwrap())
+            .await
+            .expect("readdir brand-new space save handle")
+            .is_empty(),
+        "Brand-new single-file save handle must return empty readdir without leaking Space siblings"
+    );
+    let mut sp_stream = p2_ref
+        .begin_streaming_write(&VfsPath::parse(&space_save.handle.path).unwrap(), None)
+        .await
+        .expect("begin space streaming write");
+    sp_stream
+        .write_chunk(0, b"hello-space-save", 16 * 1024 * 1024)
+        .await
+        .expect("space chunk");
+    sp_stream
+        .commit(&p2_ref)
+        .await
+        .expect("commit space save stream");
+    assert_eq!(
+        p2_ref
+            .namespace
+            .read(&VfsPath::parse(&space_save.handle.path).unwrap())
+            .await
+            .expect("read saved space file"),
+        b"hello-space-save"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // 5. Hot-revocation via `permissions_set_by_host` immediately unmounts `/open/<handle>`,
     //    bumps `mount_revocation_epoch`, and rejects reads!

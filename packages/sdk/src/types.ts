@@ -39,7 +39,6 @@ export type KernelContract =
   | "kernel.media@1"
   | "kernel.portal.open@1"
   | "kernel.portal.pick@1"
-  | "kernel.portal.save_as@1"
   | "kernel.portal.security.space@1"
   | "kernel.portal.security.account@1";
 
@@ -1069,13 +1068,17 @@ export interface PickedHandle {
   size: number | null;
 }
 
+export type PortalPickIntent = "open" | "save";
+
 export interface PortalPickOptions extends CallOptions {
+  intent?: PortalPickIntent;
   kind?: "file" | "directory";
   writable?: boolean;
   persistent?: boolean;
   multiple?: boolean;
   source?: "device" | "space" | "any";
   initialSpaceHex?: string | null;
+  suggestedName?: string | null;
 }
 
 export type PermissionTarget =
@@ -1125,14 +1128,16 @@ export type SysOpenResult =
   | { status: "no_handler"; mime: string; targetName: string }
   | { status: "cancelled" };
 
-export interface BeginSaveAsOptions extends CallOptions {
+export interface VfsCopyStreamOptions extends CallOptions {
+  chunkBytes?: number;
+  expectedVersionHex?: string | null;
   totalSize?: number | null;
+  onProgress?: (transferredBytes: number, totalBytes: number | null) => void;
 }
 
-export interface SaveAsStreamSession {
-  sessionId: string;
-  maxChunkBytes: number;
-  chunkBytesHint: number;
+export interface VfsCopyStreamResult {
+  bytesCopied: number;
+  versionHex: string | null;
 }
 
 export interface ShellExecResult {
@@ -1557,12 +1562,6 @@ export interface ShellExecOptions extends CallOptions {
   allowedRoots?: string[];
 }
 
-export type SaveAsContent =
-  | string
-  | Uint8Array
-  | { text: string; bytes?: undefined }
-  | { bytes: Uint8Array; text?: undefined };
-
 export interface SpaceKernelApi {
   abiVersion: 1;
   ready: () => Promise<SessionMeta>;
@@ -1645,6 +1644,11 @@ export interface SpaceKernelApi {
     ) => Promise<VfsWriteChunkAck>;
     commitWrite: (sessionId: string, opts?: CallOptions) => Promise<string | null>;
     abortWrite: (sessionId: string, opts?: CallOptions) => Promise<void>;
+    copyStream: (
+      srcPath: string,
+      dstPath: string,
+      opts?: VfsCopyStreamOptions,
+    ) => Promise<VfsCopyStreamResult>;
     close: (handleId: number, opts?: CallOptions) => Promise<void>;
     readTips: (path: string, opts?: CallOptions) => Promise<VfsFileTip[]>;
     readVersionBytes: (
@@ -1694,23 +1698,6 @@ export interface SpaceKernelApi {
       path: string,
       opts?: { action?: "view" | "edit"; forceChooser?: boolean; signal?: AbortSignal },
     ) => Promise<SysOpenResult>;
-    saveAs: (
-      suggestedName: string,
-      content: SaveAsContent,
-      opts?: CallOptions,
-    ) => Promise<OpenTarget | null>;
-    beginSaveAs: (
-      suggestedName: string,
-      opts?: BeginSaveAsOptions,
-    ) => Promise<SaveAsStreamSession | null>;
-    writeSaveAsChunk: (
-      sessionId: string,
-      offset: number,
-      data: Uint8Array,
-      opts?: CallOptions,
-    ) => Promise<VfsWriteChunkAck>;
-    commitSaveAsStream: (sessionId: string, opts?: CallOptions) => Promise<OpenTarget>;
-    abortSaveAs: (sessionId: string, opts?: CallOptions) => Promise<void>;
     launchTarget: () => OpenTarget | null;
   };
   portal: {

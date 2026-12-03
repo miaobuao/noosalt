@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, SpaceId};
 use space_vfs::{
-    Namespace, ReadOnlyBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsSegment,
+    Namespace, ReadOnlyBackend, SingleFileBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
+    VfsSegment,
 };
 
 use super::app_process::{slice_backend_subtree, space_mount_point};
@@ -414,34 +415,49 @@ impl ProcessManager {
         }
 
         // 2. Single-file handles mounted at `/open/<handle_id>/<name>`.
-        let file_handles: Vec<(
+        type ReconciledFileHandle = (
             String,
             String,
             AccessDomainId,
             bool,
-            Arc<SpaceResourceBackend>,
-        )> = {
+            VfsPath,
+            Arc<SpaceVfsBackend>,
+            Option<Arc<SpaceResourceBackend>>,
+        );
+        let file_handles: Vec<ReconciledFileHandle> = {
             let oh = proc_ref
                 .open_handles
                 .read()
                 .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
             oh.iter()
                 .filter_map(|h| {
-                    let BoundOpenSource::Space { resource, .. } = &h.source else {
+                    let BoundOpenSource::Space {
+                        space_path,
+                        space_backend,
+                        resource,
+                    } = &h.source
+                    else {
                         return None;
                     };
+                    let domain = resource
+                        .as_ref()
+                        .map_or_else(|| space_backend.domain(), |r| r.domain());
                     Some((
                         h.target_info.handle_id.clone(),
                         h.target_info.name.clone(),
-                        resource.domain(),
+                        domain,
                         h.target_info.writable,
-                        Arc::clone(resource),
+                        space_path.clone(),
+                        Arc::clone(space_backend),
+                        resource.as_ref().map(Arc::clone),
                     ))
                 })
                 .collect()
         };
 
-        for (handle_id, file_name, domain, cur_writable, resource) in file_handles {
+        for (handle_id, file_name, domain, cur_writable, space_path, space_backend, resource) in
+            file_handles
+        {
             let info = self
                 .fabric
                 .domain_info(domain)
@@ -465,16 +481,33 @@ impl ProcessManager {
             if cur_writable && !can_write {
                 let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
                 let seg = VfsSegment::parse(&file_name)?;
-                let ro_res = Arc::new(SpaceResourceBackend::new(
-                    Arc::clone(&self.fabric),
-                    domain,
-                    resource.object(),
-                    seg,
-                    false,
-                ));
+                let (ro_backend, ro_res_opt): (
+                    Arc<dyn VfsBackend>,
+                    Option<Arc<SpaceResourceBackend>>,
+                ) = match resource {
+                    Some(res) => {
+                        let ro_res = Arc::new(SpaceResourceBackend::new(
+                            Arc::clone(&self.fabric),
+                            domain,
+                            res.object(),
+                            seg,
+                            false,
+                        ));
+                        (Arc::clone(&ro_res) as Arc<dyn VfsBackend>, Some(ro_res))
+                    }
+                    None => (
+                        Arc::new(SingleFileBackend::new(
+                            space_backend as Arc<dyn VfsBackend>,
+                            space_path,
+                            seg.as_str(),
+                            false,
+                        )?),
+                        None,
+                    ),
+                };
                 match proc_ref.namespace.bind(
                     mount_root,
-                    Arc::clone(&ro_res) as Arc<dyn VfsBackend>,
+                    ro_backend,
                     false,
                     format!("handle:{handle_id}"),
                 ) {
@@ -487,7 +520,7 @@ impl ProcessManager {
                                     if let BoundOpenSource::Space { resource: r, .. } =
                                         &mut h.source
                                     {
-                                        *r = Arc::clone(&ro_res);
+                                        *r = ro_res_opt.clone();
                                     }
                                 }
                             }
@@ -654,7 +687,7 @@ impl ProcessManager {
                     source: BoundOpenSource::Space {
                         space_path: VfsPath::parse(&format!("/data/{}", grant.display_name))?,
                         space_backend,
-                        resource: res_backend,
+                        resource: Some(res_backend),
                     },
                     target_info: OpenTargetInfo {
                         handle_id: grant.handle_id.clone(),
@@ -719,6 +752,7 @@ impl ProcessManager {
         let valid_id = validate_handle_id(handle_id)?;
         let mount_root = VfsPath::parse(&format!("/open/{valid_id}"))?;
         let mount_root_str = mount_root.as_str().to_owned();
+        proc_ref.revoke_host_handle(&valid_id);
         let removed = proc_ref.namespace.unbind(&mount_root)?;
         if let Ok(mut sm) = proc_ref.space_mounts.write() {
             sm.retain(|m| m.mount_point != mount_root_str);
