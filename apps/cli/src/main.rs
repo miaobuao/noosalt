@@ -37,7 +37,7 @@ mod native {
     use space_os::runtime_services::accounts;
 
     use crate::auth::{MIN_EXPLICIT_SECRET_LEN, generate_ephemeral_secret};
-    use crate::server::{ServerConfig, start_server};
+    use crate::server::{ServerConfig, has_embedded_web_assets, start_server};
 
     const DEFAULT_PORT: u16 = 8787;
 
@@ -72,13 +72,27 @@ mod native {
         }
     }
 
+    fn invoked_program_name() -> String {
+        std::env::args()
+            .next()
+            .and_then(|arg0| {
+                std::path::Path::new(&arg0)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "space-cli".to_owned())
+    }
+
     fn print_usage() {
-        write_stdout(
+        let bin = invoked_program_name();
+        write_stdout(&format!(
             "\
-space-cli — CLI & Web console host for NAS / VPS / Docker
+{bin} — CLI & Web console host for NAS / VPS / Docker
 
 USAGE:
-  space-cli [OPTIONS]
+  {bin} [OPTIONS]
 
 OPTIONS:
   --data-dir <PATH>        Persistent workspace directory (default: ~/.space-cli)
@@ -93,11 +107,26 @@ OPTIONS:
   --bind <ADDR>            Explicit P2P UDP bind address (e.g. 0.0.0.0:0)
   --no-relay               Disable P2P relays (direct / LAN only)
   --no-web                 Run background sync workspace without starting HTTP server
-  -h, --help               Show this help message",
-        );
+  -h, --help               Show this help message"
+        ));
     }
 
     fn default_data_dir() -> PathBuf {
+        #[cfg(windows)]
+        {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let trimmed = local_app_data.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed).join("space-cli");
+                }
+            }
+            if let Ok(profile) = std::env::var("USERPROFILE") {
+                let trimmed = profile.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed).join(".space-cli");
+                }
+            }
+        }
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             let trimmed = xdg.trim();
             if !trimmed.is_empty() {
@@ -268,13 +297,10 @@ OPTIONS:
                 }
             }
         }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(parent) = exe.parent()
-        {
-            let beside_exe = parent.join("web-dist");
-            if beside_exe.join("index.html").is_file() {
-                return Some(beside_exe);
-            }
+        // When built with embedded Web shell assets, serve directly from the single binary
+        // unless the user explicitly passed `--web-dir` or `SPACE_WEB_DIR`.
+        if has_embedded_web_assets() {
+            return None;
         }
         [
             PathBuf::from("apps/host/dist"),
@@ -385,10 +411,12 @@ OPTIONS:
                 write_stdout(&format!("Web console listening on: http://{bound}"));
             }
             if let Some(dir) = web_dir {
-                write_stdout(&format!("Serving Web UI bundle from: {}", dir.display()));
+                write_stdout(&format!("Serving Web UI override from: {}", dir.display()));
+            } else if has_embedded_web_assets() {
+                write_stdout("Serving embedded single-binary Web UI bundle.");
             } else {
                 write_stderr(
-                    "Warning: apps/host/dist not found; run `mise run build-web` or pass --web-dir <PATH>.",
+                    "Warning: no embedded or local apps/host/dist found; run `mise run build-web` or pass --web-dir <PATH>.",
                 );
             }
             if generated {

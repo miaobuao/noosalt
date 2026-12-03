@@ -13,6 +13,7 @@ on:
       - '!crates/space-shell-wasm/**'
       - 'apps/host/**'
       - '!apps/host/dist/**'
+      - 'apps/cli/**'
       - '.github/workflows/build-platforms.yml'
   pull_request:
     paths:
@@ -24,6 +25,7 @@ on:
       - '!crates/space-shell-wasm/**'
       - 'apps/host/**'
       - '!apps/host/dist/**'
+      - 'apps/cli/**'
       - '.github/workflows/build-platforms.yml'
   workflow_dispatch:
 
@@ -136,6 +138,7 @@ jobs:
                           )
                           or path.startswith("crates/")
                           or path.startswith("apps/host/")
+                          or path.startswith("apps/cli/")
                       ):
                           for key in platforms:
                               platforms[key] = True
@@ -283,9 +286,12 @@ jobs:
         shell: bash
         run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
 
-      - name: Build Linux release host binary
+      - name: Build Linux release host and CLI binaries
         shell: bash
-        run: cargo build -p space-host --release --features custom-protocol --locked
+        run: |
+          set -euo pipefail
+          cargo build -p space-host --release --features custom-protocol --locked
+          cargo build -p space-cli --release --locked
 
   build-macos:
     name: Compile macOS Desktop Host (Universal)
@@ -318,12 +324,14 @@ jobs:
         shell: bash
         run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
 
-      - name: Build macOS release host binaries (arm64 + x86_64)
+      - name: Build macOS release host and CLI binaries (arm64 + x86_64)
         shell: bash
         run: |
           set -euo pipefail
           cargo build -p space-host --release --features custom-protocol --target aarch64-apple-darwin --locked
           cargo build -p space-host --release --features custom-protocol --target x86_64-apple-darwin --locked
+          cargo build -p space-cli --release --target aarch64-apple-darwin --locked
+          cargo build -p space-cli --release --target x86_64-apple-darwin --locked
 
   build-windows:
     name: Compile Windows Desktop Host (x86_64)
@@ -360,9 +368,12 @@ jobs:
         shell: bash
         run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
 
-      - name: Build Windows release host binary
+      - name: Build Windows release host and CLI binaries
         shell: bash
-        run: cargo build -p space-host --release --features custom-protocol --locked
+        run: |
+          set -euo pipefail
+          cargo build -p space-host --release --features custom-protocol --locked
+          cargo build -p space-cli --release --locked
 
   build-android:
     name: Compile Android Native Host Library

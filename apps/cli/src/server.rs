@@ -34,6 +34,21 @@ use crate::auth::{
     extract_session_cookie, is_secure_request, verify_same_origin,
 };
 
+mod embedded_web {
+    include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
+}
+
+pub fn has_embedded_web_assets() -> bool {
+    !embedded_web::EMBEDDED_WEB_ASSETS.is_empty()
+}
+
+fn lookup_embedded_asset(path: &str) -> Option<&'static [u8]> {
+    embedded_web::EMBEDDED_WEB_ASSETS
+        .binary_search_by_key(&path, |&(k, _)| k)
+        .ok()
+        .map(|idx| embedded_web::EMBEDDED_WEB_ASSETS[idx].1)
+}
+
 pub const SPACEKERNEL_FRAME_MIME: &str = "application/x-spacekernel-frame";
 const MAX_LOGIN_BODY_BYTES: usize = 4 * 1024;
 const MAX_INVOKE_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -678,11 +693,56 @@ fn handle_static(state: &ServerState, method: &Method, req_path: &str) -> Respon
         );
     }
 
-    let Some(web_dir) = state.web_dir.as_deref() else {
-        return missing_web_dir_response();
+    let rel = req_path.trim_start_matches('/');
+
+    // Prefer explicit `--web-dir` / disk override when provided; otherwise serve the embedded
+    // single-binary Web shell assets directly from memory.
+    if let Some(web_dir) = state.web_dir.as_deref() {
+        return serve_static_from_disk(web_dir, method, req_path, rel);
+    }
+
+    if !embedded_web::EMBEDDED_WEB_ASSETS.is_empty() {
+        return serve_static_from_embedded(method, req_path, rel);
+    }
+
+    missing_web_dir_response()
+}
+
+fn serve_static_from_embedded(method: &Method, req_path: &str, rel: &str) -> Response<Full<Bytes>> {
+    let lookup_path = if rel.is_empty() {
+        "/index.html".to_owned()
+    } else {
+        format!("/{rel}")
+    };
+    let (resolved_path, raw_bytes) = if let Some(bytes) = lookup_embedded_asset(&lookup_path) {
+        (lookup_path, bytes)
+    } else if !rel.contains('.') {
+        if let Some(bytes) = lookup_embedded_asset("/index.html") {
+            ("/index.html".to_owned(), bytes)
+        } else {
+            return text_response(
+                StatusCode::NOT_FOUND,
+                "text/plain; charset=utf-8",
+                "Not found",
+            );
+        }
+    } else {
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "Not found",
+        );
     };
 
-    let rel = req_path.trim_start_matches('/');
+    build_static_response(method, req_path, Path::new(&resolved_path), raw_bytes)
+}
+
+fn serve_static_from_disk(
+    web_dir: &Path,
+    method: &Method,
+    req_path: &str,
+    rel: &str,
+) -> Response<Full<Bytes>> {
     let resolved = if rel.is_empty() {
         Some(web_dir.join("index.html"))
     } else {
@@ -722,17 +782,26 @@ fn handle_static(state: &ServerState, method: &Method, req_path: &str) -> Respon
         );
     };
 
+    build_static_response(method, req_path, &target, &bytes)
+}
+
+fn build_static_response(
+    method: &Method,
+    req_path: &str,
+    target: &Path,
+    raw_bytes: &[u8],
+) -> Response<Full<Bytes>> {
     let is_html = target
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("html"));
     let body_bytes = if is_html {
-        inject_remote_mode_meta(&bytes)
+        inject_remote_mode_meta(raw_bytes)
     } else {
-        Bytes::from(bytes)
+        Bytes::copy_from_slice(raw_bytes)
     };
 
-    let content_type = content_type_for_path(&target);
+    let content_type = content_type_for_path(target);
     let cache_control = if is_html || req_path == "/" || req_path == "/manifest.webmanifest" {
         "no-cache"
     } else if req_path.starts_with("/assets/") {
