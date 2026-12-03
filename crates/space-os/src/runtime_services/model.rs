@@ -83,22 +83,34 @@ pub enum BundleKind {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PreparedEncryptedRecoveryCard {
-    pub preparation_id: String,
+pub struct ExportedRecoveryCard {
     pub user_hex: String,
     pub card_id_hex: String,
     pub card_type: String,
+    pub is_encrypted: bool,
     pub hint: Option<String>,
     pub card_bytes: Vec<u8>,
     pub card_armor: String,
+    pub exported_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryCardPreview {
     pub card_type: String,
+    pub is_encrypted: bool,
     pub user_hex: String,
     pub hint: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeySecurityTierKind {
+    SoftwareMemory,
+    FileProtected,
+    BrowserSubtleCrypto,
+    OsKeychain,
+    HardwareBacked,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -145,6 +157,9 @@ pub struct NodeStatus {
     pub default_display_name: Option<String>,
     pub connected_peers: usize,
     pub known_peers: usize,
+    pub key_security_tier: KeySecurityTierKind,
+    pub has_sealed_root: bool,
+    pub recovery_backup_exported_at_ms: Option<u64>,
 }
 
 /// Category tag for an individual large file entry in the local storage overview.

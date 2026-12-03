@@ -241,23 +241,25 @@ struct InspectRecoveryCardParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DiscardPreparedCardParams {
-    preparation_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PrepareRecoveryCardParams {
-    password: String,
-    #[serde(default)]
-    hint: Option<String>,
+struct CreateNodeIdentityParams {
+    node_id: u64,
     #[serde(default)]
     display_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ExportRecoveryCardParams {
+struct ExportRecoveryCardRequestParams {
+    node_id: u64,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExportRecoveryCardFileParams {
     target_path: String,
     disallowed_data_dir: String,
     #[serde(default)]
@@ -266,19 +268,14 @@ struct ExportRecoveryCardParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct InitFromPreparedParams {
-    node_id: u64,
-    preparation_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RecoverIdentityParams {
     node_id: u64,
     #[serde(default)]
     card_input: Option<Vec<u8>>,
+    #[serde(default)]
     password: String,
-    assist_bundle_hex: String,
+    #[serde(default)]
+    assist_bundle_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1079,28 +1076,21 @@ async fn dispatch_identity_and_spaces(
             let out = host::inspect_recovery_card(bytes)?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "discard_prepared_recovery_card" => {
-            let p: DiscardPreparedCardParams = parse_params(params)?;
-            host::discard_prepared_recovery_card(p.preparation_id);
-            Ok(Some(HostDispatchResponse::empty()))
+        "create_node_identity" => {
+            let p: CreateNodeIdentityParams = parse_params(params)?;
+            let out = host::create_node_identity(p.node_id, p.display_name).await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "prepare_encrypted_recovery_card" => {
-            let p: PrepareRecoveryCardParams = parse_params(params)?;
-            let out =
-                host::prepare_encrypted_recovery_card(p.password, p.hint, p.display_name).await?;
+        "export_recovery_card" => {
+            let p: ExportRecoveryCardRequestParams = parse_params(params)?;
+            let out = host::export_recovery_card(p.node_id, p.password, p.hint).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         "export_recovery_card_file" => {
-            let p: ExportRecoveryCardParams = parse_params(params)?;
+            let p: ExportRecoveryCardFileParams = parse_params(params)?;
             let bytes = take_bytes(binary, p.card_bytes, "cardBytes")?;
             host::export_recovery_card_file(p.target_path, p.disallowed_data_dir, bytes)?;
             Ok(Some(HostDispatchResponse::empty()))
-        }
-        "initialize_node_identity_from_prepared" => {
-            let p: InitFromPreparedParams = parse_params(params)?;
-            let out =
-                host::initialize_node_identity_from_prepared(p.node_id, p.preparation_id).await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
         }
         "recover_node_identity" => {
             let p: RecoverIdentityParams = parse_params(params)?;

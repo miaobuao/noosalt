@@ -451,8 +451,22 @@ pub trait RawStorePort: Send + Sync {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyHostSecurityTier {
     SoftwareMemory,
+    FileProtected,
+    BrowserSubtleCrypto,
     OsKeychain,
     HardwareBacked,
+}
+
+impl KeyHostSecurityTier {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::SoftwareMemory => "software_memory",
+            Self::FileProtected => "file_protected",
+            Self::BrowserSubtleCrypto => "browser_subtle_crypto",
+            Self::OsKeychain => "os_keychain",
+            Self::HardwareBacked => "hardware_backed",
+        }
+    }
 }
 
 /// 3. Installation master key protection port.

@@ -3026,4 +3026,111 @@ export const CODE_SECURITY_MUTATIONS = [
       'android_blob::tests::android_sealed_blob_codec_roundtrips_and_rejects_malformed_frames',
     ],
   },
+  {
+    id: 'sealed-root-unseal-management-host-bypass',
+    layer: 'node-substrate',
+    invariant: 'LocalNode::unseal_root_entropy MUST reject any device that is not the active management host',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `            if !is_mgmt || guard.handover_pending_seq.is_some() {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }`,
+    after: `            if guard.handover_pending_seq.is_some() {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sovereign_recovery_and_handover',
+      'sealed_root_single_host_handover_and_auto_scrub',
+    ],
+  },
+  {
+    id: 'sealed-root-handover-requester-active-bypass',
+    layer: 'node-substrate',
+    invariant: 'LocalNode::unseal_root_entropy_for_handover MUST reject retired or non-active requester devices',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `            if !is_mgmt || !requester_active || guard.handover_pending_seq.is_some() {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }`,
+    after: `            if !is_mgmt || guard.handover_pending_seq.is_some() {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sovereign_recovery_and_handover',
+      'cold_recovery_peer_assisted_and_standalone_plus_old_host_demotion_scrub',
+    ],
+  },
+  {
+    id: 'sealed-root-demotion-scrub-bypass',
+    layer: 'node-substrate',
+    invariant: 'reconcile_sealed_root_policy MUST scrub META_KEY_SEALED_ROOT whenever the local device is demoted from management host',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `        None => {
+            if has_sealed_root && !is_mgmt {
+                SealedRootReconcile {
+                    delete_sealed_root: true,`,
+    after: `        None => {
+            if has_sealed_root && !is_mgmt {
+                SealedRootReconcile {
+                    delete_sealed_root: false,`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sovereign_recovery_and_handover',
+      'cold_recovery_peer_assisted_and_standalone_plus_old_host_demotion_scrub',
+    ],
+  },
+  {
+    id: 'sealed-root-aad-store-id-binding-bypass',
+    layer: 'node-substrate',
+    invariant: 'root_identity_aad MUST bind store_id into AEAD associated data so sealed_root_v1 cannot be transplanted across stores',
+    file: 'crates/node-substrate/src/store_schema.rs',
+    before: `fn root_identity_aad(store_id: &[u8; 32], user_id: UserId) -> [u8; 32] {
+    domain_separated_hash(AAD_SEALED_ROOT, &[store_id, user_id.as_bytes()])
+}`,
+    after: `fn root_identity_aad(store_id: &[u8; 32], user_id: UserId) -> [u8; 32] {
+    let _ = store_id;
+    domain_separated_hash(AAD_SEALED_ROOT, &[user_id.as_bytes()])
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sovereign_recovery_and_handover',
+      'sealed_root_tamper_and_cross_store_transplant_fail_closed',
+    ],
+  },
+  {
+    id: 'recovery-plaintext-user-binding-bypass',
+    layer: 'replica-kernel',
+    invariant: 'EncryptedRecoveryCard::from_bytes MUST reject plaintext recovery cards whose outer header UserId disagrees with the embedded RecoveryCard binding',
+    file: 'crates/replica-kernel/src/recovery.rs',
+    before: `                if card.binding().user != user || card.binding().profile != profile {
+                    return Err(RecoveryError::InvalidRecoveryCard);
+                }`,
+    after: `                if card.binding().profile != profile {
+                    return Err(RecoveryError::InvalidRecoveryCard);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'recovery::tests::short_password_and_explicit_unencrypted_plaintext_backup_roundtrip',
+    ],
+  },
 ];

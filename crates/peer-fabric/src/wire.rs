@@ -1309,6 +1309,39 @@ pub const MAX_SYNC_RECORD_BATCH_ITEMS: usize = 512;
 /// Maximum record IDs returned in `PeerLinkResp::Reconcile` (`request_ids` / `offer_ids`).
 pub const MAX_RECONCILE_RESP_IDS: usize = 2_048;
 
+use zeroize::Zeroizing;
+
+/// Zeroizing wrapper for 32-byte sovereign root entropy transferred over an authenticated
+/// same-user peer link during crash-safe management host handover.
+#[derive(Clone, Eq, PartialEq)]
+pub struct HandoverRootSecret(Zeroizing<[u8; 32]>);
+
+impl HandoverRootSecret {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn expose_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for HandoverRootSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HandoverRootSecret(<redacted>)")
+    }
+}
+
+impl WireValue for HandoverRootSecret {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.bytes(self.0.as_slice());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Self::from_bytes(decoder.fixed_bytes()?))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerLinkReq {
     /// Paginated domain/parent/member control chain exchange + AOI negotiation (no 2,048 cap).
@@ -1371,6 +1404,13 @@ pub enum PeerLinkReq {
         domain: AccessDomainId,
         phases: Vec<DomainControlId>,
     },
+    /// Phase 1 of crash-safe management host handover: authenticated same-user active device
+    /// requests the sealed sovereign root entropy and missing user-control tail from current host.
+    RequestManagementHandover { known_user_control_seq: u64 },
+    /// Phase 3 of crash-safe management host handover: after durably sealing the root locally,
+    /// target device asks current management host to sign `SetManagementHost { device: target }`
+    /// and atomically scrub its own `META_KEY_SEALED_ROOT`.
+    CommitManagementHandover,
 }
 
 impl PeerLinkReq {
@@ -1385,7 +1425,10 @@ impl PeerLinkReq {
             | Self::FetchChunks { domain, .. }
             | Self::FetchKeyShard { domain, .. }
             | Self::FetchPhaseSecrets { domain, .. } => Some(*domain),
-            Self::SyncControls { .. } | Self::DropPut { .. } => None,
+            Self::SyncControls { .. }
+            | Self::DropPut { .. }
+            | Self::RequestManagementHandover { .. }
+            | Self::CommitManagementHandover => None,
         }
     }
 }
@@ -1513,6 +1556,19 @@ impl WireValue for PeerLinkReq {
                     p.encode(encoder);
                 }
             }
+            Self::RequestManagementHandover {
+                known_user_control_seq,
+            } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(10);
+                encoder.unsigned(*known_user_control_seq);
+            }
+            Self::CommitManagementHandover => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(11);
+            }
         }
     }
 
@@ -1612,6 +1668,10 @@ impl WireValue for PeerLinkReq {
                 }
                 Ok(Self::FetchPhaseSecrets { domain, phases })
             }
+            (10, 3) => Ok(Self::RequestManagementHandover {
+                known_user_control_seq: decoder.unsigned()?,
+            }),
+            (11, 2) => Ok(Self::CommitManagementHandover),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -1676,6 +1736,13 @@ pub enum PeerLinkResp {
     KeyShardNotFound,
     PhaseSecrets {
         phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
+    },
+    ManagementHandoverPayload {
+        root_entropy: Option<HandoverRootSecret>,
+        user_controls_tail: Vec<UserControlRecordV1>,
+    },
+    ManagementHandoverCommitted {
+        control: Box<UserControlRecordV1>,
     },
 }
 
@@ -1828,6 +1895,25 @@ impl WireValue for PeerLinkResp {
                     cid.encode(encoder);
                     boxed.encode(encoder);
                 }
+            }
+            Self::ManagementHandoverPayload {
+                root_entropy,
+                user_controls_tail,
+            } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(13);
+                encoder.option(root_entropy.as_ref());
+                encoder.array(user_controls_tail.len() as u64);
+                for rec in user_controls_tail {
+                    rec.encode(encoder);
+                }
+            }
+            Self::ManagementHandoverCommitted { control } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(14);
+                control.encode(encoder);
             }
         }
     }
@@ -1991,6 +2077,21 @@ impl WireValue for PeerLinkResp {
                     phase_secret_envelopes,
                 })
             }
+            (13, 4) => {
+                let root_entropy = decoder.option()?;
+                let nu = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
+                let mut user_controls_tail = Vec::new();
+                for _ in 0..nu {
+                    user_controls_tail.push(UserControlRecordV1::decode(decoder)?);
+                }
+                Ok(Self::ManagementHandoverPayload {
+                    root_entropy,
+                    user_controls_tail,
+                })
+            }
+            (14, 3) => Ok(Self::ManagementHandoverCommitted {
+                control: Box::new(UserControlRecordV1::decode(decoder)?),
+            }),
             _ => Err(DecodeError::InvalidValue),
         }
     }

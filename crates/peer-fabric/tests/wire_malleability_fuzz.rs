@@ -369,6 +369,12 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         phases: vec![phase],
     };
     mutate_and_check_canonical(&req_fetch_phase_secrets, &mut rng);
+    let req_handover = PeerLinkReq::RequestManagementHandover {
+        known_user_control_seq: 3,
+    };
+    mutate_and_check_canonical(&req_handover, &mut rng);
+    let req_handover_commit = PeerLinkReq::CommitManagementHandover;
+    mutate_and_check_canonical(&req_handover_commit, &mut rng);
     let resp_key_shard = PeerLinkResp::KeyShard {
         shard: Box::new(shard0.clone()),
         proof: Box::new(proof0.clone()),
@@ -378,6 +384,24 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         phase_secret_envelopes: Vec::new(),
     };
     mutate_and_check_canonical(&resp_phase_secrets, &mut rng);
+    let handover_user = peer_fabric::UserIdentity::from_seed([0x91; 32]);
+    let handover_dev = DeviceIdentity::from_seed(handover_user.user_id(), [0x92; 32]);
+    let handover_uc = peer_fabric::UserControlRecordV1::sign_genesis(
+        &handover_user,
+        peer_fabric::UserControlOp::AuthorizeDevice {
+            device: handover_dev.device_id(),
+            hpke_pubkey: handover_dev.hpke_public_key(),
+        },
+    );
+    let resp_handover_payload = PeerLinkResp::ManagementHandoverPayload {
+        root_entropy: Some(peer_fabric::HandoverRootSecret::from_bytes([0x93; 32])),
+        user_controls_tail: vec![handover_uc.clone()],
+    };
+    mutate_and_check_canonical(&resp_handover_payload, &mut rng);
+    let resp_handover_committed = PeerLinkResp::ManagementHandoverCommitted {
+        control: Box::new(handover_uc),
+    };
+    mutate_and_check_canonical(&resp_handover_committed, &mut rng);
     let resp_reconcile = PeerLinkResp::Reconcile {
         message: Some(rec_msg),
         request_ids: vec![id_1],

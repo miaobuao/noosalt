@@ -80,9 +80,9 @@ pub use memory_replica::MemoryReplica;
 pub use recovery::{
     Argon2idParams, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, ENCRYPTED_CARD_ARMOR_PREFIX,
     EncryptedRecoveryCard, EncryptedRecoveryCardPreview, MAX_RECOVERY_HINT_BYTES,
-    MIN_RECOVERY_PASSWORD_CHARS, PASSWORD_CARD_TYPE, RecoveryCard, RecoveryCardBytes,
-    RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase,
-    RecoveryWords,
+    MIN_RECOVERY_PASSWORD_CHARS, PASSWORD_CARD_TYPE, PLAINTEXT_CARD_TYPE, RecoveryCard,
+    RecoveryCardBytes, RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding,
+    RecoveryPhrase, RecoveryWords,
 };
 
 // Transparent re-export of core value handles.

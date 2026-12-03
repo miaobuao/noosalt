@@ -19,7 +19,10 @@ use replica_kernel::{
 use tokio::sync::oneshot;
 
 use crate::hal::{HalError, KeyRange, KvWriteOp, ScanDirection};
-use crate::lifecycle::{CachedObjectHead, LocalNode, MAX_CACHED_TIPS_PER_OBJECT, NodeError};
+use crate::lifecycle::{
+    CachedObjectHead, LocalNode, MAX_CACHED_TIPS_PER_OBJECT, NodeError,
+    reconcile_sealed_root_policy,
+};
 use crate::local_kv::FabricKvOp;
 use crate::store_schema::{
     MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_LOCAL_WORKS,
@@ -58,7 +61,7 @@ impl LocalNode {
     ) -> Result<UserControlRecordV1, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (record, staged_state) = {
+        let (record, staged_state, root_reconcile) = {
             let guard = self.lock_inner()?;
             let dev = &guard.unlocked()?.local_device;
             let mut st = guard.users.get(&dev.user_id()).cloned().unwrap_or_default();
@@ -67,17 +70,26 @@ impl LocalNode {
             let record =
                 UserControlRecordV1::sign_by_device_with_prev(dev, next_u_seq, prev_hash, op);
             st.apply(record.clone())?;
-            (record, st)
+            let root_reconcile = reconcile_sealed_root_policy(
+                Some(dev.device_id()),
+                Some(&st),
+                guard.has_sealed_root,
+                guard.handover_pending_seq,
+            );
+            (record, st, root_reconcile)
         };
 
-        self.persist_batch_durable(vec![KvWriteOp::Put {
+        let mut ops = vec![KvWriteOp::Put {
             ns: NS_USERS,
             key: user_control_key(record.user, record.seq),
             value: Bytes::from(record.to_canonical_bytes()),
-        }])
-        .await?;
+        }];
+        root_reconcile.push_delete_ops(&mut ops);
+        self.persist_batch_durable(ops).await?;
 
         let mut guard = self.lock_inner()?;
+        guard.has_sealed_root = root_reconcile.new_has_sealed_root;
+        guard.handover_pending_seq = root_reconcile.new_pending_seq;
         guard.users.insert(record.user, staged_state);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(record)
@@ -86,7 +98,7 @@ impl LocalNode {
     pub async fn apply_user_control(&self, record: UserControlRecordV1) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (already_present, old_len, staged_state) = {
+        let (already_present, old_len, staged_state, root_reconcile) = {
             let guard = self.lock_inner()?;
             let existing = guard.users.get(&record.user).cloned().unwrap_or_default();
             let old_len = existing.records().len();
@@ -96,28 +108,54 @@ impl LocalNode {
                 .is_some_and(|r| r == &record);
             let mut st = existing;
             st.apply(record.clone())?;
-            (already, old_len, st)
+            let local_dev = guard
+                .unlocked()
+                .ok()
+                .map(|u| (u.local_device.user_id(), u.local_device.device_id()));
+            let root_reconcile = match local_dev {
+                Some((local_user, local_dev_id)) if local_user == record.user => {
+                    Some(reconcile_sealed_root_policy(
+                        Some(local_dev_id),
+                        Some(&st),
+                        guard.has_sealed_root,
+                        guard.handover_pending_seq,
+                    ))
+                }
+                _ => None,
+            };
+            (already, old_len, st, root_reconcile)
         };
-        if already_present {
+        let needs_root_op =
+            root_reconcile.is_some_and(|r| r.delete_sealed_root || r.delete_pending_seq);
+        if already_present && !needs_root_op {
             return Ok(());
         }
 
         let new_len = staged_state.records().len();
         let mut ops = Vec::with_capacity(1 + old_len.saturating_sub(new_len));
-        ops.push(KvWriteOp::Put {
-            ns: NS_USERS,
-            key: user_control_key(record.user, record.seq),
-            value: Bytes::from(record.to_canonical_bytes()),
-        });
-        for stale_seq in new_len..old_len {
-            ops.push(KvWriteOp::Delete {
+        if !already_present {
+            ops.push(KvWriteOp::Put {
                 ns: NS_USERS,
-                key: user_control_key(record.user, stale_seq as u64),
+                key: user_control_key(record.user, record.seq),
+                value: Bytes::from(record.to_canonical_bytes()),
             });
+            for stale_seq in new_len..old_len {
+                ops.push(KvWriteOp::Delete {
+                    ns: NS_USERS,
+                    key: user_control_key(record.user, stale_seq as u64),
+                });
+            }
+        }
+        if let Some(reconcile) = root_reconcile {
+            reconcile.push_delete_ops(&mut ops);
         }
         self.persist_batch_durable(ops).await?;
 
         let mut guard = self.lock_inner()?;
+        if let Some(reconcile) = root_reconcile {
+            guard.has_sealed_root = reconcile.new_has_sealed_root;
+            guard.handover_pending_seq = reconcile.new_pending_seq;
+        }
         guard.users.insert(record.user, staged_state);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(())
@@ -132,23 +170,26 @@ impl LocalNode {
         if records.is_empty() {
             return Ok(0);
         }
-        // Fast-path: skip acquiring `write_sweep_gate` if every offered UCR is already present.
+        // Fast-path: skip acquiring `write_sweep_gate` if every offered UCR is already present
+        // and no pending handover reconciliation is awaiting confirmation.
         {
             let guard = self.lock_inner()?;
-            if records.iter().all(|r| {
-                guard.users.get(&r.user).is_some_and(|st| {
-                    st.records()
-                        .get(usize::try_from(r.seq).unwrap_or(usize::MAX))
-                        .is_some_and(|existing| existing == r)
+            if guard.handover_pending_seq.is_none()
+                && records.iter().all(|r| {
+                    guard.users.get(&r.user).is_some_and(|st| {
+                        st.records()
+                            .get(usize::try_from(r.seq).unwrap_or(usize::MAX))
+                            .is_some_and(|existing| existing == r)
+                    })
                 })
-            }) {
+            {
                 return Ok(0);
             }
         }
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
 
-        let (staged_users, kv_ops, accepted_count) = {
+        let (staged_users, kv_ops, accepted_count, root_reconcile) = {
             let guard = self.lock_inner()?;
             let mut staged: BTreeMap<UserId, (usize, replica_kernel::UserControlState)> =
                 BTreeMap::new();
@@ -174,10 +215,32 @@ impl LocalNode {
                 }
             }
 
-            if accepted == 0 {
+            let local_dev = guard
+                .unlocked()
+                .ok()
+                .map(|u| (u.local_device.user_id(), u.local_device.device_id()));
+            let root_reconcile = match local_dev {
+                Some((local_user, local_dev_id)) => {
+                    let effective_state = staged
+                        .get(&local_user)
+                        .map(|(_, st)| st)
+                        .or_else(|| guard.users.get(&local_user));
+                    Some(reconcile_sealed_root_policy(
+                        Some(local_dev_id),
+                        effective_state,
+                        guard.has_sealed_root,
+                        guard.handover_pending_seq,
+                    ))
+                }
+                None => None,
+            };
+            let needs_root_op =
+                root_reconcile.is_some_and(|r| r.delete_sealed_root || r.delete_pending_seq);
+
+            if accepted == 0 && !needs_root_op {
                 return Ok(0);
             }
-            let mut ops = Vec::with_capacity(written_records.len());
+            let mut ops = Vec::with_capacity(written_records.len() + 2);
             for record in written_records {
                 ops.push(KvWriteOp::Put {
                     ns: NS_USERS,
@@ -194,13 +257,20 @@ impl LocalNode {
                     });
                 }
             }
-            (staged, ops, accepted)
+            if let Some(reconcile) = root_reconcile {
+                reconcile.push_delete_ops(&mut ops);
+            }
+            (staged, ops, accepted, root_reconcile)
         };
 
         if !kv_ops.is_empty() {
             self.persist_batch_durable(kv_ops).await?;
         }
         let mut guard = self.lock_inner()?;
+        if let Some(reconcile) = root_reconcile {
+            guard.has_sealed_root = reconcile.new_has_sealed_root;
+            guard.handover_pending_seq = reconcile.new_pending_seq;
+        }
         for (user, (_, st)) in staged_users {
             guard.users.insert(user, st);
         }

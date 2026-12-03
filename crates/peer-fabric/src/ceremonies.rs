@@ -1796,6 +1796,49 @@ impl FabricNode {
         user_identity: &UserIdentity,
         assist: RecoveryAssistBundleV1,
     ) -> Result<DeviceRef, FabricError> {
+        self.recover_identity_from_peer_internal(user_identity, None, assist)
+            .await
+    }
+
+    pub(crate) async fn recover_identity_from_peer_with_root_impl(
+        &self,
+        root_entropy: [u8; 32],
+        assist: RecoveryAssistBundleV1,
+    ) -> Result<DeviceRef, FabricError> {
+        let phrase = node_substrate::RecoveryPhrase::from_entropy(root_entropy)
+            .map_err(|_| FabricError::from(KernelError::InvalidControlChain))?;
+        let user_identity = phrase.user_identity();
+        self.recover_identity_from_peer_internal(&user_identity, Some(root_entropy), assist)
+            .await
+    }
+
+    pub(crate) async fn recover_identity_standalone_impl(
+        &self,
+        root_entropy: [u8; 32],
+    ) -> Result<DeviceRef, FabricError> {
+        if self.node.has_persisted_identity().await? {
+            return Err(FabricError::Unauthorized);
+        }
+        let mut dev_seed = Zeroizing::new([0u8; 32]);
+        self.node.env().fill_random(&mut *dev_seed);
+        let dev = self
+            .node
+            .initialize_identity_with_root_entropy(root_entropy, *dev_seed)
+            .await?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "watch channel may have no subscribers"
+        )]
+        let _ = self.events_tx.send(FabricEvent::HostChanged);
+        Ok(dev.device_ref())
+    }
+
+    async fn recover_identity_from_peer_internal(
+        &self,
+        user_identity: &UserIdentity,
+        sealed_root_entropy: Option<[u8; 32]>,
+        assist: RecoveryAssistBundleV1,
+    ) -> Result<DeviceRef, FabricError> {
         // Fail-closed BEFORE dialing helper: never burn the helper's single-use assist secret
         // or append orphan UserControl records when this node already holds a persisted identity.
         if self.node.has_persisted_identity().await? {
@@ -1912,8 +1955,19 @@ impl FabricNode {
         };
         let adopted = self
             .node
-            .adopt_device_identity(user_identity.user_id(), *dev_seed, user_controls, domains)
+            .adopt_device_identity_with_root(
+                user_identity.user_id(),
+                *dev_seed,
+                sealed_root_entropy,
+                user_controls,
+                domains,
+            )
             .await?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "watch channel may have no subscribers"
+        )]
+        let _ = self.events_tx.send(FabricEvent::HostChanged);
         self.add_peer(assist.endpoint);
         self.sync_all_domains_with_peer(assist.endpoint).await;
         Ok(adopted.device_ref())

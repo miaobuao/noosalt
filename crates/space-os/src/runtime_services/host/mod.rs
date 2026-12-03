@@ -51,12 +51,10 @@ pub use apps::{
     sys_commit_save_as_stream, sys_resolve_open, sys_write_save_as_chunk,
 };
 pub use identity::{
-    approve_pairing, create_pairing_offer, create_recovery_assist_bundle,
-    discard_prepared_recovery_card, dismiss_pairing, enrollee_pairing_status,
-    export_recovery_card_file, initialize_node_identity_from_prepared, inspect_recovery_card,
-    join_pairing, list_devices, list_pairings, prepare_encrypted_recovery_card,
-    recover_node_identity, reject_pairing, request_management_handover, reset_enrollee_pairing,
-    retire_device,
+    approve_pairing, create_node_identity, create_pairing_offer, create_recovery_assist_bundle,
+    dismiss_pairing, enrollee_pairing_status, export_recovery_card, export_recovery_card_file,
+    inspect_recovery_card, join_pairing, list_devices, list_pairings, recover_node_identity,
+    reject_pairing, request_management_handover, reset_enrollee_pairing, retire_device,
 };
 pub(crate) use lifecycle::open_node_with_binding;
 pub use lifecycle::{
