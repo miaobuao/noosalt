@@ -1,6 +1,6 @@
 import type { SpaceKernelApi } from "./types.ts";
 import {
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isPlainJsonObject,
   isVersionTooNewError,
   parseVersionedJson,
@@ -50,7 +50,7 @@ export function createJsonPrefsStore<T extends object>(
         preservedUnknown,
         true,
       );
-      await api.vfs.writeText(options.path, text);
+      await api.fs.writeText(options.path, text);
     } catch {
       // Ignore transient /var errors while host mounts settle or tear down.
     }
@@ -60,9 +60,9 @@ export function createJsonPrefsStore<T extends object>(
     async load(api: SpaceKernelApi): Promise<T> {
       let rawText: string;
       try {
-        rawText = await api.vfs.readText(options.path);
+        rawText = await api.fs.readText(options.path);
       } catch (err) {
-        if (isNotFoundVfsError(err)) {
+        if (isNotFoundFsError(err)) {
           writeBlocked = false;
           preservedUnknown = {};
           return options.defaultValue();

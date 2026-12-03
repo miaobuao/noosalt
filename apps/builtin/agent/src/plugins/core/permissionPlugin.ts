@@ -155,7 +155,7 @@ export const permissionPlugin: Plugin = {
         ];
         if (policy.interactionMode === "plan") {
           lines.push(
-            "PLAN MODE ACTIVE: Explore read-only only. Mutating workspace files or external writes are blocked, and bash runs in a read-only VFS sandbox (all writes denied) until the user approves your plan via propose_plan.",
+            "PLAN MODE ACTIVE: Explore read-only only. Mutating workspace files or external writes are blocked, and bash runs in a read-only FS sandbox (all writes denied) until the user approves your plan via propose_plan.",
           );
         }
         return lines.join("\n");

@@ -41,12 +41,12 @@ Space apps execute inside `<iframe sandbox="allow-scripts">` (never `allow-same-
 
 | Avoid (Blocked or Broken in Sandbox) | Use Instead |
 | --- | --- |
-| `localStorage`, `sessionStorage`, `IndexedDB`, `document.cookie` | `window.spacekernel.vfs` (`/spaces/<spaceHex>/data/...` for synced Space state when `vfs:mount` is declared, `/var/*` for device-local cache) |
-| Raw `fetch()`, `XMLHttpRequest`, `WebSocket` | `window.spacekernel.http` (when `io:http` is declared) or `vfs` / `/srv` services |
+| `localStorage`, `sessionStorage`, `IndexedDB`, `document.cookie` | `window.spacekernel.fs` (`/spaces/<spaceHex>/data/...` for synced Space state when `fs:mount` is declared, `/var/*` for device-local cache) |
+| Raw `fetch()`, `XMLHttpRequest`, `WebSocket` | `window.spacekernel.http` (when `io:http` is declared) or `fs` / `/srv` services |
 | External CDN fonts, icons, CSS, or scripts | `--ui-font-sans` / `--ui-font-mono`, bundled assets, and inline `<svg>` using `currentColor` |
 | `window.history.pushState(...)` path routing | In-memory view state or URL hash (`#...`) |
 | Inline `<script>...</script>`, classic `<script src="...">`, `onclick="..."`, `eval()`, `new Function()` | External `<script type="module" src="./...">`, `addEventListener(...)`, and static ES modules |
-| Service Workers, Cache API, WebAuthn, Payment Request | Kernel VFS caching and host-mediated capabilities |
+| Service Workers, Cache API, WebAuthn, Payment Request | Kernel FS caching and host-mediated capabilities |
 
 ## 3. Cross-Platform WebView-Safe Modern HTML & CSS
 

@@ -29,9 +29,9 @@ mod native_app {
     use space_os::runtime_services::host;
     use space_os::runtime_services::host_dispatch::dispatch_host_command;
     use space_os::runtime_services::model::{
-        CommittedOpenOutcome, HandleResourceKindInfo, LaunchOriginKind, LaunchedProcessInfo,
-        OpenActionKind, OpenTargetInfo, PickedHandleInfo, ProcessKindInfo, SaveBindingSpec,
-        TargetKindInfo, VfsMountInfo,
+        CommittedOpenOutcome, FsMountInfo, HandleResourceKindInfo, LaunchOriginKind,
+        LaunchedProcessInfo, OpenActionKind, OpenTargetInfo, PickedHandleInfo, ProcessKindInfo,
+        SaveBindingSpec, TargetKindInfo,
     };
     #[cfg(desktop)]
     use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
@@ -358,7 +358,7 @@ mod native_app {
     struct NativePickGrantResultWire {
         status: &'static str,
         handles: Vec<PickedHandleInfo>,
-        mounts: Vec<VfsMountInfo>,
+        mounts: Vec<FsMountInfo>,
     }
 
     #[tauri::command]
@@ -610,7 +610,7 @@ mod native_app {
                 return false;
             }
             // Fast path: push service events (including true binary WebSocket frames) and
-            // VFS watch events directly to native `LocalOriginServer` handles in Rust so
+            // FS watch events directly to native `LocalOriginServer` handles in Rust so
             // binary payloads never cross Tauri IPC or get JSON-serialized as byte arrays.
             if let Ok(guard) = origins.lock() {
                 batch.service_events.retain(|sev| {
@@ -635,12 +635,12 @@ mod native_app {
                     }
                     false
                 });
-                batch.vfs_watch_events.retain(|wev| {
+                batch.fs_watch_events.retain(|wev| {
                     let Some(handle) = guard.get(&(node_id, wev.pid)) else {
                         return true;
                     };
                     handle.push_event(
-                        "vfs-watch",
+                        "fs-watch",
                         json!({
                             "watchId": wev.watch_id,
                             "path": wev.path,
@@ -651,7 +651,7 @@ mod native_app {
                 });
             }
             if batch.events.is_empty()
-                && batch.vfs_watch_events.is_empty()
+                && batch.fs_watch_events.is_empty()
                 && batch.service_events.is_empty()
                 && batch.service_directives.is_empty()
                 && !batch.lagged

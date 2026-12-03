@@ -42,7 +42,7 @@ const HOME_SHELL_ALLOWED_SUBPATHS = [
 ] as const;
 
 /**
- * Computes the strict VFS subtree allowlist passed to `shell.exec` so the shell
+ * Computes the strict FS subtree allowlist passed to `shell.exec` so the shell
  * runs inside a kernel-scoped namespace that never exposes `<homeRoot>/config`
  * (API keys, MCP tokens), `/var/config`, or private session logs.
  */
@@ -64,7 +64,7 @@ export function buildAgentShellAllowedRoots(
   return roots;
 }
 
-export const BASH_TOOL_DESCRIPTION = `Execute a POSIX shell command (including ls, find, grep, cat, etc.) in the process namespace (defaults to the active workspace primary directory; sees mounted /open/*, /data/*, and /var/* folders). Enforces a read-only VFS sandbox in plan and read-only modes. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`;
+export const BASH_TOOL_DESCRIPTION = `Execute a POSIX shell command (including ls, find, grep, cat, etc.) in the process namespace (defaults to the active workspace primary directory; sees mounted /open/*, /data/*, and /var/* folders). Enforces a read-only FS sandbox in plan and read-only modes. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first).`;
 
 export const BASH_TOOL_PARAMETERS = obj({
   command: str({ description: "POSIX shell command to execute" }),

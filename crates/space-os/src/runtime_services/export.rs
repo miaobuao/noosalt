@@ -27,7 +27,7 @@ use serde::Serialize;
 #[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
-use space_vfs::{VfsBackend, VfsLogReadDirection, VfsNodeKind, VfsPath};
+use space_fs::{FsBackend, FsLogReadDirection, FsNodeKind, FsPath};
 #[cfg(not(target_arch = "wasm32"))]
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -36,7 +36,7 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host::get_node;
 use super::host::run_on_runtime;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::vfs::SpaceVfsBackend;
+use crate::fs::SpaceFsBackend;
 
 pub const SPACE_EXPORT_SCHEMA_VERSION: u32 = 1;
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,7 +59,7 @@ pub enum SpaceExportEntryKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SpaceExportEntry {
     pub path: String,
-    pub source_vfs_path: String,
+    pub source_fs_path: String,
     pub kind: SpaceExportEntryKind,
     pub size_bytes: u64,
     pub sha256: String,
@@ -142,10 +142,10 @@ impl SpaceExportManifest {
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("entry missing path"))?
                 .to_owned();
-            let source_vfs_path = e
-                .get("source_vfs_path")
+            let source_fs_path = e
+                .get("source_fs_path")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| ClientError::invalid_input("entry missing source_vfs_path"))?
+                .ok_or_else(|| ClientError::invalid_input("entry missing source_fs_path"))?
                 .to_owned();
             let kind = match e.get("kind").and_then(serde_json::Value::as_str) {
                 Some("file") => SpaceExportEntryKind::File,
@@ -167,7 +167,7 @@ impl SpaceExportManifest {
                 .to_owned();
             entries.push(SpaceExportEntry {
                 path,
-                source_vfs_path,
+                source_fs_path,
                 kind,
                 size_bytes,
                 sha256,
@@ -230,8 +230,8 @@ fn resolve_safe_export_path(base: &Path, rel: &str) -> Result<PathBuf, ClientErr
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn export_regular_file(
-    backend: &SpaceVfsBackend,
-    vfs_path: &VfsPath,
+    backend: &SpaceFsBackend,
+    fs_path: &FsPath,
     dest_file: &Path,
 ) -> Result<(u64, String), ClientError> {
     if let Some(parent) = dest_file.parent() {
@@ -252,9 +252,9 @@ async fn export_regular_file(
     let mut offset: u64 = 0;
     loop {
         let chunk = backend
-            .read_range(vfs_path, offset, EXPORT_READ_CHUNK_BYTES)
+            .read_range(fs_path, offset, EXPORT_READ_CHUNK_BYTES)
             .await
-            .map_err(|e| ClientError::from_vfs("export read_range", &e))?;
+            .map_err(|e| ClientError::from_fs("export read_range", &e))?;
         let data = chunk.data();
         if !data.is_empty() {
             out.write_all(data).map_err(|e| {
@@ -281,8 +281,8 @@ async fn export_regular_file(
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn export_append_log(
-    backend: &SpaceVfsBackend,
-    vfs_path: &VfsPath,
+    backend: &SpaceFsBackend,
+    fs_path: &FsPath,
     dest_file: &Path,
 ) -> Result<(u64, String), ClientError> {
     if let Some(parent) = dest_file.parent() {
@@ -306,13 +306,13 @@ async fn export_append_log(
     loop {
         let page = backend
             .read_log(
-                vfs_path,
+                fs_path,
                 cursor.as_deref(),
                 EXPORT_LOG_PAGE_LIMIT,
-                VfsLogReadDirection::Forward,
+                FsLogReadDirection::Forward,
             )
             .await
-            .map_err(|e| ClientError::from_vfs("export read_log", &e))?;
+            .map_err(|e| ClientError::from_fs("export read_log", &e))?;
         for ev in page.events {
             let (body_utf8, body_base64) = match ev.body() {
                 Some(bytes) => match std::str::from_utf8(bytes) {
@@ -376,34 +376,34 @@ pub async fn export_space_to_directory(
             format!("create export dir: {e}"),
         )
     })?;
-    let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(fabric), space);
     let data_root =
-        VfsPath::parse("/data").map_err(|e| ClientError::from_vfs("export data root", &e))?;
+        FsPath::parse("/data").map_err(|e| ClientError::from_fs("export data root", &e))?;
 
     let mut entries = Vec::new();
-    let mut stack: Vec<(VfsPath, String, usize)> = vec![(data_root, String::new(), 0)];
+    let mut stack: Vec<(FsPath, String, usize)> = vec![(data_root, String::new(), 0)];
     let mut excluded_recorded = BTreeSet::new();
     for &d in EXCLUDED_DIR_NAMES {
         excluded_recorded.insert(format!("/data/{d}"));
     }
 
-    while let Some((dir_vfs, rel_prefix, depth)) = stack.pop() {
+    while let Some((dir_fs, rel_prefix, depth)) = stack.pop() {
         if depth > MAX_EXPORT_DEPTH {
             return Err(ClientError::invalid_input(
                 "space directory depth exceeded export safety limit",
             ));
         }
         let mut children = backend
-            .readdir(&dir_vfs)
+            .readdir(&dir_fs)
             .await
-            .map_err(|e| ClientError::from_vfs("export readdir", &e))?;
+            .map_err(|e| ClientError::from_fs("export readdir", &e))?;
         children.sort_by(|a, b| a.name.cmp(&b.name));
 
         for child in children {
             let child_name = child.name.as_str();
-            let child_vfs = dir_vfs
+            let child_fs = dir_fs
                 .join_segment(child_name)
-                .map_err(|e| ClientError::from_vfs("export child path", &e))?;
+                .map_err(|e| ClientError::from_fs("export child path", &e))?;
             let child_rel = if rel_prefix.is_empty() {
                 child_name.to_owned()
             } else {
@@ -411,38 +411,38 @@ pub async fn export_space_to_directory(
             };
 
             match child.kind {
-                VfsNodeKind::Directory => {
+                FsNodeKind::Directory => {
                     if is_excluded_dir_name(child_name) {
-                        excluded_recorded.insert(child_vfs.as_str().to_owned());
+                        excluded_recorded.insert(child_fs.as_str().to_owned());
                         continue;
                     }
-                    stack.push((child_vfs, child_rel, depth + 1));
+                    stack.push((child_fs, child_rel, depth + 1));
                 }
-                VfsNodeKind::File => {
+                FsNodeKind::File => {
                     if is_excluded_secret_file(child_name) {
-                        excluded_recorded.insert(child_vfs.as_str().to_owned());
+                        excluded_recorded.insert(child_fs.as_str().to_owned());
                         continue;
                     }
                     let export_rel = format!("files/{child_rel}");
                     let dest_file = resolve_safe_export_path(dest_dir, &export_rel)?;
                     let (size_bytes, sha256) =
-                        export_regular_file(&backend, &child_vfs, &dest_file).await?;
+                        export_regular_file(&backend, &child_fs, &dest_file).await?;
                     entries.push(SpaceExportEntry {
                         path: export_rel,
-                        source_vfs_path: child_vfs.as_str().to_owned(),
+                        source_fs_path: child_fs.as_str().to_owned(),
                         kind: SpaceExportEntryKind::File,
                         size_bytes,
                         sha256,
                     });
                 }
-                VfsNodeKind::AppendLog => {
+                FsNodeKind::AppendLog => {
                     let export_rel = format!("logs/{child_rel}.jsonl");
                     let dest_file = resolve_safe_export_path(dest_dir, &export_rel)?;
                     let (size_bytes, sha256) =
-                        export_append_log(&backend, &child_vfs, &dest_file).await?;
+                        export_append_log(&backend, &child_fs, &dest_file).await?;
                     entries.push(SpaceExportEntry {
                         path: export_rel,
-                        source_vfs_path: child_vfs.as_str().to_owned(),
+                        source_fs_path: child_fs.as_str().to_owned(),
                         kind: SpaceExportEntryKind::AppendLog,
                         size_bytes,
                         sha256,
@@ -594,7 +594,7 @@ mod tests {
         DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
     };
     use peer_fabric::{FabricNode, PeerCaps, ProtocolFlags, StorageClass};
-    use space_vfs::{VfsLogFlags, VfsLogMutationOp};
+    use space_fs::{FsLogFlags, FsLogMutationOp};
 
     use super::*;
     use crate::SpaceOs;
@@ -649,7 +649,7 @@ mod tests {
         .await
         .expect("create space");
 
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+        let backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
         for dir in [
             "/data/docs",
             "/data/boards",
@@ -658,21 +658,21 @@ mod tests {
             "/data/.config/agent",
             "/data/.config/agent/config",
         ] {
-            let p = VfsPath::parse(dir).unwrap();
+            let p = FsPath::parse(dir).unwrap();
             if backend.stat(&p).await.is_err() {
                 backend.mkdir(&p).await.expect("mkdir");
             }
         }
         backend
             .write(
-                &VfsPath::parse("/data/docs/notes.md").unwrap(),
+                &FsPath::parse("/data/docs/notes.md").unwrap(),
                 b"# Architecture Notes\nClean export test.",
             )
             .await
             .expect("write notes");
         backend
             .write(
-                &VfsPath::parse("/data/boards/b1.json").unwrap(),
+                &FsPath::parse("/data/boards/b1.json").unwrap(),
                 br#"{"schema_version":1,"objects":{"a":{"x":1}}}"#,
             )
             .await
@@ -680,22 +680,22 @@ mod tests {
         // Seed sensitive secrets that MUST NEVER be exported.
         backend
             .write(
-                &VfsPath::parse("/data/.config/agent/config/providers.json").unwrap(),
+                &FsPath::parse("/data/.config/agent/config/providers.json").unwrap(),
                 br#"{"apiKey":"sk-never-export-me"}"#,
             )
             .await
             .expect("write secret providers");
         backend
             .write(
-                &VfsPath::parse("/data/docs/backup.recovery.json").unwrap(),
+                &FsPath::parse("/data/docs/backup.recovery.json").unwrap(),
                 br#"{"mnemonic":"secret-words-never-export"}"#,
             )
             .await
             .expect("write recovery card");
 
-        let chat_log = VfsPath::parse("/data/chat/general.log").unwrap();
+        let chat_log = FsPath::parse("/data/chat/general.log").unwrap();
         backend
-            .create_log(&chat_log, VfsLogFlags::default())
+            .create_log(&chat_log, FsLogFlags::default())
             .await
             .expect("create chat log");
         let ev1 = backend
@@ -712,7 +712,7 @@ mod tests {
                 &ev2.subkey_owner_hex,
                 &ev2.subkey_nonce_hex,
                 &ev2.active_record_hexes,
-                VfsLogMutationOp::Redact,
+                FsLogMutationOp::Redact,
             )
             .await
             .expect("redact msg 2");

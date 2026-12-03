@@ -4,23 +4,23 @@ use std::sync::Arc;
 use peer_fabric::{
     AccessDomainId, FabricDataPlane, InvitationBundleV1, InvitationId, Role, SpaceId, UserId,
 };
-use space_vfs::{VfsError, VfsPath};
+use space_fs::{FsError, FsPath};
 
 use super::identity::ensure_root_space_initialized;
 use super::lifecycle::refresh_cross_space_mounts_and_prune;
 use super::mappers::{map_claimer_phase, map_grantable_role, map_role, map_safe_raster};
 use super::{
-    get_node, get_node_vfs, get_node_with_icon_cache, parse_id_hex, rand_32, run_on_runtime,
+    get_node, get_node_fs, get_node_with_icon_cache, parse_id_hex, rand_32, run_on_runtime,
 };
+use crate::fs::SpaceFsBackend;
 use crate::runtime_services::driver::platform_driver;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::member_profiles;
 use crate::runtime_services::model::*;
 use crate::runtime_services::space_meta::{
-    SpaceIconCache, clear_space_icon as clear_space_icon_vfs, read_space_name,
-    resolve_space_icon_data_url, set_space_icon as set_space_icon_vfs,
+    SpaceIconCache, clear_space_icon as clear_space_icon_fs, read_space_name,
+    resolve_space_icon_data_url, set_space_icon as set_space_icon_fs,
 };
-use crate::vfs::SpaceVfsBackend;
 
 pub(in crate::runtime_services) async fn build_space_info(
     fabric: &Arc<dyn FabricDataPlane>,
@@ -30,7 +30,7 @@ pub(in crate::runtime_services) async fn build_space_info(
 ) -> SpaceInfo {
     let space = SpaceId::from_domain(info.domain);
     let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == space);
-    let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
+    let backend = SpaceFsBackend::for_space(Arc::clone(fabric), space);
     let name = if info.crypto_ready && !info.domain_roots.is_empty() {
         read_space_name(&backend)
             .await
@@ -103,7 +103,7 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
             return Err(ClientError::invalid_input("invalid space name"));
         }
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let owner = data_plane
             .local_user()
@@ -126,7 +126,7 @@ pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientE
     run_on_runtime(async move {
         let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
         let owner = fabric
             .local_user()
             .await
@@ -177,10 +177,10 @@ pub async fn set_space_icon(
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let local_user = data_plane.local_user().await.ok();
         let (space, info) = require_space_icon_maintainer(data_plane.as_ref(), &space_hex).await?;
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), space);
-        let _ = set_space_icon_vfs(space, &backend, &icon_cache, &file_name, &bytes)
+        let backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), space);
+        let _ = set_space_icon_fs(space, &backend, &icon_cache, &file_name, &bytes)
             .await
-            .map_err(|e| ClientError::from_vfs("set space icon", &e))?;
+            .map_err(|e| ClientError::from_fs("set space icon", &e))?;
         Ok(build_space_info(&data_plane, &icon_cache, local_user, info).await)
     })
     .await
@@ -192,10 +192,10 @@ pub async fn clear_space_icon(node_id: u64, space_hex: String) -> Result<SpaceIn
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let local_user = data_plane.local_user().await.ok();
         let (space, info) = require_space_icon_maintainer(data_plane.as_ref(), &space_hex).await?;
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), space);
-        clear_space_icon_vfs(space, &backend, &icon_cache)
+        let backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), space);
+        clear_space_icon_fs(space, &backend, &icon_cache)
             .await
-            .map_err(|e| ClientError::from_vfs("clear space icon", &e))?;
+            .map_err(|e| ClientError::from_fs("clear space icon", &e))?;
         Ok(build_space_info(&data_plane, &icon_cache, local_user, info).await)
     })
     .await
@@ -206,7 +206,7 @@ pub async fn claim_invitation(
     bundle_hex: String,
 ) -> Result<InvitationClaimed, ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (fabric, pm) = get_node_fs(node_id)?;
         let bundle = InvitationBundleV1::from_hex(&bundle_hex)
             .map_err(|e| ClientError::invalid_input(format!("decode invitation bundle: {e:?}")))?;
         let status = fabric
@@ -294,15 +294,14 @@ pub async fn get_self_avatar_bytes(
 // ==================== Apps, Packages, Open/SaveAs, Bindings ====================
 
 pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
-    let vfs_path =
-        VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("sys asset path", &e))?;
-    let rel_path = VfsPath::parse("/sys")
+    let fs_path = FsPath::parse(&path).map_err(|e| ClientError::from_fs("sys asset path", &e))?;
+    let rel_path = FsPath::parse("/sys")
         .ok()
-        .and_then(|prefix| vfs_path.strip_prefix(&prefix))
-        .unwrap_or(vfs_path);
+        .and_then(|prefix| fs_path.strip_prefix(&prefix))
+        .unwrap_or(fs_path);
     let sys = platform_driver()?.shared_sys_tree()?;
     sys.backend().read(&rel_path).await.map_err(|e| match e {
-        VfsError::NotFound => ClientError::not_found(format!("missing sys asset '{path}'")),
-        other => ClientError::from_vfs("read sys asset", &other),
+        FsError::NotFound => ClientError::not_found(format!("missing sys asset '{path}'")),
+        other => ClientError::from_fs("read sys asset", &other),
     })
 }

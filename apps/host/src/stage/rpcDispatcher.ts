@@ -26,12 +26,12 @@ import {
   type SpaceBindingInfo,
   type SpaceInfo,
   type StorageOverview,
-  type VfsMountInfo,
+  type FsMountInfo,
 } from "../transport/types.ts";
 import type { WebAudioCaptureController } from "./webAudioCapture.ts";
 import type { WebPickedFileStore } from "./webHostFiles.ts";
 import { effectiveHttpPort, parseSafeHttpRequest, type WebHostHttpProxy } from "./webHttpProxy.ts";
-import type { WebShellService, WebShellVfsBridge } from "./webShellService.ts";
+import type { WebShellService, WebShellFsBridge } from "./webShellService.ts";
 
 export interface RpcHostContext {
   bridge: HostBridge;
@@ -54,7 +54,7 @@ export interface RpcHostContext {
   broadcastPackagesChanged: () => void;
   onProcessMountsUpdated: (
     pid: number,
-    mounts: VfsMountInfo[],
+    mounts: FsMountInfo[],
     capabilities: string[],
     httpRevoked: boolean,
   ) => void;
@@ -178,14 +178,14 @@ function optionalTrimmedString(val: unknown): string | null {
   return t.length > 0 ? t : null;
 }
 
-function vfsKindWire(raw: unknown): "File" | "Directory" | "AppendLog" {
+function fsKindWire(raw: unknown): "File" | "Directory" | "AppendLog" {
   const s = String(raw ?? "").toLowerCase();
   if (s === "directory") return "Directory";
   if (s === "appendlog" || s === "append_log") return "AppendLog";
   return "File";
 }
 
-function encodeVfsWritePolicy(raw: unknown): unknown {
+function encodeFsWritePolicy(raw: unknown): unknown {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== "string") return raw;
   const trimmed = raw.trim();
@@ -206,7 +206,7 @@ function encodeVfsWritePolicy(raw: unknown): unknown {
   throw new HostClientError("InvalidInput", `invalid writePolicy '${trimmed}'`);
 }
 
-function decodeVfsWritePolicy(raw: unknown): string | null {
+function decodeFsWritePolicy(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === "string") return raw;
   if (typeof raw === "object" && "group" in (raw as Record<string, unknown>)) {
@@ -222,29 +222,29 @@ function isPresent(v: unknown): boolean {
   return v !== null && v !== undefined;
 }
 
-function normalizeVfsStat(raw: Record<string, unknown>): Record<string, unknown> {
+function normalizeFsStat(raw: Record<string, unknown>): Record<string, unknown> {
   return {
     path: String(raw.path ?? "/"),
-    kind: vfsKindWire(raw.kind),
+    kind: fsKindWire(raw.kind),
     size: Number(raw.size ?? 0),
     readonly: Boolean(raw.readonly),
     ...(isPresent(raw.versionHex) ? { versionHex: raw.versionHex } : {}),
     ...(isPresent(raw.resourceHex) ? { resourceHex: raw.resourceHex } : {}),
     ...(isPresent(raw.entryHex) ? { entryHex: raw.entryHex } : {}),
-    ...(isPresent(raw.writePolicy) ? { writePolicy: decodeVfsWritePolicy(raw.writePolicy) } : {}),
+    ...(isPresent(raw.writePolicy) ? { writePolicy: decodeFsWritePolicy(raw.writePolicy) } : {}),
     ...(isPresent(raw.creatorUserHex) ? { creatorUserHex: raw.creatorUserHex } : {}),
   };
 }
 
-function normalizeVfsDirEntry(raw: Record<string, unknown>): Record<string, unknown> {
+function normalizeFsDirEntry(raw: Record<string, unknown>): Record<string, unknown> {
   return {
     name: String(raw.name ?? ""),
-    kind: vfsKindWire(raw.kind),
+    kind: fsKindWire(raw.kind),
     size: Number(raw.size ?? 0),
     readonly: Boolean(raw.readonly),
     ...(isPresent(raw.resourceHex) ? { resourceHex: raw.resourceHex } : {}),
     ...(isPresent(raw.entryHex) ? { entryHex: raw.entryHex } : {}),
-    ...(isPresent(raw.writePolicy) ? { writePolicy: decodeVfsWritePolicy(raw.writePolicy) } : {}),
+    ...(isPresent(raw.writePolicy) ? { writePolicy: decodeFsWritePolicy(raw.writePolicy) } : {}),
     ...(isPresent(raw.creatorUserHex) ? { creatorUserHex: raw.creatorUserHex } : {}),
   };
 }
@@ -283,7 +283,7 @@ function normalizeLogEvent(raw: Record<string, unknown>): Record<string, unknown
   };
 }
 
-export function mountsToWire(mounts: VfsMountInfo[]): Array<Record<string, unknown>> {
+export function mountsToWire(mounts: FsMountInfo[]): Array<Record<string, unknown>> {
   return mounts.map((m) => ({
     mountPoint: m.mountPoint,
     writable: !m.readonly,
@@ -582,50 +582,50 @@ function applyPermissionUpdates(ctx: RpcHostContext, updates: PermissionCommitIn
   }
 }
 
-function buildWebShellVfsBridge(ctx: RpcHostContext, pid: number): WebShellVfsBridge {
+function buildWebShellFsBridge(ctx: RpcHostContext, pid: number): WebShellFsBridge {
   const { bridge, nodeId } = ctx;
   return {
     async stat(path) {
-      const raw = (await bridge.invoke<Record<string, unknown>>("vfs_stat", { nodeId, pid, path }))
+      const raw = (await bridge.invoke<Record<string, unknown>>("fs_stat", { nodeId, pid, path }))
         .result;
-      return normalizeVfsStat(raw);
+      return normalizeFsStat(raw);
     },
     async readdir(path) {
       const list = (
-        await bridge.invoke<Array<Record<string, unknown>>>("vfs_readdir", { nodeId, pid, path })
+        await bridge.invoke<Array<Record<string, unknown>>>("fs_readdir", { nodeId, pid, path })
       ).result;
-      return list.map(normalizeVfsDirEntry);
+      return list.map(normalizeFsDirEntry);
     },
     async read(path) {
-      const res = await bridge.invoke("vfs_read", { nodeId, pid, path });
+      const res = await bridge.invoke("fs_read", { nodeId, pid, path });
       return res.binary ?? new Uint8Array(0);
     },
     async write(path, bytes) {
-      await bridge.invoke("vfs_write", { nodeId, pid, path }, bytes);
+      await bridge.invoke("fs_write", { nodeId, pid, path }, bytes);
     },
     async writeWithPolicy(path, bytes, policy) {
       await bridge.invoke(
-        "vfs_write_with_policy",
-        { nodeId, pid, path, writePolicy: encodeVfsWritePolicy(policy) },
+        "fs_write_with_policy",
+        { nodeId, pid, path, writePolicy: encodeFsWritePolicy(policy) },
         bytes,
       );
     },
     async mkdir(path) {
-      await bridge.invoke("vfs_mkdir", { nodeId, pid, path });
+      await bridge.invoke("fs_mkdir", { nodeId, pid, path });
     },
     async mkdirWithPolicy(path, policy) {
-      await bridge.invoke("vfs_mkdir", {
+      await bridge.invoke("fs_mkdir", {
         nodeId,
         pid,
         path,
-        writePolicy: encodeVfsWritePolicy(policy),
+        writePolicy: encodeFsWritePolicy(policy),
       });
     },
     async remove(path) {
-      await bridge.invoke("vfs_remove", { nodeId, pid, path });
+      await bridge.invoke("fs_remove", { nodeId, pid, path });
     },
     async rename(from, to) {
-      await bridge.invoke("vfs_rename", { nodeId, pid, from, to });
+      await bridge.invoke("fs_rename", { nodeId, pid, from, to });
     },
   };
 }
@@ -740,41 +740,41 @@ export async function dispatchKernelRpc(
     return decoded;
   }
 
-  // --- VFS ---
-  if (method === "vfs.stat") {
+  // --- FS ---
+  if (method === "fs.stat") {
     const path = String(params.path ?? "/");
     if (ctx.webHostFiles.isWebPath(path)) {
-      return normalizeVfsStat(await ctx.webHostFiles.stat(pid, path));
+      return normalizeFsStat(await ctx.webHostFiles.stat(pid, path));
     }
     const raw = (
-      await bridge.invoke<Record<string, unknown>>("vfs_stat", {
+      await bridge.invoke<Record<string, unknown>>("fs_stat", {
         nodeId,
         pid,
         path,
       })
     ).result;
-    return normalizeVfsStat(raw);
+    return normalizeFsStat(raw);
   }
-  if (method === "vfs.readdir") {
+  if (method === "fs.readdir") {
     const path = String(params.path ?? "/");
     if (ctx.webHostFiles.isWebPath(path)) {
-      return (await ctx.webHostFiles.readdir(pid, path)).map(normalizeVfsDirEntry);
+      return (await ctx.webHostFiles.readdir(pid, path)).map(normalizeFsDirEntry);
     }
     const raw = (
-      await bridge.invoke<Array<Record<string, unknown>>>("vfs_readdir", {
+      await bridge.invoke<Array<Record<string, unknown>>>("fs_readdir", {
         nodeId,
         pid,
         path,
       })
     ).result;
-    return raw.map(normalizeVfsDirEntry);
+    return raw.map(normalizeFsDirEntry);
   }
-  if (method === "vfs.read") {
+  if (method === "fs.read") {
     const path = String(params.path ?? "/");
     const bytes = ctx.webHostFiles.isWebPath(path)
       ? await ctx.webHostFiles.read(pid, path)
       : ((
-          await bridge.invoke("vfs_read", {
+          await bridge.invoke("fs_read", {
             nodeId,
             pid,
             path,
@@ -785,7 +785,7 @@ export async function dispatchKernelRpc(
     if (enc === "base64") return { base64: bytesToBase64(bytes) };
     return { text: new TextDecoder("utf-8").decode(bytes) };
   }
-  if (method === "vfs.write") {
+  if (method === "fs.write") {
     const path = requireString(params, "path");
     const data = extractBinaryBytes(params);
     if (ctx.webHostFiles.isWebPath(path)) {
@@ -794,23 +794,23 @@ export async function dispatchKernelRpc(
     }
     if (params.writePolicy !== undefined && params.writePolicy !== null) {
       await bridge.invoke(
-        "vfs_write_with_policy",
-        { nodeId, pid, path, writePolicy: encodeVfsWritePolicy(params.writePolicy) },
+        "fs_write_with_policy",
+        { nodeId, pid, path, writePolicy: encodeFsWritePolicy(params.writePolicy) },
         data,
       );
     } else {
-      await bridge.invoke("vfs_write", { nodeId, pid, path }, data);
+      await bridge.invoke("fs_write", { nodeId, pid, path }, data);
     }
     return null;
   }
-  if (method === "vfs.open") {
+  if (method === "fs.open") {
     const path = String(params.path ?? "/");
     const writable = Boolean(params.writable);
     if (ctx.webHostFiles.isWebPath(path)) {
       return ctx.webHostFiles.open(pid, path, writable);
     }
     return (
-      await bridge.invoke("vfs_open", {
+      await bridge.invoke("fs_open", {
         nodeId,
         pid,
         path,
@@ -818,14 +818,14 @@ export async function dispatchKernelRpc(
       })
     ).result;
   }
-  if (method === "vfs.readRange") {
+  if (method === "fs.readRange") {
     const handleId = Number(params.handleId);
     const offset = Number(params.offset ?? 0);
     const len = Number(params.len ?? 0);
     if (ctx.webHostFiles.isWebReadHandle(handleId)) {
       return ctx.webHostFiles.readRange(pid, handleId, offset, len);
     }
-    const res = await bridge.invoke<{ totalSize: number; eof: boolean }>("vfs_read_range", {
+    const res = await bridge.invoke<{ totalSize: number; eof: boolean }>("fs_read_range", {
       nodeId,
       pid,
       handleId,
@@ -838,19 +838,19 @@ export async function dispatchKernelRpc(
       eof: res.result.eof,
     };
   }
-  if (method === "vfs.getReadUrl") {
+  if (method === "fs.getReadUrl") {
     return null;
   }
-  if (method === "vfs.close") {
+  if (method === "fs.close") {
     const handleId = Number(params.handleId);
     if (ctx.webHostFiles.isWebReadHandle(handleId)) {
       ctx.webHostFiles.close(pid, handleId);
       return null;
     }
-    await bridge.invoke("vfs_close", { nodeId, pid, handleId });
+    await bridge.invoke("fs_close", { nodeId, pid, handleId });
     return null;
   }
-  if (method === "vfs.writeCas") {
+  if (method === "fs.writeCas") {
     const path = requireString(params, "path");
     const data = extractBinaryBytes(params);
     if (ctx.webHostFiles.isWebPath(path)) {
@@ -859,7 +859,7 @@ export async function dispatchKernelRpc(
     }
     return (
       await bridge.invoke(
-        "vfs_write_cas",
+        "fs_write_cas",
         {
           nodeId,
           pid,
@@ -871,14 +871,14 @@ export async function dispatchKernelRpc(
       )
     ).result;
   }
-  if (method === "vfs.beginWrite") {
+  if (method === "fs.beginWrite") {
     const path = requireString(params, "path");
     const totalSize = typeof params.totalSize === "number" ? params.totalSize : null;
     if (ctx.webHostFiles.isWebPath(path)) {
       return ctx.webHostFiles.beginWrite(pid, path, totalSize);
     }
     return (
-      await bridge.invoke("vfs_begin_write", {
+      await bridge.invoke("fs_begin_write", {
         nodeId,
         pid,
         path,
@@ -888,7 +888,7 @@ export async function dispatchKernelRpc(
       })
     ).result;
   }
-  if (method === "vfs.writeChunk") {
+  if (method === "fs.writeChunk") {
     const sessionId = requireString(params, "sessionId");
     const offset = Number(params.offset ?? 0);
     const data = extractStreamingChunkBytes(params);
@@ -897,7 +897,7 @@ export async function dispatchKernelRpc(
     }
     return (
       await bridge.invoke(
-        "vfs_write_chunk",
+        "fs_write_chunk",
         {
           nodeId,
           pid,
@@ -908,39 +908,39 @@ export async function dispatchKernelRpc(
       )
     ).result;
   }
-  if (method === "vfs.commitWrite") {
+  if (method === "fs.commitWrite") {
     const sessionId = requireString(params, "sessionId");
     if (ctx.webHostFiles.isWebWriteSession(sessionId)) {
       return ctx.webHostFiles.commitWrite(pid, sessionId);
     }
     return (
-      await bridge.invoke("vfs_commit_write", {
+      await bridge.invoke("fs_commit_write", {
         nodeId,
         pid,
         sessionId,
       })
     ).result;
   }
-  if (method === "vfs.abortWrite") {
+  if (method === "fs.abortWrite") {
     const sessionId = requireString(params, "sessionId");
     if (ctx.webHostFiles.isWebWriteSession(sessionId)) {
       await ctx.webHostFiles.abortWrite(pid, sessionId);
       return null;
     }
-    await bridge.invoke("vfs_abort_write", {
+    await bridge.invoke("fs_abort_write", {
       nodeId,
       pid,
       sessionId,
     });
     return null;
   }
-  if (method === "vfs.readTips") {
+  if (method === "fs.readTips") {
     return (
-      await bridge.invoke("vfs_read_tips", { nodeId, pid, path: String(params.path ?? "/") })
+      await bridge.invoke("fs_read_tips", { nodeId, pid, path: String(params.path ?? "/") })
     ).result;
   }
-  if (method === "vfs.readVersion") {
-    const res = await bridge.invoke("vfs_read_version", {
+  if (method === "fs.readVersion") {
+    const res = await bridge.invoke("fs_read_version", {
       nodeId,
       pid,
       path: requireString(params, "path"),
@@ -952,39 +952,39 @@ export async function dispatchKernelRpc(
     if (enc === "base64") return { base64: bytesToBase64(bytes) };
     return { text: new TextDecoder("utf-8").decode(bytes) };
   }
-  if (method === "vfs.mergeWrite") {
+  if (method === "fs.mergeWrite") {
     const data = extractBinaryBytes(params);
     const parents = Array.isArray(params.parentVersionHexes)
       ? params.parentVersionHexes.map(String)
       : [];
     return (
       await bridge.invoke(
-        "vfs_merge_write",
+        "fs_merge_write",
         { nodeId, pid, path: requireString(params, "path"), parentVersionHexes: parents },
         data,
       )
     ).result;
   }
-  if (method === "vfs.mkdir") {
+  if (method === "fs.mkdir") {
     const path = requireString(params, "path");
     if (ctx.webHostFiles.isWebPath(path)) {
       await ctx.webHostFiles.mkdir(pid, path);
       return null;
     }
-    await bridge.invoke("vfs_mkdir", {
+    await bridge.invoke("fs_mkdir", {
       nodeId,
       pid,
       path,
-      writePolicy: encodeVfsWritePolicy(params.writePolicy),
+      writePolicy: encodeFsWritePolicy(params.writePolicy),
     });
     return null;
   }
-  if (method === "vfs.remove") {
-    await bridge.invoke("vfs_remove", { nodeId, pid, path: requireString(params, "path") });
+  if (method === "fs.remove") {
+    await bridge.invoke("fs_remove", { nodeId, pid, path: requireString(params, "path") });
     return null;
   }
-  if (method === "vfs.rename") {
-    await bridge.invoke("vfs_rename", {
+  if (method === "fs.rename") {
+    await bridge.invoke("fs_rename", {
       nodeId,
       pid,
       from: requireString(params, "from"),
@@ -992,13 +992,13 @@ export async function dispatchKernelRpc(
     });
     return null;
   }
-  if (method === "vfs.mounts") {
-    const raw = (await bridge.invoke<VfsMountInfo[]>("vfs_list_mounts", { nodeId, pid })).result;
+  if (method === "fs.mounts") {
+    const raw = (await bridge.invoke<FsMountInfo[]>("fs_list_mounts", { nodeId, pid })).result;
     return mountsToWire([...raw, ...ctx.webHostFiles.listMountsForPid(pid)]);
   }
-  if (method === "vfs.watch") {
+  if (method === "fs.watch") {
     return (
-      await bridge.invoke("vfs_watch", {
+      await bridge.invoke("fs_watch", {
         nodeId,
         pid,
         path: requireString(params, "path"),
@@ -1006,22 +1006,22 @@ export async function dispatchKernelRpc(
       })
     ).result;
   }
-  if (method === "vfs.unwatch") {
+  if (method === "fs.unwatch") {
     return (
-      await bridge.invoke("vfs_unwatch", {
+      await bridge.invoke("fs_unwatch", {
         nodeId,
         pid,
         watchId: requireString(params, "watchId"),
       })
     ).result;
   }
-  if (method === "vfs.history") {
+  if (method === "fs.history") {
     return (
-      await bridge.invoke("vfs_file_history", { nodeId, pid, path: String(params.path ?? "/") })
+      await bridge.invoke("fs_file_history", { nodeId, pid, path: String(params.path ?? "/") })
     ).result;
   }
-  if (method === "vfs.createLog") {
-    await bridge.invoke("vfs_create_log", {
+  if (method === "fs.createLog") {
+    await bridge.invoke("fs_create_log", {
       nodeId,
       pid,
       path: requireString(params, "path"),
@@ -1029,25 +1029,25 @@ export async function dispatchKernelRpc(
     });
     return null;
   }
-  if (method === "vfs.appendLog") {
+  if (method === "fs.appendLog") {
     const data = extractBinaryBytes(params);
     const raw = (
       await bridge.invoke<Record<string, unknown>>(
-        "vfs_append_log",
+        "fs_append_log",
         { nodeId, pid, path: requireString(params, "path") },
         data,
       )
     ).result;
     return normalizeLogEvent(raw);
   }
-  if (method === "vfs.mutateLog") {
+  if (method === "fs.mutateLog") {
     const opKind = String(params.kind ?? "Redact").toLowerCase();
     const op =
       opKind === "edit"
         ? { kind: "edit", body: Array.from(extractBinaryBytes(params)) }
         : { kind: "redact" };
     return (
-      await bridge.invoke("vfs_mutate_log", {
+      await bridge.invoke("fs_mutate_log", {
         nodeId,
         pid,
         path: requireString(params, "path"),
@@ -1060,13 +1060,13 @@ export async function dispatchKernelRpc(
       })
     ).result;
   }
-  if (method === "vfs.readLog") {
+  if (method === "fs.readLog") {
     const dirRaw = String(params.direction ?? "Forward").toLowerCase();
     const page = (
       await bridge.invoke<{
         events: Array<Record<string, unknown>>;
         nextCursor?: string | null;
-      }>("vfs_read_log", {
+      }>("fs_read_log", {
         nodeId,
         pid,
         path: requireString(params, "path"),
@@ -1753,10 +1753,10 @@ export async function dispatchKernelRpc(
     if (!picked) return [];
 
     const handles: PickedHandleInfo[] = [];
-    let latestMounts: VfsMountInfo[] | null = null;
+    let latestMounts: FsMountInfo[] | null = null;
     if (picked.kind === "space") {
       const granted = (
-        await bridge.invoke<{ handle: PickedHandleInfo; mounts: VfsMountInfo[] }>(
+        await bridge.invoke<{ handle: PickedHandleInfo; mounts: FsMountInfo[] }>(
           "portal_grant_picked_space_handle",
           {
             nodeId,
@@ -1773,7 +1773,7 @@ export async function dispatchKernelRpc(
       latestMounts = [...granted.mounts, ...ctx.webHostFiles.listMountsForPid(pid)];
     } else if (picked.kind === "spaceSave") {
       const granted = (
-        await bridge.invoke<{ handle: PickedHandleInfo; mounts: VfsMountInfo[] }>(
+        await bridge.invoke<{ handle: PickedHandleInfo; mounts: FsMountInfo[] }>(
           "portal_grant_picked_space_save_file",
           {
             nodeId,
@@ -2348,7 +2348,7 @@ export async function dispatchKernelRpc(
           : null,
     };
   }
-  if (method === "host.commitAssetFromVfs") {
+  if (method === "host.commitAssetFromFs") {
     requireCapability(proc, "srv:connect:kernel.host.assets.write@1");
     const slot = requireString(params, "slot");
     const path = requireString(params, "path");
@@ -2356,7 +2356,7 @@ export async function dispatchKernelRpc(
       ctx,
       pid,
       "kernel.host.assets.write@1",
-      "commitFromVfs",
+      "commitFromFs",
       { slot, path },
     )) as { asset?: HostAssetInfo | null };
     const asset = body?.asset ?? null;
@@ -2429,7 +2429,7 @@ export async function dispatchKernelRpc(
       ? params.allowedRoots.map(String)
       : undefined;
     if (bridge.kind === "web") {
-      return ctx.webShell.exec(pid, buildWebShellVfsBridge(ctx, pid), {
+      return ctx.webShell.exec(pid, buildWebShellFsBridge(ctx, pid), {
         cwd,
         command,
         readOnly,
@@ -2453,7 +2453,7 @@ export async function dispatchKernelRpc(
     const rows = Math.max(1, Number(params.rows ?? 24));
     const cols = Math.max(1, Number(params.cols ?? 80));
     if (bridge.kind === "web") {
-      return ctx.webShell.ptyOpen(pid, buildWebShellVfsBridge(ctx, pid), {
+      return ctx.webShell.ptyOpen(pid, buildWebShellFsBridge(ctx, pid), {
         initialCwd,
         rows,
         cols,

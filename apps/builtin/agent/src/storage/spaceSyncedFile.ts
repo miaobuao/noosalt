@@ -1,16 +1,20 @@
 import {
   isSpaceKernelError,
   type SpaceKernelApi,
-  type VfsFileTip,
+  type FsFileTip,
 } from "@spacekernel/sdk";
 
-export type SpaceSyncedVfs = Pick<
-  SpaceKernelApi["vfs"],
-  "mkdir" | "readText" | "writeText" | "readTips" | "readVersionText" | "mergeWrite"
->;
+export type SpaceSyncedFs = Pick<
+  SpaceKernelApi["fs"],
+  "mkdir" | "readText" | "writeText"
+> & {
+  versions: Pick<SpaceKernelApi["fs"]["versions"], "tips" | "readText" | "merge">;
+};
 
 export interface ReadMergedSpaceFileOptions<T> {
-  vfs: Pick<SpaceKernelApi["vfs"], "readText" | "readTips" | "readVersionText" | "mergeWrite">;
+  fs: Pick<SpaceKernelApi["fs"], "readText"> & {
+    versions: Pick<SpaceKernelApi["fs"]["versions"], "tips" | "readText" | "merge">;
+  };
   path: string;
   useTips: boolean;
   parse: (raw: string) => T;
@@ -28,7 +32,7 @@ export type ReadMergedSpaceFileResult<T> =
       exists: false;
     };
 
-function isVfsNotFoundError(err: unknown): boolean {
+function isFsNotFoundError(err: unknown): boolean {
   if (isSpaceKernelError(err, "NotFound")) return true;
   if (err instanceof Error && !isSpaceKernelError(err)) {
     return /^(?:NotFound|ENOENT)\b/i.test(err.message.trim());
@@ -36,7 +40,7 @@ function isVfsNotFoundError(err: unknown): boolean {
   return false;
 }
 
-function isVfsAlreadyExistsError(err: unknown): boolean {
+function isFsAlreadyExistsError(err: unknown): boolean {
   if (isSpaceKernelError(err, "AlreadyExists")) return true;
   if (err instanceof Error && !isSpaceKernelError(err)) {
     return /^(?:AlreadyExists|EEXIST)\b/i.test(err.message.trim());
@@ -47,13 +51,13 @@ function isVfsAlreadyExistsError(err: unknown): boolean {
 export async function readMergedSpaceFile<T>(
   opts: ReadMergedSpaceFileOptions<T>,
 ): Promise<ReadMergedSpaceFileResult<T>> {
-  const { vfs, path, useTips, parse, merge, serialize } = opts;
+  const { fs, path, useTips, parse, merge, serialize } = opts;
   if (useTips) {
-    let tips: VfsFileTip[] | null = null;
+    let tips: FsFileTip[] | null = null;
     try {
-      tips = await vfs.readTips(path);
+      tips = await fs.versions.tips(path);
     } catch (err) {
-      if (isVfsNotFoundError(err)) {
+      if (isFsNotFoundError(err)) {
         return { exists: false };
       }
       if (!isSpaceKernelError(err, "Unsupported")) {
@@ -64,12 +68,12 @@ export async function readMergedSpaceFile<T>(
     if (tips !== null) {
       if (tips.length > 1) {
         const raws = await Promise.all(
-          tips.map((t: VfsFileTip) => vfs.readVersionText(path, t.versionHex)),
+          tips.map((t: FsFileTip) => fs.versions.readText(path, t.versionHex)),
         );
         const merged = merge(raws.map(parse));
         let nextTips = tips.map((t) => t.versionHex);
         try {
-          const ver = await vfs.mergeWrite(path, nextTips, serialize(merged));
+          const ver = await fs.versions.merge(path, nextTips, serialize(merged));
           if (ver) nextTips = [ver];
         } catch {
           // Opportunistic read-side compaction may fail on read-only mounts or concurrent writes.
@@ -79,9 +83,9 @@ export async function readMergedSpaceFile<T>(
       if (tips.length === 1) {
         let raw: string;
         try {
-          raw = await vfs.readText(path);
+          raw = await fs.readText(path);
         } catch (err) {
-          if (isVfsNotFoundError(err)) {
+          if (isFsNotFoundError(err)) {
             return { exists: false };
           }
           throw err;
@@ -93,9 +97,9 @@ export async function readMergedSpaceFile<T>(
 
   let raw: string;
   try {
-    raw = await vfs.readText(path);
+    raw = await fs.readText(path);
   } catch (err) {
-    if (isVfsNotFoundError(err)) {
+    if (isFsNotFoundError(err)) {
       return { exists: false };
     }
     throw err;
@@ -104,7 +108,7 @@ export async function readMergedSpaceFile<T>(
 }
 
 export interface WriteMergedSpaceFileOptions<T> {
-  vfs: SpaceSyncedVfs;
+  fs: SpaceSyncedFs;
   dir: string;
   path: string;
   useTips: boolean;
@@ -124,28 +128,28 @@ export interface WriteMergedSpaceFileResult<T> {
 export async function writeMergedSpaceFile<T>(
   opts: WriteMergedSpaceFileOptions<T>,
 ): Promise<WriteMergedSpaceFileResult<T>> {
-  const { vfs, dir, path, useTips, localValue, knownTipHexes = [], parse, merge, serialize } =
+  const { fs, dir, path, useTips, localValue, knownTipHexes = [], parse, merge, serialize } =
     opts;
   try {
-    await vfs.mkdir(dir);
+    await fs.mkdir(dir);
   } catch (err) {
-    if (!isVfsAlreadyExistsError(err)) {
+    if (!isFsAlreadyExistsError(err)) {
       throw err;
     }
   }
 
   if (!useTips) {
-    await vfs.writeText(path, serialize(localValue));
+    await fs.writeText(path, serialize(localValue));
     return { value: localValue, tipHexes: [], mergedRemote: false };
   }
 
-  let tips: VfsFileTip[] = [];
+  let tips: FsFileTip[] = [];
   let confirmedNotFound = false;
   let tipsUnsupported = false;
   try {
-    tips = await vfs.readTips(path);
+    tips = await fs.versions.tips(path);
   } catch (err) {
-    if (isVfsNotFoundError(err)) {
+    if (isFsNotFoundError(err)) {
       confirmedNotFound = true;
     } else if (isSpaceKernelError(err, "Unsupported")) {
       tipsUnsupported = true;
@@ -155,7 +159,7 @@ export async function writeMergedSpaceFile<T>(
   }
 
   if (tipsUnsupported) {
-    await vfs.writeText(path, serialize(localValue));
+    await fs.writeText(path, serialize(localValue));
     return { value: localValue, tipHexes: [], mergedRemote: false };
   }
 
@@ -163,16 +167,16 @@ export async function writeMergedSpaceFile<T>(
     if (!confirmedNotFound) {
       let existingRaw: string | null = null;
       try {
-        existingRaw = await vfs.readText(path);
+        existingRaw = await fs.readText(path);
       } catch (err) {
-        if (!isVfsNotFoundError(err)) {
+        if (!isFsNotFoundError(err)) {
           throw err;
         }
       }
       if (existingRaw !== null) {
         const merged = merge([localValue, parse(existingRaw)]);
-        await vfs.writeText(path, serialize(merged));
-        const afterTips = await vfs.readTips(path).catch(() => [] as VfsFileTip[]);
+        await fs.writeText(path, serialize(merged));
+        const afterTips = await fs.versions.tips(path).catch(() => [] as FsFileTip[]);
         return {
           value: merged,
           tipHexes: afterTips.map((t) => t.versionHex),
@@ -181,8 +185,8 @@ export async function writeMergedSpaceFile<T>(
       }
     }
 
-    await vfs.writeText(path, serialize(localValue));
-    const afterTips = await vfs.readTips(path).catch(() => [] as VfsFileTip[]);
+    await fs.writeText(path, serialize(localValue));
+    const afterTips = await fs.versions.tips(path).catch(() => [] as FsFileTip[]);
     return {
       value: localValue,
       tipHexes: afterTips.map((t) => t.versionHex),
@@ -196,11 +200,11 @@ export async function writeMergedSpaceFile<T>(
 
   if (!needsMerge) {
     const parentHex = tips[0]!.versionHex;
-    const writtenVer = await vfs.mergeWrite(path, [parentHex], serialize(localValue));
+    const writtenVer = await fs.versions.merge(path, [parentHex], serialize(localValue));
     const nextTips = writtenVer
       ? [writtenVer]
-      : await vfs
-          .readTips(path)
+      : await fs
+          .versions.tips(path)
           .then((ts) => ts.map((t) => t.versionHex))
           .catch(() => [] as string[]);
     return {
@@ -212,14 +216,14 @@ export async function writeMergedSpaceFile<T>(
 
   const parentHexes = tips.map((t) => t.versionHex);
   const remoteParsed = await Promise.all(
-    tips.map(async (t) => parse(await vfs.readVersionText(path, t.versionHex))),
+    tips.map(async (t) => parse(await fs.versions.readText(path, t.versionHex))),
   );
   const merged = merge([localValue, ...remoteParsed]);
-  const mergedVer = await vfs.mergeWrite(path, parentHexes, serialize(merged));
+  const mergedVer = await fs.versions.merge(path, parentHexes, serialize(merged));
   const nextTips = mergedVer
     ? [mergedVer]
-    : await vfs
-        .readTips(path)
+    : await fs
+        .versions.tips(path)
         .then((ts) => ts.map((t) => t.versionHex))
         .catch(() => [] as string[]);
 

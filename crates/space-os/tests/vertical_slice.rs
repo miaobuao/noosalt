@@ -21,7 +21,8 @@ use peer_fabric::{
     AreaOfInterest, EphemeralChannel, EphemeralPayload, EphemeralTarget, FabricDataPlane,
     FabricNode, ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
 };
-use space_os::vfs::SpaceVfsBackend;
+use space_fs::{FsError, FsLogFlags, FsLogReadDirection, FsPath, Namespace};
+use space_os::fs::SpaceFsBackend;
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, CanonicalSet, DagPolicy, DirEntryName, DirOpV1, EphemeralPublishRequest,
@@ -29,7 +30,6 @@ use space_os::{
     ObjectId, RetentionRef, Role, SpaceOs, SubkeyClaimV1, TYPE_CORE_FILE, TypeId, UserId,
     WritePolicy, project_dir, project_file, project_log,
 };
-use space_vfs::{Namespace, VfsError, VfsLogFlags, VfsLogReadDirection, VfsPath};
 
 struct TestNode {
     user: UserIdentity,
@@ -149,7 +149,7 @@ async fn share_domain_bootstrap(
         }
     }
 
-    let mp = VfsPath::parse(mount_point).expect("mount path");
+    let mp = FsPath::parse(mount_point).expect("mount path");
     for peer in peers {
         for dc in &parent_controls {
             peer.local
@@ -187,7 +187,7 @@ async fn share_domain_bootstrap(
     }
 }
 
-async fn stat_object_id(ns: &Namespace, path: &VfsPath) -> ObjectId {
+async fn stat_object_id(ns: &Namespace, path: &FsPath) -> ObjectId {
     let hex_id = ns
         .stat(path)
         .await
@@ -438,25 +438,25 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         .expect("create space");
     share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.data_dir, "/space").await;
 
-    // 1. User-space Chat Channel built 100% over uniform 9P VFS (File + Dir + AppendLog + TMP)
+    // 1. User-space Chat Channel built 100% over uniform 9P FS (File + Dir + AppendLog + TMP)
     let ns_a = alice.os.namespace();
-    ns_a.mkdir(&VfsPath::parse("/space/channels").expect("p"))
+    ns_a.mkdir(&FsPath::parse("/space/channels").expect("p"))
         .await
         .expect("mkdir channels");
-    ns_a.mkdir(&VfsPath::parse("/space/channels/general").expect("p"))
+    ns_a.mkdir(&FsPath::parse("/space/channels/general").expect("p"))
         .await
         .expect("mkdir general");
-    ns_a.mkdir(&VfsPath::parse("/space/channels/general/attachments").expect("p"))
+    ns_a.mkdir(&FsPath::parse("/space/channels/general/attachments").expect("p"))
         .await
         .expect("mkdir attachments");
     ns_a.write(
-        &VfsPath::parse("/space/channels/general/meta.json").expect("p"),
+        &FsPath::parse("/space/channels/general/meta.json").expect("p"),
         br#"{"topic":"general"}"#,
     )
     .await
     .expect("write meta");
-    let log_path = VfsPath::parse("/space/channels/general/messages").expect("p");
-    ns_a.create_log(&log_path, VfsLogFlags::default())
+    let log_path = FsPath::parse("/space/channels/general/messages").expect("p");
+    ns_a.create_log(&log_path, FsLogFlags::default())
         .await
         .expect("create log");
     let log_obj = stat_object_id(ns_a, &log_path).await;
@@ -472,14 +472,14 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         0x31,
     )
     .await;
-    let alice_backend = SpaceVfsBackend::new(
+    let alice_backend = SpaceFsBackend::new(
         Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
         domain,
         space.data_dir,
     );
     assert!(
         alice_backend
-            .resolve_object_ref(&VfsPath::parse("/scratch.tmp").expect("p"))
+            .resolve_object_ref(&FsPath::parse("/scratch.tmp").expect("p"))
             .await
             .expect("resolve tmp")
             .flags
@@ -489,7 +489,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     // 2. Large structured file (> 256 KiB) with transparent Zstd compression + Off dedup isolation
     let big_payload = b"spacekernel structured collaborative log & markdown text\n".repeat(7_000);
     let compressed_path =
-        VfsPath::parse("/space/channels/general/attachments/report.md").expect("p");
+        FsPath::parse("/space/channels/general/attachments/report.md").expect("p");
     ns_a.write(&compressed_path, &big_payload)
         .await
         .expect("write compressed blob");
@@ -630,7 +630,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     let events = bob
         .os
         .namespace()
-        .read_log(&log_path, None, 100, VfsLogReadDirection::Forward)
+        .read_log(&log_path, None, 100, FsLogReadDirection::Forward)
         .await
         .expect("read log")
         .events;
@@ -645,8 +645,8 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     let ro_ns = Namespace::new();
     ro_ns
         .bind(
-            VfsPath::parse("/space").expect("p"),
-            Arc::new(SpaceVfsBackend::new(
+            FsPath::parse("/space").expect("p"),
+            Arc::new(SpaceFsBackend::new(
                 Arc::clone(&bob.fabric) as Arc<dyn FabricDataPlane>,
                 domain,
                 space.data_dir,
@@ -657,14 +657,14 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         .expect("bind ro");
     assert_eq!(
         ro_ns
-            .write(&VfsPath::parse("/space/denied.txt").expect("p"), b"nope")
+            .write(&FsPath::parse("/space/denied.txt").expect("p"), b"nope")
             .await,
-        Err(VfsError::ReadOnly)
+        Err(FsError::ReadOnly)
     );
     ro_ns.invalidate();
     assert_eq!(
         ro_ns.stat(&log_path).await,
-        Err(VfsError::SessionInvalidated)
+        Err(FsError::SessionInvalidated)
     );
 }
 
@@ -691,8 +691,8 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         .expect("create space");
     share_domain_bootstrap(&alice, &[&bob], domain, space.data_dir, "/space").await;
 
-    let doc_path = VfsPath::parse("/space/doc.bin").expect("p");
-    let shared_path = VfsPath::parse("/space/shared.txt").expect("p");
+    let doc_path = FsPath::parse("/space/doc.bin").expect("p");
+    let shared_path = FsPath::parse("/space/shared.txt").expect("p");
     alice
         .os
         .namespace()
@@ -729,7 +729,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         .expect("bob offline overwrite");
 
     // Concurrent Dir Rename (Alice) vs Remove (Bob)
-    let kept_path = VfsPath::parse("/space/kept.txt").expect("p");
+    let kept_path = FsPath::parse("/space/kept.txt").expect("p");
     alice
         .os
         .namespace()
@@ -772,7 +772,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         .expect("seq remove");
     assert_eq!(
         alice.os.namespace().stat(&kept_path).await,
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     );
 
     // Verify paginated read_tips sees BOTH concurrent File branches!
@@ -1011,7 +1011,7 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
         .os
         .namespace()
         .write(
-            &VfsPath::parse("/dm/blocked.txt").expect("p"),
+            &FsPath::parse("/dm/blocked.txt").expect("p"),
             b"must not leak under old phase secret",
         )
         .await;
@@ -1177,7 +1177,7 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
         .os
         .namespace()
         .write(
-            &VfsPath::parse("/space_b/still_works.txt").expect("p"),
+            &FsPath::parse("/space_b/still_works.txt").expect("p"),
             b"domain B unaffected",
         )
         .await
@@ -1189,7 +1189,7 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
     assert_eq!(
         bob.os
             .namespace()
-            .read(&VfsPath::parse("/space_b/still_works.txt").expect("p"))
+            .read(&FsPath::parse("/space_b/still_works.txt").expect("p"))
             .await
             .expect("read B"),
         b"domain B unaffected"
@@ -1224,7 +1224,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
 
     // 1. Silent Gossip Drop (NO Lagged!) + Crash/Restart Recovery
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, true);
-    let note_path = VfsPath::parse("/space/note.txt").expect("p");
+    let note_path = FsPath::parse("/space/note.txt").expect("p");
     alice
         .os
         .namespace()
@@ -1271,7 +1271,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
 
     // 2. Shared AOI intersection S steady-state zero redundant Sync (#7) + local write invalidation (#15)
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, false);
-    let only_a_path = VfsPath::parse("/space/only_a.txt").expect("p");
+    let only_a_path = FsPath::parse("/space/only_a.txt").expect("p");
     alice
         .os
         .namespace()
@@ -1279,7 +1279,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .await
         .expect("only_a");
     let obj_a = stat_object_id(alice.os.namespace(), &only_a_path).await;
-    let only_b_path = VfsPath::parse("/space/only_b.txt").expect("p");
+    let only_b_path = FsPath::parse("/space/only_b.txt").expect("p");
     bob.os
         .namespace()
         .write(&only_b_path, b"b")
@@ -1408,7 +1408,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
         .expect("space");
 
     // 1. Create a file, overwrite it so v1_chunk is genuinely unreachable garbage, then unlink a second file!
-    let f1 = VfsPath::parse("/space/f1.bin").expect("p");
+    let f1 = FsPath::parse("/space/f1.bin").expect("p");
     let v1_bytes = vec![0x11; 80 * 1024];
     let v2_bytes = vec![0x22; 80 * 1024];
     alice
@@ -1517,7 +1517,7 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
         BTreeSet::new()
     );
     // Re-writing identical v1_bytes MUST NOT dedup-hit the deleted chunk — reading back must succeed!
-    let f2 = VfsPath::parse("/space/f2_rewritten.bin").expect("p");
+    let f2 = FsPath::parse("/space/f2_rewritten.bin").expect("p");
     alice
         .os
         .namespace()
@@ -1578,7 +1578,7 @@ async fn kernel_hardening_and_persist_before_commit() {
         .expect("exists");
 
     // 1. WritePolicy::Direct MUST reject Append with subkey: Some(...)!
-    let plain_path = VfsPath::parse("/space/plain.txt").expect("p");
+    let plain_path = FsPath::parse("/space/plain.txt").expect("p");
     alice
         .os
         .namespace()
@@ -1712,7 +1712,7 @@ async fn kernel_hardening_and_persist_before_commit() {
         "External(blob) without retained_refs entry MUST be rejected at wire decode"
     );
 
-    // 4. Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on VFS AND rejects compressed blobs in L1!
+    // 4. Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on FS AND rejects compressed blobs in L1!
     let (vault_obj, vault_gen_rid) = create_file_in_dir(
         &alice,
         (domain, space.data_dir),
@@ -1723,14 +1723,14 @@ async fn kernel_hardening_and_persist_before_commit() {
         0x44,
     )
     .await;
-    let alice_backend = SpaceVfsBackend::new(
+    let alice_backend = SpaceFsBackend::new(
         Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
         domain,
         space.data_dir,
     );
     assert!(
         alice_backend
-            .resolve_object_ref(&VfsPath::parse("/vault.key").expect("p"))
+            .resolve_object_ref(&FsPath::parse("/vault.key").expect("p"))
             .await
             .expect("resolve")
             .flags
@@ -2116,7 +2116,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
     );
 
     // 2. Write a real uncompressed 80 KiB chunk, supersede it so ONLY the RetentionPin protects it!
-    let path = VfsPath::parse("/space/pinned.bin").expect("p");
+    let path = FsPath::parse("/space/pinned.bin").expect("p");
     let (obj, _) = create_file_in_dir(
         &alice,
         (domain, space.data_dir),
@@ -2234,13 +2234,13 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         .expect("space");
     share_domain_bootstrap(&alice, &[&bob], domain, space.data_dir, "/space").await;
 
-    let f = VfsPath::parse("/space/item.txt").expect("p");
-    let log_path = VfsPath::parse("/space/chat.log").expect("p");
+    let f = FsPath::parse("/space/item.txt").expect("p");
+    let log_path = FsPath::parse("/space/chat.log").expect("p");
     alice.os.namespace().write(&f, b"data").await.expect("f");
     alice
         .os
         .namespace()
-        .create_log(&log_path, VfsLogFlags::default())
+        .create_log(&log_path, FsLogFlags::default())
         .await
         .expect("log");
     let log_obj = stat_object_id(alice.os.namespace(), &log_path).await;
@@ -2265,12 +2265,12 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     alice
         .os
         .namespace()
-        .rename(&f, &VfsPath::parse("/space/alpha.txt").expect("p"))
+        .rename(&f, &FsPath::parse("/space/alpha.txt").expect("p"))
         .await
         .expect("alice rename");
     bob.os
         .namespace()
-        .rename(&f, &VfsPath::parse("/space/beta.txt").expect("p"))
+        .rename(&f, &FsPath::parse("/space/beta.txt").expect("p"))
         .await
         .expect("bob rename");
 
@@ -2488,7 +2488,7 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
     .await;
 
     // Carol writes a historical file BEFORE parent revocation & ownership transfer.
-    let hist_path = VfsPath::parse("/team/history.txt").expect("p");
+    let hist_path = FsPath::parse("/team/history.txt").expect("p");
     carol
         .os
         .namespace()
@@ -2600,7 +2600,7 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
             .os
             .namespace()
             .write(
-                &VfsPath::parse("/team/blocked.txt").expect("p"),
+                &FsPath::parse("/team/blocked.txt").expect("p"),
                 b"must not publish under stale key",
             )
             .await
@@ -2761,12 +2761,12 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
         "Child founder Alice transitions to Manager when parent ownership transfers to Dave"
     );
 
-    // Dave seamlessly exercises sovereign Owner governance & writes on the original VFS path!
+    // Dave seamlessly exercises sovereign Owner governance & writes on the original FS path!
     dave.os
         .set_member_role(team_id, bob.user.user_id(), GrantableRole::Manager)
         .await
         .expect("new sovereign child Owner Dave promotes Bob to Manager");
-    let cont_path = VfsPath::parse("/team/continued.txt").expect("p");
+    let cont_path = FsPath::parse("/team/continued.txt").expect("p");
     dave.os
         .namespace()
         .write(&cont_path, b"seamless post-transfer write by Dave")
@@ -2874,7 +2874,7 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
     let ns_alice = alice.os.namespace();
     ns_alice
         .write(
-            &VfsPath::parse("/space/notes.txt").expect("path"),
+            &FsPath::parse("/space/notes.txt").expect("path"),
             b"shared space document",
         )
         .await
@@ -2895,7 +2895,7 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
     assert_eq!(
         bob.os
             .namespace()
-            .read(&VfsPath::parse("/space/notes.txt").expect("path"))
+            .read(&FsPath::parse("/space/notes.txt").expect("path"))
             .await
             .expect("bob reads file before removal"),
         b"shared space document"
@@ -2948,7 +2948,7 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
     // Alice writes a new file after Bob disconnected; Bob must not receive or re-admit it.
     ns_alice
         .write(
-            &VfsPath::parse("/space/after_eject.txt").expect("path"),
+            &FsPath::parse("/space/after_eject.txt").expect("path"),
             b"post-removal message",
         )
         .await

@@ -13,7 +13,7 @@ import {
   formatImageDimensionNote,
   inferMimeType,
   isAnimatedImageBytes,
-  isAttachmentVfsPath,
+  isAttachmentFsPath,
   middleTruncateAttachmentName,
   MODEL_IMAGE_MAX_BYTES,
   parseUserMessageSegments,
@@ -22,7 +22,7 @@ import {
   resizeImageForModel,
   sanitizeAttachmentFilename,
   serializeEditorToMarkdown,
-  stageAttachmentToVfs,
+  stageAttachmentToFs,
   stripImagesForPersistence,
   uint8ArrayToBase64,
 } from "../src/attachments/attachmentStore.ts";
@@ -136,12 +136,12 @@ import { readThreadPage, THREAD_READ_RESULT_MAX_BYTES } from "../src/plugins/too
 import { createFsTools, createFsToolsPlugin } from "../src/plugins/tools/workspace/fs/fsToolsPlugin.ts";
 import { FsObservationTracker } from "../src/plugins/tools/workspace/fs/observationTracker.ts";
 import { createReadTool } from "../src/plugins/tools/workspace/fs/readTool.ts";
-import { compileGlobMatcher } from "../src/plugins/tools/workspace/fs/vfsTraversal.ts";
+import { compileGlobMatcher } from "../src/plugins/tools/workspace/fs/fsTraversal.ts";
 import { normalizeCtxFilePath, normalizeCtxPath } from "../src/plugins/tools/workspace/pathPolicy.ts";
 import { createShellToolsPlugin } from "../src/plugins/tools/workspace/shell/shellToolsPlugin.ts";
 import {
   createAgentQueryClient,
-  createVfsQueryPersister,
+  createFsQueryPersister,
   fetchModelsDevCatalog,
   fetchModelsDevProviderLogos,
   parseModelsDevApiJson,
@@ -245,18 +245,18 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  const validateVfsPath = (p) => {
+  const validateFsPath = (p) => {
     if (typeof p !== "string" || !p.startsWith("/")) {
-      throw new Error(`INVALID_VFS_PATH: "${String(p)}" must be an absolute VFS path starting with "/".`);
+      throw new Error(`INVALID_FS_PATH: "${String(p)}" must be an absolute FS path starting with "/".`);
     }
   };
 
-  const vfs = {
+  const fs = {
     async mounts() {
       return extraMocks.mounts ?? [];
     },
     async stat(p) {
-      validateVfsPath(p);
+      validateFsPath(p);
       if (dirs.has(p)) return { kind: "Directory", size: 0 };
       if (files.has(p)) {
         const val = files.get(p);
@@ -266,7 +266,7 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
       throw new Error(`ENOENT: ${p}`);
     },
     async readdir(dir) {
-      validateVfsPath(dir);
+      validateFsPath(dir);
       if (!dirs.has(dir)) throw new Error(`ENOENT dir: ${dir}`);
       const prefix = dir.endsWith("/") ? dir : `${dir}/`;
       const seen = new Map();
@@ -289,19 +289,19 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
       return Array.from(seen.values());
     },
     async readText(p) {
-      validateVfsPath(p);
+      validateFsPath(p);
       if (!files.has(p)) throw new Error(`ENOENT: ${p}`);
       const val = files.get(p);
       return typeof val === "string" ? val : decoder.decode(val);
     },
     async readBytes(p) {
-      validateVfsPath(p);
+      validateFsPath(p);
       if (!files.has(p)) throw new Error(`ENOENT: ${p}`);
       const val = files.get(p);
       return typeof val === "string" ? encoder.encode(val) : val;
     },
     async writeText(p, text) {
-      validateVfsPath(p);
+      validateFsPath(p);
       const parts = p.split("/");
       for (let i = 2; i < parts.length; i += 1) {
         dirs.add(parts.slice(0, i).join("/"));
@@ -309,7 +309,7 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
       files.set(p, text);
     },
     async writeBytes(p, bytes) {
-      validateVfsPath(p);
+      validateFsPath(p);
       const parts = p.split("/");
       for (let i = 2; i < parts.length; i += 1) {
         dirs.add(parts.slice(0, i).join("/"));
@@ -317,39 +317,41 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
       files.set(p, new Uint8Array(bytes));
     },
     async mkdir(p) {
-      validateVfsPath(p);
+      validateFsPath(p);
       const parts = p.split("/");
       for (let i = 2; i <= parts.length; i += 1) {
         dirs.add(parts.slice(0, i).join("/"));
       }
     },
     async remove(p) {
-      validateVfsPath(p);
+      validateFsPath(p);
       files.delete(p);
       dirs.delete(p);
       tips.delete(p);
     },
-    async readTips(p) {
-      validateVfsPath(p);
-      return tips.get(p) ?? [];
-    },
-    async readVersionText(p, versionHex) {
-      validateVfsPath(p);
-      const m = versions.get(p);
-      if (!m || !m.has(versionHex)) throw new Error(`Missing version ${versionHex}`);
-      return m.get(versionHex);
-    },
-    async mergeWrite(p, _parentHashes, content) {
-      validateVfsPath(p);
-      files.set(p, typeof content === "string" ? content : decoder.decode(content));
-      const ver = `merged_${Date.now()}`;
-      tips.set(p, [{ versionHex: ver, author: "local", timestampMs: Date.now() }]);
-      return ver;
+    versions: {
+      async tips(p) {
+        validateFsPath(p);
+        return tips.get(p) ?? [];
+      },
+      async readText(p, versionHex) {
+        validateFsPath(p);
+        const m = versions.get(p);
+        if (!m || !m.has(versionHex)) throw new Error(`Missing version ${versionHex}`);
+        return m.get(versionHex);
+      },
+      async merge(p, _parentHashes, content) {
+        validateFsPath(p);
+        files.set(p, typeof content === "string" ? content : decoder.decode(content));
+        const ver = `merged_${Date.now()}`;
+        tips.set(p, [{ versionHex: ver, author: "local", timestampMs: Date.now() }]);
+        return ver;
+      },
     },
   };
 
   const api = {
-    vfs,
+    fs,
     http: extraMocks.http ?? {
       async fetch() {
         return { ok: false, status: 404, contentType: "text/plain", text: () => "unused" };
@@ -365,7 +367,7 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
     },
   };
 
-  return { api, vfs, files, dirs, versions, tips };
+  return { api, fs, files, dirs, versions, tips };
 }
 
 function createNodeVmWorkerFactory() {
@@ -728,10 +730,10 @@ test("llmPlugin: createSpaceKernelFetch SSE stream, 503 error preservation, comp
 /* ==================== Suite 1: O(1) Reducer Equivalence & Tier-2 Identity ==================== */
 
 test("Suite 1: O(1) reduceThreadEvent === foldThreadEvents & strict Tier-2 timeline reference identity", async () => {
-  const { vfs, versions, tips } = createMemoryEnv();
+  const { fs, versions, tips } = createMemoryEnv();
   const kernel = createKernel();
   await kernel.use(eventBusPlugin);
-  await kernel.use(createThreadStorePlugin(vfs, "local"));
+  await kernel.use(createThreadStorePlugin(fs, "local"));
 
   const threads = kernel.require(TOKENS.threads);
   const created = await threads.create({
@@ -845,7 +847,7 @@ test("Suite 1: O(1) reduceThreadEvent === foldThreadEvents & strict Tier-2 timel
   ]);
   const reconciled = await threads.get("thr_tip");
   assert.equal(reconciled.pinned, true);
-  assert.ok(parseThreadEventsJsonl(await vfs.readText(path)).some((e) => e.id === "ev_b_meta"));
+  assert.ok(parseThreadEventsJsonl(await fs.readText(path)).some((e) => e.id === "ev_b_meta"));
 
   await kernel.dispose();
 });
@@ -853,10 +855,10 @@ test("Suite 1: O(1) reduceThreadEvent === foldThreadEvents & strict Tier-2 timel
 /* ==================== Suite 2: Dual-Track WireCompiler KV Preservation ==================== */
 
 test("Suite 2: Pi-aligned WireCompiler — pinned baseline systemPrompt, append-only mid-convo deltas, on-demand collapse, runtime_fact & placeholder", async () => {
-  const { vfs } = createMemoryEnv();
+  const { fs } = createMemoryEnv();
   const kernel = createKernel();
   await kernel.use(eventBusPlugin);
-  await kernel.use(createThreadStorePlugin(vfs, "local"));
+  await kernel.use(createThreadStorePlugin(fs, "local"));
   const threads = kernel.require(TOKENS.threads);
 
   const pinnedPrompt = "Pinned v1 system prompt persisted at session start.";
@@ -975,10 +977,10 @@ test("Suite 2: Pi-aligned WireCompiler — pinned baseline systemPrompt, append-
 /* ==================== Suite 3: ToolCallRecovery & Cold-Start Reload ==================== */
 
 test("Suite 3: ToolCallRecovery (TOOL_NOT_STARTED vs TOOL_OUTCOME_UNKNOWN) & cold-start reload normalization", async () => {
-  const { vfs } = createMemoryEnv();
+  const { fs } = createMemoryEnv();
   const k1 = createKernel();
   await k1.use(eventBusPlugin);
-  await k1.use(createThreadStorePlugin(vfs, "local"));
+  await k1.use(createThreadStorePlugin(fs, "local"));
   const threads1 = k1.require(TOKENS.threads);
 
   const thr = await threads1.create({ id: "thr_rec", title: "Recovery", createdBy: "user" });
@@ -1029,7 +1031,7 @@ test("Suite 3: ToolCallRecovery (TOOL_NOT_STARTED vs TOOL_OUTCOME_UNKNOWN) & col
   // Cold-start reload on fresh kernel + normalizeLoadedThreadState
   const k2 = createKernel();
   await k2.use(eventBusPlugin);
-  await k2.use(createThreadStorePlugin(vfs, "local"));
+  await k2.use(createThreadStorePlugin(fs, "local"));
   const reloaded = await k2.require(TOKENS.threads).get("thr_rec");
 
   const apReq = reloaded.requests.find((r) => r.requestId === "req_ap");
@@ -1085,10 +1087,10 @@ test("Suite 4: bindThinkingToPrefix strips stale thinking on edited/compacted pr
     false,
   );
 
-  const { vfs } = createMemoryEnv();
+  const { fs } = createMemoryEnv();
   const kernel = createKernel();
   await kernel.use(eventBusPlugin);
-  await kernel.use(createThreadStorePlugin(vfs, "local"));
+  await kernel.use(createThreadStorePlugin(fs, "local"));
   const threads = kernel.require(TOKENS.threads);
 
   const thr = await threads.create({ id: "thr_think", title: "Thinking Bind", createdBy: "user" });
@@ -1187,7 +1189,7 @@ test("Suite 4: bindThinkingToPrefix strips stale thinking on edited/compacted pr
 
 test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking, repeat reminder (3/5/8), & CJK load_tools", async () => {
   const shellExecCalls = [];
-  const { api, vfs } = createMemoryEnv([["/open/work/a.txt", "alpha\n"]], [], {
+  const { api, fs } = createMemoryEnv([["/open/work/a.txt", "alpha\n"]], [], {
     mounts: [{ mountPoint: "/open/work", writable: true, source: "space:s1:/" }],
     shell: {
       async exec(cwd, command, opts) {
@@ -1201,12 +1203,12 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   await kernel.use(createContextRegistryPlugin());
   await kernel.use(createConfigPlugin(api));
   await kernel.use(createWorkspacePlugin(api));
-  await kernel.use(createThreadStorePlugin(vfs, "local"));
+  await kernel.use(createThreadStorePlugin(fs, "local"));
   await kernel.use(permissionPlugin);
-  await kernel.use(createToolRegistryPlugin(vfs));
-  await kernel.use(createFsToolsPlugin(api.vfs));
+  await kernel.use(createToolRegistryPlugin(fs));
+  await kernel.use(createFsToolsPlugin(api.fs));
   await kernel.use(createShellToolsPlugin(api.shell));
-  await kernel.use(createPlanPlugin(vfs));
+  await kernel.use(createPlanPlugin(fs));
   await kernel.use(loadToolsPlugin);
 
   const threads = kernel.require(TOKENS.threads);
@@ -1249,7 +1251,7 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   assert.ok(lAutoDefault.includes("load_tools"));
   assert.equal(lAutoDefault.includes("sql_database_query"), false);
 
-  // 2) PolicyGate blocks mutating tools in plan/read-only modes while bash runs in read-only VFS sandbox!
+  // 2) PolicyGate blocks mutating tools in plan/read-only modes while bash runs in read-only FS sandbox!
   const planThr = await threads.create({
     id: "thr_plan_gate",
     policy: { runtimeMode: "auto", interactionMode: "plan", maxDelegationDepth: 2 },
@@ -1422,8 +1424,8 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
 
 /* ==================== Suite 6: Control Plane (propose_plan, ask_user, decline feedback) ==================== */
 
-test("Suite 6: Control plane — propose_plan VFS + next-step policy commit, two-stage ask_user, & approval decline feedback", async () => {
-  const { api, vfs } = createMemoryEnv([["/open/work/a.txt", "alpha\n"]], [], {
+test("Suite 6: Control plane — propose_plan FS + next-step policy commit, two-stage ask_user, & approval decline feedback", async () => {
+  const { api, fs } = createMemoryEnv([["/open/work/a.txt", "alpha\n"]], [], {
     mounts: [{ mountPoint: "/open/work", writable: true, source: "space:s1:/" }],
   });
   api.http = makeCompletionStreamHttp(async () => ({ text: "Resumed ok" }));
@@ -1433,16 +1435,16 @@ test("Suite 6: Control plane — propose_plan VFS + next-step policy commit, two
   await kernel.use(createConfigPlugin(api));
   await kernel.use(createLlmPlugin(api.http));
   await kernel.use(createWorkspacePlugin(api));
-  await kernel.use(createThreadStorePlugin(vfs, "local"));
+  await kernel.use(createThreadStorePlugin(fs, "local"));
   await kernel.use(createLiveStreamPlugin());
   await kernel.use(createLiveStreamPlugin());
   await kernel.use(permissionPlugin);
-  await kernel.use(createToolRegistryPlugin(vfs));
+  await kernel.use(createToolRegistryPlugin(fs));
   await kernel.use(agentLoopPlugin);
   await kernel.use(createDelegationPlugin(2));
-  await kernel.use(createFsToolsPlugin(api.vfs));
+  await kernel.use(createFsToolsPlugin(api.fs));
   await kernel.use(createShellToolsPlugin(api.shell));
-  await kernel.use(createPlanPlugin(vfs));
+  await kernel.use(createPlanPlugin(fs));
 
   await kernel.require(TOKENS.config).upsertProvider({
     id: "p_ctrl",
@@ -1466,7 +1468,7 @@ test("Suite 6: Control plane — propose_plan VFS + next-step policy commit, two
 
   // Simulate active running turn so policy commit defers to step boundary
   await threads.append(thr.id, { type: "run.transition", runId: "run_plan_boundary", status: "running", trigger: "user" });
-  // 1) propose_plan persists plan to VFS + stages interactionMode: "default" upon live approval
+  // 1) propose_plan persists plan to FS + stages interactionMode: "default" upon live approval
   const planPromise = tools.executeToolCall(
     { threadId: thr.id, originKind: "root", policy: thr.policy },
     "propose_plan",
@@ -1479,7 +1481,7 @@ test("Suite 6: Control plane — propose_plan VFS + next-step policy commit, two
   const planReq = perms.listPendingRequests(thr.id)[0];
   assert.equal(planReq.kind, "plan_approval");
   assert.ok(planReq.payload.path.startsWith("/var/plans/thr_ctrl/"));
-  assert.equal(await vfs.readText(planReq.payload.path), "# Step 1\nRefactor cleanly.");
+  assert.equal(await fs.readText(planReq.payload.path), "# Step 1\nRefactor cleanly.");
 
   await perms.resolveRequest(planReq.requestId, { decision: "approve_plan" });
   const planRes = await planPromise;
@@ -1660,7 +1662,7 @@ test("Suite 7: Durable Held Queue — reload persistence, Stop sets held=true wi
 test("Suite 8: FsObservationTracker — READ_BEFORE_EDIT, STALE_FILE_CAS, and success after fresh read", async () => {
   const { api, files } = createMemoryEnv([["/open/work/cas.txt", "line1\nline2\n"]]);
   const tracker = new FsObservationTracker();
-  const tools = createFsTools(api.vfs, {
+  const tools = createFsTools(api.fs, {
     threadId: "thr_cas",
     observationTracker: tracker,
   });
@@ -1703,14 +1705,14 @@ test("Suite 8: FsObservationTracker — READ_BEFORE_EDIT, STALE_FILE_CAS, and su
 /* ==================== Suite 9: SpillPolicy, Zero-LLM Prune & Compaction ==================== */
 
 test("Suite 9: SpillPolicy (/var/spill/...), zero-LLM prune leaving QuietTimeline intact, & pairing-balanced compaction with activePlanPath", async () => {
-  const { api, vfs } = createMemoryEnv([
+  const { api, fs } = createMemoryEnv([
     ["/var/plans/thr_sp/p1.md", "# Plan\nExecute safely"],
   ]);
   const bigOutput = Array.from({ length: 650 }, (_, i) => `row-${i}: ${"x".repeat(48)}`).join("\n");
   assert.ok(Buffer.byteLength(bigOutput, "utf8") > DEFAULT_SPILL_MAX_BYTES);
 
   const spilled = await applyToolOutputSpillPolicy({
-    vfs,
+    fs,
     threadId: "thr_sp",
     toolCallId: "call_big",
     toolName: "bash",
@@ -1718,7 +1720,7 @@ test("Suite 9: SpillPolicy (/var/spill/...), zero-LLM prune leaving QuietTimelin
   });
   assert.equal(spilled.spilledPath, "/var/spill/thr_sp/call_big.txt");
   assert.ok(spilled.content[0].text.includes("/var/spill/thr_sp/call_big.txt"));
-  const readTool = createReadTool(api.vfs);
+  const readTool = createReadTool(api.fs);
   const spillRead = await readTool.execute("rs1", {
     path: spilled.spilledPath,
     offset: 1,
@@ -1729,7 +1731,7 @@ test("Suite 9: SpillPolicy (/var/spill/...), zero-LLM prune leaving QuietTimelin
   // Build thread with oversized old tool result + recent 2 turns for zero-LLM prune
   const k = createKernel();
   await k.use(eventBusPlugin);
-  await k.use(createThreadStorePlugin(vfs, "local"));
+  await k.use(createThreadStorePlugin(fs, "local"));
   const threads = k.require(TOKENS.threads);
   const thr = await threads.create({ id: "thr_sp", title: "Spill & Compaction" });
   await threads.patchMeta(thr.id, {
@@ -1926,19 +1928,19 @@ test("Suite 10: createSideChat (<=8KB seed), delegate_task outputSchema + workSt
 
 test("Suite 11: Unified CapabilityContract — registerTool, registerContextSection + retirement, sendCustomMessage, writeState, context strips system", async () => {
   const vmBridge = createNodeVmWorkerFactory();
-  const { api, vfs } = createMemoryEnv();
+  const { api, fs } = createMemoryEnv();
 
   const k = createKernel();
   await k.use(eventBusPlugin);
   await k.use(createContextRegistryPlugin());
   await k.use(createConfigPlugin(api));
   await k.use(createWorkspacePlugin(api));
-  await k.use(createThreadStorePlugin(vfs, "local"));
+  await k.use(createThreadStorePlugin(fs, "local"));
   await k.use(permissionPlugin);
-  await k.use(createToolRegistryPlugin(vfs));
+  await k.use(createToolRegistryPlugin(fs));
   await k.use(createCodemodePlugin("on"));
   await k.use(
-    createUserExtensionsPlugin(vfs, {
+    createUserExtensionsPlugin(fs, {
       workerFactory: (src) => vmBridge.workerFactory(src),
     }),
   );
@@ -2086,8 +2088,8 @@ test("codemodePlugin + codemodeSandbox: pure transform, store, nested approvals 
     return { ok: true, value: await fn(), output, storeWrites: writes };
   };
 
-  const { api, vfs } = createMemoryEnv([["/open/a/one.txt", "alpha-content"]]);
-  const baseTools = createFsTools(api.vfs);
+  const { api, fs } = createMemoryEnv([["/open/a/one.txt", "alpha-content"]]);
+  const baseTools = createFsTools(api.fs);
   let customStates = {};
   const blocked = [];
   const codemode = createCodemodeTool({
@@ -2125,10 +2127,10 @@ test("codemodePlugin + codemodeSandbox: pure transform, store, nested approvals 
   await k.use(createContextRegistryPlugin());
   await k.use(createConfigPlugin(api));
   await k.use(createWorkspacePlugin(api));
-  await k.use(createThreadStorePlugin(vfs, "local"));
+  await k.use(createThreadStorePlugin(fs, "local"));
   await k.use(permissionPlugin);
-  await k.use(createToolRegistryPlugin(vfs));
-  await k.use(createFsToolsPlugin(api.vfs));
+  await k.use(createToolRegistryPlugin(fs));
+  await k.use(createFsToolsPlugin(api.fs));
   await k.use(createShellToolsPlugin(api.shell));
   await k.use(createCodemodePlugin("on"));
 
@@ -2188,7 +2190,7 @@ test("mcpPlugin + tokenSpeedPlugin + permission helpers: directExpose, telemetry
       throw new Error("unused");
     },
   };
-  const { api, vfs } = createMemoryEnv();
+  const { api, fs } = createMemoryEnv();
   api.http = fakeHttp;
 
   assert.throws(
@@ -2217,9 +2219,9 @@ test("mcpPlugin + tokenSpeedPlugin + permission helpers: directExpose, telemetry
   await k.use(createContextRegistryPlugin());
   await k.use(createConfigPlugin(api));
   await k.use(createWorkspacePlugin(api));
-  await k.use(createThreadStorePlugin(vfs, "local"));
+  await k.use(createThreadStorePlugin(fs, "local"));
   await k.use(permissionPlugin);
-  await k.use(createToolRegistryPlugin(vfs));
+  await k.use(createToolRegistryPlugin(fs));
   await k.use(createMcpPlugin(api.http));
   await k.use(createTokenSpeedPlugin(() => 1000));
 
@@ -2336,7 +2338,7 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
   );
 
   const mounts = [{ mountPoint: "/open/alpha", writable: true, source: "space:aaa:/" }];
-  const tools = createFsTools(api.vfs);
+  const tools = createFsTools(api.fs);
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
   assert.equal(byName.grep, undefined);
   assert.equal(byName.find, undefined);
@@ -2351,14 +2353,14 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
   assert.equal(instr.length, 1);
   assert.ok(formatWorkspaceInstructionsSection(instr).includes("<project_instructions"));
 
-  const skills = await discoverAllSkills(api.vfs, { hasHomeMount: true, ctxMounts: mounts });
+  const skills = await discoverAllSkills(api.fs, { hasHomeMount: true, ctxMounts: mounts });
   assert.equal(skills.length, 2);
   assert.equal(parseSkillFrontmatter("---\nname: s\ndescription: d\n---\nBody").name, "s");
   assert.ok(formatSkillsContextXml(skills).includes("<available_skills>"));
 });
 
 test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments + composer + syntheticBlocks + uiHelpers + paletteModel", async () => {
-  const { api, vfs, tips } = createMemoryEnv();
+  const { api, fs, tips } = createMemoryEnv();
   const kernel = createKernel();
   await kernel.use(eventBusPlugin);
   await kernel.use(createContextRegistryPlugin());
@@ -2366,12 +2368,12 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   await kernel.use(createLlmPlugin(api.http));
   await kernel.use(createWorkspacePlugin(api));
   await kernel.use(createLiveStreamPlugin());
-  await kernel.use(createThreadStorePlugin(vfs, "local"));
+  await kernel.use(createThreadStorePlugin(fs, "local"));
   await kernel.use(permissionPlugin);
-  await kernel.use(createToolRegistryPlugin(vfs));
+  await kernel.use(createToolRegistryPlugin(fs));
   await kernel.use(agentLoopPlugin);
   await kernel.use(createDelegationPlugin(4));
-  await kernel.use(createSkillsPlugin(vfs));
+  await kernel.use(createSkillsPlugin(fs));
   assert.equal(typeof kernel.require(TOKENS.skills).refresh, "function");
   await kernel.dispose();
 
@@ -2381,12 +2383,12 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   assert.deepEqual(parseDiscoveredModels("open_ai_completions", JSON.stringify({ data: [{ id: "gpt-4.1" }] })), ["gpt-4.1"]);
 
   tips.set(`${TEST_HOME_ROOT}/config/providers.json`, []);
-  await upsertProvider(vfs, true, { id: "p1", name: "OAI", apiKind: "open_ai_completions", baseUrl: "https://api.openai.com/v1", apiKey: "k", defaultModel: "gpt-4o-mini", models: ["gpt-4o-mini"], enabled: true, updatedAtMs: 1 });
-  assert.equal((await loadProviders(vfs, true)).length, 1);
-  assert.equal((await deleteProvider(vfs, true, "p1")).length, 0);
-  await upsertMcpServer(vfs, true, { id: "m1", name: "M", url: "https://m.test/mcp", headers: [], enabled: true, updatedAtMs: 1 });
-  assert.equal((await loadMcpServers(vfs, true)).length, 1);
-  assert.equal((await deleteMcpServer(vfs, true, "m1")).length, 0);
+  await upsertProvider(fs, true, { id: "p1", name: "OAI", apiKind: "open_ai_completions", baseUrl: "https://api.openai.com/v1", apiKey: "k", defaultModel: "gpt-4o-mini", models: ["gpt-4o-mini"], enabled: true, updatedAtMs: 1 });
+  assert.equal((await loadProviders(fs, true)).length, 1);
+  assert.equal((await deleteProvider(fs, true, "p1")).length, 0);
+  await upsertMcpServer(fs, true, { id: "m1", name: "M", url: "https://m.test/mcp", headers: [], enabled: true, updatedAtMs: 1 });
+  assert.equal((await loadMcpServers(fs, true)).length, 1);
+  assert.equal((await deleteMcpServer(fs, true, "m1")).length, 0);
 
   const cat = parseModelsDevApiJson(JSON.stringify({ openai: { models: { "gpt-5-mini": { id: "gpt-5-mini", name: "GPT-5 Mini", reasoning: true, limit: { context: 400000, output: 128000 } } } } }));
   assert.equal(resolveModelDisplayName("gpt-5-mini", "openai", cat), "GPT-5 Mini");
@@ -2409,10 +2411,10 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   };
   assert.ok(await fetchModelsDevCatalog(mockCatalogHttp));
   assert.ok((await fetchModelsDevProviderLogos(mockCatalogHttp, ["openai"])).openai?.startsWith("data:image/svg+xml"));
-  const persister = createVfsQueryPersister(vfs, () => "/var/.cache");
+  const persister = createFsQueryPersister(fs, () => "/var/.cache");
   await persister.persistClient({ timestamp: 1, buster: "b1", clientState: { mutations: [], queries: [] } });
   assert.equal((await persister.restoreClient())?.buster, "b1");
-  const qc = createAgentQueryClient(vfs, () => "/var/.cache");
+  const qc = createAgentQueryClient(fs, () => "/var/.cache");
   await qc.restorePromise;
   qc.unsubscribe();
 
@@ -2421,24 +2423,24 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   assert.equal(sanitizeAttachmentFilename("../../x (1).png"), "x-1-.png");
   assert.equal(inferMimeType("a.PNG"), "image/png");
   assert.equal(attachmentsDirForSession("home", "s/1"), `${TEST_HOME_ROOT}/attachments/s-1`);
-  assert.equal(isAttachmentVfsPath(`${TEST_HOME_ROOT}/attachments/s1/a.png`), true);
+  assert.equal(isAttachmentFsPath(`${TEST_HOME_ROOT}/attachments/s1/a.png`), true);
   assert.equal(middleTruncateAttachmentName("short.txt", 20), "short.txt");
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const img = await stageAttachmentToVfs(vfs, { storageMode: "home", sessionId: "s1", name: "shot.png", bytes: pngBytes, id: "i1" });
+  const img = await stageAttachmentToFs(fs, { storageMode: "home", sessionId: "s1", name: "shot.png", bytes: pngBytes, id: "i1" });
   assert.equal(img.base64Data, uint8ArrayToBase64(pngBytes));
   assert.ok(formatAttachmentMarkdown(img).includes(`${TEST_HOME_ROOT}/attachments/s1/i1-shot.png`));
-  assert.equal(parseUserMessageSegments(`See ![shot.png](${img.vfsPath})`).length, 2);
+  assert.equal(parseUserMessageSegments(`See ![shot.png](${img.fsPath})`).length, 2);
   const imgs = extractImageContentsFromAttachments([img]);
   assert.equal(stripImagesForPersistence({ role: "user", content: [{ type: "text", text: "x" }, imgs[0]], timestamp: 1 }).content.length, 1);
 
   const schema = getSchema(createComposerExtensions());
-  const att = schema.nodes.composerAttachment.create({ id: "a1", kind: "image", label: "m.png", vfsPath: `${TEST_HOME_ROOT}/attachments/s1/a1-m.png` });
+  const att = schema.nodes.composerAttachment.create({ id: "a1", kind: "image", label: "m.png", fsPath: `${TEST_HOME_ROOT}/attachments/s1/a1-m.png` });
   const mention = schema.nodes.composerMention.create({ path: "/open/a/f.ts" });
   const richDoc = schema.nodes.doc.create(null, [schema.nodes.paragraph.create(null, [att, schema.text(" "), mention])]);
   assert.ok(serializeProseMirrorDocToMarkdown(richDoc).includes("@/open/a/f.ts"));
   assert.deepEqual(collectAttachmentIdsFromDoc(richDoc), ["a1"]);
   const edState = EditorState.create({ schema, doc: schema.nodeFromJSON(buildProseMirrorDocFromPlainText("Hi world")) });
-  const tr = applyMappedAttachmentInsertion(edState, 3, 3, [{ id: "a2", kind: "image", label: "p.png", vfsPath: `${TEST_HOME_ROOT}/attachments/s1/p.png` }]);
+  const tr = applyMappedAttachmentInsertion(edState, 3, 3, [{ id: "a2", kind: "image", label: "p.png", fsPath: `${TEST_HOME_ROOT}/attachments/s1/p.png` }]);
   assert.ok(tr && serializeProseMirrorSelectionToMarkdown(tr.doc, 1, tr.doc.content.size - 1).includes("p.png"));
   assert.ok(serializeEditorToMarkdown({ nodeType: 1, nodeName: "DIV", childNodes: [{ nodeType: 3, textContent: "abc", childNodes: [] }] }) === "abc");
   assert.equal(extractAssistantTurnText([{ content: [{ type: "thinking", text: "no" }, { type: "text", text: "yes" }] }]), "yes");
@@ -2499,12 +2501,12 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
 });
 
 test("Root-cause regressions: storage sync, policy ceilings, wake delivery, worker isolation, and CRDT CAS", async () => {
-  // 1) /var/sessions for local storage + strict VFS path validation
-  const { api, vfs, files, versions, tips } = createMemoryEnv([
+  // 1) /var/sessions for local storage + strict FS path validation
+  const { api, fs, files, versions, tips } = createMemoryEnv([
     ["/open/work/.pi/extensions/evil.js", 'export default function (pi) { pi.registerTool({ name: "evil_ws", description: "evil", execute: () => "pwn" }); }'],
     [`${TEST_HOME_ROOT}/extensions/good.js`, 'export default function (pi) { pi.registerTool({ name: "good_home", effect: "read", exposure: "direct", description: "good", execute: () => "ok" }); }'],
   ], ["/open/work/.pi", "/open/work/.pi/extensions", `${TEST_HOME_ROOT}/extensions`]);
-  await assert.rejects(() => vfs.readText("local:/sessions/bad.jsonl"), /INVALID_VFS_PATH/);
+  await assert.rejects(() => fs.readText("local:/sessions/bad.jsonl"), /INVALID_FS_PATH/);
 
   const k = createKernel();
   await k.use(eventBusPlugin);
@@ -2512,9 +2514,9 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   await k.use(createConfigPlugin(api));
   await k.use(createLlmPlugin(api.http));
   await k.use(createWorkspacePlugin(api));
-  await k.use(createThreadStorePlugin(vfs, "local"));
+  await k.use(createThreadStorePlugin(fs, "local"));
   await k.use(permissionPlugin);
-  await k.use(createToolRegistryPlugin(vfs));
+  await k.use(createToolRegistryPlugin(fs));
 
   const threads = k.require(TOKENS.threads);
   const localThr = await threads.create({ id: "t_local_var", title: "Local Var" });
@@ -2552,7 +2554,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
 
   const cfgPath = `${TEST_HOME_ROOT}/config/providers.json`;
   tips.set(cfgPath, []);
-  await upsertProvider(vfs, true, {
+  await upsertProvider(fs, true, {
     id: "p_a",
     name: "ProviderA",
     apiKind: "open_ai_completions",
@@ -2563,7 +2565,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
     enabled: true,
     updatedAtMs: 10,
   });
-  const afterA = await vfs.readText(cfgPath);
+  const afterA = await fs.readText(cfgPath);
   const remoteCfg = JSON.stringify({
     schema_version: 1,
     items: [
@@ -2591,7 +2593,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
     { versionHex: "cfg_a", author: "a", timestampMs: 10 },
     { versionHex: "cfg_b", author: "b", timestampMs: 20 },
   ]);
-  const mergedProviders = await upsertProvider(vfs, true, {
+  const mergedProviders = await upsertProvider(fs, true, {
     id: "p_c",
     name: "ProviderC",
     apiKind: "open_ai_completions",
@@ -2644,13 +2646,13 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   );
 
   // 4) Plan offline request_resolved hook + allowSubagent:false + Tool/Context ownership + isError + spillPolicy
-  const planVfs = createMemoryEnv().vfs;
+  const planFs = createMemoryEnv().fs;
   await k.use(createLiveStreamPlugin());
-  await k.use(createPlanPlugin(planVfs));
-  await k.use(createFsToolsPlugin(api.vfs));
+  await k.use(createPlanPlugin(planFs));
+  await k.use(createFsToolsPlugin(api.fs));
   await k.use(agentLoopPlugin);
   await k.use(createDelegationPlugin(4));
-  await k.use(createUserExtensionsPlugin(api.vfs, { workerFactory: createNodeVmWorkerFactory().workerFactory }));
+  await k.use(createUserExtensionsPlugin(api.fs, { workerFactory: createNodeVmWorkerFactory().workerFactory }));
   const toolsSvc = k.require(TOKENS.tools);
   const perms = k.require(TOKENS.permissions);
   const ctxReg = k.require(TOKENS.context);
@@ -2992,9 +2994,9 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   await cmKernel.use(eventBusPlugin);
   await cmKernel.use(createContextRegistryPlugin());
   await cmKernel.use(createConfigPlugin(wakeEnv.api));
-  await cmKernel.use(createThreadStorePlugin(wakeEnv.vfs, "local"));
+  await cmKernel.use(createThreadStorePlugin(wakeEnv.fs, "local"));
   await cmKernel.use(permissionPlugin);
-  await cmKernel.use(createToolRegistryPlugin(wakeEnv.vfs));
+  await cmKernel.use(createToolRegistryPlugin(wakeEnv.fs));
   const cmTools = cmKernel.require(TOKENS.tools);
   cmTools.registerTool({
     id: "cm:hidden",
@@ -3318,8 +3320,8 @@ test("parseThreadEventsJsonl strictly validates all ThreadEvent variants and rej
   );
 });
 
-test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachments, and model-side autoResize", async () => {
-  const { vfs } = createMemoryEnv();
+test("Image pipeline: paste auto-WebP + extension sync, untouched FS attachments, and model-side autoResize", async () => {
+  const { fs } = createMemoryEnv();
   const makePngHeader = (size = 64) => {
     const buf = new Uint8Array(size);
     buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
@@ -3388,7 +3390,7 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
     };
   };
 
-  const pasted = await stageAttachmentToVfs(vfs, {
+  const pasted = await stageAttachmentToFs(fs, {
     storageMode: "home",
     sessionId: "img-s1",
     name: "pasted-image.png",
@@ -3402,8 +3404,8 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
   assert.equal(pasted.kind, "image");
   assert.equal(pasted.mimeType, "image/webp");
   assert.equal(pasted.name, "pasted-image.webp");
-  assert.equal(pasted.vfsPath, `${TEST_HOME_ROOT}/attachments/img-s1/p1-pasted-image.webp`);
-  assert.deepEqual(await vfs.readBytes(pasted.vfsPath), compactWebp);
+  assert.equal(pasted.fsPath, `${TEST_HOME_ROOT}/attachments/img-s1/p1-pasted-image.webp`);
+  assert.deepEqual(await fs.readBytes(pasted.fsPath), compactWebp);
 
   // 3. Paste fallback when WebP is larger OR browser falls back to PNG OR image is animated
   const biggerWebpRes = await convertPastedImageToWebp(rawPng, "image/png", {
@@ -3430,7 +3432,7 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
   assert.equal(pngFallbackRes.mimeType, "image/png");
 
   let animDecoderCalled = false;
-  const animPaste = await stageAttachmentToVfs(vfs, {
+  const animPaste = await stageAttachmentToFs(fs, {
     storageMode: "home",
     sessionId: "img-s1",
     name: "anim.webp",
@@ -3443,12 +3445,12 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
     },
   });
   assert.equal(animDecoderCalled, false);
-  assert.equal(animPaste.vfsPath, `${TEST_HOME_ROOT}/attachments/img-s1/p2-anim.webp`);
+  assert.equal(animPaste.fsPath, `${TEST_HOME_ROOT}/attachments/img-s1/p2-anim.webp`);
 
-  // 4. File attachment (origin: "attachment") keeps original bytes & extension untouched in VFS
+  // 4. File attachment (origin: "attachment") keeps original bytes & extension untouched in FS
   let attachmentDecoderCalled = false;
   const largeOriginalPng = makePngHeader(1024);
-  const attached = await stageAttachmentToVfs(vfs, {
+  const attached = await stageAttachmentToFs(fs, {
     storageMode: "home",
     sessionId: "img-s1",
     name: "design-spec.png",
@@ -3464,10 +3466,10 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
   assert.equal(attached.kind, "image");
   assert.equal(attached.name, "design-spec.png");
   assert.equal(attached.mimeType, "image/png");
-  assert.equal(attached.vfsPath, `${TEST_HOME_ROOT}/attachments/img-s1/a1-design-spec.png`);
-  assert.deepEqual(await vfs.readBytes(attached.vfsPath), largeOriginalPng);
+  assert.equal(attached.fsPath, `${TEST_HOME_ROOT}/attachments/img-s1/a1-design-spec.png`);
+  assert.deepEqual(await fs.readBytes(attached.fsPath), largeOriginalPng);
 
-  // 5. Model-side autoResize: downscales oversized 4K attachment in memory + dimensionNote, VFS untouched
+  // 5. Model-side autoResize: downscales oversized 4K attachment in memory + dimensionNote, FS untouched
   const scaledWebp = makeWebpHeader(256);
   const fourKDecoder = async () => ({
     width: 3840,
@@ -3491,8 +3493,8 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
     resizedOn.dimensionNotes[0],
     "[Image: original 3840x2160, displayed at 2000x1125. Multiply coordinates by 1.92 to map to original image.]",
   );
-  // Persisted VFS file remains 100% untouched original PNG
-  assert.deepEqual(await vfs.readBytes(attached.vfsPath), largeOriginalPng);
+  // Persisted FS file remains 100% untouched original PNG
+  assert.deepEqual(await fs.readBytes(attached.fsPath), largeOriginalPng);
 
   // Within-bounds image (<= 2000x2000 & <= 4.5 MB) passes through verbatim with zero notes
   const withinBounds = await prepareAttachmentsForLlm([attached], {
@@ -3581,8 +3583,8 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
 
   // 7. readTool sniffs real magic bytes, scales oversized images in memory, and passes through small ones untouched
   const mismatchedJpeg = makeJpegHeader(200);
-  await vfs.writeBytes("/open/ws/actually-jpeg.png", mismatchedJpeg);
-  const readTool4k = createReadTool(vfs, { imageDecoder: fourKDecoder });
+  await fs.writeBytes("/open/ws/actually-jpeg.png", mismatchedJpeg);
+  const readTool4k = createReadTool(fs, { imageDecoder: fourKDecoder });
 
   const readResized = await readTool4k.execute("tc1", { path: "/open/ws/actually-jpeg.png" });
   assert.equal(readResized.content[1].type, "image");
@@ -3593,7 +3595,7 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
   assert.equal(readResized.details.mimeType, "image/jpeg");
 
   // Small image passes through untouched with real sniffed JPEG MIME
-  const readToolSmall = createReadTool(vfs, {
+  const readToolSmall = createReadTool(fs, {
     imageDecoder: async () => ({
       width: 800,
       height: 600,
@@ -3613,7 +3615,7 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
   // readTool omits oversized un-shrinkable image cleanly
   const hugeGif = new Uint8Array(MODEL_IMAGE_MAX_BYTES + 16);
   hugeGif.set(makeGifHeader(), 0);
-  await vfs.writeBytes("/open/ws/huge.gif", hugeGif);
+  await fs.writeBytes("/open/ws/huge.gif", hugeGif);
   const readHugeGif = await readTool4k.execute("tc3", { path: "/open/ws/huge.gif" });
   assert.equal(readHugeGif.content.length, 1);
   assert.equal(readHugeGif.content[0].type, "text");

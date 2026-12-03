@@ -13,7 +13,7 @@ pub const STREAMING_SESSION_IDLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 pub const MAX_ACTIVE_STREAMING_SESSIONS_PER_PID: usize = 32;
 pub const MAX_SMALL_BUFFERED_WRITE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) struct VfsWriteSession {
+pub(crate) struct FsWriteSession {
     pub expected_total_size: Option<u64>,
     pub received_bytes: u64,
     pub last_activity_ms: u64,
@@ -34,12 +34,12 @@ struct TrackedSession<T> {
 
 #[derive(Default)]
 struct StreamingMaps {
-    vfs_writes: BTreeMap<String, TrackedSession<VfsWriteSession>>,
+    fs_writes: BTreeMap<String, TrackedSession<FsWriteSession>>,
 }
 
 impl StreamingMaps {
     fn count_active_for_pid(&self, pid: u64) -> usize {
-        self.vfs_writes.values().filter(|s| s.pid == pid).count()
+        self.fs_writes.values().filter(|s| s.pid == pid).count()
     }
 }
 
@@ -78,13 +78,13 @@ impl StreamingSessionRegistry {
         Ok(())
     }
 
-    pub fn insert_vfs_write(
+    pub fn insert_fs_write(
         &self,
         session_id: String,
         node_id: u64,
         pid: u64,
-        session: VfsWriteSession,
-    ) -> Result<(), (ClientError, VfsWriteSession)> {
+        session: FsWriteSession,
+    ) -> Result<(), (ClientError, FsWriteSession)> {
         let Ok(mut guard) = self.maps.lock() else {
             return Err((
                 ClientError::internal("streaming session lock poisoned"),
@@ -101,7 +101,7 @@ impl StreamingSessionRegistry {
             ));
         }
         let activity = session.last_activity_ms;
-        guard.vfs_writes.insert(
+        guard.fs_writes.insert(
             session_id,
             TrackedSession {
                 node_id,
@@ -113,57 +113,57 @@ impl StreamingSessionRegistry {
         Ok(())
     }
 
-    pub fn get_vfs_write(
+    pub fn get_fs_write(
         &self,
         node_id: u64,
         pid: u64,
         session_id: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<Option<VfsWriteSession>>>, ClientError> {
+    ) -> Result<Arc<tokio::sync::Mutex<Option<FsWriteSession>>>, ClientError> {
         let guard = self
             .maps
             .lock()
             .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
-        let tracked = guard.vfs_writes.get(session_id).ok_or_else(|| {
-            ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
+        let tracked = guard.fs_writes.get(session_id).ok_or_else(|| {
+            ClientError::not_found(format!("unknown fs write session '{session_id}'"))
         })?;
         if tracked.node_id != node_id || tracked.pid != pid {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "vfs write session belongs to another process",
+                "fs write session belongs to another process",
             ));
         }
         Ok(Arc::clone(&tracked.state))
     }
 
-    pub fn remove_vfs_write_entry(&self, session_id: &str) {
+    pub fn remove_fs_write_entry(&self, session_id: &str) {
         if let Ok(mut guard) = self.maps.lock() {
-            guard.vfs_writes.remove(session_id);
+            guard.fs_writes.remove(session_id);
         }
     }
 
-    pub fn take_vfs_write(
+    pub fn take_fs_write(
         &self,
         node_id: u64,
         pid: u64,
         session_id: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<Option<VfsWriteSession>>>, ClientError> {
+    ) -> Result<Arc<tokio::sync::Mutex<Option<FsWriteSession>>>, ClientError> {
         let mut guard = self
             .maps
             .lock()
             .map_err(|_| ClientError::internal("streaming session lock poisoned"))?;
-        let Some(tracked) = guard.vfs_writes.get(session_id) else {
+        let Some(tracked) = guard.fs_writes.get(session_id) else {
             return Err(ClientError::not_found(format!(
-                "unknown vfs write session '{session_id}'"
+                "unknown fs write session '{session_id}'"
             )));
         };
         if tracked.node_id != node_id || tracked.pid != pid {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "vfs write session belongs to another process",
+                "fs write session belongs to another process",
             ));
         }
-        let removed = guard.vfs_writes.remove(session_id).ok_or_else(|| {
-            ClientError::not_found(format!("unknown vfs write session '{session_id}'"))
+        let removed = guard.fs_writes.remove(session_id).ok_or_else(|| {
+            ClientError::not_found(format!("unknown fs write session '{session_id}'"))
         })?;
         Ok(removed.state)
     }
@@ -172,23 +172,23 @@ impl StreamingSessionRegistry {
         if pids.is_empty() {
             return;
         }
-        let vfs_removed = {
+        let fs_removed = {
             let Ok(mut guard) = self.maps.lock() else {
                 return;
             };
-            let vfs_keys: Vec<String> = guard
-                .vfs_writes
+            let fs_keys: Vec<String> = guard
+                .fs_writes
                 .iter()
                 .filter(|(_, s)| pids.contains(&s.pid))
                 .map(|(k, _)| k.clone())
                 .collect();
-            vfs_keys
+            fs_keys
                 .into_iter()
-                .filter_map(|k| guard.vfs_writes.remove(&k).map(|t| t.state))
+                .filter_map(|k| guard.fs_writes.remove(&k).map(|t| t.state))
                 .collect::<Vec<_>>()
         };
 
-        for state in vfs_removed {
+        for state in fs_removed {
             if let Some(session) = state.lock().await.take() {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -199,18 +199,18 @@ impl StreamingSessionRegistry {
         }
     }
 
-    pub async fn abort_stale_vfs_writes_for_pid(
+    pub async fn abort_stale_fs_writes_for_pid(
         &self,
         _fabric: &dyn FabricDataPlane,
         pid: u64,
         current_epoch: u64,
     ) {
-        let candidates: Vec<(String, Arc<tokio::sync::Mutex<Option<VfsWriteSession>>>)> = {
+        let candidates: Vec<(String, Arc<tokio::sync::Mutex<Option<FsWriteSession>>>)> = {
             let Ok(guard) = self.maps.lock() else {
                 return;
             };
             guard
-                .vfs_writes
+                .fs_writes
                 .iter()
                 .filter(|(_, s)| s.pid == pid)
                 .map(|(k, s)| (k.clone(), Arc::clone(&s.state)))
@@ -224,7 +224,7 @@ impl StreamingSessionRegistry {
             if stale {
                 let taken = guard.take();
                 drop(guard);
-                self.remove_vfs_write_entry(&id);
+                self.remove_fs_write_entry(&id);
                 if let Some(session) = taken {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -237,16 +237,16 @@ impl StreamingSessionRegistry {
     }
 
     pub async fn abort_all(&self, _fabric: &dyn FabricDataPlane) {
-        let vfs_entries = {
+        let fs_entries = {
             let Ok(mut guard) = self.maps.lock() else {
                 return;
             };
-            std::mem::take(&mut guard.vfs_writes)
+            std::mem::take(&mut guard.fs_writes)
                 .into_values()
                 .map(|t| t.state)
                 .collect::<Vec<_>>()
         };
-        for state in vfs_entries {
+        for state in fs_entries {
             if let Some(session) = state.lock().await.take() {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -263,12 +263,12 @@ impl StreamingSessionRegistry {
         now_ms: u64,
         timeout_ms: u64,
     ) -> usize {
-        let vfs_candidates = {
+        let fs_candidates = {
             let Ok(guard) = self.maps.lock() else {
                 return 0;
             };
             guard
-                .vfs_writes
+                .fs_writes
                 .iter()
                 .filter(|(_, t)| {
                     now_ms.saturating_sub(t.last_activity_ms.load(Ordering::Relaxed)) > timeout_ms
@@ -284,7 +284,7 @@ impl StreamingSessionRegistry {
         };
 
         let mut expired_count = 0_usize;
-        for (id, activity, state) in vfs_candidates {
+        for (id, activity, state) in fs_candidates {
             let mut guard = state.lock().await;
             let expired = match guard.as_ref() {
                 Some(s) => {
@@ -296,7 +296,7 @@ impl StreamingSessionRegistry {
             if expired {
                 let taken = guard.take();
                 drop(guard);
-                self.remove_vfs_write_entry(&id);
+                self.remove_fs_write_entry(&id);
                 if let Some(session) = taken {
                     #[expect(
                         clippy::let_underscore_must_use,

@@ -1,17 +1,19 @@
-import type { CallOptions, FileVersion, VfsFileTip, VfsStat } from "@spacekernel/sdk";
+import type { CallOptions, FileVersion, FsFileTip, FsStat } from "@spacekernel/sdk";
 
-export interface ConflictVfsAdapter {
-  readTips(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;
-  readVersionBytes(path: string, versionHex: string, opts?: CallOptions): Promise<Uint8Array>;
-  mergeWrite(
-    path: string,
-    parentVersionHexes: string[],
-    content: Uint8Array | string,
-    opts?: CallOptions,
-  ): Promise<string | null>;
+export interface ConflictFsAdapter {
+  versions: {
+    tips(path: string, opts?: CallOptions): Promise<FsFileTip[]>;
+    readBytes(path: string, versionHex: string, opts?: CallOptions): Promise<Uint8Array>;
+    merge(
+      path: string,
+      parentVersionHexes: string[],
+      content: Uint8Array | string,
+      opts?: CallOptions,
+    ): Promise<string | null>;
+    list?(path: string, opts?: CallOptions): Promise<FileVersion[]>;
+  };
   writeBytes(path: string, bytes: Uint8Array, opts?: CallOptions): Promise<void>;
-  stat?(path: string, opts?: CallOptions): Promise<Pick<VfsStat, "kind">>;
-  history?(path: string, opts?: CallOptions): Promise<FileVersion[]>;
+  stat?(path: string, opts?: CallOptions): Promise<Pick<FsStat, "kind">>;
 }
 
 export interface ConflictTipDetail {
@@ -63,7 +65,7 @@ export function makeConflictCopyPath(
 }
 
 async function allocateUniqueConflictCopyPath(
-  vfs: ConflictVfsAdapter,
+  fs: ConflictFsAdapter,
   fullPath: string,
   versionHex: string,
   usedPaths: Set<string>,
@@ -72,10 +74,10 @@ async function allocateUniqueConflictCopyPath(
   for (let i = 0; i < 64; i++) {
     const candidate = makeConflictCopyPath(fullPath, versionHex, i);
     if (usedPaths.has(candidate)) continue;
-    if (vfs.stat) {
+    if (fs.stat) {
       let exists = false;
       try {
-        await vfs.stat(candidate, opts);
+        await fs.stat(candidate, opts);
         exists = true;
       } catch {
         exists = false;
@@ -144,14 +146,14 @@ export function computeLineDiff(leftText: string, rightText: string): LineDiffRo
 }
 
 export async function loadConflictTips(
-  vfs: ConflictVfsAdapter,
+  fs: ConflictFsAdapter,
   fullPath: string,
   opts?: CallOptions,
 ): Promise<ConflictTipDetail[]> {
   const [tips, hist] = await Promise.all([
-    vfs.readTips(fullPath, opts),
-    vfs.history
-      ? vfs.history(fullPath, opts).catch(() => [] as FileVersion[])
+    fs.versions.tips(fullPath, opts),
+    fs.versions.list
+      ? fs.versions.list(fullPath, opts).catch(() => [] as FileVersion[])
       : Promise.resolve([] as FileVersion[]),
   ]);
   const metaByHex = new Map<string, FileVersion>();
@@ -173,7 +175,7 @@ export async function loadConflictTips(
       });
       continue;
     }
-    const bytes = await vfs.readVersionBytes(fullPath, tip.versionHex, opts);
+    const bytes = await fs.versions.readBytes(fullPath, tip.versionHex, opts);
     details.push({
       versionHex: tip.versionHex,
       size: tip.size,
@@ -187,14 +189,14 @@ export async function loadConflictTips(
 }
 
 export async function resolveKeepVersion(
-  vfs: ConflictVfsAdapter,
+  fs: ConflictFsAdapter,
   fullPath: string,
   allTipHexes: string[],
   chosenVersionHex: string,
   opts?: CallOptions,
 ): Promise<string | null> {
-  const bytes = await vfs.readVersionBytes(fullPath, chosenVersionHex, opts);
-  return vfs.mergeWrite(fullPath, allTipHexes, bytes, opts);
+  const bytes = await fs.versions.readBytes(fullPath, chosenVersionHex, opts);
+  return fs.versions.merge(fullPath, allTipHexes, bytes, opts);
 }
 
 /**
@@ -202,7 +204,7 @@ export async function resolveKeepVersion(
  * conflict copy before collapsing the primary file across `allTipHexes`.
  */
 export async function resolveSaveBoth(
-  vfs: ConflictVfsAdapter,
+  fs: ConflictFsAdapter,
   fullPath: string,
   allTipHexes: string[],
   primaryVersionHex: string,
@@ -217,13 +219,13 @@ export async function resolveSaveBoth(
   const usedPaths = new Set<string>();
   const copyPaths: string[] = [];
   for (const otherHex of otherTips) {
-    const otherBytes = await vfs.readVersionBytes(fullPath, otherHex, opts);
-    const copyPath = await allocateUniqueConflictCopyPath(vfs, fullPath, otherHex, usedPaths, opts);
-    await vfs.writeBytes(copyPath, otherBytes, opts);
+    const otherBytes = await fs.versions.readBytes(fullPath, otherHex, opts);
+    const copyPath = await allocateUniqueConflictCopyPath(fs, fullPath, otherHex, usedPaths, opts);
+    await fs.writeBytes(copyPath, otherBytes, opts);
     copyPaths.push(copyPath);
   }
-  const primaryBytes = await vfs.readVersionBytes(fullPath, primaryVersionHex, opts);
-  const mergedVersionHex = await vfs.mergeWrite(fullPath, uniqueTips, primaryBytes, opts);
+  const primaryBytes = await fs.versions.readBytes(fullPath, primaryVersionHex, opts);
+  const mergedVersionHex = await fs.versions.merge(fullPath, uniqueTips, primaryBytes, opts);
   return {
     copyPath: copyPaths[0] ?? "",
     copyPaths,
@@ -232,11 +234,11 @@ export async function resolveSaveBoth(
 }
 
 export async function resolveManualMergeText(
-  vfs: ConflictVfsAdapter,
+  fs: ConflictFsAdapter,
   fullPath: string,
   allTipHexes: string[],
   mergedText: string,
   opts?: CallOptions,
 ): Promise<string | null> {
-  return vfs.mergeWrite(fullPath, allTipHexes, mergedText, opts);
+  return fs.versions.merge(fullPath, allTipHexes, mergedText, opts);
 }

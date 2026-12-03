@@ -1,5 +1,5 @@
 //! L4 Pure Deterministic Type Projectors (`core.file@1`, `core.dir@1`, `core.log@1`).
-//! Strictly isolated: MUST NOT import `crate::vfs` or `crate::runtime_services`.
+//! Strictly isolated: MUST NOT import `crate::fs` or `crate::runtime_services`.
 //!
 //! Core Projector Invariants:
 //! - Redundant `observed` field removed from `DirOpV1` and `LogPayloadV1`; L4 uses the

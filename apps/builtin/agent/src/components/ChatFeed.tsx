@@ -56,8 +56,8 @@ export function ChatFeed(props: { state: AgentStateContext }) {
       onRetryTurn={(uuid) => void s().retryLastErroredTurn(uuid)}
       getTurnSpeedMetrics={s().getTurnSpeedMetrics}
       liveSpeedBadge={s().liveSpeedBadge}
-      vfsPreviewUrlCache={s().vfsPreviewUrlCache}
-      ensureVfsImagePreviewUrl={(path) => void s().ensureVfsImagePreviewUrl(path)}
+      fsPreviewUrlCache={s().fsPreviewUrlCache}
+      ensureFsImagePreviewUrl={(path) => void s().ensureFsImagePreviewUrl(path)}
       onPreviewImage={(img) => s().setLightboxImage(img)}
       onResolveRequest={(reqId, res) => void s().resolveRuntimeRequest(reqId, res)}
       onOpenThread={(tid) => void s().openThreadInContext(tid)}

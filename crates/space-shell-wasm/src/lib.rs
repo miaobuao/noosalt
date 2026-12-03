@@ -20,12 +20,12 @@ mod wasm {
 
     use send_wrapper::SendWrapper;
     use serde::{Deserialize, Serialize};
+    use space_fs::{
+        FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsSegment, FsStat, FsWritePolicy,
+        Namespace, ScopedFuture,
+    };
     use space_shell::{
         ShellFsPolicy, ShellSession, TerminalDimensions, TerminalSession, TerminalSessionStatus,
-    };
-    use space_vfs::{
-        Namespace, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath,
-        VfsSegment, VfsStat, VfsWritePolicy,
     };
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -49,7 +49,7 @@ mod wasm {
     }
 
     #[derive(Clone, Copy, Deserialize)]
-    enum JsVfsErrorCode {
+    enum JsFsErrorCode {
         NotFound,
         ReadOnly,
         PermissionDenied,
@@ -68,15 +68,15 @@ mod wasm {
     }
 
     #[derive(Deserialize)]
-    struct JsVfsErrorWire {
+    struct JsFsErrorWire {
         #[serde(default)]
-        code: Option<JsVfsErrorCode>,
+        code: Option<JsFsErrorCode>,
         #[serde(default)]
         message: Option<String>,
     }
 
     #[derive(Clone, Copy, Deserialize)]
-    enum JsVfsNodeKind {
+    enum JsFsNodeKind {
         #[serde(alias = "directory", alias = "dir")]
         Directory,
         #[serde(alias = "append_log", alias = "appendLog")]
@@ -85,20 +85,20 @@ mod wasm {
         File,
     }
 
-    impl From<JsVfsNodeKind> for VfsNodeKind {
-        fn from(kind: JsVfsNodeKind) -> Self {
+    impl From<JsFsNodeKind> for FsNodeKind {
+        fn from(kind: JsFsNodeKind) -> Self {
             match kind {
-                JsVfsNodeKind::Directory => Self::Directory,
-                JsVfsNodeKind::AppendLog => Self::AppendLog,
-                JsVfsNodeKind::File => Self::File,
+                JsFsNodeKind::Directory => Self::Directory,
+                JsFsNodeKind::AppendLog => Self::AppendLog,
+                JsFsNodeKind::File => Self::File,
             }
         }
     }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct JsVfsStatWire {
-        kind: JsVfsNodeKind,
+    struct JsFsStatWire {
+        kind: JsFsNodeKind,
         size: u64,
         readonly: bool,
         #[serde(default, alias = "version_hex")]
@@ -108,16 +108,16 @@ mod wasm {
         #[serde(default, alias = "entry_hex")]
         entry_hex: Option<String>,
         #[serde(default, alias = "write_policy")]
-        write_policy: Option<VfsWritePolicy>,
+        write_policy: Option<FsWritePolicy>,
         #[serde(default, alias = "creator_user_hex")]
         creator_user_hex: Option<String>,
     }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct JsVfsDirEntryWire {
-        name: VfsSegment,
-        kind: JsVfsNodeKind,
+    struct JsFsDirEntryWire {
+        name: FsSegment,
+        kind: JsFsNodeKind,
         size: u64,
         readonly: bool,
         #[serde(default, alias = "version_hex")]
@@ -127,7 +127,7 @@ mod wasm {
         #[serde(default, alias = "entry_hex")]
         entry_hex: Option<String>,
         #[serde(default, alias = "write_policy")]
-        write_policy: Option<VfsWritePolicy>,
+        write_policy: Option<FsWritePolicy>,
         #[serde(default, alias = "creator_user_hex")]
         creator_user_hex: Option<String>,
     }
@@ -135,12 +135,12 @@ mod wasm {
     fn decode_js_json<T: serde::de::DeserializeOwned>(
         val: &JsValue,
         context: &str,
-    ) -> Result<T, VfsError> {
+    ) -> Result<T, FsError> {
         let json = js_sys::JSON::stringify(val)
             .ok()
             .and_then(|s| s.as_string())
-            .ok_or_else(|| VfsError::Backend(format!("{context}: non-serializable JS value")))?;
-        serde_json::from_str(&json).map_err(|e| VfsError::Backend(format!("{context}: {e}")))
+            .ok_or_else(|| FsError::Backend(format!("{context}: non-serializable JS value")))?;
+        serde_json::from_str(&json).map_err(|e| FsError::Backend(format!("{context}: {e}")))
     }
 
     fn encode_js_json<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -153,41 +153,41 @@ mod wasm {
         val.dyn_into::<js_sys::Function>().ok()
     }
 
-    fn map_js_vfs_error(err: &JsValue) -> VfsError {
+    fn map_js_fs_error(err: &JsValue) -> FsError {
         if let Some(msg) = err.as_string() {
-            return VfsError::Backend(msg);
+            return FsError::Backend(msg);
         }
         let fallback_msg = err
             .dyn_ref::<js_sys::Error>()
             .and_then(|e| e.message().as_string())
-            .unwrap_or_else(|| "vfs bridge error".to_owned());
+            .unwrap_or_else(|| "fs bridge error".to_owned());
         let Some(wire) = js_sys::JSON::stringify(err)
             .ok()
             .and_then(|s| s.as_string())
-            .and_then(|raw| serde_json::from_str::<JsVfsErrorWire>(&raw).ok())
+            .and_then(|raw| serde_json::from_str::<JsFsErrorWire>(&raw).ok())
         else {
-            return VfsError::Backend(fallback_msg);
+            return FsError::Backend(fallback_msg);
         };
         let msg = wire.message.unwrap_or(fallback_msg);
         match wire.code {
-            Some(JsVfsErrorCode::NotFound) => VfsError::NotFound,
-            Some(JsVfsErrorCode::ReadOnly) => VfsError::ReadOnly,
-            Some(JsVfsErrorCode::PermissionDenied) => VfsError::PermissionDenied,
-            Some(JsVfsErrorCode::AlreadyExists) => VfsError::AlreadyExists,
-            Some(JsVfsErrorCode::Conflict) => VfsError::Conflict,
-            Some(JsVfsErrorCode::Cancelled) => VfsError::Cancelled,
-            Some(JsVfsErrorCode::Unsupported) => VfsError::Unsupported,
-            Some(JsVfsErrorCode::NotADirectory) => VfsError::NotADirectory,
-            Some(JsVfsErrorCode::IsADirectory) => VfsError::IsADirectory,
-            Some(JsVfsErrorCode::InvalidPath) => VfsError::InvalidPath,
-            Some(JsVfsErrorCode::InvalidInput) => VfsError::InvalidInput(msg),
-            Some(JsVfsErrorCode::SessionInvalidated) => VfsError::SessionInvalidated,
-            Some(JsVfsErrorCode::MissingObject) => VfsError::MissingObject,
-            Some(JsVfsErrorCode::Other) | None => VfsError::Backend(msg),
+            Some(JsFsErrorCode::NotFound) => FsError::NotFound,
+            Some(JsFsErrorCode::ReadOnly) => FsError::ReadOnly,
+            Some(JsFsErrorCode::PermissionDenied) => FsError::PermissionDenied,
+            Some(JsFsErrorCode::AlreadyExists) => FsError::AlreadyExists,
+            Some(JsFsErrorCode::Conflict) => FsError::Conflict,
+            Some(JsFsErrorCode::Cancelled) => FsError::Cancelled,
+            Some(JsFsErrorCode::Unsupported) => FsError::Unsupported,
+            Some(JsFsErrorCode::NotADirectory) => FsError::NotADirectory,
+            Some(JsFsErrorCode::IsADirectory) => FsError::IsADirectory,
+            Some(JsFsErrorCode::InvalidPath) => FsError::InvalidPath,
+            Some(JsFsErrorCode::InvalidInput) => FsError::InvalidInput(msg),
+            Some(JsFsErrorCode::SessionInvalidated) => FsError::SessionInvalidated,
+            Some(JsFsErrorCode::MissingObject) => FsError::MissingObject,
+            Some(JsFsErrorCode::Other) | None => FsError::Backend(msg),
         }
     }
 
-    fn write_policy_wire(policy: VfsWritePolicy) -> std::borrow::Cow<'static, str> {
+    fn write_policy_wire(policy: FsWritePolicy) -> std::borrow::Cow<'static, str> {
         policy.to_wire()
     }
 
@@ -204,7 +204,7 @@ mod wasm {
         write_with_policy: Option<js_sys::Function>,
     }
 
-    /// Bridges an authenticated host `pid`'s 9P `Namespace` JS callbacks into `VfsBackend`.
+    /// Bridges an authenticated host `pid`'s 9P `Namespace` JS callbacks into `FsBackend`.
     /// All required JS methods are validated and captured once at construction time so runtime
     /// property mutation cannot replace or delete methods mid-session.
     struct JsNamespaceBackend {
@@ -215,10 +215,10 @@ mod wasm {
         fn new(value: JsValue) -> Result<Self, JsError> {
             let obj: js_sys::Object = value
                 .dyn_into()
-                .map_err(|_| JsError::new("vfsBridge must be an object"))?;
+                .map_err(|_| JsError::new("fsBridge must be an object"))?;
             let require = |name: &str| -> Result<js_sys::Function, JsError> {
                 method(&obj, name).ok_or_else(|| {
-                    JsError::new(&format!("vfsBridge missing required method '{name}'"))
+                    JsError::new(&format!("fsBridge missing required method '{name}'"))
                 })
             };
             let methods = JsNamespaceMethods {
@@ -242,30 +242,30 @@ mod wasm {
             &self,
             func: &js_sys::Function,
             args: &[JsValue],
-        ) -> Result<JsValue, VfsError> {
+        ) -> Result<JsValue, FsError> {
             let js_args = js_sys::Array::new();
             for arg in args {
                 js_args.push(arg);
             }
             let ret = js_sys::Reflect::apply(func, &self.methods.obj, &js_args)
-                .map_err(|e| map_js_vfs_error(&e))?;
+                .map_err(|e| map_js_fs_error(&e))?;
             match ret.dyn_into::<js_sys::Promise>() {
                 Ok(promise) => JsFuture::from(promise)
                     .await
-                    .map_err(|e| map_js_vfs_error(&e)),
+                    .map_err(|e| map_js_fs_error(&e)),
                 Err(v) => Ok(v),
             }
         }
     }
 
-    impl VfsBackend for JsNamespaceBackend {
-        fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+    impl FsBackend for JsNamespaceBackend {
+        fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
             Box::pin(async move {
                 let val = self
                     .apply_js(&self.methods.stat, &[JsValue::from_str(path.as_str())])
                     .await?;
-                let wire: JsVfsStatWire = decode_js_json(&val, "invalid stat result")?;
-                Ok(VfsStat {
+                let wire: JsFsStatWire = decode_js_json(&val, "invalid stat result")?;
+                Ok(FsStat {
                     path: path.clone(),
                     kind: wire.kind.into(),
                     size: wire.size,
@@ -281,17 +281,17 @@ mod wasm {
 
         fn readdir<'a>(
             &'a self,
-            path: &'a VfsPath,
-        ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+            path: &'a FsPath,
+        ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
             Box::pin(async move {
                 let val = self
                     .apply_js(&self.methods.readdir, &[JsValue::from_str(path.as_str())])
                     .await?;
-                let entries: Vec<JsVfsDirEntryWire> =
+                let entries: Vec<JsFsDirEntryWire> =
                     decode_js_json(&val, "invalid readdir result")?;
                 Ok(entries
                     .into_iter()
-                    .map(|e| VfsDirEntry {
+                    .map(|e| FsDirEntry {
                         name: e.name,
                         kind: e.kind.into(),
                         size: e.size,
@@ -306,7 +306,7 @@ mod wasm {
             })
         }
 
-        fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
             Box::pin(async move {
                 let val = self
                     .apply_js(&self.methods.read, &[JsValue::from_str(path.as_str())])
@@ -317,31 +317,31 @@ mod wasm {
                 if let Some(s) = val.as_string() {
                     return Ok(s.into_bytes());
                 }
-                Err(VfsError::Backend("read did not return Uint8Array".into()))
+                Err(FsError::Backend("read did not return Uint8Array".into()))
             })
         }
 
         fn read_range<'a>(
             &'a self,
-            path: &'a VfsPath,
+            path: &'a FsPath,
             offset: u64,
             len: u64,
-        ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+        ) -> ScopedFuture<'a, Result<space_fs::FsReadChunk, FsError>> {
             Box::pin(async move {
                 let bytes = self.read(path).await?;
                 let total = bytes.len() as u64;
-                let (start, end, eof) = space_vfs::clamp_byte_range(total, offset, len);
+                let (start, end, eof) = space_fs::clamp_byte_range(total, offset, len);
                 let start_idx = usize::try_from(start).unwrap_or(bytes.len());
                 let end_idx = usize::try_from(end).unwrap_or(bytes.len());
-                space_vfs::VfsReadChunk::new(bytes[start_idx..end_idx].to_vec(), total, eof)
+                space_fs::FsReadChunk::new(bytes[start_idx..end_idx].to_vec(), total, eof)
             })
         }
 
         fn write<'a>(
             &'a self,
-            path: &'a VfsPath,
+            path: &'a FsPath,
             data: &'a [u8],
-        ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        ) -> ScopedFuture<'a, Result<(), FsError>> {
             Box::pin(async move {
                 let bytes = js_sys::Uint8Array::from(data);
                 let _ = self
@@ -354,7 +354,7 @@ mod wasm {
             })
         }
 
-        fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
             Box::pin(async move {
                 let _ = self
                     .apply_js(&self.methods.mkdir, &[JsValue::from_str(path.as_str())])
@@ -365,15 +365,15 @@ mod wasm {
 
         fn mkdir_with_policy<'a>(
             &'a self,
-            path: &'a VfsPath,
-            policy: VfsWritePolicy,
-        ) -> ScopedFuture<'a, Result<(), VfsError>> {
+            path: &'a FsPath,
+            policy: FsWritePolicy,
+        ) -> ScopedFuture<'a, Result<(), FsError>> {
             Box::pin(async move {
                 let func = self
                     .methods
                     .mkdir_with_policy
                     .as_ref()
-                    .ok_or(VfsError::Unsupported)?;
+                    .ok_or(FsError::Unsupported)?;
                 let _ = self
                     .apply_js(
                         func,
@@ -389,16 +389,16 @@ mod wasm {
 
         fn write_with_policy<'a>(
             &'a self,
-            path: &'a VfsPath,
+            path: &'a FsPath,
             data: &'a [u8],
-            policy: VfsWritePolicy,
-        ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+            policy: FsWritePolicy,
+        ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
             Box::pin(async move {
                 let func = self
                     .methods
                     .write_with_policy
                     .as_ref()
-                    .ok_or(VfsError::Unsupported)?;
+                    .ok_or(FsError::Unsupported)?;
                 let bytes = js_sys::Uint8Array::from(data);
                 let val = self
                     .apply_js(
@@ -414,7 +414,7 @@ mod wasm {
             })
         }
 
-        fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
             Box::pin(async move {
                 let _ = self
                     .apply_js(&self.methods.remove, &[JsValue::from_str(path.as_str())])
@@ -425,9 +425,9 @@ mod wasm {
 
         fn rename<'a>(
             &'a self,
-            from: &'a VfsPath,
-            to: &'a VfsPath,
-        ) -> ScopedFuture<'a, Result<(), VfsError>> {
+            from: &'a FsPath,
+            to: &'a FsPath,
+        ) -> ScopedFuture<'a, Result<(), FsError>> {
             Box::pin(async move {
                 let _ = self
                     .apply_js(
@@ -443,10 +443,10 @@ mod wasm {
         }
     }
 
-    fn build_namespace(vfs_bridge: JsValue) -> Result<Arc<Namespace>, JsError> {
-        let backend = Arc::new(JsNamespaceBackend::new(vfs_bridge)?);
+    fn build_namespace(fs_bridge: JsValue) -> Result<Arc<Namespace>, JsError> {
+        let backend = Arc::new(JsNamespaceBackend::new(fs_bridge)?);
         let ns = Arc::new(Namespace::new());
-        ns.bind(VfsPath::root(), backend, true, "js-pid-ns")
+        ns.bind(FsPath::root(), backend, true, "js-pid-ns")
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(ns)
     }
@@ -473,8 +473,8 @@ mod wasm {
     #[wasm_bindgen]
     impl WebShellSession {
         #[wasm_bindgen(constructor)]
-        pub fn new(vfs_bridge: JsValue) -> Result<WebShellSession, JsError> {
-            let ns = build_namespace(vfs_bridge)?;
+        pub fn new(fs_bridge: JsValue) -> Result<WebShellSession, JsError> {
+            let ns = build_namespace(fs_bridge)?;
             let session = ShellSession::new(Arc::clone(&ns));
             Ok(Self {
                 ns,
@@ -497,7 +497,7 @@ mod wasm {
             future_to_promise(async move {
                 let parsed_cwd = match cwd {
                     Some(raw) => Some(
-                        VfsPath::parse(&raw)
+                        FsPath::parse(&raw)
                             .map_err(|e| JsValue::from(JsError::new(&e.to_string())))?,
                     ),
                     None => None,
@@ -584,16 +584,16 @@ mod wasm {
     impl WebTerminalSession {
         #[wasm_bindgen(constructor)]
         pub fn new(
-            vfs_bridge: JsValue,
+            fs_bridge: JsValue,
             initial_cwd: Option<String>,
             rows: u16,
             cols: u16,
         ) -> Result<WebTerminalSession, JsError> {
             let dims = TerminalDimensions::try_from_u16(rows, cols)
                 .ok_or_else(|| JsError::new("terminal rows and cols must be non-zero"))?;
-            let ns = build_namespace(vfs_bridge)?;
+            let ns = build_namespace(fs_bridge)?;
             let parsed_cwd = match initial_cwd {
-                Some(raw) => Some(VfsPath::parse(&raw).map_err(|e| JsError::new(&e.to_string()))?),
+                Some(raw) => Some(FsPath::parse(&raw).map_err(|e| JsError::new(&e.to_string()))?),
                 None => None,
             };
             let term = TerminalSession::new(Arc::clone(&ns), parsed_cwd.as_ref(), dims);
@@ -771,7 +771,7 @@ mod wasm {
         use super::*;
         use wasm_bindgen_test::wasm_bindgen_test;
 
-        fn make_async_vfs_bridge() -> JsValue {
+        fn make_async_fs_bridge() -> JsValue {
             let factory = js_sys::Function::new_no_args(
                 r#"
                 const files = new Map();
@@ -857,8 +857,8 @@ mod wasm {
         }
 
         #[wasm_bindgen_test]
-        async fn web_terminal_runs_async_js_vfs_without_restarting_and_queues_send() {
-            let bridge = make_async_vfs_bridge();
+        async fn web_terminal_runs_async_js_fs_without_restarting_and_queues_send() {
+            let bridge = make_async_fs_bridge();
             let term = WebTerminalSession::new(bridge.clone(), None, 24, 80).unwrap();
 
             let init_val = JsFuture::from(term.run_until_idle()).await.unwrap();
@@ -894,7 +894,7 @@ mod wasm {
             assert_eq!(
                 read_calls,
                 Some(1.0),
-                "async VFS read must execute once without restarting"
+                "async FS read must execute once without restarting"
             );
 
             let transcript = term.take_transcript().unwrap();
@@ -919,33 +919,33 @@ mod wasm {
         }
 
         #[wasm_bindgen_test]
-        fn js_vfs_wire_rejects_missing_required_fields_and_maps_error_codes() {
+        fn js_fs_wire_rejects_missing_required_fields_and_maps_error_codes() {
             let missing_readonly = js_sys::JSON::parse(r#"{"kind":"File","size":12}"#).unwrap();
-            assert!(decode_js_json::<JsVfsStatWire>(&missing_readonly, "stat").is_err());
+            assert!(decode_js_json::<JsFsStatWire>(&missing_readonly, "stat").is_err());
 
             let missing_size = js_sys::JSON::parse(r#"{"kind":"File","readonly":false}"#).unwrap();
-            assert!(decode_js_json::<JsVfsStatWire>(&missing_size, "stat").is_err());
+            assert!(decode_js_json::<JsFsStatWire>(&missing_size, "stat").is_err());
 
             let bad_kind =
                 js_sys::JSON::parse(r#"{"kind":"Symlink","size":0,"readonly":true}"#).unwrap();
-            assert!(decode_js_json::<JsVfsStatWire>(&bad_kind, "stat").is_err());
+            assert!(decode_js_json::<JsFsStatWire>(&bad_kind, "stat").is_err());
 
             let not_found =
                 js_sys::JSON::parse(r#"{"code":"NotFound","message":"missing"}"#).unwrap();
-            assert_eq!(map_js_vfs_error(&not_found), VfsError::NotFound);
+            assert_eq!(map_js_fs_error(&not_found), FsError::NotFound);
 
             let invalid_input =
                 js_sys::JSON::parse(r#"{"code":"InvalidInput","message":"bad arg"}"#).unwrap();
             assert_eq!(
-                map_js_vfs_error(&invalid_input),
-                VfsError::InvalidInput("bad arg".to_owned())
+                map_js_fs_error(&invalid_input),
+                FsError::InvalidInput("bad arg".to_owned())
             );
 
             let unknown =
                 js_sys::JSON::parse(r#"{"code":"FutureError","message":"opaque"}"#).unwrap();
             assert_eq!(
-                map_js_vfs_error(&unknown),
-                VfsError::Backend("opaque".to_owned())
+                map_js_fs_error(&unknown),
+                FsError::Backend("opaque".to_owned())
             );
         }
     }

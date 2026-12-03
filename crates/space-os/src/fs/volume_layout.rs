@@ -13,8 +13,8 @@
 //!     - `profiles` (`core.log@1`, `DomainEditors`)
 //!     - `avatars/` (`core.dir@1`, `DomainEditors`)
 //!
-//! Strictly isolated in `space-os::vfs`: imports only `peer_fabric`, `space_vfs`,
-//! `crate::projectors`, and sibling `SpaceVfsBackend` helpers.
+//! Strictly isolated in `space-os::fs`: imports only `peer_fabric`, `space_fs`,
+//! `crate::projectors`, and sibling `SpaceFsBackend` helpers.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -26,13 +26,13 @@ use peer_fabric::{
     WritePolicy,
 };
 use serde::Serialize;
-use space_vfs::{VfsBackend, VfsError, VfsPath, VfsWritePolicy};
+use space_fs::{FsBackend, FsError, FsPath, FsWritePolicy};
 
+use crate::fs::{SpaceFsBackend, VersionedJson, map_fabric_err};
 use crate::projectors::{
     DirEntryName, DirEntryView, NodeFlags, NodeKind, SpaceName, TYPE_CORE_DIR, TYPE_CORE_FILE,
     TYPE_CORE_LOG, project_dir,
 };
-use crate::vfs::{SpaceVfsBackend, VersionedJson, map_fabric_err};
 
 pub const DATA_DIR_NAME: &str = "data";
 pub const META_DIR_NAME: &str = ".meta";
@@ -58,8 +58,8 @@ struct InitialSpaceInfoWire<'a> {
 }
 
 /// Anchors a subpath relative to a Space's user-writable `/data` tree.
-pub fn anchor_data_subpath(subpath: &VfsPath) -> Result<VfsPath, VfsError> {
-    let data_root = VfsPath::parse("/data")?;
+pub fn anchor_data_subpath(subpath: &FsPath) -> Result<FsPath, FsError> {
+    let data_root = FsPath::parse("/data")?;
     if subpath.is_root() {
         Ok(data_root)
     } else {
@@ -76,7 +76,7 @@ async fn resolve_child_dir_id(
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let recs = fabric
         .list_object_records(domain, parent_dir)
         .await
@@ -99,7 +99,7 @@ async fn resolve_child_file_id(
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let recs = fabric
         .list_object_records(domain, parent_dir)
         .await
@@ -122,7 +122,7 @@ async fn resolve_child_log_id(
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let recs = fabric
         .list_object_records(domain, parent_dir)
         .await
@@ -141,23 +141,23 @@ async fn resolve_child_log_id(
 }
 
 async fn ensure_child_dir_object(
-    backend: &SpaceVfsBackend,
+    backend: &SpaceFsBackend,
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
     base_policy: BaseWritePolicy,
     creator_user: UserId,
-) -> Result<ObjectId, VfsError> {
+) -> Result<ObjectId, FsError> {
     if let Some(existing) = resolve_child_dir_id(backend.fabric(), domain, parent_dir, name).await?
     {
         return Ok(existing);
     }
-    let dir_name = DirEntryName::parse(name).map_err(|_| VfsError::InvalidPath)?;
+    let dir_name = DirEntryName::parse(name).map_err(|_| FsError::InvalidPath)?;
     let mut nonce = [0u8; 32];
     backend.fabric().fill_random(&mut nonce);
-    let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
-    let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-        .map_err(|e| VfsError::Backend(e.to_string()))?;
+    let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| FsError::Backend(e.to_string()))?;
+    let dag_policy =
+        DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).map_err(|e| FsError::Backend(e.to_string()))?;
     let spec = ObjectGenesisV1 {
         type_id: dir_type,
         write_policy: WritePolicy::SubkeyAuthorOnly { base: base_policy },
@@ -187,23 +187,23 @@ async fn ensure_child_dir_object(
 }
 
 async fn ensure_child_log_object(
-    backend: &SpaceVfsBackend,
+    backend: &SpaceFsBackend,
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
     base_policy: BaseWritePolicy,
     creator_user: UserId,
-) -> Result<ObjectId, VfsError> {
+) -> Result<ObjectId, FsError> {
     if let Some(existing) = resolve_child_log_id(backend.fabric(), domain, parent_dir, name).await?
     {
         return Ok(existing);
     }
-    let entry_name = DirEntryName::parse(name).map_err(|_| VfsError::InvalidPath)?;
+    let entry_name = DirEntryName::parse(name).map_err(|_| FsError::InvalidPath)?;
     let mut nonce = [0u8; 32];
     backend.fabric().fill_random(&mut nonce);
-    let log_type = TypeId::new(TYPE_CORE_LOG).map_err(|e| VfsError::Backend(e.to_string()))?;
+    let log_type = TypeId::new(TYPE_CORE_LOG).map_err(|e| FsError::Backend(e.to_string()))?;
     let dag_policy = DagPolicy::mergeable(DEFAULT_LOG_MERGEABLE_PARENTS)
-        .map_err(|e| VfsError::Backend(e.to_string()))?;
+        .map_err(|e| FsError::Backend(e.to_string()))?;
     let spec = ObjectGenesisV1 {
         type_id: log_type,
         write_policy: WritePolicy::SubkeyAuthorOnly { base: base_policy },
@@ -233,12 +233,12 @@ async fn ensure_child_log_object(
 }
 
 async fn ensure_initial_meta_info_file(
-    backend: &SpaceVfsBackend,
+    backend: &SpaceFsBackend,
     domain: AccessDomainId,
     meta_dir: ObjectId,
     space_name: &SpaceName,
     creator_user: UserId,
-) -> Result<(), VfsError> {
+) -> Result<(), FsError> {
     if resolve_child_file_id(backend.fabric(), domain, meta_dir, META_INFO_FILE_NAME)
         .await?
         .is_some()
@@ -248,13 +248,13 @@ async fn ensure_initial_meta_info_file(
     let bytes = VersionedJson::encode_pretty_v1(&InitialSpaceInfoWire {
         name: space_name.as_str(),
     })?;
-    let inline = InlinePayload::new(bytes).map_err(|e| VfsError::Backend(format!("{e:?}")))?;
+    let inline = InlinePayload::new(bytes).map_err(|e| FsError::Backend(format!("{e:?}")))?;
     let payload = RecordPayloadV1::Inline(inline);
     let mut nonce = [0u8; 32];
     backend.fabric().fill_random(&mut nonce);
-    let file_type = TypeId::new(TYPE_CORE_FILE).map_err(|e| VfsError::Backend(e.to_string()))?;
-    let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-        .map_err(|e| VfsError::Backend(e.to_string()))?;
+    let file_type = TypeId::new(TYPE_CORE_FILE).map_err(|e| FsError::Backend(e.to_string()))?;
+    let dag_policy =
+        DagPolicy::mergeable(MAX_MERGEABLE_PARENTS).map_err(|e| FsError::Backend(e.to_string()))?;
     let spec = ObjectGenesisV1 {
         type_id: file_type,
         write_policy: WritePolicy::Direct(BaseWritePolicy::ManagersOnly),
@@ -269,7 +269,7 @@ async fn ensure_initial_meta_info_file(
         .create_object(domain, spec, Some(payload), BoundedCanonicalSet::empty())
         .await
         .map_err(map_fabric_err)?;
-    let file_name = DirEntryName::parse(META_INFO_FILE_NAME).map_err(|_| VfsError::InvalidPath)?;
+    let file_name = DirEntryName::parse(META_INFO_FILE_NAME).map_err(|_| FsError::InvalidPath)?;
     backend
         .link_child_in_dir(
             domain,
@@ -313,7 +313,7 @@ pub async fn ensure_volume_layout(
     space_name: Option<SpaceName>,
     owner: UserId,
     creation_nonce: Option<[u8; 32]>,
-) -> Result<VolumeLayout, VfsError> {
+) -> Result<VolumeLayout, FsError> {
     let lock = domain_layout_lock(domain);
     let _guard = lock.lock().await;
 
@@ -335,14 +335,14 @@ pub async fn ensure_volume_layout(
                 }
             };
             let dir_type =
-                TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
+                TypeId::new(TYPE_CORE_DIR).map_err(|e| FsError::Backend(e.to_string()))?;
             let spec = ObjectGenesisV1 {
                 type_id: dir_type,
                 write_policy: WritePolicy::SubkeyAuthorOnly {
                     base: BaseWritePolicy::ManagersOnly,
                 },
                 dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-                    .map_err(|e| VfsError::Backend(format!("dag policy: {e:?}")))?,
+                    .map_err(|e| FsError::Backend(format!("dag policy: {e:?}")))?,
                 flags: ObjectFlags::NONE,
                 creator_user: owner,
                 creation_nonce: nonce,
@@ -356,7 +356,7 @@ pub async fn ensure_volume_layout(
         }
     };
 
-    let backend = SpaceVfsBackend::new(Arc::clone(fabric), domain, domain_root);
+    let backend = SpaceFsBackend::new(Arc::clone(fabric), domain, domain_root);
     let data_dir = ensure_child_dir_object(
         &backend,
         domain,
@@ -432,7 +432,7 @@ pub async fn ensure_volume_layout(
 pub async fn resolve_data_dir(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let Some(info) = fabric.domain_info(domain).await.map_err(map_fabric_err)? else {
         return Ok(None);
     };
@@ -446,7 +446,7 @@ pub async fn resolve_data_dir(
 pub async fn resolve_meta_dir(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let Some(info) = fabric.domain_info(domain).await.map_err(map_fabric_err)? else {
         return Ok(None);
     };
@@ -460,7 +460,7 @@ pub async fn resolve_meta_dir(
 pub async fn resolve_meta_members_dir(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let Some(meta_dir) = resolve_meta_dir(fabric, domain).await? else {
         return Ok(None);
     };
@@ -471,7 +471,7 @@ pub async fn resolve_meta_members_dir(
 pub async fn resolve_member_profiles_log(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let Some(members_dir) = resolve_meta_members_dir(fabric, domain).await? else {
         return Ok(None);
     };
@@ -482,7 +482,7 @@ pub async fn resolve_member_profiles_log(
 pub async fn resolve_member_avatars_dir(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<Option<ObjectId>, VfsError> {
+) -> Result<Option<ObjectId>, FsError> {
     let Some(members_dir) = resolve_meta_members_dir(fabric, domain).await? else {
         return Ok(None);
     };
@@ -496,7 +496,7 @@ pub async fn resolve_member_avatars_dir(
 pub async fn ensure_meta_members_layout(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<(ObjectId, ObjectId, ObjectId), VfsError> {
+) -> Result<(ObjectId, ObjectId, ObjectId), FsError> {
     if let Some(members_dir) = resolve_meta_members_dir(fabric, domain).await?
         && let Some(profiles_log) =
             resolve_child_log_id(fabric, domain, members_dir, MEMBER_PROFILES_LOG_NAME).await?
@@ -519,17 +519,17 @@ pub async fn ensure_meta_members_layout(
         .domain_info(domain)
         .await
         .map_err(map_fabric_err)?
-        .ok_or(VfsError::NotFound)?;
+        .ok_or(FsError::NotFound)?;
     if !matches!(info.local_role, Some(Role::Owner | Role::Manager)) {
-        return Err(VfsError::PermissionDenied);
+        return Err(FsError::PermissionDenied);
     }
     let domain_root = info
         .domain_roots
         .first()
         .copied()
-        .ok_or(VfsError::NotFound)?;
+        .ok_or(FsError::NotFound)?;
     let local_user = fabric.local_user().await.map_err(map_fabric_err)?;
-    let backend = SpaceVfsBackend::new(Arc::clone(fabric), domain, domain_root);
+    let backend = SpaceFsBackend::new(Arc::clone(fabric), domain, domain_root);
     let meta_dir = ensure_child_dir_object(
         &backend,
         domain,
@@ -574,21 +574,21 @@ pub async fn ensure_meta_members_layout(
 pub async fn ensure_member_profiles_log(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<ObjectId, VfsError> {
+) -> Result<ObjectId, FsError> {
     let (_, profiles_log, _) = ensure_meta_members_layout(fabric, domain).await?;
     Ok(profiles_log)
 }
 
-/// Ensures a directory path exists inside a `SpaceVfsBackend` using `ManagersOnly` policy.
+/// Ensures a directory path exists inside a `SpaceFsBackend` using `ManagersOnly` policy.
 pub async fn ensure_managers_only_dir(
-    backend: &SpaceVfsBackend,
-    path: &VfsPath,
-) -> Result<(), VfsError> {
+    backend: &SpaceFsBackend,
+    path: &FsPath,
+) -> Result<(), FsError> {
     match backend
-        .mkdir_with_policy(path, VfsWritePolicy::ManagersOnly)
+        .mkdir_with_policy(path, FsWritePolicy::ManagersOnly)
         .await
     {
-        Ok(()) | Err(VfsError::AlreadyExists) => Ok(()),
+        Ok(()) | Err(FsError::AlreadyExists) => Ok(()),
         Err(err) => Err(err),
     }
 }

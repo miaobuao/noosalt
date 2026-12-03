@@ -3,11 +3,9 @@ use std::num::NonZeroU32;
 
 use peer_fabric::{AccessDomainId, UserId};
 use serde::{Deserialize, Serialize};
-use space_vfs::{VfsError, VfsPath};
+use space_fs::{FsError, FsPath};
 
-use super::{
-    CAP_IO_HTTP, CAP_IO_MEDIA, CAP_IO_SHELL, CAP_SRV_CONNECT, CAP_VFS_LOCAL, CAP_VFS_MOUNT,
-};
+use super::{CAP_FS_LOCAL, CAP_FS_MOUNT, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_IO_SHELL, CAP_SRV_CONNECT};
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
 const MAX_CONTRACT_ID_LEN: usize = 128;
@@ -77,21 +75,21 @@ pub enum CapabilityTier {
 }
 
 // =============================================================================
-// Plane 1: Data Plane — Path-Based Space VFS Lattice (`VfsPath × VfsMountMode`) + `/local`
+// Plane 1: Data Plane — Path-Based Space FS Lattice (`FsPath × FsMountMode`) + `/local`
 // =============================================================================
 
-/// Access mode of a VFS mount (`Ro < Rw`).
+/// Access mode of a FS mount (`Ro < Rw`).
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
-pub enum VfsMountMode {
+pub enum FsMountMode {
     #[default]
     Ro,
     Rw,
 }
 
-impl VfsMountMode {
+impl FsMountMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "ro" => Some(Self::Ro),
@@ -112,19 +110,19 @@ impl VfsMountMode {
     }
 }
 
-/// Product-lattice Space VFS mount grant (`VfsPath × VfsMountMode`).
+/// Product-lattice Space FS mount grant (`FsPath × FsMountMode`).
 ///
 /// Manifest declares only the normalized in-volume path prefix and access mode;
 /// which Spaces receive this mount is governed independently by the user's
 /// `SpaceBinding` (`All | Selected`) in `GrantStore`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SpaceMountGrant {
-    pub path: VfsPath,
-    pub mode: VfsMountMode,
+    pub path: FsPath,
+    pub mode: FsMountMode,
 }
 
 impl SpaceMountGrant {
-    pub fn new(path: VfsPath, mode: VfsMountMode) -> Self {
+    pub fn new(path: FsPath, mode: FsMountMode) -> Self {
         Self { path, mode }
     }
 
@@ -133,7 +131,7 @@ impl SpaceMountGrant {
     }
 
     pub fn tier(&self) -> CapabilityTier {
-        if self.mode == VfsMountMode::Ro && self.path.as_str() == "/.meta/members" {
+        if self.mode == FsMountMode::Ro && self.path.as_str() == "/.meta/members" {
             CapabilityTier::Tier1
         } else {
             CapabilityTier::Tier2
@@ -142,21 +140,21 @@ impl SpaceMountGrant {
 
     pub fn to_key(&self) -> String {
         format!(
-            "{CAP_VFS_MOUNT}:{}:{}",
+            "{CAP_FS_MOUNT}:{}:{}",
             self.mode.as_str(),
             self.path.as_str()
         )
     }
 }
 
-/// Data-plane VFS capability grant. Writable `/local` is structurally unrepresentable.
+/// Data-plane FS capability grant. Writable `/local` is structurally unrepresentable.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum VfsGrant {
+pub enum FsGrant {
     Space(SpaceMountGrant),
     LocalRead,
 }
 
-impl VfsGrant {
+impl FsGrant {
     pub fn is_covered_by(&self, older: &Self) -> bool {
         match (self, older) {
             (Self::Space(inc), Self::Space(old)) => inc.is_covered_by(old),
@@ -175,7 +173,7 @@ impl VfsGrant {
     pub fn to_key(&self) -> String {
         match self {
             Self::Space(m) => m.to_key(),
-            Self::LocalRead => CAP_VFS_LOCAL.to_owned(),
+            Self::LocalRead => CAP_FS_LOCAL.to_owned(),
         }
     }
 }
@@ -360,20 +358,20 @@ impl KernelContract {
 pub struct ContractId(String);
 
 impl ContractId {
-    pub fn parse_userland(raw: &str) -> Result<Self, VfsError> {
+    pub fn parse_userland(raw: &str) -> Result<Self, FsError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed != raw || trimmed.len() > MAX_CONTRACT_ID_LEN {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "invalid contract identifier '{raw}'"
             )));
         }
         if trimmed.starts_with("kernel.") || trimmed == "kernel" {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "contract '{raw}' uses reserved 'kernel.' namespace"
             )));
         }
         let Some((name, version_str)) = trimmed.split_once('@') else {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "contract '{raw}' must use '<reverse-dns>@<major>' format"
             )));
         };
@@ -381,13 +379,13 @@ impl ContractId {
             || (version_str.len() > 1 && version_str.starts_with('0'))
             || version_str.parse::<NonZeroU32>().is_err()
         {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "invalid contract major version in '{raw}'"
             )));
         }
         let segments: Vec<&str> = name.split('.').collect();
         if segments.len() < 2 {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "contract '{raw}' must contain at least 2 dot-separated segments"
             )));
         }
@@ -398,13 +396,13 @@ impl ContractId {
                 || seg.starts_with('_')
                 || seg.ends_with('_')
             {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "invalid contract segment '{seg}' in '{raw}'"
                 )));
             }
             let mut bytes = seg.bytes();
             let Some(first) = bytes.next() else {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "empty contract segment in '{raw}'"
                 )));
             };
@@ -418,7 +416,7 @@ impl ContractId {
                     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
                 })
             {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "invalid characters in contract '{raw}'"
                 )));
             }
@@ -445,7 +443,7 @@ pub enum ContractPattern {
 }
 
 impl ContractPattern {
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+    pub fn parse(raw: &str) -> Result<Self, FsError> {
         let trimmed = raw.trim();
         if trimmed == "*" {
             return Ok(Self::Any);
@@ -479,7 +477,7 @@ pub enum SrvGrant {
 }
 
 impl SrvGrant {
-    pub fn parse_contract(raw: &str) -> Result<Self, VfsError> {
+    pub fn parse_contract(raw: &str) -> Result<Self, FsError> {
         let trimmed = raw.trim();
         if trimmed == "*" {
             return Ok(Self::Userland(ContractPattern::Any));
@@ -488,7 +486,7 @@ impl SrvGrant {
             return KernelContract::parse(trimmed)
                 .map(Self::Kernel)
                 .ok_or_else(|| {
-                    VfsError::InvalidInput(format!("unknown reserved kernel contract '{raw}'"))
+                    FsError::InvalidInput(format!("unknown reserved kernel contract '{raw}'"))
                 });
         }
         ContractId::parse_userland(trimmed).map(|id| Self::Userland(ContractPattern::Exact(id)))
@@ -541,7 +539,7 @@ pub enum HttpHostPattern {
 }
 
 impl HttpHostPattern {
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+    pub fn parse(raw: &str) -> Result<Self, FsError> {
         let normalized = validate_http_host_pattern(raw)?;
         if normalized == "*" {
             return Ok(Self::Any);
@@ -631,12 +629,12 @@ impl IoGrant {
 // =============================================================================
 
 /// Closed 3-variant capability root model covering the entire OS:
-/// - `Vfs`: Data plane (Plan 9 VFS orthogonal Space lattice or read-only `/local`)
+/// - `Fs`: Data plane (Plan 9 FS orthogonal Space lattice or read-only `/local`)
 /// - `Srv`: Service & control plane (closed `kernel.*` services/portals or userland `/srv` contracts)
 /// - `Io`: External physical boundary I/O (`io:http`, `io:media`, `io:shell`)
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum GrantedCapability {
-    Vfs(VfsGrant),
+    Fs(FsGrant),
     Srv(SrvGrant),
     Io(IoGrant),
 }
@@ -664,22 +662,22 @@ impl GrantedCapability {
         Self::Srv(SrvGrant::Kernel(contract))
     }
 
-    pub fn vfs_space(path: VfsPath, mode: VfsMountMode) -> Self {
-        Self::Vfs(VfsGrant::Space(SpaceMountGrant { path, mode }))
+    pub fn fs_space(path: FsPath, mode: FsMountMode) -> Self {
+        Self::Fs(FsGrant::Space(SpaceMountGrant { path, mode }))
     }
 
     pub fn parse_key(raw: &str) -> Option<Self> {
-        if raw == CAP_VFS_LOCAL {
-            return Some(Self::Vfs(VfsGrant::LocalRead));
+        if raw == CAP_FS_LOCAL {
+            return Some(Self::Fs(FsGrant::LocalRead));
         }
-        if let Some(rest) = raw.strip_prefix("vfs:mount:") {
+        if let Some(rest) = raw.strip_prefix("fs:mount:") {
             let (mode_raw, path_raw) = rest.split_once(':')?;
-            let mode = VfsMountMode::parse(mode_raw)?;
-            let path = VfsPath::parse(path_raw).ok()?;
+            let mode = FsMountMode::parse(mode_raw)?;
+            let path = FsPath::parse(path_raw).ok()?;
             if path.as_str() != path_raw {
                 return None;
             }
-            return Some(Self::Vfs(VfsGrant::Space(SpaceMountGrant { path, mode })));
+            return Some(Self::Fs(FsGrant::Space(SpaceMountGrant { path, mode })));
         }
         if let Some(rest) = raw.strip_prefix("srv:connect:") {
             return SrvGrant::parse_contract(rest).ok().map(Self::Srv);
@@ -700,7 +698,7 @@ impl GrantedCapability {
 
     pub fn to_key(&self) -> String {
         match self {
-            Self::Vfs(g) => g.to_key(),
+            Self::Fs(g) => g.to_key(),
             Self::Srv(g) => g.to_key(),
             Self::Io(g) => g.to_key(),
         }
@@ -708,7 +706,7 @@ impl GrantedCapability {
 
     pub fn tier(&self) -> CapabilityTier {
         match self {
-            Self::Vfs(g) => g.tier(),
+            Self::Fs(g) => g.tier(),
             Self::Srv(g) => g.tier(),
             Self::Io(_) => CapabilityTier::Tier2,
         }
@@ -716,7 +714,7 @@ impl GrantedCapability {
 
     pub const fn is_ui_or_control_plane(&self) -> bool {
         match self {
-            Self::Vfs(_) => false,
+            Self::Fs(_) => false,
             Self::Srv(g) => g.is_ui_or_control_plane(),
             Self::Io(IoGrant::Media(_)) => true,
             Self::Io(IoGrant::Http(_) | IoGrant::Shell) => false,
@@ -726,11 +724,11 @@ impl GrantedCapability {
     /// Single-dimension security property flags enforced by [`validate_capability_invariants`].
     pub fn security_flags(&self) -> CapabilitySecurityFlags {
         match self {
-            Self::Vfs(VfsGrant::LocalRead) => CapabilitySecurityFlags::RAW_ROOT_STORAGE,
-            Self::Vfs(VfsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
+            Self::Fs(FsGrant::LocalRead) => CapabilitySecurityFlags::RAW_ROOT_STORAGE,
+            Self::Fs(FsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
                 CapabilitySecurityFlags::RAW_ROOT_STORAGE
             }
-            Self::Vfs(VfsGrant::Space(_)) => CapabilitySecurityFlags::NONE,
+            Self::Fs(FsGrant::Space(_)) => CapabilitySecurityFlags::NONE,
             Self::Srv(SrvGrant::Kernel(KernelContract::Wm | KernelContract::DomainsGovernance)) => {
                 CapabilitySecurityFlags::HOST_CONTROL_PLANE
             }
@@ -743,7 +741,7 @@ impl GrantedCapability {
     /// and hierarchical capability coverage.
     pub fn is_covered_by(&self, older: &Self) -> bool {
         match (self, older) {
-            (Self::Vfs(inc), Self::Vfs(old)) => inc.is_covered_by(old),
+            (Self::Fs(inc), Self::Fs(old)) => inc.is_covered_by(old),
             (Self::Srv(inc), Self::Srv(old)) => inc.is_covered_by(old),
             (Self::Io(inc), Self::Io(old)) => inc.is_covered_by(old),
             _ => false,
@@ -778,9 +776,7 @@ pub fn capability_tier(key: &str) -> Option<CapabilityTier> {
 /// Enforces the privilege isolation invariant across manifest validation, installation approval,
 /// process spawning, and runtime `GrantStore` mutations:
 /// `!(RAW_ROOT_STORAGE && HOST_CONTROL_PLANE)`.
-pub fn validate_capability_invariants(
-    grants: &BTreeSet<GrantedCapability>,
-) -> Result<(), VfsError> {
+pub fn validate_capability_invariants(grants: &BTreeSet<GrantedCapability>) -> Result<(), FsError> {
     let mut flags = CapabilitySecurityFlags::NONE;
     for grant in grants {
         flags = flags.union(grant.security_flags());
@@ -789,7 +785,7 @@ pub fn validate_capability_invariants(
     if flags.contains(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
         && flags.contains(CapabilitySecurityFlags::HOST_CONTROL_PLANE)
     {
-        return Err(VfsError::InvalidInput(
+        return Err(FsError::InvalidInput(
             "privilege isolation violation: cannot combine raw root storage access with host control-plane capabilities"
                 .into(),
         ));
@@ -801,38 +797,38 @@ pub fn validate_capability_invariants(
 /// failing closed on any unknown or malformed grant key.
 pub fn parse_capability_set<'a>(
     raw_keys: impl IntoIterator<Item = &'a str>,
-) -> Result<BTreeSet<GrantedCapability>, VfsError> {
+) -> Result<BTreeSet<GrantedCapability>, FsError> {
     let mut parsed = BTreeSet::new();
     for raw in raw_keys {
         let cap = GrantedCapability::parse_key(raw).ok_or_else(|| {
-            VfsError::InvalidInput(format!("unknown or disallowed capability '{raw}'"))
+            FsError::InvalidInput(format!("unknown or disallowed capability '{raw}'"))
         })?;
         parsed.insert(cap);
     }
     Ok(parsed)
 }
 
-pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
+pub fn validate_package_id(id: &str) -> Result<(), FsError> {
     if id.is_empty() || id.len() > MAX_PACKAGE_ID_LEN {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid reverse-DNS package id '{id}'"
         )));
     }
     let segments: Vec<&str> = id.split('.').collect();
     if segments.len() < 2 {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "package id '{id}' must contain at least 2 dot-separated segments"
         )));
     }
     for (idx, seg) in segments.iter().enumerate() {
         if seg.is_empty() || seg.starts_with('-') || seg.ends_with('-') {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "invalid package id segment '{seg}' in '{id}'"
             )));
         }
         let mut bytes = seg.bytes();
         let Some(first) = bytes.next() else {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "empty package id segment in '{id}'"
             )));
         };
@@ -843,7 +839,7 @@ pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
         };
         if !valid_first || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "invalid characters in package id '{id}'"
             )));
         }
@@ -851,10 +847,10 @@ pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
-pub fn validate_semver(raw: &str) -> Result<(), VfsError> {
+pub fn validate_semver(raw: &str) -> Result<(), FsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed != raw || trimmed.len() > 64 {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid package version '{raw}'"
         )));
     }
@@ -862,7 +858,7 @@ pub fn validate_semver(raw: &str) -> Result<(), VfsError> {
     let core = core.split_once('-').map_or(core, |(left, _)| left);
     let parts: Vec<&str> = core.split('.').collect();
     if parts.len() != 3 {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "package version '{raw}' must follow SemVer MAJOR.MINOR.PATCH"
         )));
     }
@@ -871,7 +867,7 @@ pub fn validate_semver(raw: &str) -> Result<(), VfsError> {
             || !part.bytes().all(|b| b.is_ascii_digit())
             || (part.len() > 1 && part.starts_with('0'))
         {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "invalid SemVer component '{part}' in '{raw}'"
             )));
         }
@@ -893,7 +889,7 @@ fn is_valid_dns_label(label: &str) -> bool {
 /// - `"*"` (public HTTPS wildcard only; never authorizes loopback/local/private targets)
 /// - Exact lowercase domain name (e.g. `api.openai.com`)
 /// - Single-level subdomain wildcard `*.example.com` (at least 2 base labels)
-pub fn validate_http_host_pattern(raw: &str) -> Result<String, VfsError> {
+pub fn validate_http_host_pattern(raw: &str) -> Result<String, FsError> {
     let normalized = raw.trim().to_ascii_lowercase();
     if normalized == "*" {
         return Ok("*".to_owned());
@@ -906,27 +902,27 @@ pub fn validate_http_host_pattern(raw: &str) -> Result<String, VfsError> {
         || normalized.contains(' ')
         || normalized.ends_with('.')
     {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid HTTP host allowlist pattern '{raw}'"
         )));
     }
     let (is_wildcard, domain) = if let Some(rest) = normalized.strip_prefix("*.") {
         (true, rest)
     } else if normalized.contains('*') {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "unsupported wildcard host pattern '{raw}' (only '*' or single-level '*.example.com' allowed)"
         )));
     } else {
         (false, normalized.as_str())
     };
     if domain == "localhost" || domain.ends_with(".localhost") {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "loopback host '{raw}' cannot appear in static allowlist; use runtime host approval"
         )));
     }
     let labels: Vec<&str> = domain.split('.').collect();
     if labels.len() < 2 {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "HTTP host pattern '{raw}' must include at least two DNS labels"
         )));
     }
@@ -934,12 +930,12 @@ pub fn validate_http_host_pattern(raw: &str) -> Result<String, VfsError> {
         .last()
         .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
     {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "raw IP literal or numeric TLD '{raw}' cannot appear in static HTTP host allowlist"
         )));
     }
     if !labels.iter().all(|l| is_valid_dns_label(l)) {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid DNS label in HTTP host pattern '{raw}'"
         )));
     }

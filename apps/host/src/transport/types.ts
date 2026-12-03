@@ -223,7 +223,7 @@ export interface StorageReclaimResult {
   abortedPendingDeps: boolean;
 }
 
-export interface VfsMountInfo {
+export interface FsMountInfo {
   mountPoint: string;
   readonly: boolean;
   source: string;
@@ -250,7 +250,7 @@ export interface LaunchedProcessInfo {
   entryPath: string;
   entryHtml: string;
   appFiles: AppBundleFileInfo[];
-  mounts: VfsMountInfo[];
+  mounts: FsMountInfo[];
   capabilities: string[];
   httpHosts: string[];
 }
@@ -268,7 +268,7 @@ export interface LaunchedProcessSummary {
   launchType: "singleton" | "specified" | "multiton";
   treeHashHex: string;
   entryPath: string;
-  mounts: VfsMountInfo[];
+  mounts: FsMountInfo[];
   capabilities: string[];
   httpHosts: string[];
 }
@@ -310,7 +310,7 @@ export interface WatchEvent {
   seq: number;
 }
 
-export interface VfsWatchEvent {
+export interface FsWatchEvent {
   pid: number;
   watchId: string;
   path: string;
@@ -341,7 +341,7 @@ export interface ServiceBusDirective {
 
 export interface WatchBatch {
   events: WatchEvent[];
-  vfsWatchEvents?: VfsWatchEvent[];
+  fsWatchEvents?: FsWatchEvent[];
   serviceEvents: ServiceEvent[];
   serviceDirectives: ServiceBusDirective[];
   nextCursor: number;
@@ -381,7 +381,7 @@ export interface PermissionCommitInfo {
   handle: PickedHandleInfo | null;
   updates: Array<{
     pid: number;
-    mounts: VfsMountInfo[];
+    mounts: FsMountInfo[];
     capabilities: string[];
   }>;
 }
@@ -619,7 +619,7 @@ export interface HostBridge {
   }): Promise<{
     status: "granted" | "cancelled" | "unsupported";
     handles: PickedHandleInfo[];
-    mounts: VfsMountInfo[];
+    mounts: FsMountInfo[];
   }>;
   closeNativeSurface?(nodeId: number, pid: number): Promise<void>;
   pushNativeEvent?(

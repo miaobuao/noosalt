@@ -1,9 +1,9 @@
 use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
-use space_vfs::{VfsBackend, VfsError, VfsPath};
+use space_fs::{FsBackend, FsError, FsPath};
 
 use super::manifest::{CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, validate_package_id};
-use crate::vfs::LocalFsBackend;
+use crate::fs::LocalFsBackend;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BindingScope {
@@ -27,12 +27,12 @@ impl BindingScopeTarget {
         }
     }
 
-    fn local_path(self) -> Result<VfsPath, VfsError> {
+    fn local_path(self) -> Result<FsPath, FsError> {
         match self {
-            Self::Global => VfsPath::parse("/etc/bindings.json"),
+            Self::Global => FsPath::parse("/etc/bindings.json"),
             Self::Space(space) => {
                 let space_hex = hex::encode(space.as_bytes());
-                VfsPath::parse(&format!("/etc/spaces/{space_hex}/bindings.json"))
+                FsPath::parse(&format!("/etc/spaces/{space_hex}/bindings.json"))
             }
         }
     }
@@ -83,10 +83,7 @@ struct BindingsDoc {
     pub bindings: Vec<StoredBinding>,
 }
 
-async fn read_local_doc(
-    local_fs: &LocalFsBackend,
-    path: &VfsPath,
-) -> Result<BindingsDoc, VfsError> {
+async fn read_local_doc(local_fs: &LocalFsBackend, path: &FsPath) -> Result<BindingsDoc, FsError> {
     local_fs
         .read_versioned_json(path, "corrupt bindings table")
         .await
@@ -94,16 +91,16 @@ async fn read_local_doc(
 
 async fn write_local_doc(
     local_fs: &LocalFsBackend,
-    path: &VfsPath,
+    path: &FsPath,
     doc: &BindingsDoc,
-) -> Result<(), VfsError> {
+) -> Result<(), FsError> {
     local_fs.write_versioned_json(path, doc).await
 }
 
-pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> Result<String, VfsError> {
+pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> Result<String, FsError> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
-        return Err(VfsError::InvalidInput(
+        return Err(FsError::InvalidInput(
             "binding key must not be empty".into(),
         ));
     }
@@ -116,7 +113,7 @@ pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> Result<String
                 || ext.contains('\\')
                 || ext.chars().any(char::is_whitespace)
             {
-                return Err(VfsError::InvalidInput(format!(
+                return Err(FsError::InvalidInput(format!(
                     "invalid extension binding key '{raw}'"
                 )));
             }
@@ -149,7 +146,7 @@ pub async fn set_binding(
     target_package_id: &str,
     target_source_space_hex: Option<String>,
     target_unit_id: Option<String>,
-) -> Result<(), VfsError> {
+) -> Result<(), FsError> {
     let norm_key = normalize_binding_key(match_kind, key)?;
     validate_package_id(target_package_id)?;
     let unit_id = target_unit_id
@@ -192,7 +189,7 @@ pub async fn clear_binding(
     scope: BindingScope,
     match_kind: BindingMatchKind,
     key: &str,
-) -> Result<(), VfsError> {
+) -> Result<(), FsError> {
     let norm_key = normalize_binding_key(match_kind, key)?;
     let path = BindingScopeTarget::from_scope(scope, space).local_path()?;
     let mut doc = read_local_doc(local_fs, &path).await?;
@@ -219,7 +216,7 @@ pub async fn clear_binding(
 pub async fn list_bindings(
     local_fs: &LocalFsBackend,
     space: SpaceId,
-) -> Result<Vec<BindingEntry>, VfsError> {
+) -> Result<Vec<BindingEntry>, FsError> {
     let space_doc =
         read_local_doc(local_fs, &BindingScopeTarget::Space(space).local_path()?).await?;
     let global_doc = read_local_doc(local_fs, &BindingScopeTarget::Global.local_path()?).await?;
@@ -298,7 +295,7 @@ pub async fn purge_global_bindings_for_package(
     local_fs: &LocalFsBackend,
     package_id: &str,
     source_space_hex: Option<&str>,
-) -> Result<(), VfsError> {
+) -> Result<(), FsError> {
     let local_path = BindingScopeTarget::Global.local_path()?;
     let mut local_doc = read_local_doc(local_fs, &local_path).await?;
     if mark_matching_tombstones(&mut local_doc, package_id, source_space_hex) {
@@ -311,11 +308,11 @@ pub(crate) async fn purge_all_space_bindings_for_package(
     local_fs: &LocalFsBackend,
     package_id: &str,
     source_space_hex: Option<&str>,
-) -> Result<(), VfsError> {
-    let spaces_dir = VfsPath::parse("/etc/spaces")?;
+) -> Result<(), FsError> {
+    let spaces_dir = FsPath::parse("/etc/spaces")?;
     let entries = match local_fs.readdir(&spaces_dir).await {
         Ok(entries) => entries,
-        Err(VfsError::NotFound) => return Ok(()),
+        Err(FsError::NotFound) => return Ok(()),
         Err(e) => return Err(e),
     };
     for entry in entries {

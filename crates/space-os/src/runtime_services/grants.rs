@@ -15,15 +15,15 @@ use std::sync::{Arc, RwLock};
 
 use peer_fabric::{AccessDomainId, ObjectId, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
-use space_vfs::{VfsError, VfsPath, VfsSegment};
+use space_fs::{FsError, FsPath, FsSegment};
 use tokio::sync::Mutex;
 
 use super::kernel_services::{DomainHex, ObjectHex, SpaceHex, UserHex};
 use super::manifest::{
-    GrantedCapability, PackageRef, SpaceMountGrant, UnitSubject, VfsGrant, VfsMountMode,
+    FsGrant, FsMountMode, GrantedCapability, PackageRef, SpaceMountGrant, UnitSubject,
     validate_capability_invariants,
 };
-use crate::vfs::LocalFsBackend;
+use crate::fs::LocalFsBackend;
 
 pub const GRANT_STORE_PATH: &str = "/grants/v1.json";
 const MAX_PENDING_APPROVALS: usize = 128;
@@ -38,11 +38,11 @@ pub enum HttpEndpointScheme {
 }
 
 impl HttpEndpointScheme {
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+    pub fn parse(raw: &str) -> Result<Self, FsError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "http" => Ok(Self::Http),
             "https" => Ok(Self::Https),
-            _ => Err(VfsError::InvalidInput(format!(
+            _ => Err(FsError::InvalidInput(format!(
                 "unsupported http scheme '{raw}'"
             ))),
         }
@@ -69,7 +69,7 @@ impl HttpEndpointGrant {
         scheme: HttpEndpointScheme,
         raw_host: &str,
         port: NonZeroU16,
-    ) -> Result<Self, VfsError> {
+    ) -> Result<Self, FsError> {
         let host = normalize_endpoint_host(raw_host)?;
         Ok(Self { scheme, host, port })
     }
@@ -79,7 +79,7 @@ impl HttpEndpointGrant {
     }
 }
 
-pub fn normalize_endpoint_host(raw: &str) -> Result<String, VfsError> {
+pub fn normalize_endpoint_host(raw: &str) -> Result<String, FsError> {
     let mut host = raw.trim().to_ascii_lowercase();
     if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
         host = host[1..host.len() - 1].to_owned();
@@ -93,7 +93,7 @@ pub fn normalize_endpoint_host(raw: &str) -> Result<String, VfsError> {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
     {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid http endpoint host '{raw}'"
         )));
     }
@@ -109,11 +109,11 @@ pub enum HandleResourceKind {
 }
 
 impl HandleResourceKind {
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+    pub fn parse(raw: &str) -> Result<Self, FsError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "file" => Ok(Self::File),
             "directory" | "dir" => Ok(Self::Directory),
-            _ => Err(VfsError::InvalidInput(format!(
+            _ => Err(FsError::InvalidInput(format!(
                 "invalid handle resource kind '{raw}'"
             ))),
         }
@@ -127,7 +127,7 @@ impl HandleResourceKind {
     }
 }
 
-/// Immutable Space VFS object reference backing a durable `/open/<handle>`.
+/// Immutable Space FS object reference backing a durable `/open/<handle>`.
 /// Survives renames, moves, and cold restarts; fails closed if deleted or ACL-revoked.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ResourceRef {
@@ -142,7 +142,7 @@ pub struct ResourceRef {
 pub struct HandleGrant {
     pub handle_id: String,
     pub resource: ResourceRef,
-    pub mode: VfsMountMode,
+    pub mode: FsMountMode,
     pub display_name: String,
 }
 
@@ -214,7 +214,7 @@ impl GrantState {
     }
 }
 
-/// User-controlled Space binding for a granted `vfs:mount` capability.
+/// User-controlled Space binding for a granted `fs:mount` capability.
 ///
 /// Decouples *which* Space volumes a unit can mount from the path/mode declared in its manifest.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -243,14 +243,14 @@ impl SpaceBinding {
         }
     }
 
-    pub fn from_parts(all: bool, space_hexes: &[String]) -> Result<Self, VfsError> {
+    pub fn from_parts(all: bool, space_hexes: &[String]) -> Result<Self, FsError> {
         if all {
             return Ok(Self::All);
         }
         let mut set = BTreeSet::new();
         for raw in space_hexes {
             let sp = SpaceId::from_hex(raw.trim())
-                .map_err(|_| VfsError::InvalidInput(format!("invalid space hex '{raw}'")))?;
+                .map_err(|_| FsError::InvalidInput(format!("invalid space hex '{raw}'")))?;
             set.insert(sp);
         }
         Ok(Self::Selected(set))
@@ -280,11 +280,11 @@ impl SubjectKey {
         }
     }
 
-    pub fn from_raw(actor: UserId, package_ref_key: &str, unit_id: &str) -> Result<Self, VfsError> {
+    pub fn from_raw(actor: UserId, package_ref_key: &str, unit_id: &str) -> Result<Self, FsError> {
         let pkg = package_ref_key.trim();
         let unit = unit_id.trim();
         if pkg.is_empty() || unit.is_empty() {
-            return Err(VfsError::InvalidInput(
+            return Err(FsError::InvalidInput(
                 "package_ref_key and unit_id must be non-empty".into(),
             ));
         }
@@ -375,10 +375,7 @@ pub fn sanitize_handle_display_name(raw: &str, kind: HandleResourceKind) -> Stri
         .take(MAX_DISPLAY_NAME_BYTES)
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || VfsSegment::parse(trimmed).is_err()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || FsSegment::parse(trimmed).is_err()
     {
         match kind {
             HandleResourceKind::File => "file".to_owned(),
@@ -390,7 +387,7 @@ pub fn sanitize_handle_display_name(raw: &str, kind: HandleResourceKind) -> Stri
 }
 
 /// Validate a handle identifier segment (`/open/<handle_id>`).
-pub fn validate_handle_id(raw: &str) -> Result<String, VfsError> {
+pub fn validate_handle_id(raw: &str) -> Result<String, FsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 64
@@ -398,9 +395,9 @@ pub fn validate_handle_id(raw: &str) -> Result<String, VfsError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
-        return Err(VfsError::InvalidInput(format!("invalid handle id '{raw}'")));
+        return Err(FsError::InvalidInput(format!("invalid handle id '{raw}'")));
     }
-    let _ = VfsSegment::parse(trimmed)?;
+    let _ = FsSegment::parse(trimmed)?;
     Ok(trimmed.to_owned())
 }
 
@@ -500,7 +497,7 @@ struct HandleGrantWire {
     domain_hex: DomainHex,
     object_hex: ObjectHex,
     kind: HandleResourceKind,
-    mode: VfsMountMode,
+    mode: FsMountMode,
     display_name: String,
     state: PersistedStateWire,
 }
@@ -532,7 +529,7 @@ struct PersistedGrantMap {
 }
 
 impl PersistedGrantMap {
-    fn from_wire(wire: GrantStoreDocWire) -> Result<Self, VfsError> {
+    fn from_wire(wire: GrantStoreDocWire) -> Result<Self, FsError> {
         let mut subjects = BTreeMap::new();
         for entry in wire.subjects {
             let actor = entry.actor_hex.into_inner();
@@ -540,15 +537,15 @@ impl PersistedGrantMap {
             let mut snap = SubjectGrantSnapshot::default();
             for cap_wire in entry.capabilities {
                 let cap = GrantedCapability::parse_key(&cap_wire.capability).ok_or_else(|| {
-                    VfsError::InvalidInput(format!(
+                    FsError::InvalidInput(format!(
                         "corrupt grant store capability '{}'",
                         cap_wire.capability
                     ))
                 })?;
                 if let Some(binding_wire) = cap_wire.space_binding {
-                    let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = cap else {
-                        return Err(VfsError::InvalidInput(format!(
-                            "corrupt grant store: non-vfs:mount capability '{}' has spaceBinding",
+                    let GrantedCapability::Fs(FsGrant::Space(ref mount)) = cap else {
+                        return Err(FsError::InvalidInput(format!(
+                            "corrupt grant store: non-fs:mount capability '{}' has spaceBinding",
                             cap_wire.capability
                         )));
                     };
@@ -590,7 +587,7 @@ impl PersistedGrantMap {
         Ok(Self { subjects })
     }
 
-    fn to_wire(&self) -> Result<GrantStoreDocWire, VfsError> {
+    fn to_wire(&self) -> Result<GrantStoreDocWire, FsError> {
         let mut subjects = Vec::new();
         for (key, snap) in &self.subjects {
             if snap.capabilities.is_empty()
@@ -600,14 +597,14 @@ impl PersistedGrantMap {
                 continue;
             }
             let actor = UserId::from_hex(&key.actor_hex)
-                .map_err(|_| VfsError::InvalidInput("invalid subject actor_hex".into()))?;
+                .map_err(|_| FsError::InvalidInput("invalid subject actor_hex".into()))?;
             let capabilities = snap
                 .capabilities
                 .iter()
                 .filter_map(|(cap, st)| {
                     persisted_state_wire(*st).map(|state| {
                         let space_binding = match cap {
-                            GrantedCapability::Vfs(VfsGrant::Space(mount)) => snap
+                            GrantedCapability::Fs(FsGrant::Space(mount)) => snap
                                 .space_bindings
                                 .get(mount)
                                 .map(SpaceBindingWire::from_binding),
@@ -718,7 +715,7 @@ impl GrantStore {
         pid: u64,
         subject: SubjectKey,
         kind: PendingApprovalKind,
-    ) -> Result<PendingHostApproval, VfsError> {
+    ) -> Result<PendingHostApproval, FsError> {
         let seq = self.next_approval_seq.fetch_add(1, Ordering::Relaxed);
         let approval_id = format!("appr_{pid}_{seq}");
         let ticket = PendingHostApproval {
@@ -730,7 +727,7 @@ impl GrantStore {
         let mut guard = self
             .pending_approvals
             .write()
-            .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("approval lock poisoned".into()))?;
         if guard.len() >= MAX_PENDING_APPROVALS
             && let Some(oldest_key) = guard.keys().next().cloned()
         {
@@ -746,16 +743,16 @@ impl GrantStore {
         approval_id: &str,
         expected_pid: u64,
         expected_subject: &SubjectKey,
-    ) -> Result<PendingHostApproval, VfsError> {
+    ) -> Result<PendingHostApproval, FsError> {
         let mut guard = self
             .pending_approvals
             .write()
-            .map_err(|_| VfsError::Backend("approval lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("approval lock poisoned".into()))?;
         let Some(ticket) = guard.remove(approval_id.trim()) else {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         };
         if ticket.pid != expected_pid || &ticket.subject != expected_subject {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(ticket)
     }
@@ -769,7 +766,7 @@ impl GrantStore {
         contract: &str,
         operation: &str,
         params_digest: [u8; 32],
-    ) -> Result<String, VfsError> {
+    ) -> Result<String, FsError> {
         let ticket = self.issue_pending_approval(
             pid,
             subject,
@@ -792,7 +789,7 @@ impl GrantStore {
         expected_contract: &str,
         expected_operation: &str,
         expected_digest: [u8; 32],
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         let ticket = self.take_pending_approval(approval_id, expected_pid, expected_subject)?;
         match ticket.kind {
             PendingApprovalKind::KernelWrite {
@@ -805,7 +802,7 @@ impl GrantStore {
             {
                 Ok(())
             }
-            _ => Err(VfsError::PermissionDenied),
+            _ => Err(FsError::PermissionDenied),
         }
     }
 
@@ -835,8 +832,8 @@ impl GrantStore {
         }
     }
 
-    async fn load_persisted_unlocked(&self) -> Result<PersistedGrantMap, VfsError> {
-        let path = VfsPath::parse(GRANT_STORE_PATH)?;
+    async fn load_persisted_unlocked(&self) -> Result<PersistedGrantMap, FsError> {
+        let path = FsPath::parse(GRANT_STORE_PATH)?;
         let wire: GrantStoreDocWire = self
             .local_fs
             .read_versioned_json(&path, "corrupt grant store")
@@ -844,8 +841,8 @@ impl GrantStore {
         PersistedGrantMap::from_wire(wire)
     }
 
-    async fn save_persisted_unlocked(&self, map: &PersistedGrantMap) -> Result<(), VfsError> {
-        let path = VfsPath::parse(GRANT_STORE_PATH)?;
+    async fn save_persisted_unlocked(&self, map: &PersistedGrantMap) -> Result<(), FsError> {
+        let path = FsPath::parse(GRANT_STORE_PATH)?;
         let wire = map.to_wire()?;
         self.local_fs.write_versioned_json(&path, &wire).await
     }
@@ -855,14 +852,14 @@ impl GrantStore {
         &self,
         subject: &SubjectKey,
         pid: Option<u64>,
-    ) -> Result<SubjectGrantSnapshot, VfsError> {
+    ) -> Result<SubjectGrantSnapshot, FsError> {
         let persisted = self.load_persisted_unlocked().await?;
         let mut out = persisted.subjects.get(subject).cloned().unwrap_or_default();
         if let Some(target_pid) = pid {
             let guard = self
                 .session
                 .read()
-                .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
             for ((p, s, cap), st) in &guard.capabilities {
                 if *p == target_pid && s == subject {
                     out.capabilities.insert(cap.clone(), *st);
@@ -891,7 +888,7 @@ impl GrantStore {
     pub async fn list_for_actor(
         &self,
         actor: UserId,
-    ) -> Result<BTreeMap<SubjectKey, SubjectGrantSnapshot>, VfsError> {
+    ) -> Result<BTreeMap<SubjectKey, SubjectGrantSnapshot>, FsError> {
         let actor_hex = hex::encode(actor.as_bytes());
         let persisted = self.load_persisted_unlocked().await?;
         let mut out: BTreeMap<SubjectKey, SubjectGrantSnapshot> = persisted
@@ -902,7 +899,7 @@ impl GrantStore {
         let guard = self
             .session
             .read()
-            .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
         for ((_, s, cap), st) in &guard.capabilities {
             if s.actor_hex == actor_hex {
                 out.entry(s.clone())
@@ -941,7 +938,7 @@ impl GrantStore {
     /// Mutates a capability grant for `subject`, enforcing `validate_capability_invariants`
     /// across the package's effective capabilities before committing.
     ///
-    /// For `vfs:mount` capabilities, `space_binding` sets or updates the user's `SpaceBinding`
+    /// For `fs:mount` capabilities, `space_binding` sets or updates the user's `SpaceBinding`
     /// (`All | Selected`). When `space_binding` is `None` on a grant, any existing binding is
     /// preserved (defaulting to `SpaceBinding::All` if none existed yet).
     pub async fn set_capability_grant(
@@ -952,12 +949,12 @@ impl GrantStore {
         session_pid: Option<u64>,
         package_effective_caps: &BTreeSet<GrantedCapability>,
         space_binding: Option<SpaceBinding>,
-    ) -> Result<GrantState, VfsError> {
+    ) -> Result<GrantState, FsError> {
         if space_binding.is_some()
-            && !matches!(capability, GrantedCapability::Vfs(VfsGrant::Space(_)))
+            && !matches!(capability, GrantedCapability::Fs(FsGrant::Space(_)))
         {
-            return Err(VfsError::InvalidInput(
-                "space_binding is only valid for vfs:mount capabilities".into(),
+            return Err(FsError::InvalidInput(
+                "space_binding is only valid for fs:mount capabilities".into(),
             ));
         }
         if matches!(
@@ -972,7 +969,7 @@ impl GrantStore {
         match decision {
             HostGrantDecision::GrantSession => {
                 let pid = session_pid.ok_or_else(|| {
-                    VfsError::InvalidInput("session grant requires active pid".into())
+                    FsError::InvalidInput("session grant requires active pid".into())
                 })?;
                 let state = GrantState::Granted {
                     persistence: GrantPersistence::Session { pid },
@@ -980,8 +977,8 @@ impl GrantStore {
                 let mut guard = self
                     .session
                     .write()
-                    .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
-                if let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = capability
+                    .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
+                if let GrantedCapability::Fs(FsGrant::Space(ref mount)) = capability
                     && let Some(binding) = space_binding
                 {
                     guard
@@ -1009,11 +1006,11 @@ impl GrantStore {
                     let mut guard = self
                         .session
                         .write()
-                        .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                        .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
                     guard
                         .capabilities
                         .retain(|(_, s, c), _| !(s == subject && c == &capability));
-                    if let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = capability {
+                    if let GrantedCapability::Fs(FsGrant::Space(ref mount)) = capability {
                         guard
                             .space_bindings
                             .retain(|(_, s, m), _| !(s == subject && m == mount));
@@ -1022,7 +1019,7 @@ impl GrantStore {
                 let _lock = self.io_lock.lock().await;
                 let mut map = self.load_persisted_unlocked().await?;
                 let entry = map.subjects.entry(subject.clone()).or_default();
-                if let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = capability {
+                if let GrantedCapability::Fs(FsGrant::Space(ref mount)) = capability {
                     if matches!(decision, HostGrantDecision::Deny) {
                         entry.space_bindings.remove(mount);
                     } else if let Some(binding) = space_binding {
@@ -1041,7 +1038,7 @@ impl GrantStore {
         &self,
         subject: &SubjectKey,
         bindings: &BTreeMap<SpaceMountGrant, SpaceBinding>,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         if bindings.is_empty() {
             return Ok(());
         }
@@ -1051,7 +1048,7 @@ impl GrantStore {
         for (mount, binding) in bindings {
             entry
                 .capabilities
-                .entry(GrantedCapability::Vfs(VfsGrant::Space(mount.clone())))
+                .entry(GrantedCapability::Fs(FsGrant::Space(mount.clone())))
                 .or_insert(GrantState::Granted {
                     persistence: GrantPersistence::Persistent,
                 });
@@ -1067,11 +1064,11 @@ impl GrantStore {
         endpoint: HttpEndpointGrant,
         decision: HostGrantDecision,
         session_pid: Option<u64>,
-    ) -> Result<GrantState, VfsError> {
+    ) -> Result<GrantState, FsError> {
         match decision {
             HostGrantDecision::GrantSession => {
                 let pid = session_pid.ok_or_else(|| {
-                    VfsError::InvalidInput("session http grant requires active pid".into())
+                    FsError::InvalidInput("session http grant requires active pid".into())
                 })?;
                 let state = GrantState::Granted {
                     persistence: GrantPersistence::Session { pid },
@@ -1079,7 +1076,7 @@ impl GrantStore {
                 let mut guard = self
                     .session
                     .write()
-                    .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                    .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
                 guard
                     .http_endpoints
                     .insert((pid, subject.clone(), endpoint), state);
@@ -1100,7 +1097,7 @@ impl GrantStore {
                     let mut guard = self
                         .session
                         .write()
-                        .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                        .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
                     guard
                         .http_endpoints
                         .retain(|(_, s, ep), _| !(s == subject && ep == &endpoint));
@@ -1128,13 +1125,13 @@ impl GrantStore {
         subject: &SubjectKey,
         raw_host: &str,
         port: u16,
-    ) -> Result<bool, VfsError> {
+    ) -> Result<bool, FsError> {
         let host = normalize_endpoint_host(raw_host)?;
         let mut removed = {
             let mut guard = self
                 .session
                 .write()
-                .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
             let before = guard.http_endpoints.len();
             guard.http_endpoints.retain(|(_, s, ep), _| {
                 !(s == subject && ep.host == host && ep.port.get() == port)
@@ -1163,12 +1160,12 @@ impl GrantStore {
         grant: HandleGrant,
         decision: HostGrantDecision,
         session_pid: Option<u64>,
-    ) -> Result<GrantState, VfsError> {
+    ) -> Result<GrantState, FsError> {
         let handle_id = validate_handle_id(&grant.handle_id)?;
         match decision {
             HostGrantDecision::GrantSession => {
                 let pid = session_pid.ok_or_else(|| {
-                    VfsError::InvalidInput("session handle grant requires active pid".into())
+                    FsError::InvalidInput("session handle grant requires active pid".into())
                 })?;
                 let state = GrantState::Granted {
                     persistence: GrantPersistence::Session { pid },
@@ -1176,7 +1173,7 @@ impl GrantStore {
                 let mut guard = self
                     .session
                     .write()
-                    .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                    .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
                 guard
                     .handles
                     .insert((pid, subject.clone(), handle_id), (grant, state));
@@ -1197,7 +1194,7 @@ impl GrantStore {
                     let mut guard = self
                         .session
                         .write()
-                        .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                        .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
                     guard
                         .handles
                         .retain(|(_, s, h), _| !(s == subject && h == &handle_id));
@@ -1223,7 +1220,7 @@ impl GrantStore {
         raw_handle_id: &str,
         decision: HostGrantDecision,
         session_pid: Option<u64>,
-    ) -> Result<Option<(HandleGrant, GrantState)>, VfsError> {
+    ) -> Result<Option<(HandleGrant, GrantState)>, FsError> {
         let handle_id = validate_handle_id(raw_handle_id)?;
         let existing = self
             .snapshot_for_subject(subject, session_pid)
@@ -1245,14 +1242,14 @@ impl GrantStore {
         &self,
         actor: UserId,
         package_ref: &PackageRef,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         let actor_hex = hex::encode(actor.as_bytes());
         let pkg_key = package_ref.canonical_key();
         {
             let mut guard = self
                 .session
                 .write()
-                .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
             guard
                 .capabilities
                 .retain(|(_, s, _), _| !(s.actor_hex == actor_hex && s.package_ref_key == pkg_key));
@@ -1290,7 +1287,7 @@ mod tests {
         DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
     };
     use peer_fabric::{FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
-    use space_vfs::VfsBackend;
+    use space_fs::FsBackend;
 
     use super::*;
     use crate::runtime_services::manifest::{HttpHostPattern, IoGrant, KernelContract};
@@ -1372,15 +1369,15 @@ mod tests {
             })
         );
 
-        // Version 2 fails closed with VfsError::VersionTooNew (never silently overwritten!).
-        let path = VfsPath::parse(GRANT_STORE_PATH).expect("path");
+        // Version 2 fails closed with FsError::VersionTooNew (never silently overwritten!).
+        let path = FsPath::parse(GRANT_STORE_PATH).expect("path");
         local_fs
             .write(&path, br#"{"schema_version":2,"subjects":[]}"#)
             .await
             .expect("write v2");
         assert!(matches!(
             reopened.snapshot_for_subject(&subject, None).await,
-            Err(VfsError::VersionTooNew {
+            Err(FsError::VersionTooNew {
                 found: Some(f),
                 supported: s
             }) if f.get() == 2 && s.get() == 1
@@ -1389,7 +1386,7 @@ mod tests {
             reopened
                 .set_http_endpoint_grant(&subject, ep.clone(), HostGrantDecision::Deny, None)
                 .await,
-            Err(VfsError::VersionTooNew {
+            Err(FsError::VersionTooNew {
                 found: Some(f),
                 supported: s
             }) if f.get() == 2 && s.get() == 1
@@ -1402,7 +1399,7 @@ mod tests {
             .expect("write v0");
         assert!(matches!(
             reopened.snapshot_for_subject(&subject, None).await,
-            Err(VfsError::Backend(_))
+            Err(FsError::Backend(_))
         ));
         local_fs
             .write(&path, br#"{not-json"#)
@@ -1410,7 +1407,7 @@ mod tests {
             .expect("write corrupt");
         assert!(matches!(
             reopened.snapshot_for_subject(&subject, None).await,
-            Err(VfsError::Backend(_))
+            Err(FsError::Backend(_))
         ));
     }
 
@@ -1426,10 +1423,9 @@ mod tests {
         });
 
         let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
-        let data_mount =
-            SpaceMountGrant::new(VfsPath::parse("/data").expect("p"), VfsMountMode::Rw);
-        let data_cap = GrantedCapability::Vfs(VfsGrant::Space(data_mount.clone()));
-        let root_ro = GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Ro);
+        let data_mount = SpaceMountGrant::new(FsPath::parse("/data").expect("p"), FsMountMode::Rw);
+        let data_cap = GrantedCapability::Fs(FsGrant::Space(data_mount.clone()));
+        let root_ro = GrantedCapability::fs_space(FsPath::root(), FsMountMode::Ro);
         let wm = GrantedCapability::kernel_srv(KernelContract::Wm);
 
         // Agent / sync app combining `/data` + `io:http:*` is allowed with explicit SpaceBinding.
@@ -1444,7 +1440,7 @@ mod tests {
                 Some(SpaceBinding::selected_single(space)),
             )
             .await
-            .expect("vfs:mount + io:http allowed with SpaceBinding");
+            .expect("fs:mount + io:http allowed with SpaceBinding");
         let snap_after_bind = store
             .snapshot_for_subject(&subject, None)
             .await
@@ -1495,7 +1491,7 @@ mod tests {
         let handle = HandleGrant {
             handle_id: handle_id.clone(),
             resource: res,
-            mode: VfsMountMode::Rw,
+            mode: FsMountMode::Rw,
             display_name: "project".to_owned(),
         };
         store

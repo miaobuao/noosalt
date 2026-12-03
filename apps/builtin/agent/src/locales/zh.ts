@@ -167,7 +167,7 @@ export const zh: AgentMessages = {
   settingsTabModels: "AI 模型",
   settingsTabMcp: "MCP 服务",
   refreshCatalogTooltip: "刷新模型列表数据",
-  keysEncryptedVfsHint: "端到端加密保存",
+  keysEncryptedFsHint: "端到端加密保存",
   closeLabel: "返回",
   deleteLabel: "删除",
   enabledLabel: "启用",

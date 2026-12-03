@@ -7,7 +7,7 @@ use peer_fabric::{
     EphemeralChannel, FabricDataPlane, MAX_DIRECT_STREAM_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
-use space_vfs::VfsPath;
+use space_fs::FsPath;
 use tokio::sync::Semaphore;
 
 use super::wire::{ServiceBusEventWire, ServiceConnectionRecord, encode_event_wire};
@@ -19,7 +19,7 @@ use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::kernel_services::{NonEmptyStr, decode_params, ok_typed};
 use crate::runtime_services::manifest::SRV_STREAM;
 use crate::runtime_services::model::{ServiceCallResponse, ServiceEvent};
-use crate::runtime_services::process::{ProcessManager, VfsPathAnchor};
+use crate::runtime_services::process::{FsPathAnchor, ProcessManager};
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,7 +137,7 @@ struct StreamReaderContext {
     pid: u64,
     connection_id: String,
     stream_id: String,
-    anchor: VfsPathAnchor,
+    anchor: FsPathAnchor,
     handle: Arc<DirectStreamHandle>,
     credits: Arc<Semaphore>,
 }
@@ -235,15 +235,15 @@ pub(super) async fn handle_stream_call(
             let p: StreamListenParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_stream(conn.pid)
-                .map_err(|e| ClientError::from_vfs("stream.listen", &e))?;
+                .map_err(|e| ClientError::from_fs("stream.listen", &e))?;
             let channel = EphemeralChannel::new(p.channel.into_inner())
                 .map_err(|_| ClientError::invalid_input("invalid stream channel name"))?;
-            let vfs_path = VfsPath::parse(p.path.as_str())
-                .map_err(|e| ClientError::from_vfs("stream.listen path", &e))?;
+            let fs_path = FsPath::parse(p.path.as_str())
+                .map_err(|e| ClientError::from_fs("stream.listen path", &e))?;
             let anchor = proc_ref
-                .resolve_path_anchor(&vfs_path, false, false)
+                .resolve_path_anchor(&fs_path, false, false)
                 .await
-                .map_err(|e| ClientError::from_vfs("stream.listen anchor", &e))?;
+                .map_err(|e| ClientError::from_fs("stream.listen anchor", &e))?;
             let domain = anchor.domain();
             let object = anchor
                 .primary_object()
@@ -284,7 +284,7 @@ pub(super) async fn handle_stream_call(
             let unregister = listener.unregister_handle();
 
             let listener_id = service_bus.alloc_ephemeral_id(fabric, "lst");
-            let path_str = anchor.vfs_path.as_str().to_owned();
+            let path_str = anchor.fs_path.as_str().to_owned();
             let channel_str = channel.as_str().to_owned();
 
             let sb_accept = Arc::clone(service_bus);
@@ -375,7 +375,7 @@ pub(super) async fn handle_stream_call(
                         event_json: encode_event_wire(&ServiceBusEventWire::StreamIncoming {
                             listener_id: &listener_id_accept,
                             stream_id: &stream_id,
-                            path: anchor_accept.vfs_path.as_str(),
+                            path: anchor_accept.fs_path.as_str(),
                             channel: &channel_accept,
                             mode: stream_mode_str(mode),
                             peer_user_hex,
@@ -437,18 +437,18 @@ pub(super) async fn handle_stream_call(
             let p: StreamOpenParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_stream(conn.pid)
-                .map_err(|e| ClientError::from_vfs("stream.open", &e))?;
+                .map_err(|e| ClientError::from_fs("stream.open", &e))?;
             let peer = parse_endpoint_hex(p.peer_endpoint_hex.as_str())?;
             let channel = EphemeralChannel::new(p.channel.into_inner())
                 .map_err(|_| ClientError::invalid_input("invalid stream channel name"))?;
-            let vfs_path = VfsPath::parse(p.path.as_str())
-                .map_err(|e| ClientError::from_vfs("stream.open path", &e))?;
+            let fs_path = FsPath::parse(p.path.as_str())
+                .map_err(|e| ClientError::from_fs("stream.open path", &e))?;
             let mode: DirectStreamMode = p.mode.into();
             let require_writable = mode == DirectStreamMode::Write;
             let anchor = proc_ref
-                .resolve_path_anchor(&vfs_path, require_writable, false)
+                .resolve_path_anchor(&fs_path, require_writable, false)
                 .await
-                .map_err(|e| ClientError::from_vfs("stream.open anchor", &e))?;
+                .map_err(|e| ClientError::from_fs("stream.open anchor", &e))?;
             let domain = anchor.domain();
             let object = anchor
                 .primary_object()
@@ -510,7 +510,7 @@ pub(super) async fn handle_stream_call(
             let peer_user_hex = hex::encode(handle.peer_device().user.as_bytes());
             let peer_device_hex = hex::encode(handle.peer_device().device.as_bytes());
             let peer_endpoint_hex = hex::encode(handle.peer_endpoint().as_bytes());
-            let path_str = anchor.vfs_path.as_str().to_owned();
+            let path_str = anchor.fs_path.as_str().to_owned();
             let channel_str = channel.as_str().to_owned();
             let credits = Arc::new(Semaphore::new(INITIAL_STREAM_CREDITS));
 
@@ -584,7 +584,7 @@ pub(super) async fn handle_stream_call(
             let p: StreamSendParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_stream(conn.pid)
-                .map_err(|e| ClientError::from_vfs("stream.send", &e))?;
+                .map_err(|e| ClientError::from_fs("stream.send", &e))?;
             let payload = binary_payload.unwrap_or_default();
             if payload.len() > MAX_DIRECT_STREAM_FRAME_BYTES {
                 return Err(ClientError::invalid_input(format!(
@@ -630,7 +630,7 @@ pub(super) async fn handle_stream_call(
             let p: StreamAckParams = decode_params(params_json)?;
             let _ = pm
                 .ensure_stream(conn.pid)
-                .map_err(|e| ClientError::from_vfs("stream.ack", &e))?;
+                .map_err(|e| ClientError::from_fs("stream.ack", &e))?;
             // Perform headroom check + permit addition atomically under the service bus lock so
             // concurrent `stream.ack` calls cannot inflate credits beyond `MAX_STREAM_CREDITS`.
             let credited = {

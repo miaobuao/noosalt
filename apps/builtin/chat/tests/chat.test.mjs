@@ -254,7 +254,7 @@ test("pagination clamping, chronological sorting, GB formatting, and receipt wat
   );
 });
 
-function createMemoryChatVfs(authorUserHex = "aa".repeat(32)) {
+function createMemoryChatFs(authorUserHex = "aa".repeat(32)) {
   const dirs = new Set(["/var", "/space"]);
   const files = new Map();
   const logs = new Map();
@@ -320,100 +320,102 @@ function createMemoryChatVfs(authorUserHex = "aa".repeat(32)) {
         throw new Error(`NotFound: ${path}`);
       }
     },
-    async createLog(path) {
-      if (!logs.has(path)) logs.set(path, []);
-    },
-    async appendLog(path, content) {
-      const list = logs.get(path);
-      if (!list) throw new Error(`NotFound: ${path}`);
-      const id = String(++seq).padStart(64, "a");
-      const body = typeof content === "string" ? encoder.encode(content) : new Uint8Array(content);
-      const ev = {
-        subkeyOwnerHex: authorUserHex,
-        subkeyNonceHex: String(seq).padStart(32, "0"),
-        subkeyIdHex: id,
-        authorUserHex,
-        latestCausalHeight: seq,
-        latestRecordHex: id,
-        activeRecordHexes: [id],
-        body,
-        redacted: false,
-        hasConflict: false,
-      };
-      list.push(ev);
-      return ev;
-    },
-    async mutateLog(path, ownerHex, nonceHex, parentRecordHexes, op) {
-      const list = logs.get(path);
-      if (!list) throw new Error(`NotFound: ${path}`);
-      const idx = list.findIndex(
-        (e) => e.subkeyOwnerHex === ownerHex && e.subkeyNonceHex === nonceHex,
-      );
-      if (idx === -1) throw new Error(`NotFound: subkey ${ownerHex}/${nonceHex}`);
-      const existing = list[idx];
-      const expectedParents = new Set(existing.activeRecordHexes);
-      const stale =
-        parentRecordHexes.length !== expectedParents.size ||
-        parentRecordHexes.some((p) => !expectedParents.has(p));
-      if (stale) {
-        const err = new Error("Conflict: stale parent tips");
-        err.code = "Conflict";
-        throw err;
-      }
-      const newRecordHex = String(++seq).padStart(64, "b");
-      if (op.kind === "Redact") {
-        list[idx] = {
-          ...existing,
-          latestRecordHex: newRecordHex,
-          activeRecordHexes: [newRecordHex],
-          body: new Uint8Array(0),
-          redacted: true,
-        };
-      } else {
-        list[idx] = {
-          ...existing,
-          latestRecordHex: newRecordHex,
-          activeRecordHexes: [newRecordHex],
-          body: typeof op.body === "string" ? encoder.encode(op.body) : new Uint8Array(op.body),
+    log: {
+      async create(path) {
+        if (!logs.has(path)) logs.set(path, []);
+      },
+      async append(path, content) {
+        const list = logs.get(path);
+        if (!list) throw new Error(`NotFound: ${path}`);
+        const id = String(++seq).padStart(64, "a");
+        const body = typeof content === "string" ? encoder.encode(content) : new Uint8Array(content);
+        const ev = {
+          subkeyOwnerHex: authorUserHex,
+          subkeyNonceHex: String(seq).padStart(32, "0"),
+          subkeyIdHex: id,
+          authorUserHex,
+          latestCausalHeight: seq,
+          latestRecordHex: id,
+          activeRecordHexes: [id],
+          body,
           redacted: false,
+          hasConflict: false,
         };
-      }
-      return newRecordHex;
-    },
-    async readLog(path, opts = {}) {
-      const list = logs.get(path) ?? [];
-      const limit = Math.max(1, opts.limit ?? 50);
-      if (opts.direction === "Backward") {
-        const rev = [...list].reverse();
+        list.push(ev);
+        return ev;
+      },
+      async mutate(path, ownerHex, nonceHex, parentRecordHexes, op) {
+        const list = logs.get(path);
+        if (!list) throw new Error(`NotFound: ${path}`);
+        const idx = list.findIndex(
+          (e) => e.subkeyOwnerHex === ownerHex && e.subkeyNonceHex === nonceHex,
+        );
+        if (idx === -1) throw new Error(`NotFound: subkey ${ownerHex}/${nonceHex}`);
+        const existing = list[idx];
+        const expectedParents = new Set(existing.activeRecordHexes);
+        const stale =
+          parentRecordHexes.length !== expectedParents.size ||
+          parentRecordHexes.some((p) => !expectedParents.has(p));
+        if (stale) {
+          const err = new Error("Conflict: stale parent tips");
+          err.code = "Conflict";
+          throw err;
+        }
+        const newRecordHex = String(++seq).padStart(64, "b");
+        if (op.kind === "Redact") {
+          list[idx] = {
+            ...existing,
+            latestRecordHex: newRecordHex,
+            activeRecordHexes: [newRecordHex],
+            body: new Uint8Array(0),
+            redacted: true,
+          };
+        } else {
+          list[idx] = {
+            ...existing,
+            latestRecordHex: newRecordHex,
+            activeRecordHexes: [newRecordHex],
+            body: typeof op.body === "string" ? encoder.encode(op.body) : new Uint8Array(op.body),
+            redacted: false,
+          };
+        }
+        return newRecordHex;
+      },
+      async read(path, opts = {}) {
+        const list = logs.get(path) ?? [];
+        const limit = Math.max(1, opts.limit ?? 50);
+        if (opts.direction === "Backward") {
+          const rev = [...list].reverse();
+          const start = opts.cursor
+            ? (() => {
+                const idx = rev.findIndex(
+                  (e) => e.subkeyIdHex === opts.cursor || e.latestRecordHex === opts.cursor,
+                );
+                return idx >= 0 ? idx + 1 : 0;
+              })()
+            : 0;
+          const slice = rev.slice(start, start + limit);
+          const hasMore = start + slice.length < rev.length;
+          return {
+            events: slice,
+            nextCursor: hasMore ? (slice[slice.length - 1]?.subkeyIdHex ?? null) : null,
+          };
+        }
         const start = opts.cursor
           ? (() => {
-              const idx = rev.findIndex(
+              const idx = list.findIndex(
                 (e) => e.subkeyIdHex === opts.cursor || e.latestRecordHex === opts.cursor,
               );
               return idx >= 0 ? idx + 1 : 0;
             })()
           : 0;
-        const slice = rev.slice(start, start + limit);
-        const hasMore = start + slice.length < rev.length;
+        const slice = list.slice(start, start + limit);
+        const hasMore = start + slice.length < list.length;
         return {
           events: slice,
           nextCursor: hasMore ? (slice[slice.length - 1]?.subkeyIdHex ?? null) : null,
         };
-      }
-      const start = opts.cursor
-        ? (() => {
-            const idx = list.findIndex(
-              (e) => e.subkeyIdHex === opts.cursor || e.latestRecordHex === opts.cursor,
-            );
-            return idx >= 0 ? idx + 1 : 0;
-          })()
-        : 0;
-      const slice = list.slice(start, start + limit);
-      const hasMore = start + slice.length < list.length;
-      return {
-        events: slice,
-        nextCursor: hasMore ? (slice[slice.length - 1]?.subkeyIdHex ?? null) : null,
-      };
+      },
     },
   };
 }
@@ -422,7 +424,7 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
   const alice = "aa".repeat(32);
   const bob = "bb".repeat(32);
   const spaceHex = "11".repeat(32);
-  const vfs = createMemoryChatVfs(alice);
+  const fs = createMemoryChatFs(alice);
   const childDomains = new Map();
   let childSeq = 1;
 
@@ -438,7 +440,7 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
       if (method === "createChild") {
         const domainHex = String(childSeq++).padStart(64, "d");
         const mountPoint = `/domains/${domainHex}`;
-        vfs.dirs.add(mountPoint);
+        fs.dirs.add(mountPoint);
         const snap = {
           domainHex,
           parentDomainHex: spaceHex,
@@ -471,7 +473,7 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
 
   // Auto-creates #general on first list
   const initial = await listAllConversations({
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     canWriteSpace: true,
@@ -482,25 +484,25 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
 
   // Create custom Space channel & append message to AppendLog
   const eng = await createSpaceChannel({
-    vfs,
+    fs,
     spaceHex,
     rawTitle: "engineering",
     members,
   });
   assert.equal(eng.conversationId, "channel:engineering");
-  const sent = await appendConversationMessage(vfs, eng, {
+  const sent = await appendConversationMessage(fs, eng, {
     clientMessageId: "m_eng_1",
     body: "hello pure user-space chat",
   });
   assert.equal(sent.messageId, "m_eng_1");
-  const engMsgs = await listConversationMessages(vfs, eng, 50);
+  const engMsgs = await listConversationMessages(fs, eng, 50);
   assert.equal(engMsgs.length, 1);
   assert.equal(engMsgs[0].content.kind, "text");
   assert.equal(engMsgs[0].content.body, "hello pure user-space chat");
 
   // Create private child-domain DM & write read receipt
   const dm = await createPrivateConversation({
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     kind: "Dm",
@@ -508,18 +510,18 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
   });
   assert.equal(dm.kind, "Dm");
   assert.ok(dm.rootPath.startsWith("/domains/"));
-  await appendConversationMessage(vfs, dm, {
+  await appendConversationMessage(fs, dm, {
     clientMessageId: "m_dm_1",
     body: "secret dm",
   });
-  await writeConversationReadReceipt(vfs, dm, bob, "m_dm_1", 12345);
-  const receipts = await readConversationReceipts(vfs, dm);
+  await writeConversationReadReceipt(fs, dm, bob, "m_dm_1", 12345);
+  const receipts = await readConversationReceipts(fs, dm);
   assert.equal(receipts.read.length, 1);
   assert.equal(receipts.read[0].userHex, bob);
   assert.equal(receipts.read[0].upToMessageId, "m_dm_1");
 
   const reloaded = await listAllConversations({
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     canWriteSpace: true,
@@ -529,7 +531,7 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
 });
 
 test("listDirectMessageSpaces aggregates 2-member Root Spaces as sovereign 1:1 DMs", async () => {
-  const vfs = createMemoryChatVfs();
+  const fs = createMemoryChatFs();
   const alice = "1".repeat(64);
   const bob = "2".repeat(64);
   const carol = "3".repeat(64);
@@ -538,7 +540,7 @@ test("listDirectMessageSpaces aggregates 2-member Root Spaces as sovereign 1:1 D
   const teamSpaceHex = "c".repeat(64);
 
   const dmSpaces = await listDirectMessageSpaces({
-    vfs,
+    fs,
     spaces: [
       {
         spaceHex: personalHex,
@@ -591,18 +593,18 @@ test("listDirectMessageSpaces aggregates 2-member Root Spaces as sovereign 1:1 D
 });
 
 test("draftStore isolates per-conversation drafts across DM and channel and survives reload", async () => {
-  const vfs = createMemoryChatVfs();
+  const fs = createMemoryChatFs();
   const dmId = "priv:deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd";
   const channelId = "channel:general";
 
-  const initial = await loadAllPersistedDrafts(vfs);
+  const initial = await loadAllPersistedDrafts(fs);
   assert.deepEqual(initial, { composerByConv: {}, failedDrafts: [] });
 
   const privateBytes = new Uint8Array(25);
   for (let i = 0; i < privateBytes.length; i += 1) privateBytes[i] = i + 1;
 
   await saveComposerDraft(
-    vfs,
+    fs,
     dmId,
     {
       text: "top secret dm text",
@@ -610,9 +612,9 @@ test("draftStore isolates per-conversation drafts across DM and channel and surv
     },
     10,
   );
-  await saveComposerDraft(vfs, channelId, { text: "public hello", attachment: { kind: "none" } }, 10);
+  await saveComposerDraft(fs, channelId, { text: "public hello", attachment: { kind: "none" } }, 10);
 
-  const reloaded = await loadAllPersistedDrafts(vfs);
+  const reloaded = await loadAllPersistedDrafts(fs);
   assert.equal(reloaded.composerByConv[dmId]?.text, "top secret dm text");
   assert.equal(reloaded.composerByConv[dmId]?.attachment.kind, "ready");
   assert.deepEqual(reloaded.composerByConv[dmId]?.attachment.file.bytes, privateBytes);
@@ -620,35 +622,35 @@ test("draftStore isolates per-conversation drafts across DM and channel and surv
   assert.equal(hasDraftContent(reloaded.composerByConv[dmId]), true);
   assert.equal(hasDraftContent({ text: "   ", attachment: { kind: "none" } }), false);
 
-  await saveComposerDraft(vfs, dmId, { text: "text only now", attachment: { kind: "none" } }, 10);
+  await saveComposerDraft(fs, dmId, { text: "text only now", attachment: { kind: "none" } }, 10);
   assert.equal(
-    Array.from(vfs.files.keys()).some((k) => k.includes(".part.")),
+    Array.from(fs.files.keys()).some((k) => k.includes(".part.")),
     false,
   );
 
-  await deleteComposerDraft(vfs, dmId);
-  const afterSend = await loadAllPersistedDrafts(vfs);
+  await deleteComposerDraft(fs, dmId);
+  const afterSend = await loadAllPersistedDrafts(fs);
   assert.equal(afterSend.composerByConv[dmId], undefined);
   assert.equal(afterSend.composerByConv[channelId]?.text, "public hello");
 });
 
 test("draftStore persists failed outgoing drafts with attachments, reconciles interrupted send transitions, and flags corrupt attachments", async () => {
-  const baseVfs = createMemoryChatVfs();
+  const baseFs = createMemoryChatFs();
   const convId = "priv:recovery_boundaries";
   const origBytes = new Uint8Array([1, 2, 3, 4]);
   await saveComposerDraft(
-    baseVfs,
+    baseFs,
     convId,
     { text: "v1", attachment: { kind: "ready", file: { name: "v1.bin", bytes: origBytes } } },
     2,
   );
-  await baseVfs.writeText(`${DRAFTS_DIR}/d_corrupt.json`, "{not valid json");
+  await baseFs.writeText(`${DRAFTS_DIR}/d_corrupt.json`, "{not valid json");
   await commitOutgoingSendIntent(
     {
-      ...baseVfs,
+      ...baseFs,
       async remove(path) {
         if (path.includes("/d_")) throw new Error("crash before composer delete");
-        return baseVfs.remove(path);
+        return baseFs.remove(path);
       },
     },
     {
@@ -661,7 +663,7 @@ test("draftStore persists failed outgoing drafts with attachments, reconciles in
     2,
   ).catch(() => {});
   await saveFailedDraft(
-    baseVfs,
+    baseFs,
     {
       conversationId: convId,
       clientMessageId: "m_crash_window_1",
@@ -671,20 +673,20 @@ test("draftStore persists failed outgoing drafts with attachments, reconciles in
     },
     2,
   );
-  const failedChunkKey = Array.from(baseVfs.files.keys()).find(
+  const failedChunkKey = Array.from(baseFs.files.keys()).find(
     (k) => k.includes("/f_") && k.includes(".part.0"),
   );
   assert.ok(failedChunkKey);
-  baseVfs.files.delete(failedChunkKey);
-  const corrupted = await loadAllPersistedDrafts(baseVfs);
+  baseFs.files.delete(failedChunkKey);
+  const corrupted = await loadAllPersistedDrafts(baseFs);
   assert.deepEqual(corrupted.failedDrafts[0]?.attachment, {
     kind: "corrupt",
     name: "v1.bin",
   });
-  await deleteFailedDraft(baseVfs, "m_crash_window_1");
+  await deleteFailedDraft(baseFs, "m_crash_window_1");
 });
 
-test("streamUploadAttachment and streamSaveAttachment stream over generic VFS with chunking, 0-byte payloads, cancellation, and error abort cleanup", async () => {
+test("streamUploadAttachment and streamSaveAttachment stream over generic FS with chunking, 0-byte payloads, cancellation, and error abort cleanup", async () => {
   const files = new Map();
   const writeSessions = new Map();
   const readHandles = new Map();
@@ -694,13 +696,13 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   let cancelSaveDialog = false;
   let failSaveWriteOffset = null;
 
-  const vfs = {
+  const fs = {
     async mkdir(path) {
-      calls.push({ method: "vfs.mkdir", params: { path } });
+      calls.push({ method: "fs.mkdir", params: { path } });
     },
     async beginWrite(path, opts) {
-      calls.push({ method: "vfs.beginWrite", params: { path }, hasSignal: Boolean(opts?.signal) });
-      const sessionId = `vfsw_${seq++}`;
+      calls.push({ method: "fs.beginWrite", params: { path }, hasSignal: Boolean(opts?.signal) });
+      const sessionId = `fsw_${seq++}`;
       writeSessions.set(sessionId, { path, chunks: [], total: 0 });
       return { sessionId, maxChunkBytes: 4, chunkBytesHint: 3 };
     },
@@ -711,7 +713,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
         err.code = "Cancelled";
         throw err;
       }
-      calls.push({ method: "vfs.writeChunk", params: { sessionId, offset, len: data.byteLength } });
+      calls.push({ method: "fs.writeChunk", params: { sessionId, offset, len: data.byteLength } });
       if (failAtUploadOffset !== null && offset === failAtUploadOffset) {
         throw new Error("chunk write failed");
       }
@@ -725,7 +727,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
       return { sessionId, receivedBytes: sess.total };
     },
     async commitWrite(sessionId) {
-      calls.push({ method: "vfs.commitWrite", params: { sessionId } });
+      calls.push({ method: "fs.commitWrite", params: { sessionId } });
       const sess = writeSessions.get(sessionId);
       writeSessions.delete(sessionId);
       const out = new Uint8Array(sess.total);
@@ -741,17 +743,17 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
       return "ver_1";
     },
     async abortWrite(sessionId, opts) {
-      calls.push({ method: "vfs.abortWrite", params: { sessionId }, hasSignal: Boolean(opts?.signal) });
+      calls.push({ method: "fs.abortWrite", params: { sessionId }, hasSignal: Boolean(opts?.signal) });
       writeSessions.delete(sessionId);
     },
     async open(path) {
-      calls.push({ method: "vfs.open", params: { path } });
+      calls.push({ method: "fs.open", params: { path } });
       const h = seq++;
       readHandles.set(h, files.get(path) ?? new Uint8Array(0));
       return h;
     },
     async readRange(handleId, offset, len) {
-      calls.push({ method: "vfs.readRange", params: { handleId, offset, len } });
+      calls.push({ method: "fs.readRange", params: { handleId, offset, len } });
       const bytes = readHandles.get(handleId);
       const end = Math.min(bytes.byteLength, offset + len);
       return {
@@ -761,7 +763,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
       };
     },
     async close(handleId) {
-      calls.push({ method: "vfs.close", params: { handleId } });
+      calls.push({ method: "fs.close", params: { handleId } });
       readHandles.delete(handleId);
     },
   };
@@ -790,13 +792,13 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   // 1. Multi-chunk upload & download preserving caller buffer across transferables
   const payload = new Uint8Array([10, 20, 30, 40, 50, 60, 70]);
   assert.equal(collectTransferables({ data: payload }).length, 1);
-  const upRef = await streamUploadAttachment(vfs, "/data/Chats/general", "m1", {
+  const upRef = await streamUploadAttachment(fs, "/data/Chats/general", "m1", {
     name: "multi.bin",
     bytes: payload,
   });
   assert.equal(upRef.size, 7);
   assert.equal(payload.byteLength, 7);
-  const savedTarget = await streamSaveAttachment(vfs, portal, {
+  const savedTarget = await streamSaveAttachment(fs, portal, {
     path: upRef.path,
     fileName: "multi.bin",
     expectedSize: upRef.size,
@@ -806,70 +808,70 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
 
   // 2. 0-byte upload & download (0 chunk calls)
   calls.length = 0;
-  const zeroRef = await streamUploadAttachment(vfs, "/data/Chats/general", "m2", {
+  const zeroRef = await streamUploadAttachment(fs, "/data/Chats/general", "m2", {
     name: "empty.bin",
     bytes: new Uint8Array(0),
   });
   assert.equal(zeroRef.size, 0);
-  assert.equal(calls.some((c) => c.method === "vfs.writeChunk"), false);
-  await streamSaveAttachment(vfs, portal, {
+  assert.equal(calls.some((c) => c.method === "fs.writeChunk"), false);
+  await streamSaveAttachment(fs, portal, {
     path: zeroRef.path,
     fileName: "empty.bin",
     expectedSize: 0,
   });
-  assert.equal(calls.some((c) => c.method === "vfs.writeChunk"), false);
+  assert.equal(calls.some((c) => c.method === "fs.writeChunk"), false);
   assert.deepEqual(Array.from(savedFiles.get("empty.bin")), []);
 
-  // 3. Cancelled Save-As dialog returns null without opening VFS file
+  // 3. Cancelled Save-As dialog returns null without opening FS file
   calls.length = 0;
   cancelSaveDialog = true;
-  const cancelledRes = await streamSaveAttachment(vfs, portal, {
+  const cancelledRes = await streamSaveAttachment(fs, portal, {
     path: upRef.path,
     fileName: "ignored.bin",
   });
   assert.equal(cancelledRes, null);
-  assert.equal(calls.some((c) => c.method === "vfs.open"), false);
+  assert.equal(calls.some((c) => c.method === "fs.open"), false);
   cancelSaveDialog = false;
 
   // 4. Mid-upload error and mid-save error trigger abort RPCs
   calls.length = 0;
   failAtUploadOffset = 3;
   await assert.rejects(
-    streamUploadAttachment(vfs, "/data/Chats/general", "m3", { name: "bad.bin", bytes: payload }),
+    streamUploadAttachment(fs, "/data/Chats/general", "m3", { name: "bad.bin", bytes: payload }),
     /chunk write failed/,
   );
-  assert.equal(calls.some((c) => c.method === "vfs.abortWrite"), true);
+  assert.equal(calls.some((c) => c.method === "fs.abortWrite"), true);
   failAtUploadOffset = null;
 
   calls.length = 0;
   failSaveWriteOffset = 3;
   await assert.rejects(
-    streamSaveAttachment(vfs, portal, { path: upRef.path, fileName: "bad_save.bin" }),
+    streamSaveAttachment(fs, portal, { path: upRef.path, fileName: "bad_save.bin" }),
     /save chunk failed/,
   );
-  assert.equal(calls.some((c) => c.method === "vfs.abortWrite"), true);
+  assert.equal(calls.some((c) => c.method === "fs.abortWrite"), true);
   failSaveWriteOffset = null;
 
   // 5. AbortSignal cancellation calls abort without passing aborted signal
   calls.length = 0;
   const ac = new AbortController();
-  const origWriteChunk = vfs.writeChunk.bind(vfs);
-  vfs.writeChunk = async (sid, off, data, opts) => {
+  const origWriteChunk = fs.writeChunk.bind(fs);
+  fs.writeChunk = async (sid, off, data, opts) => {
     const out = await origWriteChunk(sid, off, data, opts);
     ac.abort();
     return out;
   };
   await assert.rejects(
-    streamUploadAttachment(vfs, "/data/Chats/general", "m4", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
+    streamUploadAttachment(fs, "/data/Chats/general", "m4", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
     (err) => err.code === "Cancelled",
   );
-  const abortCall = calls.find((c) => c.method === "vfs.abortWrite");
+  const abortCall = calls.find((c) => c.method === "fs.abortWrite");
   assert.ok(abortCall);
   assert.equal(abortCall.hasSignal, false);
 
   // 6. Reject attachment path traversal / cross-directory paths fail-closed
   await assert.rejects(
-    streamSaveAttachment(vfs, portal, {
+    streamSaveAttachment(fs, portal, {
       path: "/space/secret.txt",
       fileName: "secret.txt",
       conversationRootPath: "/data/Chats/general",
@@ -877,7 +879,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     (err) => err.code === "PermissionDenied",
   );
   await assert.rejects(
-    streamSaveAttachment(vfs, portal, {
+    streamSaveAttachment(fs, portal, {
       path: "/data/Chats/general/attachments/../../secret.txt",
       fileName: "secret.txt",
       conversationRootPath: "/data/Chats/general",
@@ -890,11 +892,11 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   const alice = "aa".repeat(32);
   const bob = "bb".repeat(32);
   const spaceHex = "11".repeat(32);
-  const vfs = createMemoryChatVfs(alice);
+  const fs = createMemoryChatFs(alice);
   let mountCalls = 0;
   const childHex = "cc".repeat(32);
   const childMount = `/domains/${childHex}`;
-  vfs.dirs.add(childMount);
+  fs.dirs.add(childMount);
 
   const domainsConn = {
     serviceId: "sys.domains@1",
@@ -935,17 +937,17 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   ];
 
   // Repeated listAllConversations must cache mountChild instead of remounting every refresh
-  const first = await listAllConversations({ vfs, domainsConn, spaceHex, canWriteSpace: true, members });
-  await listAllConversations({ vfs, domainsConn, spaceHex, canWriteSpace: true, members });
+  const first = await listAllConversations({ fs, domainsConn, spaceHex, canWriteSpace: true, members });
+  await listAllConversations({ fs, domainsConn, spaceHex, canWriteSpace: true, members });
   assert.equal(mountCalls, 1);
 
   // createSpaceChannel must not overwrite existing channel metadata
-  const created = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops Team", members });
-  const duplicate = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops-Team-Overwrite", members });
+  const created = await createSpaceChannel({ fs, spaceHex, rawTitle: "#Ops Team", members });
+  const duplicate = await createSpaceChannel({ fs, spaceHex, rawTitle: "#Ops-Team-Overwrite", members });
 
   // D7: Space channel meta.json forging `conversationId: "priv:<dm>"` MUST NOT hijack DM ID!
-  await vfs.mkdir("/data/Chats/spoof");
-  await vfs.writeText(
+  await fs.mkdir("/data/Chats/spoof");
+  await fs.writeText(
     "/data/Chats/spoof/meta.json",
     JSON.stringify({
       schema_version: 1,
@@ -956,7 +958,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
     }),
   );
   const afterSpoof = await listAllConversations({
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     canWriteSpace: true,
@@ -970,19 +972,19 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
     1,
     "D7: Space channel meta.json must never collide with priv:<domainHex> DM conversationId",
   );
-  const recreateSpoof = await createSpaceChannel({ vfs, spaceHex, rawTitle: "spoof", members });
+  const recreateSpoof = await createSpaceChannel({ fs, spaceHex, rawTitle: "spoof", members });
   assert.equal(recreateSpoof.conversationId, "channel:spoof");
   assert.equal(created.conversationId, "channel:ops-team");
   assert.equal(duplicate.conversationId, "channel:ops-team-overwrite");
-  const sameSlug = await createSpaceChannel({ vfs, spaceHex, rawTitle: "ops team", members });
+  const sameSlug = await createSpaceChannel({ fs, spaceHex, rawTitle: "ops team", members });
   assert.equal(sameSlug.title, "#Ops Team");
   assert.equal(sameSlug.createdAtMs, created.createdAtMs);
 
   // Untrusted message attachments escaping attachments/<file> (including absolute /spaces/... paths!) must be stripped
   const dm = first.find((c) => c.domainHex === childHex);
   assert.ok(dm);
-  await vfs.createLog(`${dm.rootPath}/messages`);
-  await vfs.appendLog(
+  await fs.log.create(`${dm.rootPath}/messages`);
+  await fs.log.append(
     `${dm.rootPath}/messages`,
     JSON.stringify({
       schema_version: 1,
@@ -1001,7 +1003,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
     }),
   );
   // Untrusted board message with escaping bundlePath MUST be rejected fail-closed
-  await vfs.appendLog(
+  await fs.log.append(
     `${dm.rootPath}/messages`,
     JSON.stringify({
       schema_version: 1,
@@ -1016,7 +1018,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
       },
     }),
   );
-  const msgs = await listConversationMessages(vfs, dm, 50, alice);
+  const msgs = await listConversationMessages(fs, dm, 50, alice);
   assert.equal(msgs.length, 1);
   assert.equal(msgs[0].deliveryStatus, "Pending");
   assert.equal(msgs[0].content.kind, "text");
@@ -1026,7 +1028,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   );
 
   // Valid board message creates sharded bundle directory + ops log and reloads cleanly
-  const boardMsg = await appendConversationMessage(vfs, dm, {
+  const boardMsg = await appendConversationMessage(fs, dm, {
     clientMessageId: "m_board_1",
     kind: "board",
     boardId: "b_sprint",
@@ -1036,15 +1038,15 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   assert.equal(boardMsg.content.kind, "board");
   assert.equal(boardMsg.content.boardId, "b_sprint");
   assert.equal(boardMsg.content.background, "grid");
-  assert.ok(vfs.logs.has(`${boardMsg.content.bundlePath}/ops`));
-  const reloadedWithBoard = await listConversationMessages(vfs, dm, 50, alice);
+  assert.ok(fs.logs.has(`${boardMsg.content.bundlePath}/ops`));
+  const reloadedWithBoard = await listConversationMessages(fs, dm, 50, alice);
   assert.equal(reloadedWithBoard.length, 2);
   assert.equal(reloadedWithBoard[1].content.kind, "board");
   assert.equal(reloadedWithBoard[1].content.title, "Sprint Sketch");
 
   // Forged receipt where filename does not match userHex must be rejected
-  await vfs.mkdir(`${dm.rootPath}/receipts`);
-  await vfs.writeText(
+  await fs.mkdir(`${dm.rootPath}/receipts`);
+  await fs.writeText(
     `${dm.rootPath}/receipts/${alice}.json`,
     JSON.stringify({
       schema_version: 1,
@@ -1054,7 +1056,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
       updatedAtMs: 1001,
     }),
   );
-  const receipts = await readConversationReceipts(vfs, dm);
+  const receipts = await readConversationReceipts(fs, dm);
   assert.equal(receipts.read.length, 0);
 });
 
@@ -1088,11 +1090,11 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
   assert.equal(sorted.length, 2, "User B must not overwrite User A's message with colliding messageId");
 
   // 2. Far-future sentAtMs is clamped to now + 5 min
-  const vfs = createMemoryChatVfs(bob);
+  const fs = createMemoryChatFs(bob);
   const dmMount = `/domains/${dmHex}`;
   const groupMount = `/domains/${groupHex}`;
-  vfs.dirs.add(dmMount);
-  vfs.dirs.add(groupMount);
+  fs.dirs.add(dmMount);
+  fs.dirs.add(groupMount);
   const dmConv = {
     conversationId: `priv:${dmHex}`,
     kind: "Dm",
@@ -1105,9 +1107,9 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
     parentAccessBlocked: false,
     removedParticipantHexes: [],
   };
-  await vfs.createLog(`${dmMount}/messages`);
+  await fs.log.create(`${dmMount}/messages`);
   const farFuture = Date.now() + 365 * 24 * 60 * 60 * 1000;
-  await vfs.appendLog(
+  await fs.log.append(
     `${dmMount}/messages`,
     JSON.stringify({
       schema_version: 1,
@@ -1116,7 +1118,7 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
       content: { kind: "text", body: "future clock attack" },
     }),
   );
-  const msgs = await listConversationMessages(vfs, dmConv, 50, alice);
+  const msgs = await listConversationMessages(fs, dmConv, 50, alice);
   assert.equal(msgs.length, 1);
   assert.ok(
     msgs[0].sentAtMs <= Date.now() + 6 * 60 * 1000,
@@ -1124,8 +1126,8 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
   );
 
   // 3. Receipt with mismatched creatorUserHex is rejected even if filename == userHex
-  const origReaddir = vfs.readdir.bind(vfs);
-  vfs.readdir = async (path) => {
+  const origReaddir = fs.readdir.bind(fs);
+  fs.readdir = async (path) => {
     const entries = await origReaddir(path);
     if (path === `${dmMount}/receipts`) {
       return entries.map((e) =>
@@ -1139,8 +1141,8 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
     }
     return entries;
   };
-  await vfs.mkdir(`${dmMount}/receipts`);
-  await vfs.writeText(
+  await fs.mkdir(`${dmMount}/receipts`);
+  await fs.writeText(
     `${dmMount}/receipts/${bob}.json`,
     JSON.stringify({
       schema_version: 1,
@@ -1150,7 +1152,7 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
       updatedAtMs: 1001,
     }),
   );
-  const spoofedReceipts = await readConversationReceipts(vfs, dmConv);
+  const spoofedReceipts = await readConversationReceipts(fs, dmConv);
   assert.equal(
     spoofedReceipts.read.length,
     0,
@@ -1159,11 +1161,11 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
 
   // 4. Group (>2 participants) with spoofed meta.kind="Dm" stays "PrivateGroup",
   //    and 2-person DM with non-owner meta.json creator ignores spoofed meta.kind="PrivateGroup"
-  await vfs.writeText(
+  await fs.writeText(
     `${groupMount}/meta.json`,
     JSON.stringify({ schema_version: 1, conversationId: `priv:${groupHex}`, kind: "Dm", title: "Team", createdAtMs: 10 }),
   );
-  await vfs.writeText(
+  await fs.writeText(
     `${dmMount}/meta.json`,
     JSON.stringify({ schema_version: 1, conversationId: `priv:${dmHex}`, kind: "PrivateGroup", title: "DM", createdAtMs: 10 }),
   );
@@ -1209,7 +1211,7 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
     },
   };
   const convs = await listAllConversations({
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     canWriteSpace: false,
@@ -1270,7 +1272,7 @@ test("audioCodec encodes valid PCM16 WAV, downsamples cleanly, and parses durati
 test("sharded reactions AppendLog uses two-level month/message shards, mutateLog in-place upsert, and LWW convergence", async () => {
   const alice = "aa".repeat(32);
   const bob = "bb".repeat(32);
-  const vfs = createMemoryChatVfs(alice);
+  const fs = createMemoryChatFs(alice);
   const conv = {
     conversationId: "channel:general",
     kind: "SpaceChannel",
@@ -1280,7 +1282,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
     participantUserHexes: [alice, bob],
     createdAtMs: 1,
   };
-  await vfs.mkdir("/data/Chats/general");
+  await fs.mkdir("/data/Chats/general");
 
   const oldMsg = { messageId: "m_old_2023", sentAtMs: Date.UTC(2023, 4, 15, 10, 0, 0) };
   const newMsg = { messageId: "m_new_2026", sentAtMs: Date.UTC(2026, 10, 27, 4, 0, 0) };
@@ -1292,7 +1294,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
   assert.equal(reactionShardPath(conv.rootPath, oldMsg.sentAtMs, "../escape"), null);
 
   // Missing reactions shards return empty array without creating dirs
-  assert.deepEqual(await listReactionsForMessages(vfs, conv, [oldMsg, newMsg]), []);
+  assert.deepEqual(await listReactionsForMessages(fs, conv, [oldMsg, newMsg]), []);
 
   // Upsert unicode and custom reactions on separate month shards
   const thumbsUp = { kind: "unicode", value: "👍" };
@@ -1303,13 +1305,13 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
     label: ":party-parrot:",
     assetPath: "/spaces/1111/data/emojis/party-parrot.webp",
   };
-  const r1 = await upsertConversationReaction(vfs, conv, {
+  const r1 = await upsertConversationReaction(fs, conv, {
     targetMessage: oldMsg,
     reaction: thumbsUp,
     op: "add",
     selfUserHex: alice,
   });
-  const r2 = await upsertConversationReaction(vfs, conv, {
+  const r2 = await upsertConversationReaction(fs, conv, {
     targetMessage: oldMsg,
     reaction: customParrot,
     op: "add",
@@ -1321,7 +1323,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
   assert.deepEqual(r2.reaction, customParrot);
 
   // Repeatedly toggling Alice's 👍 on oldMsg mutates the EXACT same subkey in-place (zero log bloat!)
-  const r1Removed = await upsertConversationReaction(vfs, conv, {
+  const r1Removed = await upsertConversationReaction(fs, conv, {
     targetMessage: oldMsg,
     reaction: thumbsUp,
     op: "remove",
@@ -1329,7 +1331,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
     existingEvent: r1,
   });
   assert.equal(r1Removed.subkeyNonceHex, r1.subkeyNonceHex);
-  const r1ReAdded = await upsertConversationReaction(vfs, conv, {
+  const r1ReAdded = await upsertConversationReaction(fs, conv, {
     targetMessage: oldMsg,
     reaction: thumbsUp,
     op: "add",
@@ -1339,7 +1341,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
   assert.equal(r1ReAdded.subkeyNonceHex, r1.subkeyNonceHex);
 
   // Even a stale-parent Conflict on mutateLog auto-refreshes and retries cleanly in-place!
-  const r1Recovered = await upsertConversationReaction(vfs, conv, {
+  const r1Recovered = await upsertConversationReaction(fs, conv, {
     targetMessage: oldMsg,
     reaction: thumbsUp,
     op: "add",
@@ -1348,7 +1350,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
   });
   assert.equal(r1Recovered.subkeyNonceHex, r1.subkeyNonceHex);
 
-  const oldShardLog = vfs.logs.get("/data/Chats/general/reactions/2023-05/m_old_2023");
+  const oldShardLog = fs.logs.get("/data/Chats/general/reactions/2023-05/m_old_2023");
   assert.equal(
     oldShardLog?.length,
     2,
@@ -1356,17 +1358,17 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
   );
 
   // High-volume reactions on newMsg (2026-11) NEVER evict oldMsg (2023-05) reactions!
-  await upsertConversationReaction(vfs, conv, {
+  await upsertConversationReaction(fs, conv, {
     targetMessage: newMsg,
     reaction: fire,
     op: "add",
     selfUserHex: alice,
   });
-  const oldLoaded = await listReactionsForMessages(vfs, conv, [oldMsg]);
+  const oldLoaded = await listReactionsForMessages(fs, conv, [oldMsg]);
   assert.equal(oldLoaded.length, 2);
   assert.ok(findOwnReactionEvent(oldLoaded, oldMsg.messageId, "u:👍", alice));
 
-  const bothLoaded = await listReactionsForMessages(vfs, conv, [oldMsg, newMsg]);
+  const bothLoaded = await listReactionsForMessages(fs, conv, [oldMsg, newMsg]);
   assert.equal(bothLoaded.length, 3);
 
   // Out-of-order LWW convergence & tie-break across unicode + custom tokens
@@ -1405,7 +1407,7 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
   const writeSessions = new Map();
   const handles = new Map();
   let seq = 1;
-  const vfs = {
+  const fs = {
     async mkdir() {},
     async beginWrite(path) {
       const sessionId = `w_${seq++}`;
@@ -1448,7 +1450,7 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
   };
 
   const wavBytes = synthesizeToneWav(0.5, 16000, 440);
-  const uploaded = await streamUploadAttachment(vfs, "/data/Chats/general", "m_wav", {
+  const uploaded = await streamUploadAttachment(fs, "/data/Chats/general", "m_wav", {
     name: "voice-20261127-111605.wav",
     bytes: wavBytes,
   });
@@ -1456,14 +1458,14 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
   assert.equal(uploaded.audioMeta.durationMs, 500);
   assert.equal(uploaded.audioMeta.peaks.length, 48);
 
-  const readBack = await streamReadAttachmentBytes(vfs, {
+  const readBack = await streamReadAttachmentBytes(fs, {
     path: uploaded.path,
     conversationRootPath: "/data/Chats/general",
   });
   assert.deepEqual(Array.from(readBack), Array.from(wavBytes));
 
   await assert.rejects(
-    streamReadAttachmentBytes(vfs, {
+    streamReadAttachmentBytes(fs, {
       path: uploaded.path,
       conversationRootPath: "/data/Chats/general",
       maxBytes: 100,
@@ -1471,7 +1473,7 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
     (err) => err.code === "InvalidInput",
   );
   await assert.rejects(
-    streamReadAttachmentBytes(vfs, {
+    streamReadAttachmentBytes(fs, {
       path: "/space/secret.wav",
       conversationRootPath: "/data/Chats/general",
     }),
@@ -1490,7 +1492,7 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
   const files = new Map();
   const sessions = new Map();
   let seq = 1;
-  const uploadVfs = {
+  const uploadFs = {
     async mkdir() {},
     async beginWrite(path) {
       const id = `w_${seq++}`;
@@ -1518,7 +1520,7 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
   };
 
   const uploaded = await streamUploadAttachment(
-    uploadVfs,
+    uploadFs,
     "/data/Chats/general",
     "m_img_tall",
     { name: "long-shot.png", bytes: pngBytes },
@@ -1530,7 +1532,7 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
   });
 
   const alice = "aa".repeat(32);
-  const vfs = createMemoryChatVfs(alice);
+  const fs = createMemoryChatFs(alice);
   const conv = {
     conversationId: "channel:general",
     kind: "SpaceChannel",
@@ -1540,8 +1542,8 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
     participantUserHexes: [alice],
     createdAtMs: 100,
   };
-  await vfs.mkdir(conv.rootPath);
-  await appendConversationMessage(vfs, conv, {
+  await fs.mkdir(conv.rootPath);
+  await appendConversationMessage(fs, conv, {
     clientMessageId: "m_img_tall",
     body: "Long screenshot",
     attachments: [
@@ -1554,7 +1556,7 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
       },
     ],
   });
-  const loaded = await listConversationMessages(vfs, conv, 20, alice);
+  const loaded = await listConversationMessages(fs, conv, 20, alice);
   assert.equal(loaded.length, 1);
   assert.equal(loaded[0].content.kind, "text");
   assert.deepEqual(loaded[0].content.attachments[0].imageMeta, {
@@ -1568,7 +1570,7 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
 test("lazy default channel materialization uses localized title once and never overwrites existing metadata", async () => {
   const alice = "aa".repeat(32);
   const spaceHex = "22".repeat(32);
-  const vfs = createMemoryChatVfs(alice);
+  const fs = createMemoryChatFs(alice);
   const domainsConn = {
     serviceId: "sys.domains@1",
     connectionId: "dom-locale",
@@ -1583,7 +1585,7 @@ test("lazy default channel materialization uses localized title once and never o
 
   // First writable load in Chinese materializes meta.json with localized title
   const zhInitial = await listAllConversations({
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     canWriteSpace: true,
@@ -1596,7 +1598,7 @@ test("lazy default channel materialization uses localized title once and never o
 
   // Subsequent load in English keeps the already materialized channel title
   const enReload = await listAllConversations({
-    vfs,
+    fs,
     domainsConn,
     spaceHex,
     canWriteSpace: true,
@@ -1609,21 +1611,21 @@ test("lazy default channel materialization uses localized title once and never o
 
   // Non-NotFound read error must not overwrite existing meta.json
   let writeCount = 0;
-  const guardedVfs = {
-    ...vfs,
+  const guardedFs = {
+    ...fs,
     async readText(path) {
       if (path.endsWith("/general/meta.json")) {
         throw new Error("PermissionDenied: transient read failure");
       }
-      return vfs.readText(path);
+      return fs.readText(path);
     },
     async writeText(path, text) {
       writeCount += 1;
-      return vfs.writeText(path, text);
+      return fs.writeText(path, text);
     },
   };
   await listAllConversations({
-    vfs: guardedVfs,
+    fs: guardedFs,
     domainsConn,
     spaceHex,
     canWriteSpace: true,
@@ -1631,7 +1633,7 @@ test("lazy default channel materialization uses localized title once and never o
     defaultChannelTitle: "#general",
   });
   assert.equal(writeCount, 0);
-  const storedMeta = JSON.parse(await vfs.readText("/data/Chats/general/meta.json"));
+  const storedMeta = JSON.parse(await fs.readText("/data/Chats/general/meta.json"));
   assert.equal(storedMeta.title, "#综合");
 });
 
@@ -1664,7 +1666,7 @@ test("resolveConversationDisplayTitle formats unnamed DM peers with custom peer 
 
 test("listConversationMessagesPage paginates arbitrarily deep history beyond 200 messages with cursor and skips redacted pages", async () => {
   const alice = "aa".repeat(32);
-  const vfs = createMemoryChatVfs(alice);
+  const fs = createMemoryChatFs(alice);
   const conv = {
     conversationId: "channel:general",
     kind: "SpaceChannel",
@@ -1674,7 +1676,7 @@ test("listConversationMessagesPage paginates arbitrarily deep history beyond 200
     participantUserHexes: [alice],
     createdAtMs: 1,
   };
-  await vfs.createLog(`${conv.rootPath}/messages`);
+  await fs.log.create(`${conv.rootPath}/messages`);
 
   const totalMessages = 260;
   for (let i = 1; i <= totalMessages; i += 1) {
@@ -1684,12 +1686,12 @@ test("listConversationMessagesPage paginates arbitrarily deep history beyond 200
       sentAtMs: 1_700_000_000_000 + i * 1000,
       content: { kind: "text", body: `message #${i}` },
     });
-    await vfs.appendLog(`${conv.rootPath}/messages`, payload);
+    await fs.log.append(`${conv.rootPath}/messages`, payload);
     // Insert a full page of redacted entries right between m_0060 and m_0061
     if (i === 60) {
       for (let r = 0; r < 50; r += 1) {
-        const ev = await vfs.appendLog(`${conv.rootPath}/messages`, "to-redact");
-        await vfs.mutateLog(
+        const ev = await fs.log.append(`${conv.rootPath}/messages`, "to-redact");
+        await fs.log.mutate(
           `${conv.rootPath}/messages`,
           ev.subkeyOwnerHex,
           ev.subkeyNonceHex,
@@ -1704,7 +1706,7 @@ test("listConversationMessagesPage paginates arbitrarily deep history beyond 200
   let accumulated = [];
   let pageCount = 0;
   do {
-    const page = await listConversationMessagesPage(vfs, conv, {
+    const page = await listConversationMessagesPage(fs, conv, {
       limit: DEFAULT_MESSAGE_PAGE_LIMIT,
       cursor,
       selfUserHex: alice,
@@ -1995,20 +1997,20 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
   const spaceHex = "3c".repeat(32);
   const domainHex = "4d".repeat(32);
 
-  const vfs = createMemoryChatVfs(alice);
+  const fs = createMemoryChatFs(alice);
   const versions = new Map();
   const policies = new Map();
   let casCalls = 0;
   let injectOneConflict = true;
 
-  const origWriteText = vfs.writeText.bind(vfs);
-  vfs.writeText = async (path, text, opts) => {
+  const origWriteText = fs.writeText.bind(fs);
+  fs.writeText = async (path, text, opts) => {
     if (opts?.writePolicy) policies.set(path, opts.writePolicy);
     await origWriteText(path, text);
     versions.set(path, `v_${versions.size + 1}`);
   };
-  vfs.stat = async (path) => {
-    if (!vfs.files.has(path)) {
+  fs.stat = async (path) => {
+    if (!fs.files.has(path)) {
       const err = new Error(`NotFound: ${path}`);
       err.code = "NotFound";
       throw err;
@@ -2016,25 +2018,27 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
     return {
       path,
       kind: "File",
-      size: vfs.files.get(path).byteLength,
+      size: fs.files.get(path).byteLength,
       versionHex: versions.get(path) ?? "v_1",
     };
   };
-  vfs.writeCas = async (path, content, expectedVersionHex) => {
-    casCalls += 1;
-    const curVer = versions.get(path);
-    if (injectOneConflict) {
-      injectOneConflict = false;
-      const err = new Error("Conflict: concurrent receipt update");
-      err.code = "Conflict";
-      throw err;
-    }
-    assert.equal(expectedVersionHex, curVer, "CAS must pass current stat versionHex");
-    const text = typeof content === "string" ? content : new TextDecoder().decode(content);
-    await origWriteText(path, text);
-    const nextVer = `v_cas_${casCalls}`;
-    versions.set(path, nextVer);
-    return nextVer;
+  fs.versions = {
+    writeCas: async (path, content, expectedVersionHex) => {
+      casCalls += 1;
+      const curVer = versions.get(path);
+      if (injectOneConflict) {
+        injectOneConflict = false;
+        const err = new Error("Conflict: concurrent receipt update");
+        err.code = "Conflict";
+        throw err;
+      }
+      assert.equal(expectedVersionHex, curVer, "CAS must pass current stat versionHex");
+      const text = typeof content === "string" ? content : new TextDecoder().decode(content);
+      await origWriteText(path, text);
+      const nextVer = `v_cas_${casCalls}`;
+      versions.set(path, nextVer);
+      return nextVer;
+    },
   };
 
   const spaceConv = {
@@ -2046,10 +2050,10 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
     participantUserHexes: [alice, bob],
     createdAtMs: 1,
   };
-  await vfs.mkdir(spaceConv.rootPath);
+  await fs.mkdir(spaceConv.rootPath);
 
   // 1. Attachment & board wire payloads MUST store conversation-relative paths, NEVER /spaces/<hex>/...
-  const attMsg = await appendConversationMessage(vfs, spaceConv, {
+  const attMsg = await appendConversationMessage(fs, spaceConv, {
     clientMessageId: "m_att_rel",
     body: "check file",
     attachments: [
@@ -2065,7 +2069,7 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
     `${spaceConv.rootPath}/attachments/m_att_rel_spec.pdf`,
   );
 
-  const boardMsg = await appendConversationMessage(vfs, spaceConv, {
+  const boardMsg = await appendConversationMessage(fs, spaceConv, {
     clientMessageId: "m_board_rel",
     kind: "board",
     boardId: "b_rel",
@@ -2074,7 +2078,7 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
   });
   assert.ok(boardMsg.content.bundlePath.startsWith(`${spaceConv.rootPath}/boards/`));
 
-  const rawEvents = vfs.logs.get(`${spaceConv.rootPath}/messages`) ?? [];
+  const rawEvents = fs.logs.get(`${spaceConv.rootPath}/messages`) ?? [];
   assert.equal(rawEvents.length, 2);
   const wireAtt = JSON.parse(new TextDecoder().decode(rawEvents[0].body));
   const wireBoard = JSON.parse(new TextDecoder().decode(rawEvents[1].body));
@@ -2085,8 +2089,8 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
 
   // Reloading from a different mount root resolves the relative wire paths seamlessly!
   const altRootConv = { ...spaceConv, rootPath: "/data/Chats/general" };
-  vfs.logs.set("/data/Chats/general/messages", rawEvents);
-  const reloadedAlt = await listConversationMessages(vfs, altRootConv, 50, alice);
+  fs.logs.set("/data/Chats/general/messages", rawEvents);
+  const reloadedAlt = await listConversationMessages(fs, altRootConv, 50, alice);
   assert.equal(
     reloadedAlt[0].content.attachments[0].path,
     "/data/Chats/general/attachments/m_att_rel_spec.pdf",
@@ -2111,23 +2115,23 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
     removedParticipantHexes: [],
   };
   const receiptPath = `${dmConv.rootPath}/receipts/${alice}.json`;
-  await writeConversationReadReceipt(vfs, dmConv, alice, "m_10", 1000);
+  await writeConversationReadReceipt(fs, dmConv, alice, "m_10", 1000);
   assert.equal(policies.get(receiptPath), "author_only");
 
   // Inject an additive v1 unknown field into the persisted receipt
-  const seed = JSON.parse(await vfs.readText(receiptPath));
+  const seed = JSON.parse(await fs.readText(receiptPath));
   seed.deviceHint = "laptop";
   await origWriteText(receiptPath, JSON.stringify(seed));
 
   // Regression attempt (older timestamp 900 < 1000) MUST be a no-op!
-  await writeConversationReadReceipt(vfs, dmConv, alice, "m_09", 900);
+  await writeConversationReadReceipt(fs, dmConv, alice, "m_09", 900);
   assert.equal(casCalls, 0, "regressing watermark must not trigger writeCas");
-  assert.equal(JSON.parse(await vfs.readText(receiptPath)).upToMessageId, "m_10");
+  assert.equal(JSON.parse(await fs.readText(receiptPath)).upToMessageId, "m_10");
 
   // Forward advance triggers CAS, retries once after Conflict, and preserves unknown v1 field
-  await writeConversationReadReceipt(vfs, dmConv, alice, "m_20", 2000);
+  await writeConversationReadReceipt(fs, dmConv, alice, "m_20", 2000);
   assert.equal(casCalls, 2, "must retry CAS after Conflict");
-  const updated = JSON.parse(await vfs.readText(receiptPath));
+  const updated = JSON.parse(await fs.readText(receiptPath));
   assert.equal(updated.schema_version, 1);
   assert.equal(updated.upToMessageId, "m_20");
   assert.equal(updated.upToSentAtMs, 2000);
@@ -2143,8 +2147,8 @@ test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) a
   });
   await origWriteText(receiptPath, v2Receipt);
   await assert.rejects(
-    () => writeConversationReadReceipt(vfs, dmConv, alice, "m_100", 10000),
+    () => writeConversationReadReceipt(fs, dmConv, alice, "m_100", 10000),
     (err) => err && err.code === "StorageVersionTooNew",
   );
-  assert.equal(await vfs.readText(receiptPath), v2Receipt);
+  assert.equal(await fs.readText(receiptPath), v2Receipt);
 });

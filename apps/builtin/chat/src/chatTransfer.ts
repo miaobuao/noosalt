@@ -45,28 +45,28 @@ function sanitizeAttachmentFileName(raw: string): string {
   return cleaned || "attachment.bin";
 }
 
-export type AttachmentUploadVfs = Pick<
-  SpaceKernelApi["vfs"],
+export type AttachmentUploadFs = Pick<
+  SpaceKernelApi["fs"],
   "mkdir" | "beginWrite" | "writeChunk" | "commitWrite" | "abortWrite"
 >;
 
-export type AttachmentDownloadVfs = Pick<
-  SpaceKernelApi["vfs"],
+export type AttachmentDownloadFs = Pick<
+  SpaceKernelApi["fs"],
   "open" | "readRange" | "close"
 >;
 
-export type AttachmentSaveVfs = AttachmentDownloadVfs &
+export type AttachmentSaveFs = AttachmentDownloadFs &
   Pick<
-    SpaceKernelApi["vfs"],
+    SpaceKernelApi["fs"],
     "beginWrite" | "writeChunk" | "commitWrite" | "abortWrite"
   >;
 
 /**
- * Streams an attachment directly into the conversation's VFS `attachments/` folder
- * using generic `api.vfs` streaming write primitives (`beginWrite`/`writeChunk`/`commitWrite`).
+ * Streams an attachment directly into the conversation's FS `attachments/` folder
+ * using generic `api.fs` streaming write primitives (`beginWrite`/`writeChunk`/`commitWrite`).
  */
 export async function streamUploadAttachment(
-  vfs: AttachmentUploadVfs,
+  fs: AttachmentUploadFs,
   conversationRootPath: string,
   clientMessageId: string,
   attachment: ChatAttachmentFile,
@@ -79,7 +79,7 @@ export async function streamUploadAttachment(
   const root = conversationRootPath.replace(/\/+$/, "");
   const attachmentsDir = `${root}/attachments`;
   try {
-    await vfs.mkdir(attachmentsDir, opts);
+    await fs.mkdir(attachmentsDir, opts);
   } catch {
     // Directory may already exist.
   }
@@ -109,7 +109,7 @@ export async function streamUploadAttachment(
         ...(motionPhoto ? { motionPhoto: true } : {}),
       });
     })();
-  const session = await vfs.beginWrite(destPath, {
+  const session = await fs.beginWrite(destPath, {
     totalSize,
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
@@ -124,11 +124,11 @@ export async function streamUploadAttachment(
       throwIfAborted(opts?.signal);
       const end = Math.min(totalSize, offset + chunkSize);
       const chunk = attachment.bytes.slice(offset, end);
-      await vfs.writeChunk(session.sessionId, offset, chunk, opts);
+      await fs.writeChunk(session.sessionId, offset, chunk, opts);
       offset = end;
     }
     throwIfAborted(opts?.signal);
-    await vfs.commitWrite(session.sessionId, opts);
+    await fs.commitWrite(session.sessionId, opts);
     committed = true;
     return {
       name: attachment.name,
@@ -139,7 +139,7 @@ export async function streamUploadAttachment(
     };
   } catch (err) {
     if (!committed) {
-      await vfs.abortWrite(session.sessionId).catch(() => {});
+      await fs.abortWrite(session.sessionId).catch(() => {});
     }
     throw err;
   }
@@ -175,11 +175,11 @@ function validateAttachmentReadPath(path: string, conversationRootPath?: string)
 }
 
 /**
- * Streams an attachment from VFS (`open`/`readRange`/`close`) into a destination chosen via
- * `portal.pick({ intent: "save" })` using unified VFS streaming writes.
+ * Streams an attachment from FS (`open`/`readRange`/`close`) into a destination chosen via
+ * `portal.pick({ intent: "save" })` using unified FS streaming writes.
  */
 export async function streamSaveAttachment(
-  vfs: AttachmentSaveVfs,
+  fs: AttachmentSaveFs,
   portal: Pick<SpaceKernelApi["portal"], "pick">,
   params: StreamSaveAttachmentParams,
   opts?: CallOptions,
@@ -196,7 +196,7 @@ export async function streamSaveAttachment(
   if (!dst || !dst.path) {
     return null;
   }
-  const session = await vfs.beginWrite(dst.path, {
+  const session = await fs.beginWrite(dst.path, {
     ...(params.expectedSize !== undefined
       ? { totalSize: params.expectedSize }
       : {}),
@@ -206,7 +206,7 @@ export async function streamSaveAttachment(
     session.chunkBytesHint,
     session.maxChunkBytes,
   );
-  const handleId = await vfs.open(params.path, {
+  const handleId = await fs.open(params.path, {
     writable: false,
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
@@ -215,10 +215,10 @@ export async function streamSaveAttachment(
     let offset = 0;
     while (true) {
       throwIfAborted(opts?.signal);
-      const chunk = await vfs.readRange(handleId, offset, chunkSize, opts);
+      const chunk = await fs.readRange(handleId, offset, chunkSize, opts);
       if (chunk.data.byteLength > 0) {
         throwIfAborted(opts?.signal);
-        await vfs.writeChunk(session.sessionId, offset, chunk.data, opts);
+        await fs.writeChunk(session.sessionId, offset, chunk.data, opts);
         offset += chunk.data.byteLength;
       }
       if (chunk.eof) {
@@ -232,26 +232,26 @@ export async function streamSaveAttachment(
       }
     }
     throwIfAborted(opts?.signal);
-    await vfs.commitWrite(session.sessionId, opts);
+    await fs.commitWrite(session.sessionId, opts);
     committed = true;
     return dst;
   } catch (err) {
     if (!committed) {
-      await vfs.abortWrite(session.sessionId).catch(() => {});
+      await fs.abortWrite(session.sessionId).catch(() => {});
     }
     throw err;
   } finally {
-    await vfs.close(handleId).catch(() => {});
+    await fs.close(handleId).catch(() => {});
   }
 }
 
 /**
- * Streams an attachment from VFS (`open`/`readRange`/`close`) into memory for
+ * Streams an attachment from FS (`open`/`readRange`/`close`) into memory for
  * inline media playback (e.g. Universal Audio Card), strictly enforcing safe
  * conversation attachment paths and a bounded byte limit.
  */
 export async function streamReadAttachmentBytes(
-  vfs: AttachmentDownloadVfs,
+  fs: AttachmentDownloadFs,
   params: {
     path: string;
     conversationRootPath?: string;
@@ -265,7 +265,7 @@ export async function streamReadAttachmentBytes(
     1,
     Math.floor(params.maxBytes ?? DEFAULT_MAX_PLAYBACK_BYTES),
   );
-  const handleId = await vfs.open(params.path, {
+  const handleId = await fs.open(params.path, {
     writable: false,
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
@@ -274,7 +274,7 @@ export async function streamReadAttachmentBytes(
     let offset = 0;
     while (true) {
       throwIfAborted(opts?.signal);
-      const chunk = await vfs.readRange(
+      const chunk = await fs.readRange(
         handleId,
         offset,
         DEFAULT_CHUNK_BYTES,
@@ -308,6 +308,6 @@ export async function streamReadAttachmentBytes(
     }
     return merged;
   } finally {
-    await vfs.close(handleId).catch(() => {});
+    await fs.close(handleId).catch(() => {});
   }
 }

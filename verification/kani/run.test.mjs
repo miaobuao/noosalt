@@ -5,11 +5,11 @@ import { computeSlotJobBudgets, parseKaniCrateSpecs } from './run.mjs';
 
 test('parseKaniCrateSpecs parses crate names, stubbing flag, and rejects unknown flags', () => {
   assert.deepEqual(
-    parseKaniCrateSpecs(['--slots=3', 'protocol-core', 'replica-kernel:stubbing', 'space-vfs']),
+    parseKaniCrateSpecs(['--slots=3', 'protocol-core', 'replica-kernel:stubbing', 'space-fs']),
     [
       { crateName: 'protocol-core', extraArgs: [] },
       { crateName: 'replica-kernel', extraArgs: ['-Z', 'stubbing'] },
-      { crateName: 'space-vfs', extraArgs: [] },
+      { crateName: 'space-fs', extraArgs: [] },
     ],
   );
   assert.throws(

@@ -3,22 +3,20 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use space_vfs::{
-    MemoryBackend, Namespace, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
-};
+use space_fs::{FsBackend, FsError, FsNodeKind, FsPath, MemoryBackend, Namespace, SubtreeBackend};
 
 use super::AppManifest;
 
 #[cfg(not(target_arch = "wasm32"))]
-type WalkBoxFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VfsError>> + Send + 'a>>;
+type WalkBoxFuture<'a> = Pin<Box<dyn Future<Output = Result<(), FsError>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-type WalkBoxFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VfsError>> + 'a>>;
+type WalkBoxFuture<'a> = Pin<Box<dyn Future<Output = Result<(), FsError>> + 'a>>;
 
 pub(crate) async fn collect_tree_entries(
-    backend: &dyn VfsBackend,
-    rel: &VfsPath,
+    backend: &dyn FsBackend,
+    rel: &FsPath,
     out: &mut Vec<(String, Vec<u8>)>,
-) -> Result<(), VfsError> {
+) -> Result<(), FsError> {
     const MAX_CONCURRENT_READS: usize = 8;
 
     let prefix = rel.as_str().trim_start_matches('/').to_owned();
@@ -32,7 +30,7 @@ pub(crate) async fn collect_tree_entries(
             .iter()
             .map(|(_, path)| Some(backend.read(path)))
             .collect();
-        let mut results: Vec<Option<Result<Vec<u8>, VfsError>>> =
+        let mut results: Vec<Option<Result<Vec<u8>, FsError>>> =
             (0..chunk.len()).map(|_| None).collect();
 
         std::future::poll_fn(|cx| {
@@ -60,7 +58,7 @@ pub(crate) async fn collect_tree_entries(
 
         for ((rel_path, _), res_opt) in chunk.iter().zip(results) {
             let res = res_opt.ok_or_else(|| {
-                VfsError::Backend("concurrent VFS read completed without result".into())
+                FsError::Backend("concurrent FS read completed without result".into())
             })?;
             let bytes = res?;
             out.push((rel_path.clone(), bytes));
@@ -70,10 +68,10 @@ pub(crate) async fn collect_tree_entries(
 }
 
 fn collect_tree_file_paths<'a>(
-    backend: &'a dyn VfsBackend,
-    dir: &'a VfsPath,
+    backend: &'a dyn FsBackend,
+    dir: &'a FsPath,
     prefix: String,
-    out: &'a mut Vec<(String, VfsPath)>,
+    out: &'a mut Vec<(String, FsPath)>,
 ) -> WalkBoxFuture<'a> {
     Box::pin(async move {
         let mut entries = backend.readdir(dir).await?;
@@ -85,7 +83,7 @@ fn collect_tree_file_paths<'a>(
             } else {
                 format!("{prefix}/{}", entry.name)
             };
-            if entry.kind == VfsNodeKind::Directory {
+            if entry.kind == FsNodeKind::Directory {
                 collect_tree_file_paths(backend, &child_full, child_rel, out).await?;
             } else {
                 out.push((child_rel, child_full));
@@ -97,9 +95,9 @@ fn collect_tree_file_paths<'a>(
 
 /// Deterministically hash every file path and payload inside an app directory.
 pub async fn compute_app_tree_hash(
-    backend: &dyn VfsBackend,
-    app_root: &VfsPath,
-) -> Result<[u8; 32], VfsError> {
+    backend: &dyn FsBackend,
+    app_root: &FsPath,
+) -> Result<[u8; 32], FsError> {
     let mut files = Vec::new();
     collect_tree_file_paths(backend, app_root, String::new(), &mut files).await?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -120,20 +118,20 @@ pub async fn compute_app_tree_hash(
 /// Build an application inside an ephemeral sandboxed 9P namespace
 /// (`/src` ReadOnly `SubtreeBackend`, `/out` ReadWrite `MemoryBackend`).
 pub async fn build_app_sandboxed(
-    space_backend: Arc<dyn VfsBackend>,
-    app_src_path: &VfsPath,
+    space_backend: Arc<dyn FsBackend>,
+    app_src_path: &FsPath,
     manifest: &AppManifest,
-) -> Result<(Arc<MemoryBackend>, String), VfsError> {
-    let src_subtree: Arc<dyn VfsBackend> =
+) -> Result<(Arc<MemoryBackend>, String), FsError> {
+    let src_subtree: Arc<dyn FsBackend> =
         Arc::new(SubtreeBackend::new(space_backend, app_src_path.clone()));
     let out_mem = Arc::new(MemoryBackend::new());
 
     let build_ns = Namespace::new();
-    build_ns.bind(VfsPath::parse("/src")?, src_subtree, false, "src-ro")?;
-    build_ns.bind(VfsPath::parse("/out")?, out_mem.clone(), true, "out-rw")?;
+    build_ns.bind(FsPath::parse("/src")?, src_subtree, false, "src-ro")?;
+    build_ns.bind(FsPath::parse("/out")?, out_mem.clone(), true, "out-rw")?;
 
     let mut files = Vec::new();
-    let src_root = VfsPath::parse("/src")?;
+    let src_root = FsPath::parse("/src")?;
     let mut queue = vec![src_root];
     let mut dirs_to_create = BTreeSet::new();
     while let Some(cur) = queue.pop() {
@@ -142,14 +140,14 @@ pub async fn build_app_sandboxed(
         for entry in entries {
             let src_child = cur.join_validated_segment(&entry.name);
             let rel = src_child
-                .strip_prefix(&VfsPath::parse("/src")?)
-                .ok_or(VfsError::InvalidPath)?;
+                .strip_prefix(&FsPath::parse("/src")?)
+                .ok_or(FsError::InvalidPath)?;
             let out_child = if rel.is_root() {
-                VfsPath::parse("/out")?
+                FsPath::parse("/out")?
             } else {
-                VfsPath::parse("/out")?.join(rel.as_str().trim_start_matches('/'))?
+                FsPath::parse("/out")?.join(rel.as_str().trim_start_matches('/'))?
             };
-            if entry.kind == VfsNodeKind::Directory {
+            if entry.kind == FsNodeKind::Directory {
                 dirs_to_create.insert(out_child);
                 queue.push(src_child);
             } else {
@@ -175,17 +173,15 @@ pub async fn build_app_sandboxed(
     }
 
     for unit in &manifest.units {
-        let unit_out = VfsPath::parse("/out")?.join(&unit.entry)?;
+        let unit_out = FsPath::parse("/out")?.join(&unit.entry)?;
         let _ = build_ns.stat(&unit_out).await?;
     }
-    let icon_out = VfsPath::parse("/out")?.join(&manifest.icon)?;
+    let icon_out = FsPath::parse("/out")?.join(&manifest.icon)?;
     let icon_bytes = build_ns.read(&icon_out).await?;
     let icon_name = icon_out.file_name().unwrap_or_default();
     if icon_bytes.is_empty() {
         build_ns.invalidate();
-        return Err(VfsError::InvalidInput(
-            "package icon cannot be empty".into(),
-        ));
+        return Err(FsError::InvalidInput("package icon cannot be empty".into()));
     }
     crate::runtime_services::space_meta::validate_and_encode_icon(icon_name, &icon_bytes)?;
     build_ns.invalidate();
@@ -211,8 +207,8 @@ pub(crate) fn guess_bundle_mime(rel_path: &str, bytes: &[u8]) -> String {
 }
 
 pub(crate) async fn load_safe_icon_data_url(
-    backend: &dyn VfsBackend,
-    app_root: &VfsPath,
+    backend: &dyn FsBackend,
+    app_root: &FsPath,
     icon_rel: &str,
 ) -> Option<String> {
     let rel = icon_rel.trim();
@@ -231,13 +227,13 @@ pub(crate) async fn load_safe_icon_data_url(
 }
 
 pub(crate) async fn require_valid_package_icon(
-    backend: &dyn VfsBackend,
-    app_root: &VfsPath,
+    backend: &dyn FsBackend,
+    app_root: &FsPath,
     icon_rel: &str,
-) -> Result<String, VfsError> {
+) -> Result<String, FsError> {
     let rel = icon_rel.trim();
     if rel.is_empty() {
-        return Err(VfsError::InvalidInput(
+        return Err(FsError::InvalidInput(
             "package icon path cannot be empty".into(),
         ));
     }
@@ -245,9 +241,7 @@ pub(crate) async fn require_valid_package_icon(
     let file_name = icon_path.file_name().unwrap_or_default();
     let bytes = backend.read(&icon_path).await?;
     if bytes.is_empty() {
-        return Err(VfsError::InvalidInput(
-            "package icon cannot be empty".into(),
-        ));
+        return Err(FsError::InvalidInput("package icon cannot be empty".into()));
     }
     crate::runtime_services::space_meta::validate_and_encode_icon(file_name, &bytes)
         .map(|(_, url)| url)

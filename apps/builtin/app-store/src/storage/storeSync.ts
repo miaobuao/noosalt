@@ -1,6 +1,6 @@
 import {
   compareCodeUnits,
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isSpaceKernelError,
   isVersionTooNewError,
   mergeUnknownJsonFields,
@@ -12,12 +12,12 @@ import {
   type BindingMatchKind,
   type CallOptions,
   type PackageSummary,
-  type VfsBeginWriteOptions,
-  type VfsDirEntry,
-  type VfsFileTip,
-  type VfsReadChunk,
-  type VfsWriteChunkAck,
-  type VfsWriteSession,
+  type FsBeginWriteOptions,
+  type FsDirEntry,
+  type FsFileTip,
+  type FsReadChunk,
+  type FsWriteChunkAck,
+  type FsWriteSession,
 } from "@spacekernel/sdk";
 
 export function storeSyncPath(personalSpaceHex: string): string {
@@ -36,7 +36,7 @@ export const PRIVILEGED_SURFACE_FILES = "sys.surface.files@1";
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
 const APP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,127}$/;
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-// eslint-disable-next-line no-control-regex -- explicitly reject control characters in VFS names
+// eslint-disable-next-line no-control-regex -- explicitly reject control characters in FS names
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const STREAM_CHUNK_BYTES = 256 * 1024;
 const MAX_SAFE_TS = Number.MAX_SAFE_INTEGER - 1;
@@ -98,24 +98,26 @@ export interface StoreSyncDocument {
   defaults: SyncedDefaultBinding[];
 }
 
-export interface StoreSyncVfsAdapter {
-  readTips(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;
-  readVersionText(
-    path: string,
-    versionHex: string,
-    opts?: CallOptions,
-  ): Promise<string>;
-  mergeWrite(
-    path: string,
-    parentVersionHexes: string[],
-    content: Uint8Array | string,
-    opts?: CallOptions,
-  ): Promise<string | null>;
+export interface StoreSyncFsAdapter {
+  versions: {
+    tips(path: string, opts?: CallOptions): Promise<FsFileTip[]>;
+    readText(
+      path: string,
+      versionHex: string,
+      opts?: CallOptions,
+    ): Promise<string>;
+    merge(
+      path: string,
+      parentVersionHexes: string[],
+      content: Uint8Array | string,
+      opts?: CallOptions,
+    ): Promise<string | null>;
+  };
   writeText(path: string, text: string, opts?: CallOptions): Promise<void>;
 }
 
-export interface PublishVfsAdapter {
-  readdir(path: string, opts?: CallOptions): Promise<VfsDirEntry[]>;
+export interface PublishFsAdapter {
+  readdir(path: string, opts?: CallOptions): Promise<FsDirEntry[]>;
   mkdir(path: string, opts?: CallOptions): Promise<void>;
   open(
     path: string,
@@ -126,18 +128,18 @@ export interface PublishVfsAdapter {
     offset: number,
     length: number,
     opts?: CallOptions,
-  ): Promise<VfsReadChunk>;
+  ): Promise<FsReadChunk>;
   close(handleId: number, opts?: CallOptions): Promise<void>;
   beginWrite(
     path: string,
-    options?: VfsBeginWriteOptions,
-  ): Promise<VfsWriteSession>;
+    options?: FsBeginWriteOptions,
+  ): Promise<FsWriteSession>;
   writeChunk(
     sessionId: string,
     offset: number,
     data: Uint8Array,
     opts?: CallOptions,
-  ): Promise<VfsWriteChunkAck>;
+  ): Promise<FsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<unknown>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
 }
@@ -613,26 +615,26 @@ export function computeCrossDeviceReconciliation(input: {
 
 export interface LoadStoreSyncResult {
   doc: StoreSyncDocument;
-  tips: VfsFileTip[];
+  tips: FsFileTip[];
   reconciled: boolean;
 }
 
 async function readAndMergeStoreSyncTips(
-  vfs: StoreSyncVfsAdapter,
+  fs: StoreSyncFsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<{
   doc: StoreSyncDocument;
-  tips: VfsFileTip[];
+  tips: FsFileTip[];
   path: string;
   unknownFields: Record<string, unknown>;
 }> {
   const path = storeSyncPath(personalSpaceHex);
-  let tips: VfsFileTip[];
+  let tips: FsFileTip[];
   try {
-    tips = await vfs.readTips(path, opts);
+    tips = await fs.versions.tips(path, opts);
   } catch (err) {
-    if (isNotFoundVfsError(err) || hasErrorCode(err, "NotFound")) {
+    if (isNotFoundFsError(err) || hasErrorCode(err, "NotFound")) {
       return { doc: emptyStoreSyncDocument(), tips: [], path, unknownFields: {} };
     }
     throw err;
@@ -647,7 +649,7 @@ async function readAndMergeStoreSyncTips(
   const docs: StoreSyncDocument[] = [];
   const unknownSources: Array<Record<string, unknown>> = [];
   for (const tip of orderedTips) {
-    const rawText = await vfs.readVersionText(path, tip.versionHex, opts);
+    const rawText = await fs.versions.readText(path, tip.versionHex, opts);
     try {
       const env = parseVersionedJson(rawText, {
         documentName: "store sync",
@@ -673,18 +675,18 @@ async function readAndMergeStoreSyncTips(
 }
 
 export async function loadAndReconcileStoreSync(
-  vfs: StoreSyncVfsAdapter,
+  fs: StoreSyncFsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadStoreSyncResult> {
   const { doc: merged, tips, path, unknownFields } = await readAndMergeStoreSyncTips(
-    vfs,
+    fs,
     personalSpaceHex,
     opts,
   );
   if (tips.length > 1) {
     const parentHexes = tips.map((t) => t.versionHex);
-    const mergedHex = await vfs.mergeWrite(
+    const mergedHex = await fs.versions.merge(
       path,
       parentHexes,
       serializeVersionedJson(
@@ -703,13 +705,13 @@ export async function loadAndReconcileStoreSync(
 }
 
 export async function mutateStoreSyncDocument(
-  vfs: StoreSyncVfsAdapter,
+  fs: StoreSyncFsAdapter,
   personalSpaceHex: string,
   mutator: (current: StoreSyncDocument) => StoreSyncDocument,
   opts?: CallOptions,
 ): Promise<StoreSyncDocument> {
   const { doc: current, tips, path, unknownFields } = await readAndMergeStoreSyncTips(
-    vfs,
+    fs,
     personalSpaceHex,
     opts,
   );
@@ -720,14 +722,14 @@ export async function mutateStoreSyncDocument(
     true,
   );
   if (tips.length > 0) {
-    await vfs.mergeWrite(
+    await fs.versions.merge(
       path,
       tips.map((t) => t.versionHex),
       serialized,
       opts,
     );
   } else {
-    await vfs.writeText(path, serialized, opts);
+    await fs.writeText(path, serialized, opts);
   }
   return next;
 }
@@ -743,7 +745,7 @@ export interface PublishPackageResult {
  * `/spaces/<sourceSpaceHex>/data/apps/<dirName>` into `/spaces/<targetSpaceHex>/data/apps/<dirName>`.
  */
 export async function publishPackageBetweenSpaces(
-  vfs: PublishVfsAdapter,
+  fs: PublishFsAdapter,
   input: {
     sourceSpaceHex: string;
     sourceDirName: string;
@@ -786,7 +788,7 @@ export async function publishPackageBetweenSpaces(
   const dstRoot = `/spaces/${dstHex}/data/apps/${dirName}`;
 
   if (!input.overwrite) {
-    const existingTargetEntries = await vfs.readdir(`/spaces/${dstHex}/data/apps`, opts);
+    const existingTargetEntries = await fs.readdir(`/spaces/${dstHex}/data/apps`, opts);
     if (existingTargetEntries.some((e) => e.name === dirName)) {
       throw new PublishPackageError(
         "already_exists",
@@ -811,14 +813,14 @@ export async function publishPackageBetweenSpaces(
         "package total size limit exceeded",
       );
     }
-    const handleId = await vfs.open(srcFile, {
+    const handleId = await fs.open(srcFile, {
       writable: false,
       signal: opts?.signal,
     });
     let sessionId: string | null = null;
     let committed = false;
     try {
-      const session = await vfs.beginWrite(dstFile, {
+      const session = await fs.beginWrite(dstFile, {
         totalSize: sizeHint,
         signal: opts?.signal,
       });
@@ -831,7 +833,7 @@ export async function publishPackageBetweenSpaces(
 
       let offset = 0;
       for (;;) {
-        const chunk = await vfs.readRange(handleId, offset, chunkSize, opts);
+        const chunk = await fs.readRange(handleId, offset, chunkSize, opts);
         if (chunk.data.byteLength > 0) {
           if (bytesCopied + chunk.data.byteLength > maxTotalBytes) {
             throw new PublishPackageError(
@@ -839,7 +841,7 @@ export async function publishPackageBetweenSpaces(
               "package total size limit exceeded",
             );
           }
-          await vfs.writeChunk(session.sessionId, offset, chunk.data, opts);
+          await fs.writeChunk(session.sessionId, offset, chunk.data, opts);
           offset += chunk.data.byteLength;
           bytesCopied += chunk.data.byteLength;
         }
@@ -847,14 +849,14 @@ export async function publishPackageBetweenSpaces(
           break;
         }
       }
-      await vfs.commitWrite(session.sessionId, opts);
+      await fs.commitWrite(session.sessionId, opts);
       committed = true;
       filesCopied += 1;
     } finally {
       if (sessionId && !committed) {
-        await vfs.abortWrite(sessionId, opts).catch(() => {});
+        await fs.abortWrite(sessionId, opts).catch(() => {});
       }
-      await vfs.close(handleId, opts).catch(() => {});
+      await fs.close(handleId, opts).catch(() => {});
     }
   }
 
@@ -876,10 +878,10 @@ export async function publishPackageBetweenSpaces(
       );
     }
     // Read source directory FIRST so missing/unreadable source never leaves an orphan destination dir.
-    const entries = await vfs.readdir(srcDir, opts);
+    const entries = await fs.readdir(srcDir, opts);
     dirsCreated += 1;
     try {
-      await vfs.mkdir(dstDir, opts);
+      await fs.mkdir(dstDir, opts);
     } catch (err) {
       if (!(input.overwrite && hasErrorCode(err, "AlreadyExists"))) {
         throw err;

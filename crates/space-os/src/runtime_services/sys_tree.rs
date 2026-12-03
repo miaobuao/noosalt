@@ -2,9 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use space_vfs::{
-    ScopedFuture, StaticTreeBackend, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath,
-    VfsStat,
+use space_fs::{
+    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsStat, ScopedFuture, StaticTreeBackend,
 };
 use tokio::sync::watch;
 
@@ -30,17 +29,17 @@ pub trait SysAssetFetcher: Send + Sync {
     fn fetch<'a>(&'a self, rel_path: &'a str, blake3_hex_prefix: &'a str) -> SysAssetFuture<'a>;
 }
 
-/// System application bundle handle pairing a `VfsBackend` (`/apps`, `/sdk`)
+/// System application bundle handle pairing a `FsBackend` (`/apps`, `/sdk`)
 /// with optional build-time precomputed BLAKE3 tree hashes.
 pub struct SysTree {
     instance_id: u64,
-    backend: Arc<dyn VfsBackend>,
+    backend: Arc<dyn FsBackend>,
     precomputed_tree_hashes: BTreeMap<String, String>,
 }
 
 impl SysTree {
     pub fn new(
-        backend: Arc<dyn VfsBackend>,
+        backend: Arc<dyn FsBackend>,
         precomputed_tree_hashes: BTreeMap<String, String>,
     ) -> Self {
         Self {
@@ -57,7 +56,7 @@ impl SysTree {
     pub fn from_embedded(
         assets: &'static [(&'static str, &'static [u8])],
         precomputed: impl IntoIterator<Item = (&'static str, &'static str)>,
-    ) -> Result<Self, VfsError> {
+    ) -> Result<Self, FsError> {
         let backend = Arc::new(StaticTreeBackend::from_assets(assets)?);
         let pre = precomputed
             .into_iter()
@@ -71,7 +70,7 @@ impl SysTree {
         embedded: &'static [(&'static str, &'static [u8])],
         fetcher: Arc<dyn SysAssetFetcher>,
         precomputed: impl IntoIterator<Item = (&'static str, &'static str)>,
-    ) -> Result<Self, VfsError> {
+    ) -> Result<Self, FsError> {
         let metas: Vec<SysAssetMeta> = index
             .into_iter()
             .map(|(path, size, blake3)| SysAssetMeta { path, size, blake3 })
@@ -88,15 +87,11 @@ impl SysTree {
         self.instance_id
     }
 
-    pub fn backend(&self) -> &Arc<dyn VfsBackend> {
+    pub fn backend(&self) -> &Arc<dyn FsBackend> {
         &self.backend
     }
 
-    pub async fn tree_hash_hex(
-        &self,
-        app_id: &str,
-        app_root: &VfsPath,
-    ) -> Result<String, VfsError> {
+    pub async fn tree_hash_hex(&self, app_id: &str, app_root: &FsPath) -> Result<String, FsError> {
         if let Some(pre) = self.precomputed_tree_hashes.get(app_id) {
             return Ok(pre.clone());
         }
@@ -122,7 +117,7 @@ struct LazyAssetMeta {
     embedded: Option<&'static [u8]>,
 }
 
-/// Unified directory/file tree node making dual dir+file collisions at one `VfsPath` unrepresentable.
+/// Unified directory/file tree node making dual dir+file collisions at one `FsPath` unrepresentable.
 #[derive(Clone, Copy)]
 enum LazyNode {
     Directory,
@@ -139,16 +134,16 @@ enum InFlightState {
 /// compiled-in `SysAssetMeta` index and lazily fetches & BLAKE3-verifies
 /// non-embedded asset payloads on demand.
 pub struct LazySysBackend {
-    nodes: BTreeMap<VfsPath, LazyNode>,
-    cache: StdMutex<BTreeMap<VfsPath, Arc<[u8]>>>,
-    in_flight: StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightState>)>>,
+    nodes: BTreeMap<FsPath, LazyNode>,
+    cache: StdMutex<BTreeMap<FsPath, Arc<[u8]>>>,
+    in_flight: StdMutex<BTreeMap<FsPath, (u64, watch::Receiver<InFlightState>)>>,
     next_inflight_id: AtomicU64,
     fetcher: Arc<dyn SysAssetFetcher>,
 }
 
 struct InFlightGuard<'a> {
-    in_flight: &'a StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightState>)>>,
-    path: &'a VfsPath,
+    in_flight: &'a StdMutex<BTreeMap<FsPath, (u64, watch::Receiver<InFlightState>)>>,
+    path: &'a FsPath,
     token: u64,
     tx: watch::Sender<InFlightState>,
 }
@@ -180,30 +175,30 @@ impl LazySysBackend {
         index: &[SysAssetMeta],
         embedded: &[(&str, &'static [u8])],
         fetcher: Arc<dyn SysAssetFetcher>,
-    ) -> Result<Self, VfsError> {
-        let mut embedded_map: BTreeMap<VfsPath, &'static [u8]> = BTreeMap::new();
+    ) -> Result<Self, FsError> {
+        let mut embedded_map: BTreeMap<FsPath, &'static [u8]> = BTreeMap::new();
         for (raw_path, bytes) in embedded {
-            embedded_map.insert(VfsPath::parse(raw_path)?, *bytes);
+            embedded_map.insert(FsPath::parse(raw_path)?, *bytes);
         }
 
-        let mut nodes: BTreeMap<VfsPath, LazyNode> = BTreeMap::new();
-        nodes.insert(VfsPath::root(), LazyNode::Directory);
+        let mut nodes: BTreeMap<FsPath, LazyNode> = BTreeMap::new();
+        nodes.insert(FsPath::root(), LazyNode::Directory);
 
         for item in index {
-            let path = VfsPath::parse(item.path)?;
+            let path = FsPath::parse(item.path)?;
             if path.is_root() {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             let mut cur = path.parent();
             while let Some(dir) = cur {
                 if let Some(LazyNode::File(_)) = nodes.get(&dir) {
-                    return Err(VfsError::InvalidPath);
+                    return Err(FsError::InvalidPath);
                 }
                 nodes.entry(dir.clone()).or_insert(LazyNode::Directory);
                 cur = dir.parent();
             }
             if matches!(nodes.get(&path), Some(LazyNode::Directory)) {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             nodes.insert(
                 path.clone(),
@@ -224,11 +219,11 @@ impl LazySysBackend {
         })
     }
 
-    fn stat_sync(&self, path: &VfsPath) -> Result<VfsStat, VfsError> {
-        match self.nodes.get(path).copied().ok_or(VfsError::NotFound)? {
-            LazyNode::Directory => Ok(VfsStat {
+    fn stat_sync(&self, path: &FsPath) -> Result<FsStat, FsError> {
+        match self.nodes.get(path).copied().ok_or(FsError::NotFound)? {
+            LazyNode::Directory => Ok(FsStat {
                 path: path.clone(),
-                kind: VfsNodeKind::Directory,
+                kind: FsNodeKind::Directory,
                 size: 0,
                 readonly: true,
                 version_hex: None,
@@ -237,9 +232,9 @@ impl LazySysBackend {
                 write_policy: None,
                 creator_user_hex: None,
             }),
-            LazyNode::File(meta) => Ok(VfsStat {
+            LazyNode::File(meta) => Ok(FsStat {
                 path: path.clone(),
-                kind: VfsNodeKind::File,
+                kind: FsNodeKind::File,
                 size: meta.size,
                 readonly: true,
                 version_hex: None,
@@ -251,9 +246,9 @@ impl LazySysBackend {
         }
     }
 
-    fn readdir_sync(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
-        match self.nodes.get(path).copied().ok_or(VfsError::NotFound)? {
-            LazyNode::File(_) => return Err(VfsError::NotADirectory),
+    fn readdir_sync(&self, path: &FsPath) -> Result<Vec<FsDirEntry>, FsError> {
+        match self.nodes.get(path).copied().ok_or(FsError::NotFound)? {
+            LazyNode::File(_) => return Err(FsError::NotADirectory),
             LazyNode::Directory => {}
         }
         let mut entries = Vec::new();
@@ -264,10 +259,10 @@ impl LazySysBackend {
                 && let Some(name) = rel.file_segment()
             {
                 let (kind, size) = match node {
-                    LazyNode::Directory => (VfsNodeKind::Directory, 0),
-                    LazyNode::File(meta) => (VfsNodeKind::File, meta.size),
+                    LazyNode::Directory => (FsNodeKind::Directory, 0),
+                    LazyNode::File(meta) => (FsNodeKind::File, meta.size),
                 };
-                entries.push(VfsDirEntry {
+                entries.push(FsDirEntry {
                     name,
                     kind,
                     size,
@@ -284,9 +279,9 @@ impl LazySysBackend {
         Ok(entries)
     }
 
-    async fn read_lazy(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
-        let meta = match self.nodes.get(path).copied().ok_or(VfsError::NotFound)? {
-            LazyNode::Directory => return Err(VfsError::IsADirectory),
+    async fn read_lazy(&self, path: &FsPath) -> Result<Vec<u8>, FsError> {
+        let meta = match self.nodes.get(path).copied().ok_or(FsError::NotFound)? {
+            LazyNode::Directory => return Err(FsError::IsADirectory),
             LazyNode::File(meta) => meta,
         };
         if let Some(embedded) = meta.embedded {
@@ -309,7 +304,7 @@ impl LazySysBackend {
                 let mut map = self
                     .in_flight
                     .lock()
-                    .map_err(|_| VfsError::Backend("sys asset inflight lock poisoned".into()))?;
+                    .map_err(|_| FsError::Backend("sys asset inflight lock poisoned".into()))?;
                 if let Some((_, rx)) = map.get(path) {
                     WaitOrFetch::Wait(rx.clone())
                 } else {
@@ -325,14 +320,14 @@ impl LazySysBackend {
                     if let InFlightState::Ready(outcome) = rx.borrow_and_update().clone() {
                         return match outcome {
                             Ok(bytes) => Ok(bytes.as_ref().to_vec()),
-                            Err(msg) => Err(VfsError::Backend(msg)),
+                            Err(msg) => Err(FsError::Backend(msg)),
                         };
                     }
                     if rx.changed().await.is_err() {
                         if let InFlightState::Ready(outcome) = rx.borrow().clone() {
                             return match outcome {
                                 Ok(bytes) => Ok(bytes.as_ref().to_vec()),
-                                Err(msg) => Err(VfsError::Backend(msg)),
+                                Err(msg) => Err(FsError::Backend(msg)),
                             };
                         }
                         break;
@@ -345,20 +340,20 @@ impl LazySysBackend {
                         token,
                         tx,
                     };
-                    let outcome: Result<Vec<u8>, VfsError> = async {
+                    let outcome: Result<Vec<u8>, FsError> = async {
                         let prefix = blake3_hex_prefix(&meta.blake3);
                         let bytes = self
                             .fetcher
                             .fetch(path.as_str(), &prefix)
                             .await
-                            .map_err(VfsError::Backend)?;
+                            .map_err(FsError::Backend)?;
                         let actual_len = u64::try_from(bytes.len()).map_err(|_| {
-                            VfsError::Backend("fetched sys asset exceeds size limit".into())
+                            FsError::Backend("fetched sys asset exceeds size limit".into())
                         })?;
                         if actual_len != meta.size
                             || *blake3::hash(&bytes).as_bytes() != meta.blake3
                         {
-                            return Err(VfsError::Backend(format!(
+                            return Err(FsError::Backend(format!(
                                 "sys asset integrity mismatch for '{}'",
                                 path.as_str()
                             )));
@@ -388,59 +383,59 @@ impl LazySysBackend {
     }
 }
 
-impl VfsBackend for LazySysBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for LazySysBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move { self.stat_sync(path) })
     }
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move { self.readdir_sync(path) })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move { self.read_lazy(path).await })
     }
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<space_fs::FsReadChunk, FsError>> {
         Box::pin(async move {
             let bytes = self.read_lazy(path).await?;
             let total = bytes.len() as u64;
-            let (start, end, eof) = space_vfs::clamp_byte_range(total, offset, len);
+            let (start, end, eof) = space_fs::clamp_byte_range(total, offset, len);
             let start_idx = usize::try_from(start).unwrap_or(bytes.len());
             let end_idx = usize::try_from(end).unwrap_or(bytes.len());
-            space_vfs::VfsReadChunk::new(bytes[start_idx..end_idx].to_vec(), total, eof)
+            space_fs::FsReadChunk::new(bytes[start_idx..end_idx].to_vec(), total, eof)
         })
     }
 
     fn write<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
-    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
-    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 
     fn rename<'a>(
         &'a self,
-        _from: &'a VfsPath,
-        _to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _from: &'a FsPath,
+        _to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 }

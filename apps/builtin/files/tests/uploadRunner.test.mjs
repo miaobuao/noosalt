@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collectVfsDirectoryEntries, runUploadBatch } from "../src/upload/uploadRunner.ts";
+import { collectFsDirectoryEntries, runUploadBatch } from "../src/upload/uploadRunner.ts";
 
-function createMemoryStreamingVfs({ maxChunkBytes = 4, chunkBytesHint = 3, failAtWrite = null } = {}) {
+function createMemoryStreamingFs({ maxChunkBytes = 4, chunkBytesHint = 3, failAtWrite = null } = {}) {
   const dirs = new Set(["/space"]);
   const files = new Map();
   const sessions = new Map();
@@ -42,7 +42,7 @@ function createMemoryStreamingVfs({ maxChunkBytes = 4, chunkBytesHint = 3, failA
       return out;
     },
     async beginWrite(path, opts) {
-      const sessionId = `vfsw-${seq++}`;
+      const sessionId = `fsw-${seq++}`;
       sessions.set(sessionId, {
         path,
         expectedTotalSize: opts?.totalSize ?? null,
@@ -95,7 +95,7 @@ function createMemoryStreamingVfs({ maxChunkBytes = 4, chunkBytesHint = 3, failA
 }
 
 test("runUploadBatch streams File chunks via File.slice, supports 0-byte files, and handles errors/cancel via abortWrite", async () => {
-  const vfs = createMemoryStreamingVfs({ maxChunkBytes: 5, chunkBytesHint: 4 });
+  const fs = createMemoryStreamingFs({ maxChunkBytes: 5, chunkBytesHint: 4 });
   const bigBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   const bigFile = new File([bigBytes], "big.bin");
   const zeroFile = new File([], "empty.txt");
@@ -120,18 +120,18 @@ test("runUploadBatch streams File chunks via File.slice, supports 0-byte files, 
     },
     resolveConflict: async () => "replace",
     onProgress: (patch) => progressUpdates.push(patch),
-    vfs,
+    fs,
   });
 
   assert.equal(phase, "done");
-  assert.ok(vfs.dirs.has("/space/sub"));
-  assert.deepEqual(Array.from(vfs.files.get("/space/sub/big.bin")), Array.from(bigBytes));
-  assert.deepEqual(Array.from(vfs.files.get("/space/empty.txt")), []);
-  assert.deepEqual(Array.from(vfs.files.get("/space/mem.bin")), Array.from(memBytes));
-  assert.deepEqual(Array.from(vfs.files.get("/space/zero.bin")), []);
+  assert.ok(fs.dirs.has("/space/sub"));
+  assert.deepEqual(Array.from(fs.files.get("/space/sub/big.bin")), Array.from(bigBytes));
+  assert.deepEqual(Array.from(fs.files.get("/space/empty.txt")), []);
+  assert.deepEqual(Array.from(fs.files.get("/space/mem.bin")), Array.from(memBytes));
+  assert.deepEqual(Array.from(fs.files.get("/space/zero.bin")), []);
   assert.equal(memBytes.byteLength, 5, "source Uint8Array must remain intact");
   assert.deepEqual(
-    vfs.chunkLog.filter((c) => c.path === "/space/sub/big.bin"),
+    fs.chunkLog.filter((c) => c.path === "/space/sub/big.bin"),
     [
       { path: "/space/sub/big.bin", offset: 0, length: 4 },
       { path: "/space/sub/big.bin", offset: 4, length: 4 },
@@ -139,19 +139,19 @@ test("runUploadBatch streams File chunks via File.slice, supports 0-byte files, 
     ],
   );
   assert.equal(
-    vfs.chunkLog.some((c) => c.path === "/space/empty.txt"),
+    fs.chunkLog.some((c) => c.path === "/space/empty.txt"),
     false,
     "0-byte File must not send writeChunk",
   );
   assert.equal(
-    vfs.chunkLog.some((c) => c.path === "/space/zero.bin"),
+    fs.chunkLog.some((c) => c.path === "/space/zero.bin"),
     false,
     "0-byte bytes must not send writeChunk",
   );
-  assert.equal(vfs.sessions.size, 0);
+  assert.equal(fs.sessions.size, 0);
 
   // Error mid-chunk aborts failed session and continues batch
-  const errVfs = createMemoryStreamingVfs({
+  const errFs = createMemoryStreamingFs({
     maxChunkBytes: 4,
     chunkBytesHint: 3,
     failAtWrite: (sess, offset) => sess.path === "/space/fail.bin" && offset === 3,
@@ -170,20 +170,20 @@ test("runUploadBatch streams File chunks via File.slice, supports 0-byte files, 
     onProgress: (patch) => {
       latestPatch = { ...latestPatch, ...patch };
     },
-    vfs: errVfs,
+    fs: errFs,
   });
   assert.equal(errPhase, "done");
-  assert.equal(errVfs.abortedSessions.length, 1);
-  assert.equal(errVfs.files.has("/space/fail.bin"), false);
-  assert.deepEqual(Array.from(errVfs.files.get("/space/ok.bin")), [9, 8]);
+  assert.equal(errFs.abortedSessions.length, 1);
+  assert.equal(errFs.files.has("/space/fail.bin"), false);
+  assert.deepEqual(Array.from(errFs.files.get("/space/ok.bin")), [9, 8]);
   assert.equal(latestPatch.failedFiles, 1);
   assert.equal(latestPatch.completedFiles, 1);
 
   // Cancellation aborts active write session
   const cancelAc = new AbortController();
-  const cancelVfs = createMemoryStreamingVfs({ maxChunkBytes: 2, chunkBytesHint: 2 });
-  const origWriteChunk = cancelVfs.writeChunk.bind(cancelVfs);
-  cancelVfs.writeChunk = async (sessionId, offset, data, opts) => {
+  const cancelFs = createMemoryStreamingFs({ maxChunkBytes: 2, chunkBytesHint: 2 });
+  const origWriteChunk = cancelFs.writeChunk.bind(cancelFs);
+  cancelFs.writeChunk = async (sessionId, offset, data, opts) => {
     const res = await origWriteChunk(sessionId, offset, data, opts);
     cancelAc.abort();
     return res;
@@ -196,33 +196,33 @@ test("runUploadBatch streams File chunks via File.slice, supports 0-byte files, 
     messages: { dirConflictWithFile: "d", fileConflictWithDir: "f" },
     resolveConflict: async () => "replace",
     onProgress: () => {},
-    vfs: cancelVfs,
+    fs: cancelFs,
   });
   assert.equal(cancelPhase, "cancelled");
-  assert.equal(cancelVfs.abortedSessions.length, 1);
-  assert.equal(cancelVfs.sessions.size, 0);
-  assert.equal(cancelVfs.files.has("/space/cancel.bin"), false);
+  assert.equal(cancelFs.abortedSessions.length, 1);
+  assert.equal(cancelFs.sessions.size, 0);
+  assert.equal(cancelFs.files.has("/space/cancel.bin"), false);
 });
 
-test("runUploadBatch streams VFS sources via open/readRange/close without full-file reads and walks directories recursively", async () => {
-  const baseVfs = createMemoryStreamingVfs({ maxChunkBytes: 4, chunkBytesHint: 3 });
+test("runUploadBatch streams FS sources via open/readRange/close without full-file reads and walks directories recursively", async () => {
+  const baseFs = createMemoryStreamingFs({ maxChunkBytes: 4, chunkBytesHint: 3 });
   const openHandles = new Map();
   const closedHandles = [];
   let nextHandle = 1;
-  baseVfs.dirs.add("/open/h1");
-  baseVfs.dirs.add("/open/h1/nested");
-  baseVfs.files.set("/open/h1/alpha.bin", new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
-  baseVfs.files.set("/open/h1/nested/beta.txt", new Uint8Array([65, 66, 67]));
-  baseVfs.files.set("/open/h1/empty.bin", new Uint8Array(0));
+  baseFs.dirs.add("/open/h1");
+  baseFs.dirs.add("/open/h1/nested");
+  baseFs.files.set("/open/h1/alpha.bin", new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
+  baseFs.files.set("/open/h1/nested/beta.txt", new Uint8Array([65, 66, 67]));
+  baseFs.files.set("/open/h1/empty.bin", new Uint8Array(0));
 
-  const origReaddir = baseVfs.readdir.bind(baseVfs);
-  const vfs = {
-    ...baseVfs,
+  const origReaddir = baseFs.readdir.bind(baseFs);
+  const fs = {
+    ...baseFs,
     async readdir(path) {
       const filesHere = await origReaddir(path);
       const prefix = path.endsWith("/") ? path : `${path}/`;
       const out = [...filesHere];
-      for (const d of baseVfs.dirs) {
+      for (const d of baseFs.dirs) {
         if (!d.startsWith(prefix)) continue;
         const rest = d.slice(prefix.length);
         if (!rest || rest.includes("/")) continue;
@@ -231,7 +231,7 @@ test("runUploadBatch streams VFS sources via open/readRange/close without full-f
       return out;
     },
     async open(path) {
-      const bytes = baseVfs.files.get(path);
+      const bytes = baseFs.files.get(path);
       assert.ok(bytes !== undefined, `missing source file ${path}`);
       const h = nextHandle++;
       openHandles.set(h, bytes);
@@ -253,8 +253,8 @@ test("runUploadBatch streams VFS sources via open/readRange/close without full-f
     },
   };
 
-  const walked = await collectVfsDirectoryEntries(
-    vfs,
+  const walked = await collectFsDirectoryEntries(
+    fs,
     "/open/h1",
     "export-root",
     new AbortController().signal,
@@ -270,19 +270,19 @@ test("runUploadBatch streams VFS sources via open/readRange/close without full-f
     messages: { dirConflictWithFile: "d", fileConflictWithDir: "f" },
     resolveConflict: async () => "replace",
     onProgress: () => {},
-    vfs,
+    fs,
   });
 
   assert.equal(phase, "done");
   assert.deepEqual(
-    Array.from(baseVfs.files.get("/space/export-root/alpha.bin")),
+    Array.from(baseFs.files.get("/space/export-root/alpha.bin")),
     [1, 2, 3, 4, 5, 6, 7],
   );
   assert.deepEqual(
-    Array.from(baseVfs.files.get("/space/export-root/nested/beta.txt")),
+    Array.from(baseFs.files.get("/space/export-root/nested/beta.txt")),
     [65, 66, 67],
   );
-  assert.deepEqual(Array.from(baseVfs.files.get("/space/export-root/empty.bin")), []);
-  assert.equal(openHandles.size, 0, "all VFS read handles must be closed");
+  assert.deepEqual(Array.from(baseFs.files.get("/space/export-root/empty.bin")), []);
+  assert.equal(openHandles.size, 0, "all FS read handles must be closed");
   assert.equal(closedHandles.length, 3);
 });

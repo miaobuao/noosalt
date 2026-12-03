@@ -7,7 +7,7 @@ use bashkit::{
     DirEntry, FileSystem, FileType, FsBackend, FsLimits, InMemoryFs, Metadata,
     Result as BashResult, normalize_path,
 };
-use space_vfs::{Namespace, VfsError, VfsNodeKind, VfsPath};
+use space_fs::{FsError, FsNodeKind, FsPath, Namespace};
 
 const MAX_TMP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TMP_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -38,43 +38,43 @@ pub(crate) fn is_tmp_path(norm: &Path) -> bool {
     is_tmp_path_bytes(norm.as_os_str().as_encoded_bytes())
 }
 
-fn to_vfs_path(path: &Path) -> BashResult<VfsPath> {
+fn to_fs_path(path: &Path) -> BashResult<FsPath> {
     let raw = path
         .to_str()
         .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "non-utf8 virtual path"))?;
-    VfsPath::parse(raw).map_err(map_vfs_err)
+    FsPath::parse(raw).map_err(map_fs_err)
 }
 
-fn map_vfs_err(err: VfsError) -> bashkit::Error {
+fn map_fs_err(err: FsError) -> bashkit::Error {
     match err {
-        VfsError::NotFound => IoError::from(ErrorKind::NotFound).into(),
-        VfsError::ReadOnly => IoError::new(ErrorKind::ReadOnlyFilesystem, err.to_string()).into(),
-        VfsError::PermissionDenied | VfsError::SessionInvalidated => {
+        FsError::NotFound => IoError::from(ErrorKind::NotFound).into(),
+        FsError::ReadOnly => IoError::new(ErrorKind::ReadOnlyFilesystem, err.to_string()).into(),
+        FsError::PermissionDenied | FsError::SessionInvalidated => {
             IoError::new(ErrorKind::PermissionDenied, err.to_string()).into()
         }
-        VfsError::AlreadyExists => IoError::from(ErrorKind::AlreadyExists).into(),
-        VfsError::NotADirectory => IoError::other("not a directory").into(),
-        VfsError::IsADirectory => IoError::other("is a directory").into(),
-        VfsError::InvalidPath | VfsError::InvalidInput(_) => {
+        FsError::AlreadyExists => IoError::from(ErrorKind::AlreadyExists).into(),
+        FsError::NotADirectory => IoError::other("not a directory").into(),
+        FsError::IsADirectory => IoError::other("is a directory").into(),
+        FsError::InvalidPath | FsError::InvalidInput(_) => {
             IoError::new(ErrorKind::InvalidInput, err.to_string()).into()
         }
-        VfsError::Conflict => IoError::other("version conflict").into(),
-        VfsError::Cancelled => IoError::new(ErrorKind::Interrupted, err.to_string()).into(),
-        VfsError::Unsupported | VfsError::VersionTooNew { .. } => {
+        FsError::Conflict => IoError::other("version conflict").into(),
+        FsError::Cancelled => IoError::new(ErrorKind::Interrupted, err.to_string()).into(),
+        FsError::Unsupported | FsError::VersionTooNew { .. } => {
             IoError::new(ErrorKind::Unsupported, err.to_string()).into()
         }
-        VfsError::MissingObject | VfsError::Backend(_) => IoError::other(err.to_string()).into(),
+        FsError::MissingObject | FsError::Backend(_) => IoError::other(err.to_string()).into(),
     }
 }
 
-fn meta_from_stat(kind: VfsNodeKind, size: u64, readonly: bool) -> Metadata {
+fn meta_from_stat(kind: FsNodeKind, size: u64, readonly: bool) -> Metadata {
     let file_type = match kind {
-        VfsNodeKind::Directory => FileType::Directory,
-        VfsNodeKind::File | VfsNodeKind::AppendLog => FileType::File,
+        FsNodeKind::Directory => FileType::Directory,
+        FsNodeKind::File | FsNodeKind::AppendLog => FileType::File,
     };
     let mode = match (kind, readonly) {
-        (VfsNodeKind::Directory, true) => 0o555,
-        (VfsNodeKind::Directory, false) => 0o755,
+        (FsNodeKind::Directory, true) => 0o555,
+        (FsNodeKind::Directory, false) => 0o755,
         (_, true) => 0o444,
         (_, false) => 0o644,
     };
@@ -86,7 +86,7 @@ fn meta_from_stat(kind: VfsNodeKind, size: u64, readonly: bool) -> Metadata {
     }
 }
 
-/// Bridges a capability-scoped `space_vfs::Namespace` plus a bounded session-private
+/// Bridges a capability-scoped `space_fs::Namespace` plus a bounded session-private
 /// `/tmp` directory into `bashkit::FsBackend`.
 pub struct SpaceNamespaceBackend {
     ns: Arc<Namespace>,
@@ -107,75 +107,73 @@ impl SpaceNamespaceBackend {
 
     fn check_valid(&self) -> BashResult<()> {
         if self.ns.is_invalidated() {
-            return Err(
-                IoError::new(ErrorKind::PermissionDenied, "vfs session invalidated").into(),
-            );
+            return Err(IoError::new(ErrorKind::PermissionDenied, "fs session invalidated").into());
         }
         Ok(())
     }
 
-    async fn read_vfs(&self, path: &VfsPath) -> BashResult<Vec<u8>> {
+    async fn read_fs(&self, path: &FsPath) -> BashResult<Vec<u8>> {
         let ns = Arc::clone(&self.ns);
         let p = path.clone();
         drive(async move { ns.read(&p).await })
             .await
-            .map_err(map_vfs_err)
+            .map_err(map_fs_err)
     }
 
-    async fn write_vfs(&self, path: &VfsPath, data: &[u8]) -> BashResult<()> {
+    async fn write_fs(&self, path: &FsPath, data: &[u8]) -> BashResult<()> {
         let ns = Arc::clone(&self.ns);
         let p = path.clone();
         let owned = data.to_vec();
         drive(async move { ns.write(&p, &owned).await })
             .await
-            .map_err(map_vfs_err)
+            .map_err(map_fs_err)
     }
 
-    async fn stat_vfs(&self, path: &VfsPath) -> BashResult<space_vfs::VfsStat> {
+    async fn stat_fs(&self, path: &FsPath) -> BashResult<space_fs::FsStat> {
         let ns = Arc::clone(&self.ns);
         let p = path.clone();
         drive(async move { ns.stat(&p).await })
             .await
-            .map_err(map_vfs_err)
+            .map_err(map_fs_err)
     }
 
-    async fn mkdir_vfs(&self, path: &VfsPath) -> BashResult<()> {
+    async fn mkdir_fs(&self, path: &FsPath) -> BashResult<()> {
         let ns = Arc::clone(&self.ns);
         let p = path.clone();
         drive(async move { ns.mkdir(&p).await })
             .await
-            .map_err(map_vfs_err)
+            .map_err(map_fs_err)
     }
 
-    async fn remove_vfs(&self, path: &VfsPath) -> BashResult<()> {
+    async fn remove_fs(&self, path: &FsPath) -> BashResult<()> {
         let ns = Arc::clone(&self.ns);
         let p = path.clone();
         drive(async move { ns.remove(&p).await })
             .await
-            .map_err(map_vfs_err)
+            .map_err(map_fs_err)
     }
 
-    async fn remove_vfs_recursive(&self, root: &VfsPath) -> BashResult<()> {
+    async fn remove_fs_recursive(&self, root: &FsPath) -> BashResult<()> {
         let mut stack = vec![(root.clone(), false)];
         while let Some((cur, expanded)) = stack.pop() {
             if expanded {
-                self.remove_vfs(&cur).await?;
+                self.remove_fs(&cur).await?;
                 continue;
             }
-            let st = self.stat_vfs(&cur).await?;
-            if st.kind == VfsNodeKind::Directory {
+            let st = self.stat_fs(&cur).await?;
+            if st.kind == FsNodeKind::Directory {
                 let ns = Arc::clone(&self.ns);
                 let p = cur.clone();
                 let entries = drive(async move { ns.readdir(&p).await })
                     .await
-                    .map_err(map_vfs_err)?;
+                    .map_err(map_fs_err)?;
                 stack.push((cur.clone(), true));
                 for entry in entries {
                     let child = cur.join_validated_segment(&entry.name);
                     stack.push((child, false));
                 }
             } else {
-                self.remove_vfs(&cur).await?;
+                self.remove_fs(&cur).await?;
             }
         }
         Ok(())
@@ -190,8 +188,8 @@ impl FsBackend for SpaceNamespaceBackend {
         if is_tmp_path(&norm) {
             return self.tmp.read_file(&norm).await;
         }
-        let vp = to_vfs_path(&norm)?;
-        self.read_vfs(&vp).await
+        let vp = to_fs_path(&norm)?;
+        self.read_fs(&vp).await
     }
 
     async fn write(&self, path: &Path, content: &[u8]) -> BashResult<()> {
@@ -200,8 +198,8 @@ impl FsBackend for SpaceNamespaceBackend {
         if is_tmp_path(&norm) {
             return self.tmp.write_file(&norm, content).await;
         }
-        let vp = to_vfs_path(&norm)?;
-        self.write_vfs(&vp, content).await
+        let vp = to_fs_path(&norm)?;
+        self.write_fs(&vp, content).await
     }
 
     async fn append(&self, path: &Path, content: &[u8]) -> BashResult<()> {
@@ -210,8 +208,8 @@ impl FsBackend for SpaceNamespaceBackend {
         if is_tmp_path(&norm) {
             return self.tmp.append_file(&norm, content).await;
         }
-        let vp = to_vfs_path(&norm)?;
-        let mut combined = match self.read_vfs(&vp).await {
+        let vp = to_fs_path(&norm)?;
+        let mut combined = match self.read_fs(&vp).await {
             Ok(existing) => existing,
             Err(err) => match &err {
                 bashkit::Error::Io(io_err) if io_err.kind() == ErrorKind::NotFound => Vec::new(),
@@ -219,7 +217,7 @@ impl FsBackend for SpaceNamespaceBackend {
             },
         };
         combined.extend_from_slice(content);
-        self.write_vfs(&vp, &combined).await
+        self.write_fs(&vp, &combined).await
     }
 
     async fn mkdir(&self, path: &Path, recursive: bool) -> BashResult<()> {
@@ -228,18 +226,18 @@ impl FsBackend for SpaceNamespaceBackend {
         if is_tmp_path(&norm) {
             return self.tmp.mkdir(&norm, recursive).await;
         }
-        let vp = to_vfs_path(&norm)?;
+        let vp = to_fs_path(&norm)?;
         if !recursive {
-            return self.mkdir_vfs(&vp).await;
+            return self.mkdir_fs(&vp).await;
         }
-        let mut cur = VfsPath::root();
+        let mut cur = FsPath::root();
         for seg in vp.segments() {
-            cur = cur.join_segment(seg).map_err(map_vfs_err)?;
-            match self.stat_vfs(&cur).await {
-                Ok(st) if st.kind == VfsNodeKind::Directory => continue,
+            cur = cur.join_segment(seg).map_err(map_fs_err)?;
+            match self.stat_fs(&cur).await {
+                Ok(st) if st.kind == FsNodeKind::Directory => continue,
                 Ok(_) => return Err(IoError::from(ErrorKind::AlreadyExists).into()),
                 Err(bashkit::Error::Io(io_err)) if io_err.kind() == ErrorKind::NotFound => {
-                    self.mkdir_vfs(&cur).await?;
+                    self.mkdir_fs(&cur).await?;
                 }
                 Err(e) => return Err(e),
             }
@@ -256,11 +254,11 @@ impl FsBackend for SpaceNamespaceBackend {
         if is_tmp_path(&norm) {
             return self.tmp.remove(&norm, recursive).await;
         }
-        let vp = to_vfs_path(&norm)?;
+        let vp = to_fs_path(&norm)?;
         if recursive {
-            self.remove_vfs_recursive(&vp).await
+            self.remove_fs_recursive(&vp).await
         } else {
-            self.remove_vfs(&vp).await
+            self.remove_fs(&vp).await
         }
     }
 
@@ -270,11 +268,11 @@ impl FsBackend for SpaceNamespaceBackend {
         if is_tmp_path(&norm) {
             return self.tmp.stat(&norm).await;
         }
-        let vp = to_vfs_path(&norm)?;
+        let vp = to_fs_path(&norm)?;
         if vp.is_root() {
-            return Ok(meta_from_stat(VfsNodeKind::Directory, 0, true));
+            return Ok(meta_from_stat(FsNodeKind::Directory, 0, true));
         }
-        let st = self.stat_vfs(&vp).await?;
+        let st = self.stat_fs(&vp).await?;
         Ok(meta_from_stat(st.kind, st.size, st.readonly))
     }
 
@@ -284,14 +282,14 @@ impl FsBackend for SpaceNamespaceBackend {
         if is_tmp_path(&norm) {
             return self.tmp.read_dir(&norm).await;
         }
-        let vp = to_vfs_path(&norm)?;
+        let vp = to_fs_path(&norm)?;
         let ns = Arc::clone(&self.ns);
         let vp_owned = vp.clone();
         let listed = drive(async move { ns.readdir(&vp_owned).await }).await;
         let entries = match listed {
             Ok(v) => v,
-            Err(VfsError::NotFound) if vp.is_root() => Vec::new(),
-            Err(e) => return Err(map_vfs_err(e)),
+            Err(FsError::NotFound) if vp.is_root() => Vec::new(),
+            Err(e) => return Err(map_fs_err(e)),
         };
         let mut out: Vec<DirEntry> = entries
             .into_iter()
@@ -303,7 +301,7 @@ impl FsBackend for SpaceNamespaceBackend {
         if vp.is_root() && !out.iter().any(|e| e.name == "tmp") {
             out.push(DirEntry {
                 name: "tmp".to_owned(),
-                metadata: meta_from_stat(VfsNodeKind::Directory, 0, false),
+                metadata: meta_from_stat(FsNodeKind::Directory, 0, false),
             });
             out.sort_by(|a, b| a.name.cmp(&b.name));
         }
@@ -330,12 +328,12 @@ impl FsBackend for SpaceNamespaceBackend {
             self.write(&to_norm, &data).await?;
             return self.remove(&from_norm, false).await;
         }
-        let from_vp = to_vfs_path(&from_norm)?;
-        let to_vp = to_vfs_path(&to_norm)?;
+        let from_vp = to_fs_path(&from_norm)?;
+        let to_vp = to_fs_path(&to_norm)?;
         let ns = Arc::clone(&self.ns);
         drive(async move { ns.rename(&from_vp, &to_vp).await })
             .await
-            .map_err(map_vfs_err)
+            .map_err(map_fs_err)
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> BashResult<()> {

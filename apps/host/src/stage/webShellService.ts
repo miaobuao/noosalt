@@ -1,6 +1,6 @@
 import { HostClientError, type HostVersionManifest } from "../transport/types.ts";
 
-export interface WebShellVfsBridge {
+export interface WebShellFsBridge {
   stat(path: string): Promise<Record<string, unknown>>;
   readdir(path: string): Promise<Array<Record<string, unknown>>>;
   read(path: string): Promise<Uint8Array>;
@@ -43,9 +43,9 @@ interface TerminalWasmSession {
 
 interface SpaceShellWasmModule {
   default: (wasmPath?: string) => Promise<unknown>;
-  WebShellSession: new (vfs: unknown) => ShellWasmSession;
+  WebShellSession: new (fs: unknown) => ShellWasmSession;
   WebTerminalSession: new (
-    vfs: unknown,
+    fs: unknown,
     initialCwd: string | undefined,
     rows: number,
     cols: number,
@@ -70,7 +70,7 @@ function normalizePath(raw: string): string {
   return parts.length === 0 ? "/" : `/${parts.join("/")}`;
 }
 
-function wrapScopedVfs(base: WebShellVfsBridge, allowedRoots: string[]): WebShellVfsBridge {
+function wrapScopedFs(base: WebShellFsBridge, allowedRoots: string[]): WebShellFsBridge {
   const roots = allowedRoots.map(normalizePath);
   for (const root of roots) {
     if (root === "/") {
@@ -151,7 +151,7 @@ function wrapScopedVfs(base: WebShellVfsBridge, allowedRoots: string[]): WebShel
   };
 }
 
-function wrapJsVfsForWasm(bridge: WebShellVfsBridge): Record<string, unknown> {
+function wrapJsFsForWasm(bridge: WebShellFsBridge): Record<string, unknown> {
   const wrap =
     <T extends unknown[], R>(fn: (...args: T) => Promise<R>) =>
     async (...args: T): Promise<R> => {
@@ -225,13 +225,13 @@ export class WebShellService {
 
   async exec(
     pid: number,
-    vfs: WebShellVfsBridge,
+    fs: WebShellFsBridge,
     opts: { cwd?: string; command: string; readOnly?: boolean; allowedRoots?: string[] },
   ): Promise<{ stdout: string; stderr: string; exitCode: number; cwd: string }> {
     const mod = await this.loadModule();
     if (opts.allowedRoots && opts.allowedRoots.length > 0) {
-      const scoped = wrapScopedVfs(vfs, opts.allowedRoots);
-      const ephemeral = new mod.WebShellSession(wrapJsVfsForWasm(scoped));
+      const scoped = wrapScopedFs(fs, opts.allowedRoots);
+      const ephemeral = new mod.WebShellSession(wrapJsFsForWasm(scoped));
       try {
         const res = await ephemeral.exec(opts.cwd, opts.command, Boolean(opts.readOnly));
         return {
@@ -252,7 +252,7 @@ export class WebShellService {
 
     let session = this.shellSessions.get(pid);
     if (!session) {
-      session = new mod.WebShellSession(wrapJsVfsForWasm(vfs));
+      session = new mod.WebShellSession(wrapJsFsForWasm(fs));
       this.shellSessions.set(pid, session);
     }
     const res = await session.exec(opts.cwd, opts.command, Boolean(opts.readOnly));
@@ -266,12 +266,12 @@ export class WebShellService {
 
   async ptyOpen(
     pid: number,
-    vfs: WebShellVfsBridge,
+    fs: WebShellFsBridge,
     opts: { initialCwd?: string; rows?: number; cols?: number },
   ): Promise<{ ptyId: number; status: "Idle" | "Exited"; exitCode?: number; output: Uint8Array }> {
     const mod = await this.loadModule();
     const term = new mod.WebTerminalSession(
-      wrapJsVfsForWasm(vfs),
+      wrapJsFsForWasm(fs),
       opts.initialCwd,
       opts.rows ?? 24,
       opts.cols ?? 80,

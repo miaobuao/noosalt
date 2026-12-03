@@ -411,7 +411,7 @@ export function createSpaceServicesPlugin(api: SpaceServicesApiSubset): Plugin {
             name: "srv_call",
             label: "srv_call",
             description:
-              "Call a method on a userland /srv contract. Prompts for permission if not yet granted, supports streaming progress (`stream: true`), cancellation, and read-only/writable VFS handle passing.",
+              "Call a method on a userland /srv contract. Prompts for permission if not yet granted, supports streaming progress (`stream: true`), cancellation, and read-only/writable FS handle passing.",
             parameters: obj({
               contract: str(),
               method: str(),

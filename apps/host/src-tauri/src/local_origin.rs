@@ -20,7 +20,7 @@ use space_os::runtime_services::error::{ClientError, ClientErrorCode};
 use space_os::runtime_services::host::{self, parse_http_byte_range};
 use space_os::runtime_services::host_dispatch::dispatch_host_command;
 use space_os::runtime_services::model::{
-    AppBundleFileInfo, LaunchedProcessInfo, OpenTargetInfo, VfsMountInfo,
+    AppBundleFileInfo, FsMountInfo, LaunchedProcessInfo, OpenTargetInfo,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -37,7 +37,7 @@ pub const SPACEKERNEL_FRAME_MIME: &str = "application/x-spacekernel-frame";
 pub const NATIVE_WORKER_SCRIPT_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; child-src 'none'; connect-src 'none';";
 const BOOT_ENTRY_PREFIX: &str = "/_spacekernel_boot_";
 const HOST_ASSET_ROUTE_PREFIX: &str = "/_spacekernel/host-asset/";
-const VFS_MEDIA_ROUTE_PREFIX: &str = "/_spacekernel/vfs-media/";
+const FS_MEDIA_ROUTE_PREFIX: &str = "/_spacekernel/fs-media/";
 const MAX_RPC_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RANGE_STREAM_CHUNK_BYTES: u64 = 1024 * 1024;
@@ -137,7 +137,7 @@ pub struct LaunchedProcessSummary {
     pub launch_type: String,
     pub tree_hash_hex: String,
     pub entry_path: String,
-    pub mounts: Vec<VfsMountInfo>,
+    pub mounts: Vec<FsMountInfo>,
     pub capabilities: Vec<String>,
     pub http_hosts: Vec<String>,
 }
@@ -218,7 +218,7 @@ struct ServerInner {
     entry_html: String,
     ui_kit: bool,
     capabilities: RwLock<Vec<String>>,
-    mounts: RwLock<Vec<VfsMountInfo>>,
+    mounts: RwLock<Vec<FsMountInfo>>,
     files_by_rel_path: HashMap<String, AppBundleFileInfo>,
     sdk_js_bytes: Vec<u8>,
     ui_kit_css_bytes: Option<Vec<u8>>,
@@ -824,8 +824,8 @@ async fn handle_request(inner: Arc<ServerInner>, req: Request<Incoming>) -> Resp
         return handle_host_asset_media(inner, req, rest).await;
     }
 
-    if let Some(rest) = path.strip_prefix(VFS_MEDIA_ROUTE_PREFIX) {
-        return handle_vfs_media(inner, req, rest).await;
+    if let Some(rest) = path.strip_prefix(FS_MEDIA_ROUTE_PREFIX) {
+        return handle_fs_media(inner, req, rest).await;
     }
 
     handle_static_asset(&inner, &req, &path)
@@ -1322,7 +1322,7 @@ async fn handle_host_asset_media(
     )
 }
 
-async fn handle_vfs_media(
+async fn handle_fs_media(
     inner: Arc<ServerInner>,
     req: Request<Incoming>,
     rest: &str,
@@ -1345,7 +1345,7 @@ async fn handle_vfs_media(
         return status_response(&inner, StatusCode::NOT_FOUND, "invalid handle id");
     };
 
-    let meta = match host::vfs_handle_meta(inner.node_id, inner.pid, handle_id) {
+    let meta = match host::fs_handle_meta(inner.node_id, inner.pid, handle_id) {
         Ok(m) => m,
         Err(err) if err.code == ClientErrorCode::PermissionDenied => {
             return status_response(&inner, StatusCode::FORBIDDEN, "permission denied");
@@ -1373,7 +1373,7 @@ async fn handle_vfs_media(
         mime,
         etag.as_deref(),
         move |offset, len| async move {
-            let chunk = host::vfs_read_range(node_id, pid, handle_id, offset, len).await?;
+            let chunk = host::fs_read_range(node_id, pid, handle_id, offset, len).await?;
             Ok((chunk.data, chunk.eof))
         },
     )
@@ -1592,7 +1592,7 @@ fn handle_events_ws(inner: Arc<ServerInner>, mut req: Request<Incoming>) -> Resp
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let notice = json!({ "event": "vfs-watch", "lagged": true }).to_string();
+                            let notice = json!({ "event": "fs-watch", "lagged": true }).to_string();
                             if ws.send(WsMessage::Text(notice.into())).await.is_err() {
                                 break;
                             }
@@ -1903,36 +1903,36 @@ async fn dispatch_native_origin_rpc(
         return Ok(NativeRpcOutput::Json(decoded));
     }
 
-    // 1. Zero-copy in-process VFS & kernel service dispatch (never crosses WebView IPC)
+    // 1. Zero-copy in-process FS & kernel service dispatch (never crosses WebView IPC)
     match method {
-        "vfs.stat" => {
+        "fs.stat" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("/");
             let resp = dispatch_host_command(
-                "vfs_stat",
+                "fs_stat",
                 json!({ "nodeId": node_id, "pid": pid, "path": path }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.readdir" => {
+        "fs.readdir" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("/");
             let resp = dispatch_host_command(
-                "vfs_readdir",
+                "fs_readdir",
                 json!({ "nodeId": node_id, "pid": pid, "path": path }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.read" => {
+        "fs.read" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("/");
             let encoding = params
                 .get("encoding")
                 .and_then(Value::as_str)
                 .unwrap_or("utf8");
             let resp = dispatch_host_command(
-                "vfs_read",
+                "fs_read",
                 json!({ "nodeId": node_id, "pid": pid, "path": path }),
                 None,
             )
@@ -1952,7 +1952,7 @@ async fn dispatch_native_origin_rpc(
                 }))),
             };
         }
-        "vfs.write" => {
+        "fs.write" => {
             let path = params
                 .get("path")
                 .and_then(Value::as_str)
@@ -1964,14 +1964,14 @@ async fn dispatch_native_origin_rpc(
                 .filter(|s| !s.trim().is_empty())
             {
                 dispatch_host_command(
-                    "vfs_write_with_policy",
+                    "fs_write_with_policy",
                     json!({ "nodeId": node_id, "pid": pid, "path": path, "writePolicy": policy }),
                     Some(bytes),
                 )
                 .await?;
             } else {
                 dispatch_host_command(
-                    "vfs_write",
+                    "fs_write",
                     json!({ "nodeId": node_id, "pid": pid, "path": path }),
                     Some(bytes),
                 )
@@ -1979,21 +1979,21 @@ async fn dispatch_native_origin_rpc(
             }
             return Ok(NativeRpcOutput::Json(Value::Null));
         }
-        "vfs.open" => {
+        "fs.open" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("/");
             let writable = params
                 .get("writable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let resp = dispatch_host_command(
-                "vfs_open",
+                "fs_open",
                 json!({ "nodeId": node_id, "pid": pid, "path": path, "writable": writable }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.readRange" => {
+        "fs.readRange" => {
             let handle_id = params
                 .get("handleId")
                 .and_then(Value::as_u64)
@@ -2001,7 +2001,7 @@ async fn dispatch_native_origin_rpc(
             let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
             let len = params.get("len").and_then(Value::as_u64).unwrap_or(0);
             let resp = dispatch_host_command(
-                "vfs_read_range",
+                "fs_read_range",
                 json!({
                     "nodeId": node_id,
                     "pid": pid,
@@ -2018,65 +2018,65 @@ async fn dispatch_native_origin_rpc(
                 payload: resp.binary.unwrap_or_default(),
             });
         }
-        "vfs.getReadUrl" => {
+        "fs.getReadUrl" => {
             let handle_id = params
                 .get("handleId")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| ClientError::invalid_input("handleId is required"))?;
-            let meta = host::vfs_handle_meta(node_id, pid, handle_id)?;
+            let meta = host::fs_handle_meta(node_id, pid, handle_id)?;
             if meta.writable {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,
-                    "vfs.getReadUrl requires a read-only handle",
+                    "fs.getReadUrl requires a read-only handle",
                 ));
             }
             let url = format!(
-                "http://127.0.0.1:{}{VFS_MEDIA_ROUTE_PREFIX}{}/{handle_id}",
+                "http://127.0.0.1:{}{FS_MEDIA_ROUTE_PREFIX}{}/{handle_id}",
                 inner.port, inner.media_token
             );
             return Ok(NativeRpcOutput::Json(json!({ "url": url })));
         }
-        "vfs.close" => {
+        "fs.close" => {
             let handle_id = params
                 .get("handleId")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| ClientError::invalid_input("handleId is required"))?;
             dispatch_host_command(
-                "vfs_close",
+                "fs_close",
                 json!({ "nodeId": node_id, "pid": pid, "handleId": handle_id }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(Value::Null));
         }
-        "vfs.mkdir" => {
+        "fs.mkdir" => {
             let path = params
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("path is required"))?;
             let policy = params.get("writePolicy").and_then(Value::as_str);
             dispatch_host_command(
-                "vfs_mkdir",
+                "fs_mkdir",
                 json!({ "nodeId": node_id, "pid": pid, "path": path, "writePolicy": policy }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(Value::Null));
         }
-        "vfs.remove" => {
+        "fs.remove" => {
             let path = params
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("path is required"))?;
             dispatch_host_command(
-                "vfs_remove",
+                "fs_remove",
                 json!({ "nodeId": node_id, "pid": pid, "path": path }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(Value::Null));
         }
-        "vfs.rename" => {
+        "fs.rename" => {
             let from = params
                 .get("from")
                 .and_then(Value::as_str)
@@ -2086,23 +2086,23 @@ async fn dispatch_native_origin_rpc(
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("to is required"))?;
             dispatch_host_command(
-                "vfs_rename",
+                "fs_rename",
                 json!({ "nodeId": node_id, "pid": pid, "from": from, "to": to }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(Value::Null));
         }
-        "vfs.mounts" => {
+        "fs.mounts" => {
             let resp = dispatch_host_command(
-                "vfs_list_mounts",
+                "fs_list_mounts",
                 json!({ "nodeId": node_id, "pid": pid }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.watch" => {
+        "fs.watch" => {
             let path = params
                 .get("path")
                 .and_then(Value::as_str)
@@ -2112,72 +2112,72 @@ async fn dispatch_native_origin_rpc(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let resp = dispatch_host_command(
-                "vfs_watch",
+                "fs_watch",
                 json!({ "nodeId": node_id, "pid": pid, "path": path, "recursive": recursive }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.unwatch" => {
+        "fs.unwatch" => {
             let watch_id = params
                 .get("watchId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("watchId is required"))?;
             let resp = dispatch_host_command(
-                "vfs_unwatch",
+                "fs_unwatch",
                 json!({ "nodeId": node_id, "pid": pid, "watchId": watch_id }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.history" => {
+        "fs.history" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("/");
             let resp = dispatch_host_command(
-                "vfs_file_history",
+                "fs_file_history",
                 json!({ "nodeId": node_id, "pid": pid, "path": path }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.beginWrite" => {
+        "fs.beginWrite" => {
             let mut obj = params.as_object().cloned().unwrap_or_default();
             obj.insert("nodeId".to_owned(), json!(node_id));
             obj.insert("pid".to_owned(), json!(pid));
-            let resp = dispatch_host_command("vfs_begin_write", Value::Object(obj), None).await?;
+            let resp = dispatch_host_command("fs_begin_write", Value::Object(obj), None).await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.writeChunk" => {
+        "fs.writeChunk" => {
             let mut obj = params.as_object().cloned().unwrap_or_default();
             obj.insert("nodeId".to_owned(), json!(node_id));
             obj.insert("pid".to_owned(), json!(pid));
             let bytes = extract_inline_bytes(&params, binary)?;
             let resp =
-                dispatch_host_command("vfs_write_chunk", Value::Object(obj), Some(bytes)).await?;
+                dispatch_host_command("fs_write_chunk", Value::Object(obj), Some(bytes)).await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.commitWrite" => {
+        "fs.commitWrite" => {
             let session_id = params
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("sessionId is required"))?;
             let resp = dispatch_host_command(
-                "vfs_commit_write",
+                "fs_commit_write",
                 json!({ "nodeId": node_id, "pid": pid, "sessionId": session_id }),
                 None,
             )
             .await?;
             return Ok(NativeRpcOutput::Json(resp.result));
         }
-        "vfs.abortWrite" => {
+        "fs.abortWrite" => {
             let session_id = params
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("sessionId is required"))?;
             dispatch_host_command(
-                "vfs_abort_write",
+                "fs_abort_write",
                 json!({ "nodeId": node_id, "pid": pid, "sessionId": session_id }),
                 None,
             )
@@ -2532,7 +2532,7 @@ mod tests {
         .unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         handle.push_event(
-            "vfs-watch",
+            "fs-watch",
             json!({ "watchId": "watch-1", "path": "/spaces/aa/data", "lagged": false }),
         );
         let pushed = tokio::time::timeout(Duration::from_secs(2), ws.next())
@@ -2544,7 +2544,7 @@ mod tests {
             panic!("expected text ws frame");
         };
         let pushed_json: Value = serde_json::from_str(txt.as_str()).unwrap();
-        assert_eq!(pushed_json["event"], "vfs-watch");
+        assert_eq!(pushed_json["event"], "fs-watch");
         assert_eq!(pushed_json["watchId"], "watch-1");
 
         // 5b. True binary WebSocket frame push (no JSON array or base64 serialization)
@@ -2918,7 +2918,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vfs_media_handle_streams_pinned_http_206_and_revokes_on_close() {
+    async fn fs_media_handle_streams_pinned_http_206_and_revokes_on_close() {
         node_bootstrap::ensure_platform_driver_registered();
         let tmp = std::env::temp_dir().join(format!(
             "sk-local-origin-media-{}-{}",
@@ -2969,7 +2969,7 @@ mod tests {
         let clip_path = format!("/spaces/{}/data/clip.mp4", space.space_hex);
         let v1_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
         let v2_bytes = b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_vec();
-        host::vfs_write(node_id, pid, clip_path.clone(), v1_bytes.clone())
+        host::fs_write(node_id, pid, clip_path.clone(), v1_bytes.clone())
             .await
             .expect("write v1");
 
@@ -3008,11 +3008,11 @@ mod tests {
 
         let client = reqwest::Client::new();
         // 1. Open read-only handle and resolve Native HTTP 206 URL via RPC
-        let handle_id = host::vfs_open(node_id, pid, clip_path.clone(), false)
+        let handle_id = host::fs_open(node_id, pid, clip_path.clone(), false)
             .await
-            .expect("vfs open");
+            .expect("fs open");
         let rpc_body = serde_json::to_string(&json!({
-            "method": "vfs.getReadUrl",
+            "method": "fs.getReadUrl",
             "params": { "handleId": handle_id }
         }))
         .expect("serialize rpc");
@@ -3046,7 +3046,7 @@ mod tests {
         assert_eq!(r1.bytes().await.unwrap().as_ref(), b"ABCDEF");
 
         // 3. Overwriting file mid-playback stays pinned to v1 snapshot on open handle
-        host::vfs_write(node_id, pid, clip_path, v2_bytes)
+        host::fs_write(node_id, pid, clip_path, v2_bytes)
             .await
             .expect("write v2");
         let r2 = client
@@ -3061,7 +3061,7 @@ mod tests {
         // 4. Wrong media token & document navigation fail closed
         let bad_token = client
             .get(format!(
-                "{}{VFS_MEDIA_ROUTE_PREFIX}wrong/{handle_id}",
+                "{}{FS_MEDIA_ROUTE_PREFIX}wrong/{handle_id}",
                 handle.origin
             ))
             .send()
@@ -3078,7 +3078,7 @@ mod tests {
         assert_eq!(nav_attempt.status(), StatusCode::FORBIDDEN);
 
         // 5. Closing handle immediately revokes media URL
-        host::vfs_close(node_id, pid, handle_id)
+        host::fs_close(node_id, pid, handle_id)
             .await
             .expect("close handle");
         let after_close = client.get(&media_url).send().await.expect("after close");

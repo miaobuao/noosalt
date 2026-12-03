@@ -10,9 +10,9 @@ use bashkit::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::vfs_adapter::is_tmp_path;
+use crate::fs_adapter::is_tmp_path;
 
-/// Every low-level VFS operation exposed by [`bashkit::FsBackend`].
+/// Every low-level FS operation exposed by [`bashkit::FsBackend`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum FsOperation {
     Read,
@@ -55,7 +55,7 @@ impl FsOperation {
 /// state that a pair of booleans could represent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ShellFsPolicy {
-    /// Full read-write access (subject to underlying VFS mount & write policies).
+    /// Full read-write access (subject to underlying FS mount & write policies).
     #[default]
     ReadWrite,
     /// Strict fail-closed read-only policy: denies all writes including `/tmp`.
@@ -69,7 +69,7 @@ impl ShellFsPolicy {
     const TAG_READ_WRITE: u8 = 1;
     const TAG_READ_ONLY_WITH_TMP: u8 = 2;
 
-    /// Full read-write access (subject to underlying VFS mount & write policies).
+    /// Full read-write access (subject to underlying FS mount & write policies).
     pub const fn read_write() -> Self {
         Self::ReadWrite
     }
@@ -162,13 +162,13 @@ impl Drop for PolicyRestoreGuard {
     }
 }
 
-/// Optional synchronous interception hook evaluated on every normalized VFS primitive.
+/// Optional synchronous interception hook evaluated on every normalized FS primitive.
 pub trait FsPermissionHook: Send + Sync {
     fn check(&self, op: FsOperation, normalized_path: &Path) -> std::result::Result<(), String>;
 }
 
 /// Decorator over any [`FsBackend`] enforcing [`ShellFsPolicy`] and optional [`FsPermissionHook`]
-/// at every filesystem primitive without altering `space-vfs`.
+/// at every filesystem primitive without altering `space-fs`.
 pub struct PermissionFsBackend<B: FsBackend> {
     inner: B,
     policy: ShellFsPolicyHandle,

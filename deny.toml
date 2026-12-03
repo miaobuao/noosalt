@@ -30,7 +30,7 @@ exceptions = [
   { allow = ["AGPL-3.0-only"], crate = "driver-storage" },
   { allow = ["AGPL-3.0-only"], crate = "driver-keyhost" },
   { allow = ["AGPL-3.0-only"], crate = "peer-fabric" },
-  { allow = ["AGPL-3.0-only"], crate = "space-vfs" },
+  { allow = ["AGPL-3.0-only"], crate = "space-fs" },
   { allow = ["AGPL-3.0-only"], crate = "space-shell" },
   { allow = ["AGPL-3.0-only"], crate = "space-shell-wasm" },
   { allow = ["AGPL-3.0-only"], crate = "space-os" },

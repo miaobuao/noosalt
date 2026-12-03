@@ -3,9 +3,8 @@ use peer_fabric::{
     EnrolleePairingPhase, GrantableRole, InvitationClaimPhase, KeyHostSecurityTier, Role,
     UserDeviceStatus,
 };
-use space_vfs::{
-    VfsLogEvent, VfsLogEventContent, VfsNodeKind as CoreVfsNodeKind,
-    VfsWritePolicy as CoreVfsWritePolicy,
+use space_fs::{
+    FsLogEvent, FsLogEventContent, FsNodeKind as CoreFsNodeKind, FsWritePolicy as CoreFsWritePolicy,
 };
 
 use crate::runtime_services::bindings::{BindingMatchKind, BindingScope};
@@ -101,12 +100,12 @@ pub(super) fn map_claimer_phase(phase: InvitationClaimPhase) -> InvitationPhaseK
     }
 }
 
-pub(super) fn map_log_event(ev: VfsLogEvent) -> VfsLogEventInfo {
+pub(super) fn map_log_event(ev: FsLogEvent) -> FsLogEventInfo {
     let content = match ev.content {
-        VfsLogEventContent::Active(body) => VfsLogEventContentInfo::Active(body),
-        VfsLogEventContent::Redacted => VfsLogEventContentInfo::Redacted,
+        FsLogEventContent::Active(body) => FsLogEventContentInfo::Active(body),
+        FsLogEventContent::Redacted => FsLogEventContentInfo::Redacted,
     };
-    VfsLogEventInfo {
+    FsLogEventInfo {
         subkey_owner_hex: ev.subkey_owner_hex,
         subkey_nonce_hex: ev.subkey_nonce_hex,
         subkey_id_hex: ev.subkey_id_hex,
@@ -129,36 +128,36 @@ pub(super) fn map_sync_phase(phase: DomainSyncPhase) -> DomainSyncPhaseKind {
     }
 }
 
-pub(super) fn map_vfs_kind(kind: CoreVfsNodeKind) -> VfsNodeKind {
+pub(super) fn map_fs_kind(kind: CoreFsNodeKind) -> FsNodeKind {
     match kind {
-        CoreVfsNodeKind::File => VfsNodeKind::File,
-        CoreVfsNodeKind::Directory => VfsNodeKind::Directory,
-        CoreVfsNodeKind::AppendLog => VfsNodeKind::AppendLog,
+        CoreFsNodeKind::File => FsNodeKind::File,
+        CoreFsNodeKind::Directory => FsNodeKind::Directory,
+        CoreFsNodeKind::AppendLog => FsNodeKind::AppendLog,
     }
 }
 
-pub(super) fn map_vfs_write_policy(policy: CoreVfsWritePolicy) -> VfsWritePolicy {
+pub(super) fn map_fs_write_policy(policy: CoreFsWritePolicy) -> FsWritePolicy {
     match policy {
-        CoreVfsWritePolicy::ManagersOnly => VfsWritePolicy::ManagersOnly,
-        CoreVfsWritePolicy::AuthorOnly => VfsWritePolicy::AuthorOnly,
-        CoreVfsWritePolicy::DomainEditors => VfsWritePolicy::DomainEditors,
-        CoreVfsWritePolicy::Group(g) => VfsWritePolicy::Group(g),
+        CoreFsWritePolicy::ManagersOnly => FsWritePolicy::ManagersOnly,
+        CoreFsWritePolicy::AuthorOnly => FsWritePolicy::AuthorOnly,
+        CoreFsWritePolicy::DomainEditors => FsWritePolicy::DomainEditors,
+        CoreFsWritePolicy::Group(g) => FsWritePolicy::Group(g),
     }
 }
 
-pub(super) fn from_model_write_policy(policy: VfsWritePolicy) -> CoreVfsWritePolicy {
+pub(super) fn from_model_write_policy(policy: FsWritePolicy) -> CoreFsWritePolicy {
     match policy {
-        VfsWritePolicy::ManagersOnly => CoreVfsWritePolicy::ManagersOnly,
-        VfsWritePolicy::AuthorOnly => CoreVfsWritePolicy::AuthorOnly,
-        VfsWritePolicy::DomainEditors => CoreVfsWritePolicy::DomainEditors,
-        VfsWritePolicy::Group(g) => CoreVfsWritePolicy::Group(g),
+        FsWritePolicy::ManagersOnly => CoreFsWritePolicy::ManagersOnly,
+        FsWritePolicy::AuthorOnly => CoreFsWritePolicy::AuthorOnly,
+        FsWritePolicy::DomainEditors => CoreFsWritePolicy::DomainEditors,
+        FsWritePolicy::Group(g) => CoreFsWritePolicy::Group(g),
     }
 }
 
-pub(super) fn map_mounts(mounts: Vec<space_vfs::MountInfo>) -> Vec<VfsMountInfo> {
+pub(super) fn map_mounts(mounts: Vec<space_fs::MountInfo>) -> Vec<FsMountInfo> {
     mounts
         .into_iter()
-        .map(|m| VfsMountInfo {
+        .map(|m| FsMountInfo {
             mount_point: m.mount_point.as_str().to_owned(),
             readonly: !m.writable,
             source: m.label,

@@ -1,4 +1,4 @@
-import { compareCodeUnits, type SpaceKernelApi, type VfsMountInfo } from "@spacekernel/sdk";
+import { compareCodeUnits, type SpaceKernelApi, type FsMountInfo } from "@spacekernel/sdk";
 import {
   extractAgentHomeSubpath,
   findAgentHomeMount,
@@ -9,7 +9,7 @@ import {
   loadWorkspaces,
   removeWorkspaceRecord,
   upsertWorkspaceRecord,
-  type WorkspaceStoreVfs,
+  type WorkspaceStoreFs,
 } from "../../config/workspaceStore.ts";
 import {
   discoverWorkspaceProjectInstructions,
@@ -34,7 +34,7 @@ import { TOKENS } from "../../kernel/tokens.ts";
 import { generateUuid } from "../../utils/id.ts";
 
 export interface WorkspaceSnapshot {
-  mounts: VfsMountInfo[];
+  mounts: FsMountInfo[];
   spaceNamesByHex: Record<string, string>;
   activeSpaceName?: string;
   projectInstructions: ProjectInstructionFile[];
@@ -63,7 +63,7 @@ export interface UpdateWorkspaceInput {
 
 export interface WorkspaceService {
   getSnapshot(): WorkspaceSnapshot;
-  getMounts(): VfsMountInfo[];
+  getMounts(): FsMountInfo[];
   hasScratchMount(): boolean;
   getProjectInstructions(workspaceId?: string, scratchDir?: string | null): ProjectInstructionFile[];
   hasWritableCtxMount(): boolean;
@@ -80,12 +80,12 @@ export interface WorkspaceService {
   ): ResolvedThreadWorkspace;
   ensureScratchDir(scratchDir: string | null | undefined): Promise<boolean>;
   updateSnapshot(partial: Partial<WorkspaceSnapshot>, reason?: string): void;
-  refreshFromVfs(): Promise<WorkspaceSnapshot>;
+  refreshFromFs(): Promise<WorkspaceSnapshot>;
 }
 
 export type WorkspacePluginApi = {
-  vfs: Pick<SpaceKernelApi["vfs"], "mounts" | "readdir" | "readText"> &
-    Partial<WorkspaceStoreVfs>;
+  fs: Pick<SpaceKernelApi["fs"], "mounts" | "readdir" | "readText"> &
+    Partial<WorkspaceStoreFs>;
 };
 
 function formatMountSourceLabel(
@@ -102,8 +102,8 @@ function formatMountSourceLabel(
 
 function matchLiveMount(
   folder: Extract<WorkspaceFolderRef, { kind: "space" }>,
-  openMounts: ReadonlyArray<VfsMountInfo>,
-): VfsMountInfo | null {
+  openMounts: ReadonlyArray<FsMountInfo>,
+): FsMountInfo | null {
   return (
     openMounts.find(
       (m) =>
@@ -139,12 +139,12 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
       const instructionCacheByKey = new Map<string, ProjectInstructionFile[]>();
       const ensuredScratchDirs = new Set<string>();
 
-      const hasWritableStoreVfs = (): boolean =>
-        typeof api.vfs.writeText === "function" &&
-        typeof api.vfs.mkdir === "function" &&
-        typeof api.vfs.readTips === "function" &&
-        typeof api.vfs.readVersionText === "function" &&
-        typeof api.vfs.mergeWrite === "function";
+      const hasWritableStoreFs = (): boolean =>
+        typeof api.fs.writeText === "function" &&
+        typeof api.fs.mkdir === "function" &&
+        typeof api.fs.versions?.tips === "function" &&
+        typeof api.fs.versions?.readText === "function" &&
+        typeof api.fs.versions?.merge === "function";
 
       const homeMount = () => findAgentHomeMount(snapshot.mounts);
 
@@ -175,7 +175,7 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
         return false;
       };
 
-      const getCtxMounts = (): VfsMountInfo[] =>
+      const getCtxMounts = (): FsMountInfo[] =>
         snapshot.mounts
           .filter(isWorkspaceHandleMount)
           .slice()
@@ -347,11 +347,11 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
       };
 
       const reloadWorkspaces = async (): Promise<AgentWorkspace[]> => {
-        if (!hasWritableStoreVfs()) {
+        if (!hasWritableStoreFs()) {
           return workspaces;
         }
         try {
-          workspaces = await loadWorkspaces(api.vfs as WorkspaceStoreVfs, hasHomeMount());
+          workspaces = await loadWorkspaces(api.fs as WorkspaceStoreFs, hasHomeMount());
           emitWorkspacesChanged("workspace:reloaded");
         } catch {
           // Keep last known workspaces on transient storage error
@@ -360,7 +360,7 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
       };
 
       try {
-        const initialMounts = await api.vfs.mounts();
+        const initialMounts = await api.fs.mounts();
         const initialInstructions = await discoverWorkspaceProjectInstructions(
           api,
           initialMounts,
@@ -372,12 +372,12 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
           projectInstructions: initialInstructions,
         };
       } catch {
-        // Test or minimal VFS environment without mounts()
+        // Test or minimal FS environment without mounts()
       }
 
-      if (hasWritableStoreVfs()) {
+      if (hasWritableStoreFs()) {
         try {
-          workspaces = await loadWorkspaces(api.vfs as WorkspaceStoreVfs, hasHomeMount());
+          workspaces = await loadWorkspaces(api.fs as WorkspaceStoreFs, hasHomeMount());
         } catch {
           workspaces = [];
         }
@@ -494,9 +494,9 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
             createdAt: now,
             updatedAtMs: now,
           };
-          if (hasWritableStoreVfs()) {
+          if (hasWritableStoreFs()) {
             workspaces = await upsertWorkspaceRecord(
-              api.vfs as WorkspaceStoreVfs,
+              api.fs as WorkspaceStoreFs,
               hasHomeMount(),
               ws,
             );
@@ -551,9 +551,9 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
             ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
             updatedAtMs: Math.max(Date.now(), existing.updatedAtMs + 1),
           };
-          if (hasWritableStoreVfs()) {
+          if (hasWritableStoreFs()) {
             workspaces = await upsertWorkspaceRecord(
-              api.vfs as WorkspaceStoreVfs,
+              api.fs as WorkspaceStoreFs,
               hasHomeMount(),
               updated,
             );
@@ -566,9 +566,9 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
 
         async deleteWorkspace(workspaceId) {
           if (workspaceId === SCRATCH_WORKSPACE_ID) return;
-          if (hasWritableStoreVfs()) {
+          if (hasWritableStoreFs()) {
             workspaces = await removeWorkspaceRecord(
-              api.vfs as WorkspaceStoreVfs,
+              api.fs as WorkspaceStoreFs,
               hasHomeMount(),
               workspaceId,
             );
@@ -598,16 +598,16 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
             return false;
           }
           if (ensuredScratchDirs.has(clean)) return true;
-          if (typeof api.vfs.mkdir !== "function") return false;
+          if (typeof api.fs.mkdir !== "function") return false;
           const parsedHome = extractAgentHomeSubpath(clean);
           const parent = parsedHome ? `${parsedHome.root}/scratch` : "/var/scratch";
           try {
-            await api.vfs.mkdir(parent);
+            await api.fs.mkdir(parent);
           } catch {
             // Parent already exists
           }
           try {
-            await api.vfs.mkdir(clean);
+            await api.fs.mkdir(clean);
             ensuredScratchDirs.add(clean);
             return true;
           } catch (err) {
@@ -657,8 +657,8 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
           }
         },
 
-        async refreshFromVfs() {
-          const mounts = await api.vfs.mounts();
+        async refreshFromFs() {
+          const mounts = await api.fs.mounts();
           const projectInstructions = await discoverWorkspaceProjectInstructions(
             api,
             mounts,

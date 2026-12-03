@@ -412,7 +412,7 @@ export function App() {
       if (!Array.isArray(picked) || picked.length === 0) return;
       const first = picked[0];
       if (!first || !first.displayName) return;
-      const bytes = await api.vfs.readBytes(first.path);
+      const bytes = await api.fs.readBytes(first.path);
       const updated = await api.host.setAssetBytes(
         SLOT_WORKBENCH_BACKDROP,
         first.displayName,
@@ -578,7 +578,7 @@ export function App() {
       void refreshAll(true);
       const personalHex = (readyMeta?.personalSpaceHex ?? api.info().personalSpaceHex ?? "").trim();
       if (personalHex) {
-        void api.vfs
+        void api.fs
           .watch(
             `/spaces/${personalHex}/.meta`,
             () => {
@@ -1450,7 +1450,7 @@ export function App() {
                                   for (const h of picked) {
                                     out.push({
                                       name: h.displayName,
-                                      bytes: await api.vfs.readBytes(h.path),
+                                      bytes: await api.fs.readBytes(h.path),
                                     });
                                   }
                                   return out;

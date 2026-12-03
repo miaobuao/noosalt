@@ -1,6 +1,6 @@
 import type { ISOFile, MP4BoxBuffer, Movie, Track } from "mp4box";
 
-export interface StreamingMediaVfs {
+export interface StreamingMediaFs {
   open(path: string, opts?: { writable?: boolean; signal?: AbortSignal }): Promise<number>;
   readRange(
     handleId: number,
@@ -29,7 +29,7 @@ export interface StreamingMediaSession {
 }
 
 export interface AttachStreamingMediaOptions {
-  vfs: StreamingMediaVfs;
+  fs: StreamingMediaFs;
   path: string;
   mime: string;
   mediaEl: HTMLMediaElement;
@@ -288,7 +288,7 @@ function clearMediaElement(mediaEl: HTMLMediaElement, objectUrl: string | null):
 }
 
 async function readAllRemainingToBlob(
-  vfs: StreamingMediaVfs,
+  fs: StreamingMediaFs,
   handleId: number,
   firstChunk: Uint8Array,
   totalSize: number,
@@ -304,7 +304,7 @@ async function readAllRemainingToBlob(
   }
   while (offset < totalSize) {
     checkAborted(signal);
-    const chunk = await vfs.readRange(handleId, offset, STREAM_CHUNK_BYTES, { signal });
+    const chunk = await fs.readRange(handleId, offset, STREAM_CHUNK_BYTES, { signal });
     if (chunk.data.byteLength > 0) {
       parts.push(new Uint8Array(chunk.data));
       offset += chunk.data.byteLength;
@@ -355,7 +355,7 @@ interface Mp4TrackState {
 }
 
 async function attachMp4MseStream(args: {
-  vfs: StreamingMediaVfs;
+  fs: StreamingMediaFs;
   handleId: number;
   firstChunk: Uint8Array;
   totalSize: number;
@@ -365,7 +365,7 @@ async function attachMp4MseStream(args: {
   signal?: AbortSignal;
   onError?: (err: Error) => void;
 }): Promise<StreamingMediaSession> {
-  const { vfs, handleId, firstChunk, totalSize, mime, mediaEl, msInfo, signal, onError } = args;
+  const { fs, handleId, firstChunk, totalSize, mime, mediaEl, msInfo, signal, onError } = args;
   checkAborted(signal);
 
   const mp4box = await import("mp4box");
@@ -519,7 +519,7 @@ async function attachMp4MseStream(args: {
         }
 
         const want = Math.min(STREAM_CHUNK_BYTES, totalSize - readCursor);
-        const chunk = await vfs.readRange(handleId, readCursor, want, {
+        const chunk = await fs.readRange(handleId, readCursor, want, {
           signal: readAbort.signal,
         });
         if (disposed || gen !== seekGeneration) break;
@@ -639,7 +639,7 @@ async function attachMp4MseStream(args: {
       // Ignore teardown errors.
     }
     clearMediaElement(mediaEl, msUrl);
-    void vfs.close(handleId).catch(() => {});
+    void fs.close(handleId).catch(() => {});
   }
 
   try {
@@ -691,7 +691,7 @@ async function attachMp4MseStream(args: {
         if (headerCursor >= totalSize) break;
         const stepSize = isoFile.moovStartSent ? STREAM_CHUNK_BYTES : PROBE_CHUNK_BYTES;
         const want = Math.min(stepSize, totalSize - headerCursor);
-        const chunk = await vfs.readRange(handleId, headerCursor, want, { signal });
+        const chunk = await fs.readRange(handleId, headerCursor, want, { signal });
         if (chunk.data.byteLength === 0) break;
         bytes = chunk.data;
         isLast = chunk.eof || headerCursor + bytes.byteLength >= totalSize;
@@ -870,7 +870,7 @@ async function attachMp4MseStream(args: {
 }
 
 async function attachDirectMseStream(args: {
-  vfs: StreamingMediaVfs;
+  fs: StreamingMediaFs;
   handleId: number;
   firstChunk: Uint8Array;
   totalSize: number;
@@ -880,7 +880,7 @@ async function attachDirectMseStream(args: {
   signal?: AbortSignal;
   onError?: (err: Error) => void;
 }): Promise<StreamingMediaSession> {
-  const { vfs, handleId, firstChunk, totalSize, mime, mediaEl, msInfo, signal, onError } = args;
+  const { fs, handleId, firstChunk, totalSize, mime, mediaEl, msInfo, signal, onError } = args;
   checkAborted(signal);
 
   const mediaSource = new msInfo.ctor();
@@ -902,7 +902,7 @@ async function attachDirectMseStream(args: {
       off();
     }
     clearMediaElement(mediaEl, msUrl);
-    void vfs.close(handleId).catch(() => {});
+    void fs.close(handleId).catch(() => {});
   }
 
   try {
@@ -972,7 +972,7 @@ async function attachDirectMseStream(args: {
               reachedEof = true;
               break;
             }
-            const chunk = await vfs.readRange(
+            const chunk = await fs.readRange(
               handleId,
               readCursor,
               Math.min(DIRECT_MSE_CHUNK_BYTES, totalSize - readCursor),
@@ -1049,28 +1049,28 @@ async function attachDirectMseStream(args: {
 /**
  * Unified, platform-agnostic GB-scale streaming media loader for video and audio:
  * - Native hosts: attaches handle-backed HTTP 206 URL (OS hardware decode, all containers).
- * - Web hosts: uses `vfs.readRange` + lazy `mp4box` MSE/ManagedMediaSource (MP4/MOV/M4A)
+ * - Web hosts: uses `fs.readRange` + lazy `mp4box` MSE/ManagedMediaSource (MP4/MOV/M4A)
  *   or direct chunked MSE (WebM/MP3/AAC) with O(1) RAM and instant seek, falling back to
  *   bounded Blob playback for small files or containers outside browser MSE.
  */
 export async function attachStreamingMedia(
   opts: AttachStreamingMediaOptions,
 ): Promise<StreamingMediaSession> {
-  const { vfs, path, mime, mediaEl, signal, onError } = opts;
+  const { fs, path, mime, mediaEl, signal, onError } = opts;
   const maxBlobFallbackBytes = opts.maxBlobFallbackBytes ?? DEFAULT_MAX_BLOB_FALLBACK_BYTES;
   checkAborted(signal);
 
-  const handleId = await vfs.open(path, { writable: false, signal });
+  const handleId = await fs.open(path, { writable: false, signal });
   let handleOwnedBySession = false;
 
   try {
     checkAborted(signal);
 
-    // 1. Native HTTP 206 fast-path (handle-backed, version-pinned, revoked on vfs.close)
-    if (vfs.getReadUrl) {
+    // 1. Native HTTP 206 fast-path (handle-backed, version-pinned, revoked on fs.close)
+    if (fs.getReadUrl) {
       const [nativeUrl, probe] = await Promise.all([
-        vfs.getReadUrl(handleId, { signal }).catch(() => null),
-        vfs.readRange(handleId, 0, 1, { signal }),
+        fs.getReadUrl(handleId, { signal }).catch(() => null),
+        fs.readRange(handleId, 0, 1, { signal }),
       ]);
       checkAborted(signal);
       if (nativeUrl) {
@@ -1089,14 +1089,14 @@ export async function attachStreamingMedia(
             if (disposed) return;
             disposed = true;
             clearMediaElement(mediaEl, null);
-            void vfs.close(handleId).catch(() => {});
+            void fs.close(handleId).catch(() => {});
           },
         };
       }
     }
 
     // 2. Web initial probe chunk (gives totalSize + container magic in one roundtrip)
-    const first = await vfs.readRange(handleId, 0, PROBE_CHUNK_BYTES, { signal });
+    const first = await fs.readRange(handleId, 0, PROBE_CHUNK_BYTES, { signal });
     checkAborted(signal);
     const totalSize = first.totalSize || first.data.byteLength;
     if (totalSize === 0) {
@@ -1121,7 +1121,7 @@ export async function attachStreamingMedia(
     // 3. Small-file fast Blob path (instant native playback for clips, WAV, FLAC, OGG)
     if (totalSize < smallBlobThreshold || (!isStreamable && totalSize <= maxBlobFallbackBytes)) {
       return await readAllRemainingToBlob(
-        vfs,
+        fs,
         handleId,
         first.data,
         totalSize,
@@ -1136,7 +1136,7 @@ export async function attachStreamingMedia(
       if (container === "mp4") {
         try {
           const session = await attachMp4MseStream({
-            vfs,
+            fs,
             handleId,
             firstChunk: first.data,
             totalSize,
@@ -1152,7 +1152,7 @@ export async function attachStreamingMedia(
           if (isAbortError(err)) throw err;
           if (totalSize <= maxBlobFallbackBytes) {
             return await readAllRemainingToBlob(
-              vfs,
+              fs,
               handleId,
               first.data,
               totalSize,
@@ -1177,7 +1177,7 @@ export async function attachStreamingMedia(
       ) {
         try {
           const session = await attachDirectMseStream({
-            vfs,
+            fs,
             handleId,
             firstChunk: first.data,
             totalSize,
@@ -1193,7 +1193,7 @@ export async function attachStreamingMedia(
           if (isAbortError(err)) throw err;
           if (totalSize <= maxBlobFallbackBytes) {
             return await readAllRemainingToBlob(
-              vfs,
+              fs,
               handleId,
               first.data,
               totalSize,
@@ -1210,7 +1210,7 @@ export async function attachStreamingMedia(
     // 5. Fallback if MSE unavailable or container unsupported on Web
     if (totalSize <= maxBlobFallbackBytes) {
       return await readAllRemainingToBlob(
-        vfs,
+        fs,
         handleId,
         first.data,
         totalSize,
@@ -1227,7 +1227,7 @@ export async function attachStreamingMedia(
     );
   } finally {
     if (!handleOwnedBySession) {
-      void vfs.close(handleId).catch(() => {});
+      void fs.close(handleId).catch(() => {});
     }
   }
 }

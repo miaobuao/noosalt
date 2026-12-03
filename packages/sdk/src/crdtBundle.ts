@@ -3,11 +3,11 @@ import type {
   SpaceKernelApi,
   PubsubServiceConnection,
   PubsubServiceEvent,
-  VfsLogEvent,
+  FsLogEvent,
 } from "./types.ts";
 import {
   compareCodeUnits,
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isPlainJsonObject,
   isVersionTooNewError,
   parseVersionedJson,
@@ -15,7 +15,7 @@ import {
 } from "./versionedJson.ts";
 
 /**
- * Pure user-space CRDT Bundle over generic VFS primitives (`AppendLog` + `File` snapshot)
+ * Pure user-space CRDT Bundle over generic FS primitives (`AppendLog` + `File` snapshot)
  * and `sys.pubsub@1` ephemeral gossip.
  *
  * Directory layout at `<bundleDir>`:
@@ -49,13 +49,16 @@ export interface CrdtCodec<TState, TDelta, TSnapshot = TState> {
   importSnapshot(snapshot: unknown): TState;
 }
 
-export type CrdtBundleVfs = Pick<
-  SpaceKernelApi["vfs"],
-  "mkdir" | "readText" | "writeCas" | "stat" | "createLog" | "appendLog" | "readLog"
->;
+export type CrdtBundleFs = Pick<
+  SpaceKernelApi["fs"],
+  "mkdir" | "readText" | "stat"
+> & {
+  versions: Pick<SpaceKernelApi["fs"]["versions"], "writeCas">;
+  log: Pick<SpaceKernelApi["fs"]["log"], "create" | "append" | "read">;
+};
 
 export interface OpenCrdtBundleOptions<TState, TDelta, TSnapshot = TState> {
-  vfs: CrdtBundleVfs;
+  fs: CrdtBundleFs;
   bundleDir: string;
   codec: CrdtCodec<TState, TDelta, TSnapshot>;
   pubsub?: PubsubServiceConnection | null;
@@ -71,7 +74,7 @@ export interface CrdtBundleHandle<TState, TDelta> {
   getCoveredRecordHexes(): string[];
   getPendingOpsSinceSnapshot(): number;
   refresh(opts?: CallOptions): Promise<TState>;
-  applyDelta(delta: TDelta, opts?: CallOptions): Promise<{ state: TState; event: VfsLogEvent }>;
+  applyDelta(delta: TDelta, opts?: CallOptions): Promise<{ state: TState; event: FsLogEvent }>;
   compact(opts?: CallOptions): Promise<CausalFrontierV1>;
   publishPresence(payload: Uint8Array | string, opts?: CallOptions): Promise<void>;
   onEphemeralDelta(fn: (delta: TDelta, raw: PubsubServiceEvent) => void): () => void;
@@ -153,16 +156,16 @@ function parseSnapshotEnvelope(rawText: string): {
 const MAX_LOG_REPLAY_PAGES = 1024;
 
 async function readLogEventsFromCursor(
-  vfs: Pick<CrdtBundleVfs, "readLog">,
+  fs: Pick<CrdtBundleFs, "log">,
   opsPath: string,
   startCursor: string | null,
   opts?: CallOptions,
-): Promise<{ events: VfsLogEvent[]; lastPageCursor: string | null }> {
-  const all: VfsLogEvent[] = [];
+): Promise<{ events: FsLogEvent[]; lastPageCursor: string | null }> {
+  const all: FsLogEvent[] = [];
   let cursor: string | null = startCursor;
   let lastPageCursor: string | null = startCursor;
   for (let page = 0; page < MAX_LOG_REPLAY_PAGES; page += 1) {
-    const res = await vfs.readLog(opsPath, {
+    const res = await fs.log.read(opsPath, {
       cursor,
       limit: 200,
       direction: "Forward",
@@ -190,15 +193,15 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
   const snapshotPath = `${bundleDir}/snapshot`;
   const channel = options.channel ?? `crdt:${bundleDir}`;
   const compactThreshold = Math.max(0, options.compactThresholdOps ?? 0);
-  const { vfs, codec, pubsub } = options;
+  const { fs, codec, pubsub } = options;
 
   try {
-    await vfs.mkdir(bundleDir);
+    await fs.mkdir(bundleDir);
   } catch {
     // Directory may already exist.
   }
   try {
-    await vfs.createLog(opsPath, { flags: 0 });
+    await fs.log.create(opsPath, { flags: 0 });
   } catch {
     // AppendLog may already exist.
   }
@@ -231,12 +234,12 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     let nextBaseCoveredCount = 0;
 
     let rawText: string | null = null;
-    let st: Awaited<ReturnType<CrdtBundleVfs["stat"]>> | null = null;
+    let st: Awaited<ReturnType<CrdtBundleFs["stat"]>> | null = null;
     try {
-      rawText = await vfs.readText(snapshotPath, opts);
-      st = await vfs.stat(snapshotPath, opts).catch(() => null);
+      rawText = await fs.readText(snapshotPath, opts);
+      st = await fs.stat(snapshotPath, opts).catch(() => null);
     } catch (err) {
-      if (isNotFoundVfsError(err)) {
+      if (isNotFoundFsError(err)) {
         rawText = null;
         snapshotBlockedErr = null;
       } else {
@@ -272,7 +275,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     }
 
     const { events, lastPageCursor } = await readLogEventsFromCursor(
-      vfs,
+      fs,
       opsPath,
       nextWatermarkCursor,
       opts,
@@ -338,7 +341,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
       },
       snapshotUnknownFields,
     );
-    const nextVer = await vfs.writeCas(
+    const nextVer = await fs.versions.writeCas(
       snapshotPath,
       serialized,
       snapshotVersionHex,
@@ -401,7 +404,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     applyDelta(delta, opts) {
       return enqueue(async () => {
         const encoded = codec.encodeDelta(delta);
-        const event = await vfs.appendLog(opsPath, encoded, opts);
+        const event = await fs.log.append(opsPath, encoded, opts);
         if (!appliedRecords.has(event.latestRecordHex)) {
           state = codec.applyDelta(state, delta, {
             recordHex: event.latestRecordHex,

@@ -16,13 +16,13 @@ import {
   WRITE_TOOL_DESCRIPTION,
 } from "./writeTool.ts";
 
-export type FsToolsVfs = Pick<
-  SpaceKernelApi["vfs"],
+export type FsToolsPort = Pick<
+  SpaceKernelApi["fs"],
   "readText" | "readBytes" | "writeText" | "mkdir"
 >;
 
 export function createFsTools(
-  vfs: FsToolsVfs,
+  fs: FsToolsPort,
   options: {
     threadId?: string;
     observationTracker?: FsObservationTracker;
@@ -33,13 +33,13 @@ export function createFsTools(
     observationTracker: options.observationTracker,
   };
   return [
-    createReadTool(vfs, obsOpts),
-    createEditTool(vfs, obsOpts),
-    createWriteTool(vfs, obsOpts),
+    createReadTool(fs, obsOpts),
+    createEditTool(fs, obsOpts),
+    createWriteTool(fs, obsOpts),
   ];
 }
 
-export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
+export function createFsToolsPlugin(fs: FsToolsPort): Plugin {
   return {
     id: "tools:fs",
     name: "Workspace Filesystem Toolset",
@@ -67,7 +67,7 @@ export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
           spillPolicy: "never",
           pluginId: "tools:fs",
           create: (ctx) =>
-            createReadTool(vfs, {
+            createReadTool(fs, {
               threadId: ctx.threadId,
               defaultCwd: resolveDefaultCwd(ctx),
               observationTracker,
@@ -83,12 +83,12 @@ export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
           readOnlyHint: false,
           pluginId: "tools:fs",
           create: (ctx) =>
-            createEditTool(vfs, {
+            createEditTool(fs, {
               threadId: ctx.threadId,
               defaultCwd: resolveDefaultCwd(ctx),
               observationTracker,
             }),
-          previewDiff: (args, ctx) => previewEditDiff(vfs, args, resolveDefaultCwd(ctx)),
+          previewDiff: (args, ctx) => previewEditDiff(fs, args, resolveDefaultCwd(ctx)),
         },
         {
           id: "tools:fs:write",
@@ -100,12 +100,12 @@ export function createFsToolsPlugin(vfs: FsToolsVfs): Plugin {
           readOnlyHint: false,
           pluginId: "tools:fs",
           create: (ctx) =>
-            createWriteTool(vfs, {
+            createWriteTool(fs, {
               threadId: ctx.threadId,
               defaultCwd: resolveDefaultCwd(ctx),
               observationTracker,
             }),
-          previewDiff: (args, ctx) => previewWriteDiff(vfs, args, resolveDefaultCwd(ctx)),
+          previewDiff: (args, ctx) => previewWriteDiff(fs, args, resolveDefaultCwd(ctx)),
         },
       ];
 

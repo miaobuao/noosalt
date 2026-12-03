@@ -28,7 +28,7 @@ import {
 const TEST_HOME_ROOT = agentHomeRootForSpace("0".repeat(64));
 setActiveAgentHomeRoot(TEST_HOME_ROOT);
 
-function createMemoryVfs(initialMounts = [], initialFiles = {}) {
+function createMemoryFs(initialMounts = [], initialFiles = {}) {
   const files = new Map(Object.entries(initialFiles));
   const dirs = new Set([
     "/",
@@ -55,7 +55,7 @@ function createMemoryVfs(initialMounts = [], initialFiles = {}) {
     files,
     dirs,
     mountsList: mounts,
-    vfs: {
+    fs: {
       async mounts() {
         return mounts.map((m) => ({ ...m }));
       },
@@ -96,22 +96,29 @@ function createMemoryVfs(initialMounts = [], initialFiles = {}) {
       async remove(path) {
         files.delete(path);
       },
-      async readTips(path) {
-        return files.has(path) ? [{ versionHex: "tip_1" }] : [];
-      },
-      async readVersionText(path) {
-        return await this.readText(path);
-      },
-      async mergeWrite(path, _parents, text) {
-        files.set(path, text);
-        return "tip_2";
+      versions: {
+        async tips(path) {
+          return files.has(path) ? [{ versionHex: "tip_1" }] : [];
+        },
+        async readText(path) {
+          if (!files.has(path)) {
+            const err = new Error(`NotFound: ${path}`);
+            err.code = "NotFound";
+            throw err;
+          }
+          return files.get(path);
+        },
+        async merge(path, _parents, text) {
+          files.set(path, text);
+          return "tip_2";
+        },
       },
     },
   };
 }
 
 test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug helpers", async () => {
-  const mem = createMemoryVfs([{ mountPoint: TEST_HOME_ROOT, writable: true, source: "home" }]);
+  const mem = createMemoryFs([{ mountPoint: TEST_HOME_ROOT, writable: true, source: "home" }]);
 
   assert.equal(
     normalizeOpenHandleMountPoint("/open/hs_frontend/"),
@@ -153,16 +160,16 @@ test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug hel
     updatedAtMs: 1000,
   };
 
-  const saved = await upsertWorkspaceRecord(mem.vfs, true, wsA);
+  const saved = await upsertWorkspaceRecord(mem.fs, true, wsA);
   assert.equal(saved.length, 1);
   assert.equal(saved[0].name, "Alpha Stack");
   assert.equal(saved[0].folders.length, 2);
 
-  const loaded = await loadWorkspaces(mem.vfs, true);
+  const loaded = await loadWorkspaces(mem.fs, true);
   assert.equal(loaded.length, 1);
   assert.equal(loaded[0].primaryFolderId, "fld_1");
 
-  const afterRemove = await removeWorkspaceRecord(mem.vfs, true, "ws_alpha");
+  const afterRemove = await removeWorkspaceRecord(mem.fs, true, "ws_alpha");
   assert.equal(afterRemove.length, 0);
 
   // Version 2 fails closed rather than silently swallowing or overwriting
@@ -171,7 +178,7 @@ test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug hel
     JSON.stringify({ version: 2, items: [] }),
   );
   await assert.rejects(
-    () => loadWorkspaces(mem.vfs, true),
+    () => loadWorkspaces(mem.fs, true),
     WorkspaceStoreVersionError,
   );
 });
@@ -181,7 +188,7 @@ test("multi-folder AGENTS.md: preserves workspace folder order, scopes, and fair
   const longB = `Backend Rules\n${"b".repeat(11_000)}`;
   const longC = `Docs Rules\n${"c".repeat(11_000)}`;
 
-  const mem = createMemoryVfs(
+  const mem = createMemoryFs(
     [
       { mountPoint: "/open/hs_backend", writable: true, source: "handle:hs_backend" },
       { mountPoint: "/open/hs_frontend", writable: true, source: "handle:hs_frontend" },
@@ -198,7 +205,7 @@ test("multi-folder AGENTS.md: preserves workspace folder order, scopes, and fair
 
   // Explicit order: primary = /open/hs_frontend, then /open/hs_backend, then /open/hs_docs
   const discovered = await discoverWorkspaceProjectInstructions(
-    { vfs: mem.vfs },
+    { fs: mem.fs },
     [
       { path: "/open/hs_backend", primary: false },
       { path: "/open/hs_frontend", primary: true },
@@ -228,7 +235,7 @@ test("multi-folder AGENTS.md: preserves workspace folder order, scopes, and fair
 
 test("agent kernel: automatic scratch workspace, multi-folder resolution, relative paths & out-of-workspace write guard", async () => {
   const shellCalls = [];
-  const mem = createMemoryVfs(
+  const mem = createMemoryFs(
     [
       { mountPoint: TEST_HOME_ROOT, writable: true, source: "home" },
       { mountPoint: "/var", writable: true, source: "var:sys.agent:main" },
@@ -246,7 +253,7 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
 
   const kernel = await bootstrapAgentKernel({
     api: {
-      vfs: mem.vfs,
+      fs: mem.fs,
       http: { fetch: async () => ({ status: 200, headers: {}, body: "" }) },
       shell: {
         async exec(cwd, command, opts) {

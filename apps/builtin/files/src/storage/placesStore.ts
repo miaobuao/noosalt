@@ -1,6 +1,6 @@
 import {
   compareCodeUnits,
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isVersionTooNewError,
   mergeUnknownJsonFields,
   parseVersionedJson,
@@ -8,7 +8,7 @@ import {
   personalConfigPath,
   serializeVersionedJson,
   type CallOptions,
-  type VfsFileTip,
+  type FsFileTip,
 } from "@spacekernel/sdk";
 
 export function placesStorePath(personalSpaceHex: string): string {
@@ -34,16 +34,18 @@ export interface PlacesDocument {
   pins: PinnedPlaceEntry[];
 }
 
-export interface PlacesVfsAdapter {
+export interface PlacesFsAdapter {
   mkdir?(path: string, opts?: CallOptions): Promise<void>;
-  readTips(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;
-  readVersionText(path: string, versionHex: string, opts?: CallOptions): Promise<string>;
-  mergeWrite(
-    path: string,
-    parentVersionHexes: string[],
-    content: Uint8Array | string,
-    opts?: CallOptions,
-  ): Promise<string | null>;
+  versions: {
+    tips(path: string, opts?: CallOptions): Promise<FsFileTip[]>;
+    readText(path: string, versionHex: string, opts?: CallOptions): Promise<string>;
+    merge(
+      path: string,
+      parentVersionHexes: string[],
+      content: Uint8Array | string,
+      opts?: CallOptions,
+    ): Promise<string | null>;
+  };
   writeText(path: string, text: string, opts?: CallOptions): Promise<void>;
 }
 
@@ -228,7 +230,7 @@ export function removePinnedPlace(
 }
 
 async function readAllTipsMerged(
-  vfs: PlacesVfsAdapter,
+  fs: PlacesFsAdapter,
   path: string,
   opts?: CallOptions,
 ): Promise<{
@@ -237,11 +239,11 @@ async function readAllTipsMerged(
   validTipCount: number;
   unknownFields: Record<string, unknown>;
 }> {
-  let tips: VfsFileTip[] = [];
+  let tips: FsFileTip[] = [];
   try {
-    tips = await vfs.readTips(path, opts);
+    tips = await fs.versions.tips(path, opts);
   } catch (err) {
-    if (isNotFoundVfsError(err)) {
+    if (isNotFoundFsError(err)) {
       return {
         doc: emptyPlacesDocument(),
         tipHexes: [],
@@ -266,7 +268,7 @@ async function readAllTipsMerged(
   const unknownSources: Array<Record<string, unknown>> = [];
   for (const tip of orderedTips) {
     // Propagate I/O or transport errors so unread tips are NEVER silently clobbered.
-    const text = await vfs.readVersionText(path, tip.versionHex, opts);
+    const text = await fs.versions.readText(path, tip.versionHex, opts);
     try {
       const env = parseVersionedJson(text, {
         documentName: "places store",
@@ -293,11 +295,11 @@ async function readAllTipsMerged(
 }
 
 async function ensureParentDirs(
-  vfs: PlacesVfsAdapter,
+  fs: PlacesFsAdapter,
   filePath: string,
   opts?: CallOptions,
 ): Promise<void> {
-  if (!vfs.mkdir) return;
+  if (!fs.mkdir) return;
   const m = /^(\/spaces\/[0-9a-f]{64}\/data)(\/.+)\/[^/]+$/.exec(filePath);
   if (!m) return;
   const base = m[1]!;
@@ -306,7 +308,7 @@ async function ensureParentDirs(
   for (const seg of relParts) {
     cur = `${cur}/${seg}`;
     try {
-      await vfs.mkdir(cur, opts);
+      await fs.mkdir(cur, opts);
     } catch (err) {
       const code = (err as { code?: unknown } | null)?.code;
       if (code === "AlreadyExists") continue;
@@ -317,18 +319,18 @@ async function ensureParentDirs(
 }
 
 export async function loadAndReconcilePlaces(
-  vfs: PlacesVfsAdapter,
+  fs: PlacesFsAdapter,
   path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
   const { doc, tipHexes, validTipCount, unknownFields } = await readAllTipsMerged(
-    vfs,
+    fs,
     path,
     opts,
   );
   if (tipHexes.length > 1 && validTipCount > 0) {
-    await vfs
-      .mergeWrite(
+    await fs
+      .versions.merge(
         path,
         tipHexes,
         serializeVersionedJson(
@@ -344,13 +346,13 @@ export async function loadAndReconcilePlaces(
 }
 
 export async function mutatePlacesDocument(
-  vfs: PlacesVfsAdapter,
+  fs: PlacesFsAdapter,
   updater: (current: PlacesDocument) => PlacesDocument,
   path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
   const { doc: current, tipHexes, unknownFields } = await readAllTipsMerged(
-    vfs,
+    fs,
     path,
     opts,
   );
@@ -361,10 +363,10 @@ export async function mutatePlacesDocument(
     true,
   );
   if (tipHexes.length > 0) {
-    await vfs.mergeWrite(path, tipHexes, serialized, opts);
+    await fs.versions.merge(path, tipHexes, serialized, opts);
   } else {
-    await ensureParentDirs(vfs, path, opts);
-    await vfs.writeText(path, serialized, opts);
+    await ensureParentDirs(fs, path, opts);
+    await fs.writeText(path, serialized, opts);
   }
   return next;
 }

@@ -93,8 +93,8 @@ type ViewerState =
 
 const IMAGE_READ_CHUNK_SIZE = 1024 * 1024;
 
-function parentDirOf(vfsPath: string): string | null {
-  const clean = String(vfsPath || "").replace(/\/+$/, "");
+function parentDirOf(fsPath: string): string | null {
+  const clean = String(fsPath || "").replace(/\/+$/, "");
   const idx = clean.lastIndexOf("/");
   if (idx <= 0) return null;
   return clean.slice(0, idx);
@@ -117,13 +117,13 @@ async function readImageBytes(
   maxBytes: number,
   signal: AbortSignal,
 ): Promise<{ bytes: Uint8Array; totalSize: number }> {
-  const handleId = await spacekernel.vfs.open(path, { signal });
+  const handleId = await spacekernel.fs.open(path, { signal });
   try {
     const chunks: Uint8Array[] = [];
     let offset = 0;
     let totalSize = 0;
     while (!signal.aborted) {
-      const chunk = await spacekernel.vfs.readRange(handleId, offset, IMAGE_READ_CHUNK_SIZE, {
+      const chunk = await spacekernel.fs.readRange(handleId, offset, IMAGE_READ_CHUNK_SIZE, {
         signal,
       });
       totalSize = chunk.totalSize || offset + chunk.data.byteLength;
@@ -144,7 +144,7 @@ async function readImageBytes(
     }
     return { bytes: merged, totalSize: totalSize || offset };
   } finally {
-    spacekernel.vfs.close(handleId).catch(() => {});
+    spacekernel.fs.close(handleId).catch(() => {});
   }
 }
 
@@ -235,9 +235,9 @@ export function App() {
       const dst = picked[0];
       if (!dst || !dst.path) return;
       if (activeBytes) {
-        await spacekernel.vfs.writeBytes(dst.path, activeBytes);
+        await spacekernel.fs.writeBytes(dst.path, activeBytes);
       } else {
-        await spacekernel.vfs.copyStream(t.path, dst.path);
+        await spacekernel.fs.copyStream(t.path, dst.path);
       }
     } catch (err) {
       if (!isSpaceKernelError(err, "Cancelled")) {
@@ -259,7 +259,7 @@ export function App() {
       });
       const dst = picked[0];
       if (!dst || !dst.path) return;
-      await spacekernel.vfs.writeBytes(dst.path, activeMotionBytes);
+      await spacekernel.fs.writeBytes(dst.path, activeMotionBytes);
     } catch (err) {
       if (!isSpaceKernelError(err, "Cancelled")) {
         setSaveError(localizeError(err, locale(), dict().saveFailed));
@@ -302,7 +302,7 @@ export function App() {
     const parent = parentDirOf(nextTarget.path);
     if (!parent) return;
     try {
-      const entries = await spacekernel.vfs.readdir(parent, { signal });
+      const entries = await spacekernel.fs.readdir(parent, { signal });
       if (seq !== loadSeq || signal.aborted) return;
       const siblings: OpenTarget[] = entries
         .filter((e) => e.kind === "File" && resolveMediaSpec(e.name).kind !== "unsupported")
@@ -352,7 +352,7 @@ export function App() {
       if (kind === "directory") {
         const dir = picked[0];
         if (!dir?.path) return;
-        const entries = await spacekernel.vfs.readdir(dir.path);
+        const entries = await spacekernel.fs.readdir(dir.path);
         const mediaItems: OpenTarget[] = entries
           .filter((e) => e.kind === "File" && resolveMediaSpec(e.name).kind !== "unsupported")
           .sort((a, b) =>
@@ -422,7 +422,7 @@ export function App() {
     boundStreamSeq = streamSeq;
 
     void attachStreamingMedia({
-      vfs: spacekernel.vfs,
+      fs: spacekernel.fs,
       path,
       mime,
       mediaEl: el,

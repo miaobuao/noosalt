@@ -1,4 +1,4 @@
-//! Plan 9 capability VFS backend for host OS files and directories (`HostFileBackend`).
+//! Plan 9 capability FS backend for host OS files and directories (`HostFileBackend`).
 //!
 //! Security & streaming invariants:
 //! - Two mutually exclusive capability scopes:
@@ -8,8 +8,8 @@
 //!     strictly step-by-step without following symlinks (`O_NOFOLLOW` on Unix via `rustix::fs::openat`,
 //!     symlink/reparse rejection on Windows).
 //! - Bounded-memory streaming:
-//!   - [`VfsBackend::read_range`] seeks directly to `offset` and reads at most `len` bytes.
-//!   - [`VfsBackend::begin_write_stream`] streams chunks directly to a sibling temp file
+//!   - [`FsBackend::read_range`] seeks directly to `offset` and reads at most `len` bytes.
+//!   - [`FsBackend::begin_write_stream`] streams chunks directly to a sibling temp file
 //!     (`.ns-part-<rand>`) via `O_CREAT | O_EXCL | O_NOFOLLOW`, `sync_data()`, and atomic rename on
 //!     `commit()` (unlinking the temp file on `abort()` or `Drop`).
 //! - Immediate revocation: calling [`HostFileBackend::revoke`] invalidates all subsequent reads,
@@ -24,9 +24,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use space_vfs::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsSegment, VfsStat, VfsWriteStream, clamp_byte_range,
+use space_fs::{
+    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
+    FsWriteStream, ScopedFuture, clamp_byte_range,
 };
 
 const TEMP_FILE_PREFIX: &str = ".ns-part-";
@@ -40,42 +40,42 @@ use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat,
 };
 
-fn map_io_err(err: std::io::Error) -> VfsError {
+fn map_io_err(err: std::io::Error) -> FsError {
     match err.kind() {
-        std::io::ErrorKind::NotFound => VfsError::NotFound,
-        std::io::ErrorKind::PermissionDenied => VfsError::PermissionDenied,
-        std::io::ErrorKind::AlreadyExists => VfsError::AlreadyExists,
-        std::io::ErrorKind::IsADirectory => VfsError::IsADirectory,
-        std::io::ErrorKind::NotADirectory => VfsError::NotADirectory,
-        _ => VfsError::Backend(err.to_string()),
+        std::io::ErrorKind::NotFound => FsError::NotFound,
+        std::io::ErrorKind::PermissionDenied => FsError::PermissionDenied,
+        std::io::ErrorKind::AlreadyExists => FsError::AlreadyExists,
+        std::io::ErrorKind::IsADirectory => FsError::IsADirectory,
+        std::io::ErrorKind::NotADirectory => FsError::NotADirectory,
+        _ => FsError::Backend(err.to_string()),
     }
 }
 
 #[cfg(unix)]
-fn map_errno(err: rustix::io::Errno) -> VfsError {
+fn map_errno(err: rustix::io::Errno) -> FsError {
     if err == rustix::io::Errno::NOENT {
-        VfsError::NotFound
+        FsError::NotFound
     } else if err == rustix::io::Errno::ACCESS
         || err == rustix::io::Errno::PERM
         || err == rustix::io::Errno::LOOP
     {
-        VfsError::PermissionDenied
+        FsError::PermissionDenied
     } else if err == rustix::io::Errno::EXIST {
-        VfsError::AlreadyExists
+        FsError::AlreadyExists
     } else if err == rustix::io::Errno::ISDIR {
-        VfsError::IsADirectory
+        FsError::IsADirectory
     } else if err == rustix::io::Errno::NOTDIR {
-        VfsError::NotADirectory
+        FsError::NotADirectory
     } else if err == rustix::io::Errno::ROFS {
-        VfsError::ReadOnly
+        FsError::ReadOnly
     } else {
-        VfsError::Backend(std::io::Error::from(err).to_string())
+        FsError::Backend(std::io::Error::from(err).to_string())
     }
 }
 
-fn generate_temp_file_name() -> Result<String, VfsError> {
+fn generate_temp_file_name() -> Result<String, FsError> {
     let mut rnd = [0u8; 8];
-    getrandom::fill(&mut rnd).map_err(|_| VfsError::Backend("entropy unavailable".into()))?;
+    getrandom::fill(&mut rnd).map_err(|_| FsError::Backend("entropy unavailable".into()))?;
     Ok(format!("{TEMP_FILE_PREFIX}{}", hex::encode(rnd)))
 }
 
@@ -86,7 +86,7 @@ struct DirHandle {
 
 #[cfg(unix)]
 impl DirHandle {
-    fn open_root(path: &Path) -> Result<Self, VfsError> {
+    fn open_root(path: &Path) -> Result<Self, FsError> {
         let fd = openat(
             CWD,
             path,
@@ -97,7 +97,7 @@ impl DirHandle {
         Ok(Self { fd })
     }
 
-    fn open_subdir(&self, seg: &str) -> Result<Self, VfsError> {
+    fn open_subdir(&self, seg: &str) -> Result<Self, FsError> {
         let fd = openat(
             &self.fd,
             seg,
@@ -110,14 +110,14 @@ impl DirHandle {
                 && let Ok(st) = statat(&self.fd, seg, AtFlags::SYMLINK_NOFOLLOW)
                 && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
             {
-                return VfsError::PermissionDenied;
+                return FsError::PermissionDenied;
             }
             map_errno(err)
         })?;
         Ok(Self { fd })
     }
 
-    fn try_clone(&self) -> Result<Self, VfsError> {
+    fn try_clone(&self) -> Result<Self, FsError> {
         let fd = openat(
             &self.fd,
             ".",
@@ -128,20 +128,18 @@ impl DirHandle {
         Ok(Self { fd })
     }
 
-    fn stat_entry(&self, name: &str) -> Result<(VfsNodeKind, u64), VfsError> {
+    fn stat_entry(&self, name: &str) -> Result<(FsNodeKind, u64), FsError> {
         let st = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(map_errno)?;
         let ft = FileType::from_raw_mode(st.st_mode);
         match ft {
-            FileType::RegularFile => {
-                Ok((VfsNodeKind::File, u64::try_from(st.st_size).unwrap_or(0)))
-            }
-            FileType::Directory => Ok((VfsNodeKind::Directory, 0)),
-            FileType::Symlink => Err(VfsError::PermissionDenied),
-            _ => Err(VfsError::Unsupported),
+            FileType::RegularFile => Ok((FsNodeKind::File, u64::try_from(st.st_size).unwrap_or(0))),
+            FileType::Directory => Ok((FsNodeKind::Directory, 0)),
+            FileType::Symlink => Err(FsError::PermissionDenied),
+            _ => Err(FsError::Unsupported),
         }
     }
 
-    fn open_file_ro(&self, name: &str) -> Result<(File, u64), VfsError> {
+    fn open_file_ro(&self, name: &str) -> Result<(File, u64), FsError> {
         let fd = openat(
             &self.fd,
             name,
@@ -152,15 +150,15 @@ impl DirHandle {
         let file = File::from(fd);
         let meta = file.metadata().map_err(map_io_err)?;
         if meta.is_dir() {
-            return Err(VfsError::IsADirectory);
+            return Err(FsError::IsADirectory);
         }
         if !meta.is_file() {
-            return Err(VfsError::Unsupported);
+            return Err(FsError::Unsupported);
         }
         Ok((file, meta.len()))
     }
 
-    fn create_temp_file(&self) -> Result<(File, String), VfsError> {
+    fn create_temp_file(&self) -> Result<(File, String), FsError> {
         for _ in 0..8 {
             let tmp_name = generate_temp_file_name()?;
             match openat(
@@ -174,20 +172,20 @@ impl DirHandle {
                 Err(err) => return Err(map_errno(err)),
             }
         }
-        Err(VfsError::Backend(
+        Err(FsError::Backend(
             "failed to allocate unique temp file".into(),
         ))
     }
 
-    fn ensure_target_not_symlink_or_dir(&self, name: &str) -> Result<(), VfsError> {
+    fn ensure_target_not_symlink_or_dir(&self, name: &str) -> Result<(), FsError> {
         match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => {
                 let ft = FileType::from_raw_mode(st.st_mode);
                 match ft {
                     FileType::RegularFile => Ok(()),
-                    FileType::Directory => Err(VfsError::IsADirectory),
-                    FileType::Symlink => Err(VfsError::PermissionDenied),
-                    _ => Err(VfsError::Unsupported),
+                    FileType::Directory => Err(FsError::IsADirectory),
+                    FileType::Symlink => Err(FsError::PermissionDenied),
+                    _ => Err(FsError::Unsupported),
                 }
             }
             Err(rustix::io::Errno::NOENT) => Ok(()),
@@ -195,7 +193,7 @@ impl DirHandle {
         }
     }
 
-    fn commit_temp(&self, tmp_name: &str, target_name: &str) -> Result<(), VfsError> {
+    fn commit_temp(&self, tmp_name: &str, target_name: &str) -> Result<(), FsError> {
         self.ensure_target_not_symlink_or_dir(target_name)?;
         renameat(&self.fd, tmp_name, &self.fd, target_name).map_err(map_errno)
     }
@@ -208,28 +206,28 @@ impl DirHandle {
         let _ = unlinkat(&self.fd, tmp_name, AtFlags::empty());
     }
 
-    fn mkdir_child(&self, name: &str) -> Result<(), VfsError> {
+    fn mkdir_child(&self, name: &str) -> Result<(), FsError> {
         mkdirat(&self.fd, name, Mode::RWXU).map_err(map_errno)
     }
 
-    fn remove_child(&self, name: &str) -> Result<(), VfsError> {
+    fn remove_child(&self, name: &str) -> Result<(), FsError> {
         let (kind, _) = self.stat_entry(name)?;
         match kind {
-            VfsNodeKind::File => unlinkat(&self.fd, name, AtFlags::empty()).map_err(map_errno),
-            VfsNodeKind::Directory => {
+            FsNodeKind::File => unlinkat(&self.fd, name, AtFlags::empty()).map_err(map_errno),
+            FsNodeKind::Directory => {
                 unlinkat(&self.fd, name, AtFlags::REMOVEDIR).map_err(map_errno)
             }
-            VfsNodeKind::AppendLog => Err(VfsError::Unsupported),
+            FsNodeKind::AppendLog => Err(FsError::Unsupported),
         }
     }
 
-    fn rename_child_to(&self, from: &str, dst_dir: &Self, to: &str) -> Result<(), VfsError> {
+    fn rename_child_to(&self, from: &str, dst_dir: &Self, to: &str) -> Result<(), FsError> {
         let _ = self.stat_entry(from)?;
         dst_dir.ensure_target_not_symlink_or_dir(to)?;
         renameat(&self.fd, from, &dst_dir.fd, to).map_err(map_errno)
     }
 
-    fn list_children(&self, writable: bool) -> Result<Vec<VfsDirEntry>, VfsError> {
+    fn list_children(&self, writable: bool) -> Result<Vec<FsDirEntry>, FsError> {
         let iter_fd = openat(
             &self.fd,
             ".",
@@ -247,13 +245,13 @@ impl DirHandle {
             if name_str == "." || name_str == ".." || name_str.starts_with(TEMP_FILE_PREFIX) {
                 continue;
             }
-            let Ok(seg) = VfsSegment::parse(name_str) else {
+            let Ok(seg) = FsSegment::parse(name_str) else {
                 continue;
             };
             let Ok((kind, size)) = self.stat_entry(seg.as_str()) else {
                 continue;
             };
-            out.push(VfsDirEntry {
+            out.push(FsDirEntry {
                 name: seg,
                 kind,
                 size,
@@ -278,56 +276,56 @@ struct DirHandle {
 
 #[cfg(not(unix))]
 impl DirHandle {
-    fn open_root(path: &Path) -> Result<Self, VfsError> {
+    fn open_root(path: &Path) -> Result<Self, FsError> {
         let canon = std::fs::canonicalize(path).map_err(map_io_err)?;
         let meta = std::fs::symlink_metadata(&canon).map_err(map_io_err)?;
         if !meta.is_dir() {
-            return Err(VfsError::NotADirectory);
+            return Err(FsError::NotADirectory);
         }
         Ok(Self { root: canon })
     }
 
-    fn open_subdir(&self, seg: &str) -> Result<Self, VfsError> {
+    fn open_subdir(&self, seg: &str) -> Result<Self, FsError> {
         let next = self.root.join(seg);
         let meta = std::fs::symlink_metadata(&next).map_err(map_io_err)?;
         if meta.file_type().is_symlink() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         if !meta.is_dir() {
-            return Err(VfsError::NotADirectory);
+            return Err(FsError::NotADirectory);
         }
         Ok(Self { root: next })
     }
 
-    fn try_clone(&self) -> Result<Self, VfsError> {
+    fn try_clone(&self) -> Result<Self, FsError> {
         Ok(self.clone())
     }
 
-    fn stat_entry(&self, name: &str) -> Result<(VfsNodeKind, u64), VfsError> {
+    fn stat_entry(&self, name: &str) -> Result<(FsNodeKind, u64), FsError> {
         let p = self.root.join(name);
         let meta = std::fs::symlink_metadata(&p).map_err(map_io_err)?;
         if meta.file_type().is_symlink() {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         if meta.is_file() {
-            Ok((VfsNodeKind::File, meta.len()))
+            Ok((FsNodeKind::File, meta.len()))
         } else if meta.is_dir() {
-            Ok((VfsNodeKind::Directory, 0))
+            Ok((FsNodeKind::Directory, 0))
         } else {
-            Err(VfsError::Unsupported)
+            Err(FsError::Unsupported)
         }
     }
 
-    fn open_file_ro(&self, name: &str) -> Result<(File, u64), VfsError> {
+    fn open_file_ro(&self, name: &str) -> Result<(File, u64), FsError> {
         let (kind, size) = self.stat_entry(name)?;
-        if kind == VfsNodeKind::Directory {
-            return Err(VfsError::IsADirectory);
+        if kind == FsNodeKind::Directory {
+            return Err(FsError::IsADirectory);
         }
         let file = File::open(self.root.join(name)).map_err(map_io_err)?;
         Ok((file, size))
     }
 
-    fn create_temp_file(&self) -> Result<(File, String), VfsError> {
+    fn create_temp_file(&self) -> Result<(File, String), FsError> {
         for _ in 0..8 {
             let tmp_name = generate_temp_file_name()?;
             match std::fs::OpenOptions::new()
@@ -340,23 +338,23 @@ impl DirHandle {
                 Err(e) => return Err(map_io_err(e)),
             }
         }
-        Err(VfsError::Backend(
+        Err(FsError::Backend(
             "failed to allocate unique temp file".into(),
         ))
     }
 
-    fn ensure_target_not_symlink_or_dir(&self, name: &str) -> Result<(), VfsError> {
+    fn ensure_target_not_symlink_or_dir(&self, name: &str) -> Result<(), FsError> {
         let p = self.root.join(name);
         match std::fs::symlink_metadata(&p) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    Err(VfsError::PermissionDenied)
+                    Err(FsError::PermissionDenied)
                 } else if meta.is_dir() {
-                    Err(VfsError::IsADirectory)
+                    Err(FsError::IsADirectory)
                 } else if meta.is_file() {
                     Ok(())
                 } else {
-                    Err(VfsError::Unsupported)
+                    Err(FsError::Unsupported)
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -364,7 +362,7 @@ impl DirHandle {
         }
     }
 
-    fn commit_temp(&self, tmp_name: &str, target_name: &str) -> Result<(), VfsError> {
+    fn commit_temp(&self, tmp_name: &str, target_name: &str) -> Result<(), FsError> {
         self.ensure_target_not_symlink_or_dir(target_name)?;
         let src = self.root.join(tmp_name);
         let dst = self.root.join(target_name);
@@ -387,26 +385,26 @@ impl DirHandle {
         let _ = std::fs::remove_file(self.root.join(tmp_name));
     }
 
-    fn mkdir_child(&self, name: &str) -> Result<(), VfsError> {
+    fn mkdir_child(&self, name: &str) -> Result<(), FsError> {
         std::fs::create_dir(self.root.join(name)).map_err(map_io_err)
     }
 
-    fn remove_child(&self, name: &str) -> Result<(), VfsError> {
+    fn remove_child(&self, name: &str) -> Result<(), FsError> {
         let (kind, _) = self.stat_entry(name)?;
         match kind {
-            VfsNodeKind::File => std::fs::remove_file(self.root.join(name)).map_err(map_io_err),
-            VfsNodeKind::Directory => std::fs::remove_dir(self.root.join(name)).map_err(map_io_err),
-            VfsNodeKind::AppendLog => Err(VfsError::Unsupported),
+            FsNodeKind::File => std::fs::remove_file(self.root.join(name)).map_err(map_io_err),
+            FsNodeKind::Directory => std::fs::remove_dir(self.root.join(name)).map_err(map_io_err),
+            FsNodeKind::AppendLog => Err(FsError::Unsupported),
         }
     }
 
-    fn rename_child_to(&self, from: &str, dst_dir: &Self, to: &str) -> Result<(), VfsError> {
+    fn rename_child_to(&self, from: &str, dst_dir: &Self, to: &str) -> Result<(), FsError> {
         let _ = self.stat_entry(from)?;
         dst_dir.ensure_target_not_symlink_or_dir(to)?;
         std::fs::rename(self.root.join(from), dst_dir.root.join(to)).map_err(map_io_err)
     }
 
-    fn list_children(&self, writable: bool) -> Result<Vec<VfsDirEntry>, VfsError> {
+    fn list_children(&self, writable: bool) -> Result<Vec<FsDirEntry>, FsError> {
         let mut out = Vec::new();
         for entry_res in std::fs::read_dir(&self.root).map_err(map_io_err)? {
             let Ok(entry) = entry_res else { continue };
@@ -416,13 +414,13 @@ impl DirHandle {
             if name_str.starts_with(TEMP_FILE_PREFIX) {
                 continue;
             }
-            let Ok(seg) = VfsSegment::parse(&name_str) else {
+            let Ok(seg) = FsSegment::parse(&name_str) else {
                 continue;
             };
             let Ok((kind, size)) = self.stat_entry(seg.as_str()) else {
                 continue;
             };
-            out.push(VfsDirEntry {
+            out.push(FsDirEntry {
                 name: seg,
                 kind,
                 size,
@@ -442,7 +440,7 @@ impl DirHandle {
 enum HostCapabilityRoot {
     SingleFile {
         parent_dir: Arc<DirHandle>,
-        file_name: VfsSegment,
+        file_name: FsSegment,
         writable: bool,
         allow_create: bool,
     },
@@ -468,22 +466,22 @@ impl HostFileBackend {
         os_path: &Path,
         writable: bool,
         allow_create: bool,
-    ) -> Result<(Self, VfsSegment), VfsError> {
+    ) -> Result<(Self, FsSegment), FsError> {
         let raw_name = os_path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or(VfsError::InvalidPath)?;
-        let file_name = VfsSegment::parse(raw_name)?;
+            .ok_or(FsError::InvalidPath)?;
+        let file_name = FsSegment::parse(raw_name)?;
         let parent_os = os_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let parent_dir = Arc::new(DirHandle::open_root(parent_os)?);
         match parent_dir.stat_entry(file_name.as_str()) {
-            Ok((VfsNodeKind::File, _)) => {}
-            Ok((VfsNodeKind::Directory, _)) => return Err(VfsError::IsADirectory),
-            Ok((VfsNodeKind::AppendLog, _)) => return Err(VfsError::Unsupported),
-            Err(VfsError::NotFound) if writable && allow_create => {}
+            Ok((FsNodeKind::File, _)) => {}
+            Ok((FsNodeKind::Directory, _)) => return Err(FsError::IsADirectory),
+            Ok((FsNodeKind::AppendLog, _)) => return Err(FsError::Unsupported),
+            Err(FsError::NotFound) if writable && allow_create => {}
             Err(err) => return Err(err),
         }
         Ok((
@@ -501,7 +499,7 @@ impl HostFileBackend {
     }
 
     /// Pins one host OS directory subtree with symlink-free relative traversal.
-    pub fn open_directory(os_path: &Path, writable: bool) -> Result<Self, VfsError> {
+    pub fn open_directory(os_path: &Path, writable: bool) -> Result<Self, FsError> {
         let root_dir = Arc::new(DirHandle::open_root(os_path)?);
         Ok(Self {
             root: Arc::new(HostCapabilityRoot::Directory { root_dir, writable }),
@@ -520,9 +518,9 @@ impl HostFileBackend {
         self.revoked.store(true, Ordering::SeqCst);
     }
 
-    fn ensure_not_revoked(&self) -> Result<(), VfsError> {
+    fn ensure_not_revoked(&self) -> Result<(), FsError> {
         if self.revoked.load(Ordering::SeqCst) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         Ok(())
     }
@@ -530,11 +528,11 @@ impl HostFileBackend {
     /// Helper to resolve `(parent_dir, leaf_name)` strictly inside a directory root.
     fn resolve_dir_parent_and_leaf(
         root_dir: &DirHandle,
-        path: &VfsPath,
-    ) -> Result<(DirHandle, String), VfsError> {
+        path: &FsPath,
+    ) -> Result<(DirHandle, String), FsError> {
         let segments: Vec<&str> = path.segments().collect();
         if segments.is_empty() {
-            return Err(VfsError::IsADirectory);
+            return Err(FsError::IsADirectory);
         }
         let mut cur = root_dir.try_clone()?;
         for &seg in &segments[..segments.len() - 1] {
@@ -546,8 +544,8 @@ impl HostFileBackend {
 
     fn resolve_target_for_read(
         root: &HostCapabilityRoot,
-        path: &VfsPath,
-    ) -> Result<(DirHandle, String), VfsError> {
+        path: &FsPath,
+    ) -> Result<(DirHandle, String), FsError> {
         match root {
             HostCapabilityRoot::SingleFile {
                 parent_dir,
@@ -555,11 +553,11 @@ impl HostFileBackend {
                 ..
             } => {
                 if path.is_root() {
-                    return Err(VfsError::IsADirectory);
+                    return Err(FsError::IsADirectory);
                 }
                 let mut segs = path.segments();
                 if segs.next() != Some(file_name.as_str()) || segs.next().is_some() {
-                    return Err(VfsError::NotFound);
+                    return Err(FsError::NotFound);
                 }
                 Ok((parent_dir.try_clone()?, file_name.as_str().to_owned()))
             }
@@ -571,8 +569,8 @@ impl HostFileBackend {
 
     fn resolve_target_for_write(
         root: &HostCapabilityRoot,
-        path: &VfsPath,
-    ) -> Result<(DirHandle, String), VfsError> {
+        path: &FsPath,
+    ) -> Result<(DirHandle, String), FsError> {
         match root {
             HostCapabilityRoot::SingleFile {
                 parent_dir,
@@ -581,20 +579,20 @@ impl HostFileBackend {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 if path.is_root() {
-                    return Err(VfsError::IsADirectory);
+                    return Err(FsError::IsADirectory);
                 }
                 let mut segs = path.segments();
                 if segs.next() != Some(file_name.as_str()) || segs.next().is_some() {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 Ok((parent_dir.try_clone()?, file_name.as_str().to_owned()))
             }
             HostCapabilityRoot::Directory { root_dir, writable } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 Self::resolve_dir_parent_and_leaf(root_dir, path)
             }
@@ -621,34 +619,34 @@ impl Drop for HostFileWriteStream {
     }
 }
 
-impl VfsWriteStream for HostFileWriteStream {
+impl FsWriteStream for HostFileWriteStream {
     fn write_chunk<'a>(
         &'a mut self,
         offset: u64,
         chunk: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if self.revoked.load(Ordering::SeqCst) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             if offset != self.written_bytes {
-                return Err(VfsError::Conflict);
+                return Err(FsError::Conflict);
             }
             let next_total = self
                 .written_bytes
                 .checked_add(chunk.len() as u64)
-                .ok_or_else(|| VfsError::InvalidInput("write offset overflow".into()))?;
+                .ok_or_else(|| FsError::InvalidInput("write offset overflow".into()))?;
             let mut file = self
                 .file
                 .take()
-                .ok_or_else(|| VfsError::Backend("write stream already closed".into()))?;
+                .ok_or_else(|| FsError::Backend("write stream already closed".into()))?;
             let owned = chunk.to_vec();
             let res = tokio::task::spawn_blocking(move || {
                 let write_res = file.write_all(&owned).map_err(map_io_err);
                 (file, write_res)
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host file write task failed: {e}")))?;
+            .map_err(|e| FsError::Backend(format!("host file write task failed: {e}")))?;
             self.file = Some(res.0);
             res.1?;
             self.written_bytes = next_total;
@@ -656,17 +654,17 @@ impl VfsWriteStream for HostFileWriteStream {
         })
     }
 
-    fn commit(mut self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, VfsError>> {
+    fn commit(mut self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, FsError>> {
         Box::pin(async move {
             if self.revoked.load(Ordering::SeqCst) {
                 self.file.take();
                 self.parent_dir.unlink_temp_best_effort(&self.temp_name);
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             let file = self
                 .file
                 .take()
-                .ok_or_else(|| VfsError::Backend("write stream already closed".into()))?;
+                .ok_or_else(|| FsError::Backend("write stream already closed".into()))?;
             let parent_dir = Arc::clone(&self.parent_dir);
             let temp_name = self.temp_name.clone();
             let target_name = self.target_name.clone();
@@ -676,12 +674,12 @@ impl VfsWriteStream for HostFileWriteStream {
                 drop(file);
                 if revoked.load(Ordering::SeqCst) {
                     parent_dir.unlink_temp_best_effort(&temp_name);
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 parent_dir.commit_temp(&temp_name, &target_name)
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host file commit task failed: {e}")))?;
+            .map_err(|e| FsError::Backend(format!("host file commit task failed: {e}")))?;
             match commit_res {
                 Ok(()) => {
                     self.committed = true;
@@ -695,7 +693,7 @@ impl VfsWriteStream for HostFileWriteStream {
         })
     }
 
-    fn abort(mut self: Box<Self>) -> ScopedFuture<'static, Result<(), VfsError>> {
+    fn abort(mut self: Box<Self>) -> ScopedFuture<'static, Result<(), FsError>> {
         Box::pin(async move {
             self.file.take();
             let parent_dir = Arc::clone(&self.parent_dir);
@@ -713,8 +711,8 @@ impl VfsWriteStream for HostFileWriteStream {
     }
 }
 
-impl VfsBackend for HostFileBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for HostFileBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let root = Arc::clone(&self.root);
@@ -727,9 +725,9 @@ impl VfsBackend for HostFileBackend {
                     ..
                 } => {
                     if path_owned.is_root() {
-                        return Ok(VfsStat {
-                            path: VfsPath::root(),
-                            kind: VfsNodeKind::Directory,
+                        return Ok(FsStat {
+                            path: FsPath::root(),
+                            kind: FsNodeKind::Directory,
                             size: 0,
                             readonly: true,
                             version_hex: None,
@@ -742,11 +740,11 @@ impl VfsBackend for HostFileBackend {
                     {
                         let mut segs = path_owned.segments();
                         if segs.next() != Some(file_name.as_str()) || segs.next().is_some() {
-                            return Err(VfsError::NotFound);
+                            return Err(FsError::NotFound);
                         }
                     }
                     let (kind, size) = parent_dir.stat_entry(file_name.as_str())?;
-                    Ok(VfsStat {
+                    Ok(FsStat {
                         path: path_owned,
                         kind,
                         size,
@@ -760,9 +758,9 @@ impl VfsBackend for HostFileBackend {
                 }
                 HostCapabilityRoot::Directory { root_dir, writable } => {
                     if path_owned.is_root() {
-                        return Ok(VfsStat {
-                            path: VfsPath::root(),
-                            kind: VfsNodeKind::Directory,
+                        return Ok(FsStat {
+                            path: FsPath::root(),
+                            kind: FsNodeKind::Directory,
                             size: 0,
                             readonly: !writable,
                             version_hex: None,
@@ -774,7 +772,7 @@ impl VfsBackend for HostFileBackend {
                     }
                     let (parent, leaf) = Self::resolve_dir_parent_and_leaf(root_dir, &path_owned)?;
                     let (kind, size) = parent.stat_entry(&leaf)?;
-                    Ok(VfsStat {
+                    Ok(FsStat {
                         path: path_owned,
                         kind,
                         size,
@@ -788,14 +786,14 @@ impl VfsBackend for HostFileBackend {
                 }
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host stat task failed: {e}")))?
+            .map_err(|e| FsError::Backend(format!("host stat task failed: {e}")))?
         })
     }
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let root = Arc::clone(&self.root);
@@ -810,13 +808,13 @@ impl VfsBackend for HostFileBackend {
                     if !path_owned.is_root() {
                         let mut segs = path_owned.segments();
                         if segs.next() == Some(file_name.as_str()) && segs.next().is_none() {
-                            return Err(VfsError::NotADirectory);
+                            return Err(FsError::NotADirectory);
                         }
-                        return Err(VfsError::NotFound);
+                        return Err(FsError::NotFound);
                     }
                     // NEVER enumerate parent_dir! Only stat the single granted `file_name`.
                     match parent_dir.stat_entry(file_name.as_str()) {
-                        Ok((kind, size)) => Ok(vec![VfsDirEntry {
+                        Ok((kind, size)) => Ok(vec![FsDirEntry {
                             name: file_name.clone(),
                             kind,
                             size,
@@ -827,7 +825,7 @@ impl VfsBackend for HostFileBackend {
                             write_policy: None,
                             creator_user_hex: None,
                         }]),
-                        Err(VfsError::NotFound) if *writable && *allow_create => Ok(Vec::new()),
+                        Err(FsError::NotFound) if *writable && *allow_create => Ok(Vec::new()),
                         Err(err) => Err(err),
                     }
                 }
@@ -840,11 +838,11 @@ impl VfsBackend for HostFileBackend {
                 }
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host readdir task failed: {e}")))?
+            .map_err(|e| FsError::Backend(format!("host readdir task failed: {e}")))?
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let root = Arc::clone(&self.root);
@@ -853,7 +851,7 @@ impl VfsBackend for HostFileBackend {
                 let (parent, leaf) = Self::resolve_target_for_read(&root, &path_owned)?;
                 let (file, size) = parent.open_file_ro(&leaf)?;
                 if size > MAX_SINGLE_SHOT_READ_BYTES {
-                    return Err(VfsError::InvalidInput(format!(
+                    return Err(FsError::InvalidInput(format!(
                         "file size ({size} bytes) exceeds single-shot read limit; use streaming read_range"
                     )));
                 }
@@ -863,16 +861,16 @@ impl VfsBackend for HostFileBackend {
                 Ok(buf)
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host read task failed: {e}")))?
+            .map_err(|e| FsError::Backend(format!("host read task failed: {e}")))?
         })
     }
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let root = Arc::clone(&self.root);
@@ -888,7 +886,7 @@ impl VfsBackend for HostFileBackend {
                 let (start, end, eof) = clamp_byte_range(total_size, offset, effective_len);
                 let to_read = end - start;
                 if to_read == 0 {
-                    return VfsReadChunk::new(Vec::new(), total_size, eof);
+                    return FsReadChunk::new(Vec::new(), total_size, eof);
                 }
                 file.seek(SeekFrom::Start(start)).map_err(map_io_err)?;
                 let cap = usize::try_from(to_read).unwrap_or(0);
@@ -897,22 +895,22 @@ impl VfsBackend for HostFileBackend {
                     .read_to_end(&mut buf)
                     .map_err(map_io_err)?;
                 let actual_end = start.saturating_add(buf.len() as u64);
-                VfsReadChunk::new(buf, total_size, actual_end >= total_size)
+                FsReadChunk::new(buf, total_size, actual_end >= total_size)
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host read_range task failed: {e}")))?
+            .map_err(|e| FsError::Backend(format!("host read_range task failed: {e}")))?
         })
     }
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let Some(mut stream) = self.begin_write_stream(path, None).await? else {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             };
             if !data.is_empty()
                 && let Err(err) = stream.write_chunk(0, data).await
@@ -931,13 +929,13 @@ impl VfsBackend for HostFileBackend {
 
     fn begin_write_stream<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             if expected_version_hex.is_some() {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             }
             let root = Arc::clone(&self.root);
             let revoked = Arc::clone(&self.revoked);
@@ -946,7 +944,7 @@ impl VfsBackend for HostFileBackend {
                 let (parent_dir, target_name) = Self::resolve_target_for_write(&root, &path_owned)?;
                 parent_dir.ensure_target_not_symlink_or_dir(&target_name)?;
                 let (file, temp_name) = parent_dir.create_temp_file()?;
-                Ok::<HostFileWriteStream, VfsError>(HostFileWriteStream {
+                Ok::<HostFileWriteStream, FsError>(HostFileWriteStream {
                     parent_dir: Arc::new(parent_dir),
                     temp_name,
                     target_name,
@@ -957,68 +955,66 @@ impl VfsBackend for HostFileBackend {
                 })
             })
             .await
-            .map_err(|e| {
-                VfsError::Backend(format!("host begin_write_stream task failed: {e}"))
-            })??;
-            Ok(Some(Box::new(stream) as Box<dyn VfsWriteStream>))
+            .map_err(|e| FsError::Backend(format!("host begin_write_stream task failed: {e}")))??;
+            Ok(Some(Box::new(stream) as Box<dyn FsWriteStream>))
         })
     }
 
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let root = Arc::clone(&self.root);
             let path_owned = path.clone();
             tokio::task::spawn_blocking(move || match root.as_ref() {
-                HostCapabilityRoot::SingleFile { .. } => Err(VfsError::PermissionDenied),
+                HostCapabilityRoot::SingleFile { .. } => Err(FsError::PermissionDenied),
                 HostCapabilityRoot::Directory { root_dir, writable } => {
                     if !writable {
-                        return Err(VfsError::ReadOnly);
+                        return Err(FsError::ReadOnly);
                     }
                     let (parent, leaf) = Self::resolve_dir_parent_and_leaf(root_dir, &path_owned)?;
                     parent.mkdir_child(&leaf)
                 }
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host mkdir task failed: {e}")))?
+            .map_err(|e| FsError::Backend(format!("host mkdir task failed: {e}")))?
         })
     }
 
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let root = Arc::clone(&self.root);
             let path_owned = path.clone();
             tokio::task::spawn_blocking(move || match root.as_ref() {
-                HostCapabilityRoot::SingleFile { .. } => Err(VfsError::PermissionDenied),
+                HostCapabilityRoot::SingleFile { .. } => Err(FsError::PermissionDenied),
                 HostCapabilityRoot::Directory { root_dir, writable } => {
                     if !writable {
-                        return Err(VfsError::ReadOnly);
+                        return Err(FsError::ReadOnly);
                     }
                     let (parent, leaf) = Self::resolve_dir_parent_and_leaf(root_dir, &path_owned)?;
                     parent.remove_child(&leaf)
                 }
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host remove task failed: {e}")))?
+            .map_err(|e| FsError::Backend(format!("host remove task failed: {e}")))?
         })
     }
 
     fn rename<'a>(
         &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        from: &'a FsPath,
+        to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             self.ensure_not_revoked()?;
             let root = Arc::clone(&self.root);
             let from_owned = from.clone();
             let to_owned = to.clone();
             tokio::task::spawn_blocking(move || match root.as_ref() {
-                HostCapabilityRoot::SingleFile { .. } => Err(VfsError::PermissionDenied),
+                HostCapabilityRoot::SingleFile { .. } => Err(FsError::PermissionDenied),
                 HostCapabilityRoot::Directory { root_dir, writable } => {
                     if !writable {
-                        return Err(VfsError::ReadOnly);
+                        return Err(FsError::ReadOnly);
                     }
                     let (src_parent, src_leaf) =
                         Self::resolve_dir_parent_and_leaf(root_dir, &from_owned)?;
@@ -1028,7 +1024,7 @@ impl VfsBackend for HostFileBackend {
                 }
             })
             .await
-            .map_err(|e| VfsError::Backend(format!("host rename task failed: {e}")))?
+            .map_err(|e| FsError::Backend(format!("host rename task failed: {e}")))?
         })
     }
 }
@@ -1059,49 +1055,49 @@ mod tests {
         assert_eq!(seg.as_str(), "output.bin");
 
         // Parent directory enumeration MUST NOT leak `secret.txt`!
-        let entries_before = backend.readdir(&VfsPath::root()).await.expect("readdir");
+        let entries_before = backend.readdir(&FsPath::root()).await.expect("readdir");
         assert!(
             entries_before.is_empty(),
             "save target before write must not leak siblings: {entries_before:?}"
         );
         assert_eq!(
             backend
-                .read(&VfsPath::parse("/secret.txt").unwrap())
+                .read(&FsPath::parse("/secret.txt").unwrap())
                 .await
                 .err(),
-            Some(VfsError::NotFound)
+            Some(FsError::NotFound)
         );
         assert_eq!(
             backend
-                .write(&VfsPath::parse("/secret.txt").unwrap(), b"pwned")
+                .write(&FsPath::parse("/secret.txt").unwrap(), b"pwned")
                 .await
                 .err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
         assert_eq!(
-            backend.mkdir(&VfsPath::parse("/sub").unwrap()).await.err(),
-            Some(VfsError::PermissionDenied)
+            backend.mkdir(&FsPath::parse("/sub").unwrap()).await.err(),
+            Some(FsError::PermissionDenied)
         );
         assert_eq!(
             backend
-                .remove(&VfsPath::parse("/secret.txt").unwrap())
+                .remove(&FsPath::parse("/secret.txt").unwrap())
                 .await
                 .err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
         assert_eq!(
             backend
                 .rename(
-                    &VfsPath::parse("/output.bin").unwrap(),
-                    &VfsPath::parse("/secret.txt").unwrap()
+                    &FsPath::parse("/output.bin").unwrap(),
+                    &FsPath::parse("/secret.txt").unwrap()
                 )
                 .await
                 .err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
 
         // Stream multi-chunk write (> 2 MiB) directly to disk & verify atomic commit!
-        let out_path = VfsPath::parse("/output.bin").unwrap();
+        let out_path = FsPath::parse("/output.bin").unwrap();
         let mut stream = backend
             .begin_write_stream(&out_path, None)
             .await
@@ -1137,7 +1133,7 @@ mod tests {
             b"top-secret-sibling"
         );
         let entries_after = backend
-            .readdir(&VfsPath::root())
+            .readdir(&FsPath::root())
             .await
             .expect("readdir after");
         assert_eq!(entries_after.len(), 1);
@@ -1171,11 +1167,11 @@ mod tests {
         backend.revoke();
         assert_eq!(
             revoked_stream.write_chunk(0, b"late").await.err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
         assert_eq!(
             backend.read_range(&out_path, 0, 16).await.err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
         drop(revoked_stream);
 
@@ -1198,42 +1194,42 @@ mod tests {
 
         let backend = HostFileBackend::open_directory(&dir, true).expect("open dir");
         // Symlinks MUST be hidden from readdir and rejected on read/write!
-        let listed = backend.readdir(&VfsPath::root()).await.expect("readdir");
+        let listed = backend.readdir(&FsPath::root()).await.expect("readdir");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name.as_str(), "nested");
         assert_eq!(
             backend
-                .read_range(&VfsPath::parse("/escape-file").unwrap(), 0, 64)
+                .read_range(&FsPath::parse("/escape-file").unwrap(), 0, 64)
                 .await
                 .err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
         assert_eq!(
             backend
-                .read_range(&VfsPath::parse("/escape-dir/outside.txt").unwrap(), 0, 64)
+                .read_range(&FsPath::parse("/escape-dir/outside.txt").unwrap(), 0, 64)
                 .await
                 .err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
         assert_eq!(
             backend
-                .write(&VfsPath::parse("/escape-file").unwrap(), b"overwrite")
+                .write(&FsPath::parse("/escape-file").unwrap(), b"overwrite")
                 .await
                 .err(),
-            Some(VfsError::PermissionDenied)
+            Some(FsError::PermissionDenied)
         );
         // Normal nested read + mkdir + streaming write work cleanly!
         let inside = backend
-            .read_range(&VfsPath::parse("/nested/ok.txt").unwrap(), 0, 64)
+            .read_range(&FsPath::parse("/nested/ok.txt").unwrap(), 0, 64)
             .await
             .expect("read ok");
         assert_eq!(inside.data(), b"inside-ok");
         backend
-            .mkdir(&VfsPath::parse("/exported").unwrap())
+            .mkdir(&FsPath::parse("/exported").unwrap())
             .await
             .expect("mkdir exported");
         backend
-            .write(&VfsPath::parse("/exported/a.txt").unwrap(), b"hello")
+            .write(&FsPath::parse("/exported/a.txt").unwrap(), b"hello")
             .await
             .expect("write exported");
         assert_eq!(std::fs::read(dir.join("exported/a.txt")).unwrap(), b"hello");

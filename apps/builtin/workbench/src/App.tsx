@@ -6,7 +6,7 @@ import {
   SpaceKernelError,
   createAvatarLoader,
   getSpaceKernel,
-  isNotFoundVfsError,
+  isNotFoundFsError,
   isSpaceKernelError,
   isVersionTooNewError,
   memberAvatarPath,
@@ -408,7 +408,7 @@ export default function App() {
       instancesBySurface(),
       activeSurfaceId(),
     );
-    api.vfs
+    api.fs
       .writeText(
         LAYOUT_STORE_PATH,
         serializePersistedSession(payload, sessionUnknownFields),
@@ -829,10 +829,10 @@ export default function App() {
     const pHex = personalSpaceHex();
     if (!pHex) return;
     try {
-      const res = await loadAndReconcileWorkbenchPrefs(api.vfs, pHex);
+      const res = await loadAndReconcileWorkbenchPrefs(api.fs, pHex);
       setWorkbenchPrefs(res.doc);
     } catch {
-      // Keep cached preferences on transient VFS failure.
+      // Keep cached preferences on transient FS failure.
     }
   }
 
@@ -844,7 +844,7 @@ export default function App() {
     if (!pHex) return;
     prefsWriteQueue = prefsWriteQueue
       .then(async () => {
-        const updated = await mutateWorkbenchPrefsDocument(api.vfs, pHex, mutator);
+        const updated = await mutateWorkbenchPrefsDocument(api.fs, pHex, mutator);
         setWorkbenchPrefs((prev) => mergeWorkbenchPrefsDocuments([prev, updated]));
       })
       .catch(() => {
@@ -1578,7 +1578,7 @@ export default function App() {
     setSdkReady(true);
     const personalHex = (readyMeta?.personalSpaceHex ?? api.info().personalSpaceHex ?? "").trim();
     if (personalHex && !unmounted) {
-      void api.vfs
+      void api.fs
         .watch(
           `/spaces/${personalHex}/data/.config/workbench`,
           () => {
@@ -1587,7 +1587,7 @@ export default function App() {
           { recursive: true, signal: watchAbort.signal },
         )
         .catch(() => {});
-      void api.vfs
+      void api.fs
         .watch(
           `/spaces/${personalHex}/.meta/members`,
           () => {
@@ -1640,7 +1640,7 @@ export default function App() {
                 "setBackdrop requires a readable file handle",
               );
             }
-            const snap = await api.host.commitAssetFromVfs(slot, handle.path, {
+            const snap = await api.host.commitAssetFromFs(slot, handle.path, {
               signal: req.signal,
             });
             loadedWallpaperRevision = null;
@@ -1738,7 +1738,7 @@ export default function App() {
 
     let persisted: PersistedWorkbenchSession | null = null;
     try {
-      const raw = await api.vfs.readText(LAYOUT_STORE_PATH);
+      const raw = await api.fs.readText(LAYOUT_STORE_PATH);
       const env = parsePersistedSessionEnvelope(raw, viewport().width);
       if (env) {
         persisted = env.session;
@@ -1746,7 +1746,7 @@ export default function App() {
         sessionWriteBlocked = false;
       }
     } catch (err) {
-      if (isNotFoundVfsError(err)) {
+      if (isNotFoundFsError(err)) {
         sessionWriteBlocked = false;
       } else if (isVersionTooNewError(err)) {
         sessionWriteBlocked = true;

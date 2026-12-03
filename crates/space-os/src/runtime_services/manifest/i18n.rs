@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use space_vfs::VfsError;
+use space_fs::FsError;
 
 /// Canonical locale map for all user-facing manifest strings (`Record<Bcp47Locale, string>`).
 /// Strictly non-empty with validated BCP-47 keys and non-empty trimmed values.
@@ -11,22 +11,22 @@ const MAX_BCP47_TAG_LEN: usize = 35;
 const MAX_HOST_ASSET_SLOT_LEN: usize = 64;
 
 /// Validates and canonically formats a BCP-47 locale tag (`en`, `zh`, `zh-CN`, `zh-Hans`, etc.).
-pub fn canonicalize_bcp47_tag(raw: &str) -> Result<String, VfsError> {
+pub fn canonicalize_bcp47_tag(raw: &str) -> Result<String, FsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed != raw || trimmed.len() > MAX_BCP47_TAG_LEN {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid BCP-47 locale key '{raw}'"
         )));
     }
     let parts: Vec<&str> = trimmed.split('-').collect();
     if parts.is_empty() || parts.len() > 4 {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid BCP-47 locale key '{raw}'"
         )));
     }
     let primary = parts[0];
     if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid BCP-47 primary language subtag '{primary}' in '{raw}'"
         )));
     }
@@ -34,7 +34,7 @@ pub fn canonicalize_bcp47_tag(raw: &str) -> Result<String, VfsError> {
     normalized.push(primary.to_ascii_lowercase());
     for (idx, sub) in parts.iter().enumerate().skip(1) {
         if sub.is_empty() || sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "invalid BCP-47 subtag '{sub}' in '{raw}'"
             )));
         }
@@ -60,9 +60,9 @@ pub fn canonicalize_bcp47_tag(raw: &str) -> Result<String, VfsError> {
 pub fn validate_and_normalize_localized_text(
     raw: LocalizedText,
     field_name: &str,
-) -> Result<LocalizedText, VfsError> {
+) -> Result<LocalizedText, FsError> {
     if raw.is_empty() {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "{field_name} must be a non-empty locale map"
         )));
     }
@@ -71,17 +71,17 @@ pub fn validate_and_normalize_localized_text(
         let key = canonicalize_bcp47_tag(&raw_key)?;
         let val = raw_val.trim();
         if val.is_empty() || val.len() > MAX_LOCALIZED_TEXT_LEN {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "{field_name}.{key} must be 1..={MAX_LOCALIZED_TEXT_LEN} non-empty characters"
             )));
         }
         if val.bytes().any(|b| (b < 0x20 && b != b'\n') || b == 0x7f) {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "{field_name}.{key} contains disallowed control characters"
             )));
         }
         if normalized.insert(key.clone(), val.to_owned()).is_some() {
-            return Err(VfsError::InvalidInput(format!(
+            return Err(FsError::InvalidInput(format!(
                 "{field_name} contains duplicate locale key '{key}'"
             )));
         }
@@ -122,7 +122,7 @@ pub fn resolve_localized_text<'a>(map: &'a LocalizedText, locale: &str) -> &'a s
 }
 
 /// Validates a device-local host asset slot identifier (e.g. `"workbench.backdrop"`).
-pub fn validate_host_asset_slot(raw: &str) -> Result<String, VfsError> {
+pub fn validate_host_asset_slot(raw: &str) -> Result<String, FsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed != raw
@@ -131,7 +131,7 @@ pub fn validate_host_asset_slot(raw: &str) -> Result<String, VfsError> {
         || trimmed.ends_with('.')
         || trimmed.contains("..")
     {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid host asset slot '{raw}'"
         )));
     }
@@ -146,7 +146,7 @@ pub fn validate_host_asset_slot(raw: &str) -> Result<String, VfsError> {
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
     if !first_ok || !last_ok || !all_ok {
-        return Err(VfsError::InvalidInput(format!(
+        return Err(FsError::InvalidInput(format!(
             "invalid host asset slot '{raw}'"
         )));
     }

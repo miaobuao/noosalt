@@ -45,7 +45,7 @@ export class JsonSchemaCorruptError extends Error {
   }
 }
 
-export function isNotFoundVfsError(err: unknown): boolean {
+export function isNotFoundFsError(err: unknown): boolean {
   if (!err) return false;
   if (typeof err === "object" && "code" in err && (err as { code?: unknown }).code === "NotFound") {
     return true;
@@ -54,7 +54,7 @@ export function isNotFoundVfsError(err: unknown): boolean {
   return msg.includes("NotFound");
 }
 
-export function isConflictVfsError(err: unknown): boolean {
+export function isConflictFsError(err: unknown): boolean {
   if (!err) return false;
   if (typeof err === "object" && "code" in err && (err as { code?: unknown }).code === "Conflict") {
     return true;

@@ -82,7 +82,7 @@ export interface ConfigService {
 }
 
 export function createConfigPlugin(
-  api: Pick<SpaceKernelApi, "vfs" | "http">,
+  api: Pick<SpaceKernelApi, "fs" | "http">,
   opts?: {
     onChange?: () => void;
     initialHasHomeMount?: boolean;
@@ -133,7 +133,7 @@ export function createConfigPlugin(
       const ensureQueryClient = () => {
         if (!queryHandle) {
           queryHandle = createAgentQueryClient(
-            api.vfs,
+            api.fs,
             () => (hasHomeMount ? `${resolveHomeBase(homeRoot)}/.cache` : "/var/.cache"),
           );
         }
@@ -222,8 +222,8 @@ export function createConfigPlugin(
         },
         async refreshAll() {
           const [provList, mcpList] = await Promise.all([
-            loadProviders(api.vfs, hasHomeMount),
-            loadMcpServers(api.vfs, hasHomeMount),
+            loadProviders(api.fs, hasHomeMount),
+            loadMcpServers(api.fs, hasHomeMount),
           ]);
           providers = provList;
           mcpServers = mcpList;
@@ -234,7 +234,7 @@ export function createConfigPlugin(
           const { queryClient, restorePromise } = ensureQueryClient();
           await restorePromise;
 
-          // Hydrate immediately from any persisted VFS cache (stale-if-error fallback)
+          // Hydrate immediately from any persisted FS cache (stale-if-error fallback)
           const cachedCatalog = queryClient.getQueryData<ModelsDevCatalogMap>([
             "models-dev",
             "catalog",
@@ -295,7 +295,7 @@ export function createConfigPlugin(
           notifyChange();
         },
         async upsertProvider(profile) {
-          providers = await upsertProvider(api.vfs, hasHomeMount, profile);
+          providers = await upsertProvider(api.fs, hasHomeMount, profile);
           if (profile.enabled) {
             activeProviderId = profile.id;
             activeModelId = profile.defaultModel || profile.models[0] || "";
@@ -306,7 +306,7 @@ export function createConfigPlugin(
           return providers;
         },
         async deleteProvider(id) {
-          providers = await deleteProvider(api.vfs, hasHomeMount, id);
+          providers = await deleteProvider(api.fs, hasHomeMount, id);
           if (activeProviderId === id) {
             activeProviderId = "";
             activeModelId = "";
@@ -316,13 +316,13 @@ export function createConfigPlugin(
           return providers;
         },
         async upsertMcpServer(server) {
-          mcpServers = await upsertMcpServer(api.vfs, hasHomeMount, server);
+          mcpServers = await upsertMcpServer(api.fs, hasHomeMount, server);
           notifyChange();
           kernel.optional(TOKENS.eventBus)?.emit("mcp:changed", { servers: mcpServers });
           return mcpServers;
         },
         async deleteMcpServer(id) {
-          mcpServers = await deleteMcpServer(api.vfs, hasHomeMount, id);
+          mcpServers = await deleteMcpServer(api.fs, hasHomeMount, id);
           notifyChange();
           kernel.optional(TOKENS.eventBus)?.emit("mcp:changed", { servers: mcpServers });
           return mcpServers;

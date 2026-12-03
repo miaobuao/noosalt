@@ -34,9 +34,9 @@ export interface ImageCardProps {
   /** Pre-send preview mode: bytes already in memory. */
   inlineBytes?: Uint8Array;
   previewMode?: boolean;
-  /** Lazy byte loader for persisted VFS attachments. */
+  /** Lazy byte loader for persisted FS attachments. */
   loadBytes?: (signal: AbortSignal) => Promise<Uint8Array>;
-  /** Monotonic sync generation bumped when synced VFS state updates; retries failed loads automatically. */
+  /** Monotonic sync generation bumped when synced FS state updates; retries failed loads automatically. */
   retryGeneration?: number;
   onOpen: (info: {
     originalUrl?: string;

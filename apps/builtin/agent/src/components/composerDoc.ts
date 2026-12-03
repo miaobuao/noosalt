@@ -27,7 +27,7 @@ export interface ComposerInlineRef {
   id: string;
   kind: "image" | "file";
   label: string;
-  vfsPath: string;
+  fsPath: string;
   previewUrl?: string;
   sizeBytes?: number;
 }
@@ -73,7 +73,7 @@ export function createComposerAttachmentExtension(
         id: { default: "" },
         kind: { default: "file" },
         label: { default: "attachment" },
-        vfsPath: { default: "" },
+        fsPath: { default: "" },
         previewUrl: { default: "" },
         sizeBytes: { default: 0 },
       };
@@ -91,7 +91,7 @@ export function createComposerAttachmentExtension(
           "data-ref-id": HTMLAttributes.id ?? "",
           "data-ref-kind": HTMLAttributes.kind ?? "file",
           "data-ref-label": HTMLAttributes.label ?? "attachment",
-          "data-ref-path": HTMLAttributes.vfsPath ?? "",
+          "data-ref-path": HTMLAttributes.fsPath ?? "",
         },
       ];
     },
@@ -99,7 +99,7 @@ export function createComposerAttachmentExtension(
     renderText({ node }) {
       const kind = node.attrs.kind === "image" ? "image" : "file";
       const label = sanitizeLabelText(String(node.attrs.label ?? "attachment"));
-      const path = String(node.attrs.vfsPath ?? "");
+      const path = String(node.attrs.fsPath ?? "");
       return kind === "image" ? `![${label}](${path})` : `[${label}](${path})`;
     },
 
@@ -108,7 +108,7 @@ export function createComposerAttachmentExtension(
         const id = String(node.attrs.id ?? "");
         const kind = node.attrs.kind === "image" ? "image" : "file";
         const label = String(node.attrs.label ?? "attachment");
-        const vfsPath = String(node.attrs.vfsPath ?? "");
+        const fsPath = String(node.attrs.fsPath ?? "");
         const previewUrl = String(node.attrs.previewUrl ?? "");
 
         const chip = document.createElement("span");
@@ -118,8 +118,8 @@ export function createComposerAttachmentExtension(
         chip.dataset.refId = id;
         chip.dataset.refKind = kind;
         chip.dataset.refLabel = label;
-        chip.dataset.refPath = vfsPath;
-        chip.title = vfsPath;
+        chip.dataset.refPath = fsPath;
+        chip.title = fsPath;
 
         if (kind === "image" && previewUrl) {
           const img = document.createElement("img");
@@ -467,8 +467,8 @@ function serializeInlineContainer(container: ProseMirrorNode): string {
     } else if (frag.type.name === ATTACHMENT_NODE_NAME) {
       const kind = frag.attrs.kind === "image" ? "image" : "file";
       const label = sanitizeLabelText(String(frag.attrs.label ?? "attachment"));
-      const vfsPath = String(frag.attrs.vfsPath ?? "");
-      out += kind === "image" ? `![${label}](${vfsPath})` : `[${label}](${vfsPath})`;
+      const fsPath = String(frag.attrs.fsPath ?? "");
+      out += kind === "image" ? `![${label}](${fsPath})` : `[${label}](${fsPath})`;
     } else if (frag.type.name === MENTION_NODE_NAME) {
       out += `@${String(frag.attrs.path ?? "")}`;
     } else if (frag.isAtom) {
@@ -654,7 +654,7 @@ export function collectAttachmentRefsFromSlice(
           id,
           kind: node.attrs.kind === "image" ? "image" : "file",
           label: String(node.attrs.label ?? "attachment"),
-          vfsPath: String(node.attrs.vfsPath ?? ""),
+          fsPath: String(node.attrs.fsPath ?? ""),
           previewUrl: String(node.attrs.previewUrl ?? "") || undefined,
           sizeBytes: Number(node.attrs.sizeBytes ?? 0) || undefined,
         });
@@ -721,7 +721,7 @@ export function applyMappedAttachmentInsertion(
           id: ref.id,
           kind: ref.kind,
           label: ref.label,
-          vfsPath: ref.vfsPath,
+          fsPath: ref.fsPath,
           previewUrl: ref.previewUrl ?? "",
           sizeBytes: ref.sizeBytes ?? 0,
         }),
@@ -733,8 +733,8 @@ export function applyMappedAttachmentInsertion(
       .map((ref) => {
         const label = sanitizeLabelText(ref.label);
         return ref.kind === "image"
-          ? `![${label}](${ref.vfsPath})`
-          : `[${label}](${ref.vfsPath})`;
+          ? `![${label}](${ref.fsPath})`
+          : `[${label}](${ref.fsPath})`;
       })
       .join(" ");
     nodes.push(schema.text(`${needsLeadingSpace ? " " : ""}${md} `));

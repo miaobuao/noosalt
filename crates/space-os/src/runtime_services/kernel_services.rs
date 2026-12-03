@@ -39,7 +39,7 @@ use super::process::{AppProcess, ProcessManager};
 use super::service_bus::ServiceConnectionRecord;
 use super::space_meta::{self, SpaceIconCache};
 use super::streaming::StreamingSessionRegistry;
-use crate::vfs::SpaceVfsBackend;
+use crate::fs::SpaceFsBackend;
 
 // =============================================================================
 // Shared Narrowed Wire Primitives (reused by `service_bus.rs` kernel handlers)
@@ -350,7 +350,7 @@ fn issue_approval_prompt<D: Serialize>(
             operation,
             digest,
         )
-        .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
+        .map_err(|e| ClientError::from_fs("issue approval", &e))?;
     let details_json = serde_json::to_string(details)
         .map_err(|e| ClientError::internal(format!("encode pending approval details: {e}")))?;
     Ok(PendingHostApprovalPrompt {
@@ -396,7 +396,7 @@ fn gate_kernel_approval<D: Serialize>(
             operation,
             digest,
         )
-        .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
+        .map_err(|e| ClientError::from_fs("verify approval", &e))?;
     Ok(None)
 }
 
@@ -414,14 +414,14 @@ pub(crate) async fn cleanup_killed_pids(
         shell_state.remove_pids(killed_pids).await;
     }
     if let Ok(service_bus) = get_node_service_bus(node_id) {
-        let dropped = if let Ok((_, pm)) = super::host::get_node_vfs(node_id) {
+        let dropped = if let Ok((_, pm)) = super::host::get_node_fs(node_id) {
             service_bus.remove_pids_with_pm(killed_pids, &pm)
         } else {
             service_bus.remove_pids(killed_pids)
         };
         super::service_bus::release_bus_resources(fabric, dropped).await;
     }
-    if let Ok(watches) = super::host::get_node_vfs_watches(node_id) {
+    if let Ok(watches) = super::host::get_node_fs_watches(node_id) {
         watches.remove_pids(killed_pids);
     }
     streaming.abort_for_pids(fabric, killed_pids).await;
@@ -538,7 +538,7 @@ pub(crate) async fn handle_domains_governance_call(
 ) -> Result<ServiceCallResponse, ClientError> {
     let proc_ref = pm
         .process(conn.pid)
-        .map_err(|e| ClientError::from_vfs("governance process", &e))?;
+        .map_err(|e| ClientError::from_fs("governance process", &e))?;
     if !proc_ref.has_kernel_contract(KernelContract::DomainsGovernance) {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
@@ -552,7 +552,7 @@ pub(crate) async fn handle_domains_governance_call(
             let space_hex = p.space_hex.map(|s| s.to_string());
             let (_, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), true)
-                .map_err(|e| ClientError::from_vfs("governance listGrants", &e))?;
+                .map_err(|e| ClientError::from_fs("governance listGrants", &e))?;
             let domain = space.default_domain();
             let grants = fabric
                 .list_domain_grants(domain)
@@ -587,7 +587,7 @@ pub(crate) async fn handle_domains_governance_call(
             let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
-                .map_err(|e| ClientError::from_vfs("governance createInvitation", &e))?;
+                .map_err(|e| ClientError::from_fs("governance createInvitation", &e))?;
             let digest = compute_params_digest(&[b"createInvitation", space.as_bytes()]);
             if let Some(pending) = gate_kernel_approval(
                 pm,
@@ -611,7 +611,7 @@ pub(crate) async fn handle_domains_governance_call(
                 .audience
                 .ok_or_else(|| ClientError::invalid_input("audience is required"))?;
             let backend =
-                SpaceVfsBackend::for_space(Arc::clone(fabric) as Arc<dyn FabricDataPlane>, space);
+                SpaceFsBackend::for_space(Arc::clone(fabric) as Arc<dyn FabricDataPlane>, space);
             let hint_space_name = space_meta::read_space_name(&backend).await.ok().flatten();
             let domain = space.default_domain();
             let (inv_id, bundle) = fabric
@@ -636,7 +636,7 @@ pub(crate) async fn handle_domains_governance_call(
             let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
-                .map_err(|e| ClientError::from_vfs("governance revokeGrant", &e))?;
+                .map_err(|e| ClientError::from_fs("governance revokeGrant", &e))?;
             let grant_id = p.grant_id_hex.into_inner();
             let digest =
                 compute_params_digest(&[b"revokeGrant", space.as_bytes(), grant_id.as_bytes()]);
@@ -670,7 +670,7 @@ pub(crate) async fn handle_domains_governance_call(
             let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
-                .map_err(|e| ClientError::from_vfs("governance setRole", &e))?;
+                .map_err(|e| ClientError::from_fs("governance setRole", &e))?;
             let user = p.user_hex.into_inner();
             let digest = compute_params_digest(&[
                 b"setRole",
@@ -715,7 +715,7 @@ pub(crate) async fn handle_domains_governance_call(
             let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
-                .map_err(|e| ClientError::from_vfs("governance removeMember", &e))?;
+                .map_err(|e| ClientError::from_fs("governance removeMember", &e))?;
             let user = p.user_hex.into_inner();
             let digest =
                 compute_params_digest(&[b"removeMember", space.as_bytes(), user.as_bytes()]);
@@ -752,7 +752,7 @@ pub(crate) async fn handle_domains_governance_call(
             let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
-                .map_err(|e| ClientError::from_vfs("governance transferOwnership", &e))?;
+                .map_err(|e| ClientError::from_fs("governance transferOwnership", &e))?;
             let new_owner = p.new_owner_hex.into_inner();
             let digest = compute_params_digest(&[
                 b"transferOwnership",
@@ -942,7 +942,7 @@ pub(crate) async fn handle_pkg_call(
 ) -> Result<ServiceCallResponse, ClientError> {
     let proc_ref: Arc<AppProcess> = pm
         .process(conn.pid)
-        .map_err(|e| ClientError::from_vfs("pkg process", &e))?;
+        .map_err(|e| ClientError::from_fs("pkg process", &e))?;
 
     match method {
         "listInstalled" => {
@@ -950,7 +950,7 @@ pub(crate) async fn handle_pkg_call(
             let list = pm
                 .list_installed_packages_for_pid(conn.pid)
                 .await
-                .map_err(|e| ClientError::from_vfs("pkg listInstalled", &e))?;
+                .map_err(|e| ClientError::from_fs("pkg listInstalled", &e))?;
             ok_typed(&list)
         }
         "inspectSource" => {
@@ -959,7 +959,7 @@ pub(crate) async fn handle_pkg_call(
             let summary = pm
                 .inspect_source_package_for_pid(conn.pid, src_space.as_deref(), &p.source_path)
                 .await
-                .map_err(|e| ClientError::from_vfs("pkg inspectSource", &e))?;
+                .map_err(|e| ClientError::from_fs("pkg inspectSource", &e))?;
             ok_typed(&summary)
         }
         "installFromSource" => {
@@ -975,7 +975,7 @@ pub(crate) async fn handle_pkg_call(
                 let summary = pm
                     .inspect_source_package_for_pid(conn.pid, src_space.as_deref(), &p.source_path)
                     .await
-                    .map_err(|e| ClientError::from_vfs("pkg inspectSource", &e))?;
+                    .map_err(|e| ClientError::from_fs("pkg inspectSource", &e))?;
                 let hash_pin = summary.source_hash_hex.as_deref().unwrap_or("");
                 let digest = compute_params_digest(&[
                     b"installFromSource",
@@ -1032,7 +1032,7 @@ pub(crate) async fn handle_pkg_call(
                     p.expected_source_hash_hex.as_deref(),
                 )
                 .await
-                .map_err(|e| ClientError::from_vfs("pkg installFromSource", &e))?;
+                .map_err(|e| ClientError::from_fs("pkg installFromSource", &e))?;
             cleanup_killed_pids(node_id, fabric, streaming, &outcome.killed_pids).await;
             ok_typed(&InstalledOutcomeWire {
                 status: "installed",
@@ -1058,7 +1058,7 @@ pub(crate) async fn handle_pkg_call(
                     installed_at_ms,
                 )
                 .await
-                .map_err(|e| ClientError::from_vfs("pkg updateIfNotExpanded", &e))?;
+                .map_err(|e| ClientError::from_fs("pkg updateIfNotExpanded", &e))?;
             cleanup_killed_pids(node_id, fabric, streaming, &outcome.killed_pids).await;
             let (reapproval_required, summary) = match outcome.outcome {
                 UpdateIfNotExpandedOutcome::Unchanged(s)
@@ -1109,7 +1109,7 @@ pub(crate) async fn handle_pkg_call(
             let outcome = pm
                 .uninstall_package_for_pid(conn.pid, src_space.as_deref(), &p.app_id)
                 .await
-                .map_err(|e| ClientError::from_vfs("pkg uninstall", &e))?;
+                .map_err(|e| ClientError::from_fs("pkg uninstall", &e))?;
             cleanup_killed_pids(node_id, fabric, streaming, &outcome.killed_pids).await;
             ok_typed(&UninstallOutcomeWire {
                 removed: outcome.removed,
@@ -1121,7 +1121,7 @@ pub(crate) async fn handle_pkg_call(
             let list = pm
                 .list_bindings_for_pid(conn.pid)
                 .await
-                .map_err(|e| ClientError::from_vfs("bindings list", &e))?;
+                .map_err(|e| ClientError::from_fs("bindings list", &e))?;
             ok_typed(&list)
         }
         "bindingsSet" => {
@@ -1136,14 +1136,14 @@ pub(crate) async fn handle_pkg_call(
                 p.target_unit_id,
             )
             .await
-            .map_err(|e| ClientError::from_vfs("bindings set", &e))?;
+            .map_err(|e| ClientError::from_fs("bindings set", &e))?;
             ok_typed(&())
         }
         "bindingsClear" => {
             let p: BindingsClearParams = decode_params(params_json)?;
             pm.clear_binding_for_pid(conn.pid, p.scope, p.match_kind, &p.key)
                 .await
-                .map_err(|e| ClientError::from_vfs("bindings clear", &e))?;
+                .map_err(|e| ClientError::from_fs("bindings clear", &e))?;
             ok_typed(&())
         }
         other => Err(ClientError::not_found(format!(
@@ -1171,7 +1171,7 @@ struct ReadSafeImageParams {
     bounds: SafeImageBounds,
 }
 
-/// Handles calls to `kernel.media@1` (stateless raster sanitizer & VFS safe image reader).
+/// Handles calls to `kernel.media@1` (stateless raster sanitizer & FS safe image reader).
 pub(crate) async fn handle_media_call(
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
@@ -1240,7 +1240,7 @@ struct AssetSetBytesParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AssetCommitFromVfsParams {
+struct AssetCommitFromFsParams {
     slot: NonEmptyStr,
     path: NonEmptyStr,
 }
@@ -1305,12 +1305,11 @@ pub(crate) async fn handle_host_assets_call(
                 asset: Some(&saved),
             })
         }
-        "commitFromVfs" => {
-            let p: AssetCommitFromVfsParams = decode_params(params_json)?;
-            let saved = host_assets::commit_host_asset_from_vfs_path(
-                fabric, pm, conn.pid, &p.slot, &p.path,
-            )
-            .await?;
+        "commitFromFs" => {
+            let p: AssetCommitFromFsParams = decode_params(params_json)?;
+            let saved =
+                host_assets::commit_host_asset_from_fs_path(fabric, pm, conn.pid, &p.slot, &p.path)
+                    .await?;
             ok_typed(&AssetEnvelope {
                 asset: Some(&saved),
             })
@@ -1363,7 +1362,7 @@ pub(crate) async fn handle_portal_security_call(
     let p: PortalSecurityCheckParams = decode_params(params_json)?;
     let proc_ref = pm
         .ensure_security_action(conn.pid, contract)
-        .map_err(|e| ClientError::from_vfs("security action", &e))?;
+        .map_err(|e| ClientError::from_fs("security action", &e))?;
     let digest = compute_params_digest(&[
         b"securityAction",
         contract.as_str().as_bytes(),
@@ -1422,7 +1421,7 @@ pub(crate) async fn handle_spaces_read_call(
     let _: EmptyParams = decode_params(params_json)?;
     let proc_ref = pm
         .process(conn.pid)
-        .map_err(|e| ClientError::from_vfs("spaces.read process", &e))?;
+        .map_err(|e| ClientError::from_fs("spaces.read process", &e))?;
     if !proc_ref.has_kernel_contract(KernelContract::SpacesRead) {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
@@ -1498,7 +1497,7 @@ pub(crate) async fn handle_wm_call(
 ) -> Result<ServiceCallResponse, ClientError> {
     let proc_ref = pm
         .process(conn.pid)
-        .map_err(|e| ClientError::from_vfs("wm process", &e))?;
+        .map_err(|e| ClientError::from_fs("wm process", &e))?;
     if !proc_ref.has_kernel_contract(KernelContract::Wm) {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
@@ -1510,7 +1509,7 @@ pub(crate) async fn handle_wm_call(
             let p: ProcKillParams = decode_params(params_json)?;
             let killed = pm
                 .kill_process(p.target_pid)
-                .map_err(|e| ClientError::from_vfs("wm procKill", &e))?;
+                .map_err(|e| ClientError::from_fs("wm procKill", &e))?;
             cleanup_killed_pids(node_id, fabric, streaming, &killed).await;
             ok_typed(&KilledPidsWire {
                 killed_pids: &killed,
@@ -1536,7 +1535,7 @@ mod tests {
     };
     use peer_fabric::{FabricNode, PeerCaps, ProtocolFlags, StorageClass};
     use serde_json::Value;
-    use space_vfs::{MemoryBackend, VfsBackend, VfsPath};
+    use space_fs::{FsBackend, FsPath, MemoryBackend};
 
     use super::*;
     use crate::SpaceOs;
@@ -1622,7 +1621,7 @@ mod tests {
 
         let sys_mem = Arc::new(MemoryBackend::new());
         sys_mem
-            .mkdir(&VfsPath::parse("/apps").expect("p"))
+            .mkdir(&FsPath::parse("/apps").expect("p"))
             .await
             .expect("mkdir");
         for (app_id, provides, caps) in [
@@ -1660,30 +1659,30 @@ mod tests {
             ),
         ] {
             sys_mem
-                .mkdir(&VfsPath::parse(&format!("/apps/{app_id}")).expect("p"))
+                .mkdir(&FsPath::parse(&format!("/apps/{app_id}")).expect("p"))
                 .await
                 .expect("mkdir");
             sys_mem
-                .mkdir(&VfsPath::parse(&format!("/apps/{app_id}/assets")).expect("p"))
+                .mkdir(&FsPath::parse(&format!("/apps/{app_id}/assets")).expect("p"))
                 .await
                 .expect("mkdir");
             sys_mem
                 .write(
-                    &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("p"),
+                    &FsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("p"),
                     TEST_ICON_WEBP,
                 )
                 .await
                 .expect("icon");
             sys_mem
                 .write(
-                    &VfsPath::parse(&format!("/apps/{app_id}/index.html")).expect("p"),
+                    &FsPath::parse(&format!("/apps/{app_id}/index.html")).expect("p"),
                     b"<!doctype html><html></html>",
                 )
                 .await
                 .expect("index");
             sys_mem
                 .write(
-                    &VfsPath::parse(&format!("/apps/{app_id}/package.json")).expect("p"),
+                    &FsPath::parse(&format!("/apps/{app_id}/package.json")).expect("p"),
                     serde_json::json!({
                         "name": app_id,
                         "version": "1.0.0",
@@ -1749,7 +1748,7 @@ mod tests {
     fn typed_wire_codec_rejects_unknown_fields_bad_enums_and_zero_bounds() {
         assert_eq!(
             decode_params::<InstallCommitParams>(
-                r#"{"sourcePath":"org.a","spaceBindings":[{"capabilityKey":"vfs:mount:ro:/","binding":{"kind":"bogus"}}]}"#
+                r#"{"sourcePath":"org.a","spaceBindings":[{"capabilityKey":"fs:mount:ro:/","binding":{"kind":"bogus"}}]}"#
             )
             .expect_err("invalid space binding kind must fail closed")
             .code,

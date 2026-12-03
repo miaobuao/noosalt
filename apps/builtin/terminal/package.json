@@ -1,7 +1,7 @@
 {
   "name": "sys.terminal",
   "version": "0.1.0",
-  "description": "Sandboxed bashkit shell terminal bound to Space VFS mounts",
+  "description": "Sandboxed bashkit shell terminal bound to Space FS mounts",
   "private": true,
   "type": "module",
   "spaceApp": {
@@ -11,7 +11,7 @@
       "zh": "终端"
     },
     "description": {
-      "en": "Sandboxed shell terminal bound to Space VFS mounts",
+      "en": "Sandboxed shell terminal bound to Space FS mounts",
       "zh": "绑定空间文件系统挂载的沙箱命令行终端"
     },
     "icon": "assets/icon.svg",
@@ -55,7 +55,7 @@
             }
           },
           {
-            "id": "vfs:mount",
+            "id": "fs:mount",
             "arguments": {
               "path": "/",
               "mode": "rw"

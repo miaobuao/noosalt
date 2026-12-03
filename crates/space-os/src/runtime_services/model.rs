@@ -531,7 +531,7 @@ pub struct ServiceEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsWatchInfo {
+pub struct FsWatchInfo {
     pub watch_id: String,
     pub path: String,
     pub recursive: bool,
@@ -539,7 +539,7 @@ pub struct VfsWatchInfo {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsWatchEvent {
+pub struct FsWatchEvent {
     pub pid: u64,
     pub watch_id: String,
     pub path: String,
@@ -553,7 +553,7 @@ pub struct WatchBatch {
     pub service_events: Vec<ServiceEvent>,
     pub service_directives: Vec<ServiceBusDirective>,
     #[serde(default)]
-    pub vfs_watch_events: Vec<VfsWatchEvent>,
+    pub fs_watch_events: Vec<FsWatchEvent>,
     pub next_cursor: u64,
     pub lagged: bool,
     pub fault: Option<ClientError>,
@@ -570,7 +570,7 @@ pub struct BundlePreview {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum VfsNodeKind {
+pub enum FsNodeKind {
     File,
     Directory,
     AppendLog,
@@ -578,28 +578,28 @@ pub enum VfsNodeKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum VfsLogReadDirectionKind {
+pub enum FsLogReadDirectionKind {
     Forward,
     Backward,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "body", rename_all = "camelCase")]
-pub enum VfsLogMutationOpInfo {
+pub enum FsLogMutationOpInfo {
     Edit(Vec<u8>),
     Redact,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "body", rename_all = "camelCase")]
-pub enum VfsLogEventContentInfo {
+pub enum FsLogEventContentInfo {
     Active(Vec<u8>),
     Redacted,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsLogEventInfo {
+pub struct FsLogEventInfo {
     pub subkey_owner_hex: String,
     pub subkey_nonce_hex: String,
     pub subkey_id_hex: String,
@@ -607,19 +607,19 @@ pub struct VfsLogEventInfo {
     pub latest_causal_height: u64,
     pub latest_record_hex: String,
     pub active_record_hexes: Vec<String>,
-    pub content: VfsLogEventContentInfo,
+    pub content: FsLogEventContentInfo,
 }
 
-impl VfsLogEventInfo {
+impl FsLogEventInfo {
     pub fn body(&self) -> Option<&[u8]> {
         match &self.content {
-            VfsLogEventContentInfo::Active(bytes) => Some(bytes.as_slice()),
-            VfsLogEventContentInfo::Redacted => None,
+            FsLogEventContentInfo::Active(bytes) => Some(bytes.as_slice()),
+            FsLogEventContentInfo::Redacted => None,
         }
     }
 
     pub const fn is_redacted(&self) -> bool {
-        matches!(self.content, VfsLogEventContentInfo::Redacted)
+        matches!(self.content, FsLogEventContentInfo::Redacted)
     }
 
     pub fn has_conflict(&self) -> bool {
@@ -629,60 +629,60 @@ impl VfsLogEventInfo {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsLogReadPageInfo {
-    pub events: Vec<VfsLogEventInfo>,
+pub struct FsLogReadPageInfo {
+    pub events: Vec<FsLogEventInfo>,
     pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum VfsWritePolicy {
+pub enum FsWritePolicy {
     ManagersOnly,
     AuthorOnly,
     DomainEditors,
     Group([u8; 32]),
 }
 
-impl VfsWritePolicy {
+impl FsWritePolicy {
     pub fn format_group_hex(group: &[u8; 32]) -> String {
-        space_vfs::VfsWritePolicy::format_group_hex(group)
+        space_fs::FsWritePolicy::format_group_hex(group)
     }
 
     pub fn parse_group_hex(hex: &str) -> Option<[u8; 32]> {
-        space_vfs::VfsWritePolicy::parse_group_hex(hex)
+        space_fs::FsWritePolicy::parse_group_hex(hex)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsStatInfo {
+pub struct FsStatInfo {
     pub path: String,
-    pub kind: VfsNodeKind,
+    pub kind: FsNodeKind,
     pub size: u64,
     pub readonly: bool,
     pub version_hex: Option<String>,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
-    pub write_policy: Option<VfsWritePolicy>,
+    pub write_policy: Option<FsWritePolicy>,
     pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsDirEntryInfo {
+pub struct FsDirEntryInfo {
     pub name: String,
-    pub kind: VfsNodeKind,
+    pub kind: FsNodeKind,
     pub size: u64,
     pub readonly: bool,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
-    pub write_policy: Option<VfsWritePolicy>,
+    pub write_policy: Option<FsWritePolicy>,
     pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsMountInfo {
+pub struct FsMountInfo {
     pub mount_point: String,
     pub readonly: bool,
     pub source: String,
@@ -793,7 +793,7 @@ pub struct LaunchedProcessInfo {
     pub entry_path: String,
     pub entry_html: String,
     pub app_files: Vec<AppBundleFileInfo>,
-    pub mounts: Vec<VfsMountInfo>,
+    pub mounts: Vec<FsMountInfo>,
     pub capabilities: Vec<String>,
     pub http_hosts: Vec<String>,
 }
@@ -917,7 +917,7 @@ pub struct CommittedOpenInfo {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsReadChunkInfo {
+pub struct FsReadChunkInfo {
     pub data: Vec<u8>,
     pub total_size: u64,
     pub eof: bool,
@@ -925,14 +925,14 @@ pub struct VfsReadChunkInfo {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsFileTipInfo {
+pub struct FsFileTipInfo {
     pub version_hex: String,
     pub size: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsWriteSessionInfo {
+pub struct FsWriteSessionInfo {
     pub session_id: String,
     pub max_chunk_bytes: u64,
     pub chunk_bytes_hint: u64,
@@ -940,7 +940,7 @@ pub struct VfsWriteSessionInfo {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VfsWriteChunkAckInfo {
+pub struct FsWriteChunkAckInfo {
     pub session_id: String,
     pub received_bytes: u64,
 }
@@ -1240,7 +1240,7 @@ pub struct PickedHandleInfo {
 #[serde(rename_all = "camelCase")]
 pub struct PickedHandleOutcomeInfo {
     pub handle: PickedHandleInfo,
-    pub mounts: Vec<VfsMountInfo>,
+    pub mounts: Vec<FsMountInfo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1306,7 +1306,7 @@ pub struct PermissionRequestOutcomeInfo {
 #[serde(rename_all = "camelCase")]
 pub struct PermissionProcessUpdateInfo {
     pub pid: u64,
-    pub mounts: Vec<VfsMountInfo>,
+    pub mounts: Vec<FsMountInfo>,
     pub capabilities: Vec<String>,
 }
 
@@ -1319,7 +1319,7 @@ pub struct PermissionCommitInfo {
     pub updates: Vec<PermissionProcessUpdateInfo>,
 }
 
-/// User-controlled Space binding attached to a `vfs:mount` capability grant.
+/// User-controlled Space binding attached to a `fs:mount` capability grant.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SpaceBindingInfo {

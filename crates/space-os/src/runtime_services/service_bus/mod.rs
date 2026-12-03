@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, broadcast, oneshot};
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::manifest::UnitKind;
 use crate::runtime_services::model::{ServiceBusDirective, ServiceCallerIdentity, ServiceEvent};
-use crate::runtime_services::process::VfsPathAnchor;
+use crate::runtime_services::process::FsPathAnchor;
 
 pub use calls::{
     srv_call, srv_call_with_handles, srv_connect, srv_connect_target, srv_disconnect,
@@ -50,17 +50,17 @@ const DIRECTIVE_CHANNEL_CAPACITY: usize = 128;
 struct EphemeralSubscription {
     sub_id: String,
     channel: EphemeralChannel,
-    anchor: VfsPathAnchor,
+    anchor: FsPathAnchor,
 }
 
 struct ActiveStreamListener {
-    anchor: VfsPathAnchor,
+    anchor: FsPathAnchor,
     _unregister: DirectStreamUnregister,
     _task: AbortOnDropHandle<()>,
 }
 
 struct ActiveDirectStream {
-    anchor: VfsPathAnchor,
+    anchor: FsPathAnchor,
     handle: Arc<DirectStreamHandle>,
     credits: Arc<Semaphore>,
     _task: AbortOnDropHandle<()>,

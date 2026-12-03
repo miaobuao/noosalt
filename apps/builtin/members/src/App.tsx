@@ -2,15 +2,15 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_SRV_DOMAINS_GOVERNANCE,
-  CAP_VFS_MOUNT_MEMBERS_RW,
+  CAP_FS_MOUNT_MEMBERS_RW,
   compareCodeUnits,
   createAvatarLoader,
   localizeError,
   memberAvatarPath,
   readMemberAliasesFile,
-  resolveSpaceMembersFromVfs,
+  resolveSpaceMembersFromFs,
   spacekernel,
-  vfsMountCapKey,
+  fsMountCapKey,
   writeMemberAliasFile,
   type GrantAudienceInput,
   type GrantableRole,
@@ -202,10 +202,10 @@ export function App() {
       "",
   );
   const canEditSpaceProfile = createMemo(() =>
-    meta().capabilities.includes(CAP_VFS_MOUNT_MEMBERS_RW),
+    meta().capabilities.includes(CAP_FS_MOUNT_MEMBERS_RW),
   );
   const canEditAliases = createMemo(() =>
-    meta().capabilities.includes(vfsMountCapKey("rw", "/data/.config/members")),
+    meta().capabilities.includes(fsMountCapKey("rw", "/data/.config/members")),
   );
   const canInvite = createMemo(
     () => activeSpace() !== null && allowedRoles().length > 0 && canGovern(),
@@ -376,12 +376,12 @@ export function App() {
     try {
       const pHex = personalSpaceHex();
       const aliases = pHex
-        ? await readMemberAliasesFile(spacekernel.vfs, pHex).catch(
+        ? await readMemberAliasesFile(spacekernel.fs, pHex).catch(
             () => ({} as Record<string, string>),
           )
         : ({} as Record<string, string>);
       const [list, profile] = await Promise.all([
-        resolveSpaceMembersFromVfs(spacekernel, { spaceHex: spHex, aliases }),
+        resolveSpaceMembersFromFs(spacekernel, { spaceHex: spHex, aliases }),
         spacekernel.members
           .getSelfProfile({ spaceHex: spHex })
           .catch(() => null as SelfProfileInfo | null),
@@ -612,7 +612,7 @@ export function App() {
       }
       const trimmed = value === null ? null : value.trim() || null;
       await writeMemberAliasFile(
-        spacekernel.vfs,
+        spacekernel.fs,
         pHex,
         selfHex(),
         cur.targetUserHex,
@@ -683,7 +683,7 @@ export function App() {
       applySpaceList(Array.isArray(list) ? list : []);
       const personalHex = (readyMeta?.personalSpaceHex ?? spacekernel.info().personalSpaceHex ?? "").trim();
       if (personalHex && !disposed) {
-        void spacekernel.vfs
+        void spacekernel.fs
           .watch(
             `/spaces/${personalHex}/data/.config/members`,
             () => {
@@ -700,7 +700,7 @@ export function App() {
     const sp = activeSpace();
     if (!sp) return;
     const ac = new AbortController();
-    void spacekernel.vfs
+    void spacekernel.fs
       .watch(
         `/spaces/${sp.spaceHex}/.meta/members`,
         () => {
@@ -1183,7 +1183,7 @@ export function App() {
                       for (const h of picked) {
                         out.push({
                           name: h.displayName,
-                          bytes: await spacekernel.vfs.readBytes(h.path),
+                          bytes: await spacekernel.fs.readBytes(h.path),
                         });
                       }
                       return out;

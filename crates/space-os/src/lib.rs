@@ -1,9 +1,9 @@
 //! L4 Space OS:
-//! - Strictly depends ONLY on L3 `peer-fabric` and L4 contract `space-vfs`.
-//! - Internal unidirectional module isolation: `projectors` -> `vfs` -> `runtime_services`.
+//! - Strictly depends ONLY on L3 `peer-fabric` and L4 contract `space-fs`.
+//! - Internal unidirectional module isolation: `projectors` -> `fs` -> `runtime_services`.
 //! - Three deterministic Type Projectors (`core.file@1`, `core.dir@1`, `core.log@1`),
-//!   unified Plan 9 9P Capability VFS (`File | Dir | AppendLog + TMP`), and general `/srv` bus
-//!   (`vfs`, `domains`, `pubsub`). Zero single-app privileged code.
+//!   unified Plan 9 9P Capability FS (`File | Dir | AppendLog + TMP`), and general `/srv` bus
+//!   (`fs`, `domains`, `pubsub`). Zero single-app privileged code.
 #![cfg_attr(
     not(test),
     deny(
@@ -14,13 +14,14 @@
     )
 )]
 
+pub mod fs;
 pub mod projectors;
 pub mod runtime_services;
-pub mod vfs;
 
 #[cfg(kani)]
 mod kani_proofs;
 
+pub use fs::SchemaVersionV1;
 pub use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, BlobRef, BoundedCanonicalSet, CanonicalSet, DagPolicy, DeviceRef,
@@ -38,4 +39,3 @@ pub use projectors::{
     project_log,
 };
 pub use runtime_services::{SpaceHandle, SpaceOs, SpaceOsError};
-pub use vfs::SchemaVersionV1;

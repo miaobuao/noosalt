@@ -134,12 +134,12 @@ async function readImageBytesBounded(
   fullPath: string,
   signal: AbortSignal,
 ): Promise<Uint8Array | null> {
-  const handleId = await spacekernel.vfs.open(fullPath, { signal });
+  const handleId = await spacekernel.fs.open(fullPath, { signal });
   try {
     const chunks: Uint8Array[] = [];
     let offset = 0;
     while (!signal.aborted) {
-      const chunk = await spacekernel.vfs.readRange(
+      const chunk = await spacekernel.fs.readRange(
         handleId,
         offset,
         READ_CHUNK_SIZE,
@@ -165,7 +165,7 @@ async function readImageBytesBounded(
     }
     return merged;
   } finally {
-    spacekernel.vfs.close(handleId).catch(() => {});
+    spacekernel.fs.close(handleId).catch(() => {});
   }
 }
 

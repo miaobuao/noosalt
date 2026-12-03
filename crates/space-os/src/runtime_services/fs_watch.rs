@@ -3,15 +3,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use peer_fabric::{AccessDomainId, FabricDataPlane, FabricEvent, ObjectId};
-use space_vfs::VfsPath;
+use space_fs::FsPath;
 
+use crate::fs::SpaceFsBackend;
 use crate::projectors::NodeKind;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
-use crate::runtime_services::model::{VfsWatchEvent, VfsWatchInfo};
-use crate::runtime_services::process::{
-    AppProcess, ProcessManager, VfsAnchorTarget, VfsPathAnchor,
-};
-use crate::vfs::SpaceVfsBackend;
+use crate::runtime_services::model::{FsWatchEvent, FsWatchInfo};
+use crate::runtime_services::process::{AppProcess, FsAnchorTarget, FsPathAnchor, ProcessManager};
 
 const MAX_WATCHES_PER_PID: usize = 64;
 const MAX_INDEXED_OBJECTS_PER_DOMAIN: usize = 4_096;
@@ -19,10 +17,10 @@ const MAX_SEED_DIRS: usize = 256;
 const MAX_ANCESTOR_WALK_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
-struct VfsWatchEntry {
+struct FsWatchEntry {
     watch_id: String,
     pid: u64,
-    anchor: VfsPathAnchor,
+    anchor: FsPathAnchor,
     recursive: bool,
 }
 
@@ -128,15 +126,15 @@ impl DomainParentIndex {
     }
 }
 
-/// Per-node native `vfs.watch` registry with lightweight per-domain object->parent-dir indexing,
+/// Per-node native `fs.watch` registry with lightweight per-domain object->parent-dir indexing,
 /// per-mount generation liveness enforcement, event coalescing, and honest `lagged: true` signals.
-pub(crate) struct VfsWatchRegistry {
+pub(crate) struct FsWatchRegistry {
     next_seq: AtomicU64,
-    watches: Mutex<BTreeMap<String, VfsWatchEntry>>,
+    watches: Mutex<BTreeMap<String, FsWatchEntry>>,
     parent_index: Mutex<BTreeMap<AccessDomainId, DomainParentIndex>>,
 }
 
-impl VfsWatchRegistry {
+impl FsWatchRegistry {
     pub(crate) fn new() -> Self {
         Self {
             next_seq: AtomicU64::new(1),
@@ -164,7 +162,7 @@ impl VfsWatchRegistry {
         root_dirs: &[ObjectId],
         recursive: bool,
     ) -> bool {
-        let backend = SpaceVfsBackend::for_domain(Arc::clone(fabric), domain);
+        let backend = SpaceFsBackend::for_domain(Arc::clone(fabric), domain);
         let mut queue: VecDeque<ObjectId> = root_dirs.iter().copied().collect();
         let mut visited: BTreeSet<ObjectId> = root_dirs.iter().copied().collect();
         let mut indexed_dirs = 0usize;
@@ -202,35 +200,35 @@ impl VfsWatchRegistry {
         &self,
         fabric: &Arc<dyn FabricDataPlane>,
         proc_ref: &AppProcess,
-        vfs_path: &VfsPath,
+        fs_path: &FsPath,
         recursive: bool,
-    ) -> Result<VfsWatchInfo, ClientError> {
+    ) -> Result<FsWatchInfo, ClientError> {
         // Pre-check per-PID quota BEFORE doing any async resolution or subtree seeding.
         {
             let guard = self
                 .watches
                 .lock()
-                .map_err(|_| ClientError::internal("vfs watch registry lock poisoned"))?;
+                .map_err(|_| ClientError::internal("fs watch registry lock poisoned"))?;
             let pid_count = guard.values().filter(|w| w.pid == proc_ref.pid).count();
             if pid_count >= MAX_WATCHES_PER_PID {
                 return Err(ClientError::new(
                     ClientErrorCode::ResourceExhausted,
-                    "too many active vfs.watch handles for process",
+                    "too many active fs.watch handles for process",
                 ));
             }
         }
 
         let anchor = proc_ref
-            .resolve_path_anchor(vfs_path, false, true)
+            .resolve_path_anchor(fs_path, false, true)
             .await
-            .map_err(|e| ClientError::from_vfs("vfs.watch", &e))?;
+            .map_err(|e| ClientError::from_fs("fs.watch", &e))?;
 
         let mut rand_bytes = [0u8; 8];
         fabric.fill_random(&mut rand_bytes);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let watch_id = format!("watch-{seq}-{}", hex::encode(rand_bytes));
 
-        if let VfsAnchorTarget::SpaceObject {
+        if let FsAnchorTarget::SpaceObject {
             domain,
             ref siblings,
             kind: NodeKind::Dir,
@@ -242,7 +240,7 @@ impl VfsWatchRegistry {
                 .await;
         }
 
-        let entry = VfsWatchEntry {
+        let entry = FsWatchEntry {
             watch_id: watch_id.clone(),
             pid: proc_ref.pid,
             anchor,
@@ -251,7 +249,7 @@ impl VfsWatchRegistry {
         let mut guard = self
             .watches
             .lock()
-            .map_err(|_| ClientError::internal("vfs watch registry lock poisoned"))?;
+            .map_err(|_| ClientError::internal("fs watch registry lock poisoned"))?;
         if !proc_ref.is_anchor_valid(&entry.anchor) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
@@ -262,13 +260,13 @@ impl VfsWatchRegistry {
         if pid_count >= MAX_WATCHES_PER_PID {
             return Err(ClientError::new(
                 ClientErrorCode::ResourceExhausted,
-                "too many active vfs.watch handles for process",
+                "too many active fs.watch handles for process",
             ));
         }
         guard.insert(watch_id.clone(), entry);
-        Ok(VfsWatchInfo {
+        Ok(FsWatchInfo {
             watch_id,
-            path: vfs_path.as_str().to_owned(),
+            path: fs_path.as_str().to_owned(),
             recursive,
         })
     }
@@ -278,13 +276,13 @@ impl VfsWatchRegistry {
             let mut guard = self
                 .watches
                 .lock()
-                .map_err(|_| ClientError::internal("vfs watch registry lock poisoned"))?;
+                .map_err(|_| ClientError::internal("fs watch registry lock poisoned"))?;
             if let Some(entry) = guard.get(watch_id)
                 && entry.pid != pid
             {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,
-                    "vfs.watch handle belongs to another process",
+                    "fs.watch handle belongs to another process",
                 ));
             }
             guard.remove(watch_id).is_some()
@@ -322,10 +320,9 @@ impl VfsWatchRegistry {
                 // role change) ONLY when the exact same mount point still maps to the exact same domain.
                 if !w.anchor.require_writable
                     && let Some((cur_mp, cur_gen, _)) =
-                        proc_ref.namespace.mount_generation_at(&w.anchor.vfs_path)
+                        proc_ref.namespace.mount_generation_at(&w.anchor.fs_path)
                     && cur_mp == w.anchor.mount_point
-                    && let Ok((backend, _)) =
-                        proc_ref.resolve_space_mount(&w.anchor.vfs_path, false)
+                    && let Ok((backend, _)) = proc_ref.resolve_space_mount(&w.anchor.fs_path, false)
                     && backend.domain() == w.anchor.domain()
                 {
                     w.anchor.mount_generation = cur_gen;
@@ -346,14 +343,14 @@ impl VfsWatchRegistry {
         }
     }
 
-    /// Evaluates one `FabricEvent` against all active `vfs.watch` handles, refreshing the
+    /// Evaluates one `FabricEvent` against all active `fs.watch` handles, refreshing the
     /// lightweight directory parent index and lazily upgrading pending-subtree watches as needed.
     pub(crate) async fn match_fabric_event(
         &self,
         fabric: &Arc<dyn FabricDataPlane>,
         pm: &ProcessManager,
         event: &FabricEvent,
-    ) -> Vec<VfsWatchEvent> {
+    ) -> Vec<FsWatchEvent> {
         let target_domain = match event {
             FabricEvent::RecordAccepted { domain, .. }
             | FabricEvent::DomainControlUpdated { domain, .. } => *domain,
@@ -361,7 +358,7 @@ impl VfsWatchRegistry {
             _ => return Vec::new(),
         };
 
-        let candidates: Vec<VfsWatchEntry> = self
+        let candidates: Vec<FsWatchEntry> = self
             .watches
             .lock()
             .ok()
@@ -390,7 +387,7 @@ impl VfsWatchRegistry {
                 });
                 let mut index_overflowed = false;
                 if !skip_dir_probe {
-                    let backend = SpaceVfsBackend::for_domain(Arc::clone(fabric), *domain);
+                    let backend = SpaceFsBackend::for_domain(Arc::clone(fabric), *domain);
                     match backend.dir_child_objects(*object).await {
                         Ok(Some(children)) => {
                             if let Ok(mut idx) = self.parent_index.lock()
@@ -449,7 +446,7 @@ impl VfsWatchRegistry {
                     let mut did_match = false;
                     let mut lagged = false;
                     match &w.anchor.target {
-                        VfsAnchorTarget::SpaceObject { siblings, kind, .. } => {
+                        FsAnchorTarget::SpaceObject { siblings, kind, .. } => {
                             if siblings.contains(object) {
                                 did_match = true;
                             } else if *kind == NodeKind::Dir {
@@ -479,14 +476,14 @@ impl VfsWatchRegistry {
                             // strictly preserving the pinned `(mount_point, mount_generation)`.
                             if !did_match
                                 && let Ok(refreshed) = proc_ref
-                                    .resolve_path_anchor(&w.anchor.vfs_path, false, true)
+                                    .resolve_path_anchor(&w.anchor.fs_path, false, true)
                                     .await
                                 && refreshed.mount_point == w.anchor.mount_point
                                 && refreshed.mount_generation == w.anchor.mount_generation
                                 && refreshed.object_ids() != w.anchor.object_ids()
                             {
                                 did_match = true;
-                                if let VfsAnchorTarget::SpaceObject {
+                                if let FsAnchorTarget::SpaceObject {
                                     domain: d,
                                     ref siblings,
                                     kind: NodeKind::Dir,
@@ -506,15 +503,15 @@ impl VfsWatchRegistry {
                                 }
                             }
                         }
-                        VfsAnchorTarget::SpaceSubtree { .. } => {
+                        FsAnchorTarget::SpaceSubtree { .. } => {
                             if let Ok(refreshed) = proc_ref
-                                .resolve_path_anchor(&w.anchor.vfs_path, false, true)
+                                .resolve_path_anchor(&w.anchor.fs_path, false, true)
                                 .await
                                 && refreshed.mount_point == w.anchor.mount_point
                                 && refreshed.mount_generation == w.anchor.mount_generation
-                                && matches!(refreshed.target, VfsAnchorTarget::SpaceObject { .. })
+                                && matches!(refreshed.target, FsAnchorTarget::SpaceObject { .. })
                             {
-                                if let VfsAnchorTarget::SpaceObject {
+                                if let FsAnchorTarget::SpaceObject {
                                     domain: d,
                                     ref siblings,
                                     kind: NodeKind::Dir,
@@ -538,10 +535,10 @@ impl VfsWatchRegistry {
                     }
 
                     if did_match {
-                        matched.push(VfsWatchEvent {
+                        matched.push(FsWatchEvent {
                             pid: w.pid,
                             watch_id: w.watch_id,
-                            path: w.anchor.vfs_path.as_str().to_owned(),
+                            path: w.anchor.fs_path.as_str().to_owned(),
                             lagged,
                         });
                     }
@@ -549,7 +546,7 @@ impl VfsWatchRegistry {
             }
             FabricEvent::DomainControlUpdated { .. } => {
                 for w in candidates {
-                    if !is_domain_root_or_meta_watch(&w.anchor.vfs_path) {
+                    if !is_domain_root_or_meta_watch(&w.anchor.fs_path) {
                         continue;
                     }
                     let Ok(proc_ref) = pm.process(w.pid) else {
@@ -560,17 +557,17 @@ impl VfsWatchRegistry {
                         stale_ids.push(w.watch_id);
                         continue;
                     }
-                    matched.push(VfsWatchEvent {
+                    matched.push(FsWatchEvent {
                         pid: w.pid,
                         watch_id: w.watch_id,
-                        path: w.anchor.vfs_path.as_str().to_owned(),
+                        path: w.anchor.fs_path.as_str().to_owned(),
                         lagged: false,
                     });
                 }
             }
             FabricEvent::DropUserPayloadReceived { .. } => {
                 for w in candidates {
-                    if !w.recursive || !is_domain_root_or_meta_watch(&w.anchor.vfs_path) {
+                    if !w.recursive || !is_domain_root_or_meta_watch(&w.anchor.fs_path) {
                         continue;
                     }
                     let Ok(proc_ref) = pm.process(w.pid) else {
@@ -581,10 +578,10 @@ impl VfsWatchRegistry {
                         stale_ids.push(w.watch_id);
                         continue;
                     }
-                    matched.push(VfsWatchEvent {
+                    matched.push(FsWatchEvent {
                         pid: w.pid,
                         watch_id: w.watch_id,
-                        path: w.anchor.vfs_path.as_str().to_owned(),
+                        path: w.anchor.fs_path.as_str().to_owned(),
                         lagged: false,
                     });
                 }
@@ -606,7 +603,7 @@ impl VfsWatchRegistry {
     /// Emits honest `lagged: true` notifications for every valid active watch when the underlying
     /// event broadcast ring overflows, clearing cached parent links (to avoid stale cross-subtree
     /// leaks after dropped moves) and pruning any watches whose mounts are no longer valid.
-    pub(crate) fn emit_lagged_for_all_valid(&self, pm: &ProcessManager) -> Vec<VfsWatchEvent> {
+    pub(crate) fn emit_lagged_for_all_valid(&self, pm: &ProcessManager) -> Vec<FsWatchEvent> {
         if let Ok(mut idx) = self.parent_index.lock() {
             idx.clear();
         }
@@ -621,10 +618,10 @@ impl VfsWatchRegistry {
             if !proc_ref.is_anchor_valid(&w.anchor) {
                 return false;
             }
-            out.push(VfsWatchEvent {
+            out.push(FsWatchEvent {
                 pid: w.pid,
                 watch_id: w.watch_id.clone(),
-                path: w.anchor.vfs_path.as_str().to_owned(),
+                path: w.anchor.fs_path.as_str().to_owned(),
                 lagged: true,
             });
             true
@@ -633,11 +630,11 @@ impl VfsWatchRegistry {
     }
 }
 
-/// Returns `true` only when `vfs_path` is anchored at a domain root (`/spaces/<hex>`,
+/// Returns `true` only when `fs_path` is anchored at a domain root (`/spaces/<hex>`,
 /// `/domains/<hex>`) or inside `/.meta` — never for arbitrary `/open/<handle>` files or `/data/*`
 /// subtrees — so domain control / drop notices cannot act as a cross-mount oracle.
-fn is_domain_root_or_meta_watch(vfs_path: &VfsPath) -> bool {
-    let segs: Vec<&str> = vfs_path.segments().collect();
+fn is_domain_root_or_meta_watch(fs_path: &FsPath) -> bool {
+    let segs: Vec<&str> = fs_path.segments().collect();
     matches!(
         segs.as_slice(),
         ["spaces" | "domains", _] | ["spaces" | "domains", _, ".meta", ..]

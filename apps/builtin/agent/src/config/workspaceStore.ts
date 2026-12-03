@@ -1,8 +1,8 @@
 /**
- * Self-contained E2EE Agent Workspace store backed directly by Space Kernel VFS
+ * Self-contained E2EE Agent Workspace store backed directly by Space Kernel FS
  * (`/data/config/workspaces.json` in Personal Space, falling back to `/var/config/workspaces.json`).
  *
- * Uses `vfs.readTips` + `vfs.mergeWrite` for deterministic multi-device merge
+ * Uses `fs.readTips` + `fs.mergeWrite` for deterministic multi-device merge
  * (last-writer-wins per workspace id by `updatedAtMs` + tombstone preservation).
  * Fails closed if a persisted file declares a schema `version` newer than v1.
  */
@@ -317,18 +317,20 @@ function extractLiveWorkspaces(doc: WorkspacesDocumentV1): AgentWorkspace[] {
   });
 }
 
-export type WorkspaceStoreVfs = Pick<
-  SpaceKernelApi["vfs"],
-  "mkdir" | "readText" | "writeText" | "readTips" | "readVersionText" | "mergeWrite"
->;
+export type WorkspaceStoreFs = Pick<
+  SpaceKernelApi["fs"],
+  "mkdir" | "readText" | "writeText"
+> & {
+  versions: Pick<SpaceKernelApi["fs"]["versions"], "tips" | "readText" | "merge">;
+};
 
 export async function loadWorkspaces(
-  vfs: WorkspaceStoreVfs,
+  fs: WorkspaceStoreFs,
   hasHomeMount: boolean,
 ): Promise<AgentWorkspace[]> {
   const path = workspaceConfigPath(hasHomeMount);
   const res = await readMergedSpaceFile<WorkspacesDocumentV1>({
-    vfs,
+    fs,
     path,
     useTips: hasHomeMount,
     parse: parseWorkspacesDoc,
@@ -339,13 +341,13 @@ export async function loadWorkspaces(
 }
 
 async function readWorkspacesDocWithTips(
-  vfs: WorkspaceStoreVfs,
+  fs: WorkspaceStoreFs,
   hasHomeMount: boolean,
 ): Promise<{ doc: WorkspacesDocumentV1; tips: string[]; dir: string; path: string }> {
   const dir = workspaceConfigDir(hasHomeMount);
   const path = workspaceConfigPath(hasHomeMount);
   const res = await readMergedSpaceFile<WorkspacesDocumentV1>({
-    vfs,
+    fs,
     path,
     useTips: hasHomeMount,
     parse: parseWorkspacesDoc,
@@ -363,11 +365,11 @@ async function readWorkspacesDocWithTips(
 }
 
 export async function upsertWorkspaceRecord(
-  vfs: WorkspaceStoreVfs,
+  fs: WorkspaceStoreFs,
   hasHomeMount: boolean,
   workspace: AgentWorkspace,
 ): Promise<AgentWorkspace[]> {
-  const { doc, tips, dir, path } = await readWorkspacesDocWithTips(vfs, hasHomeMount);
+  const { doc, tips, dir, path } = await readWorkspacesDocWithTips(fs, hasHomeMount);
   const clean = sanitizeWorkspaceRecord({
     ...workspace,
     updatedAtMs: Math.max(Date.now(), workspace.updatedAtMs || 0),
@@ -380,7 +382,7 @@ export async function upsertWorkspaceRecord(
     { schema_version: WORKSPACES_SCHEMA_VERSION, items: [clean] },
   ]);
   const written = await writeMergedSpaceFile<WorkspacesDocumentV1>({
-    vfs,
+    fs,
     dir,
     path,
     useTips: hasHomeMount,
@@ -394,14 +396,14 @@ export async function upsertWorkspaceRecord(
 }
 
 export async function removeWorkspaceRecord(
-  vfs: WorkspaceStoreVfs,
+  fs: WorkspaceStoreFs,
   hasHomeMount: boolean,
   workspaceId: string,
 ): Promise<AgentWorkspace[]> {
   if (!workspaceId || workspaceId === SCRATCH_WORKSPACE_ID) {
-    return loadWorkspaces(vfs, hasHomeMount);
+    return loadWorkspaces(fs, hasHomeMount);
   }
-  const { doc, tips, dir, path } = await readWorkspacesDocWithTips(vfs, hasHomeMount);
+  const { doc, tips, dir, path } = await readWorkspacesDocWithTips(fs, hasHomeMount);
   const existing = doc.items.find((i) => i.id === workspaceId);
   const nextUpdatedAt = Math.max(Date.now(), (existing?.updatedAtMs ?? 0) + 1);
   const nextDoc = mergeWorkspacesDocs([
@@ -412,7 +414,7 @@ export async function removeWorkspaceRecord(
     },
   ]);
   const written = await writeMergedSpaceFile<WorkspacesDocumentV1>({
-    vfs,
+    fs,
     dir,
     path,
     useTips: hasHomeMount,

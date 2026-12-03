@@ -1,5 +1,5 @@
 //! Unsalted content digest (`ContentDigest`) and stateless zero-decompression raster media
-//! inspection, metadata stripping, and bounded VFS reading primitives.
+//! inspection, metadata stripping, and bounded FS reading primitives.
 //!
 //! Security properties:
 //! - `ContentDigest::Blake3` uses standard unsalted `blake3::hash(raw_bytes)`, physically
@@ -15,7 +15,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use space_vfs::{VfsNodeKind, VfsPath};
+use space_fs::{FsNodeKind, FsPath};
 
 use super::error::{ClientError, ClientErrorCode};
 use super::process::ProcessManager;
@@ -1328,7 +1328,7 @@ pub fn sanitize_raster(
 }
 
 /// Stateless, path-agnostic safe image reader: reads `raw_path` strictly through `caller_pid`'s
-/// normal VFS namespace permissions, enforces byte limit before full read, validates all four
+/// normal FS namespace permissions, enforces byte limit before full read, validates all four
 /// bomb-defense dimensions (rejecting SVG and APNG `acTL`), and returns authoritative sniffed
 /// MIME + unsalted `ContentDigest::Blake3`.
 pub async fn read_safe_image(
@@ -1340,23 +1340,23 @@ pub async fn read_safe_image(
     let bounds = bounds.clamped();
     let caller = pm
         .process(caller_pid)
-        .map_err(|e| ClientError::from_vfs("media.readSafeImage pid", &e))?;
-    let vfs_path = VfsPath::parse(raw_path)
-        .map_err(|e| ClientError::from_vfs("media.readSafeImage path", &e))?;
+        .map_err(|e| ClientError::from_fs("media.readSafeImage pid", &e))?;
+    let fs_path = FsPath::parse(raw_path)
+        .map_err(|e| ClientError::from_fs("media.readSafeImage path", &e))?;
     let st = caller
         .namespace
-        .stat(&vfs_path)
+        .stat(&fs_path)
         .await
-        .map_err(|e| ClientError::from_vfs("media.readSafeImage stat", &e))?;
-    if st.kind == VfsNodeKind::Directory {
+        .map_err(|e| ClientError::from_fs("media.readSafeImage stat", &e))?;
+    if st.kind == FsNodeKind::Directory {
         return Err(ClientError::new(
             ClientErrorCode::IsADirectory,
             "cannot read a directory as a raster image",
         ));
     }
-    if st.kind != VfsNodeKind::File {
+    if st.kind != FsNodeKind::File {
         return Err(ClientError::invalid_input(
-            "target VFS node is not a regular file",
+            "target FS node is not a regular file",
         ));
     }
     if st.size == 0 || st.size > bounds.max_bytes {
@@ -1365,9 +1365,9 @@ pub async fn read_safe_image(
     let read_cap = bounds.max_bytes.saturating_add(1);
     let chunk = caller
         .namespace
-        .read_range(&vfs_path, 0, read_cap)
+        .read_range(&fs_path, 0, read_cap)
         .await
-        .map_err(|e| ClientError::from_vfs("media.readSafeImage read", &e))?;
+        .map_err(|e| ClientError::from_fs("media.readSafeImage read", &e))?;
     let eof = chunk.eof();
     let bytes = chunk.into_data();
     let actual_len = u64::try_from(bytes.len()).map_err(|_| MediaError::ByteLimitExceeded)?;

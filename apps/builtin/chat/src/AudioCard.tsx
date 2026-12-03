@@ -45,7 +45,7 @@ export interface AudioCardProps {
   initialMeta?: ConversationAudioMeta;
   /** In-memory bytes for pre-send voice/audio preview. */
   inlineBytes?: Uint8Array;
-  /** Lazy byte loader for persisted VFS attachments. */
+  /** Lazy byte loader for persisted FS attachments. */
   loadBytes?: () => Promise<Uint8Array>;
   /** Message attachment mode: save_as callback. */
   onSave?: () => void;

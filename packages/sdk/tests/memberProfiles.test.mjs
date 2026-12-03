@@ -8,11 +8,11 @@ import {
   memberAvatarFileName,
   normalizeMemberName,
   readMemberAliasesFile,
-  readSelfProfileFromVfs,
+  readSelfProfileFromFs,
   reduceProfileEvents,
-  resolveSpaceMembersFromVfs,
-  setSelfProfileAndPropagateVfs,
-  setSpaceMemberProfileVfs,
+  resolveSpaceMembersFromFs,
+  setSelfProfileAndPropagateFs,
+  setSpaceMemberProfileFs,
   spaceMembersBasePath,
   writeMemberAliasFile,
 } from "../src/memberProfiles.ts";
@@ -35,7 +35,7 @@ function makeErr(code, message) {
   return e;
 }
 
-function createInMemoryVfs(selfHex = ALICE) {
+function createInMemoryFs(selfHex = ALICE) {
   const files = new Map();
   const dirs = new Set([
     "/",
@@ -63,7 +63,7 @@ function createInMemoryVfs(selfHex = ALICE) {
     };
   }
 
-  const vfs = {
+  const fs = {
     files,
     logs,
     ops,
@@ -138,51 +138,53 @@ function createInMemoryVfs(selfHex = ALICE) {
     async mkdir(path) {
       dirs.add(path);
     },
-    async createLog(path) {
-      if (!logs.has(path)) logs.set(path, []);
-    },
-    async appendLog(path, content) {
-      ops.push(["appendLog", path]);
-      if (!logs.has(path)) throw makeErr("NotFound", path);
-      const ev = makeEvent(selfHex, `${(seq++).toString(16).padStart(32, "0")}`, content);
-      logs.get(path).push(ev);
-      return ev;
-    },
-    async mutateLog(path, ownerHex, nonceHex, _parents, op) {
-      ops.push(["mutateLog", path, op.kind, nonceHex]);
-      const list = logs.get(path);
-      if (!list) throw makeErr("NotFound", path);
-      const idx = list.findIndex(
-        (e) => e.subkeyOwnerHex === ownerHex && e.subkeyNonceHex === nonceHex,
-      );
-      if (idx < 0) throw makeErr("NotFound", nonceHex);
-      const prev = list[idx];
-      const nextRec = `${(seq++).toString(16).padStart(64, "0")}`;
-      if (op.kind === "Redact") {
-        list[idx] = {
-          ...prev,
-          latestCausalHeight: prev.latestCausalHeight + 1,
-          latestRecordHex: nextRec,
-          activeRecordHexes: [nextRec],
-          redacted: true,
-          body: undefined,
-        };
-      } else {
-        list[idx] = {
-          ...prev,
-          latestCausalHeight: prev.latestCausalHeight + 1,
-          latestRecordHex: nextRec,
-          activeRecordHexes: [nextRec],
-          redacted: false,
-          body: op.body instanceof Uint8Array ? new Uint8Array(op.body) : enc.encode(op.body),
-        };
-      }
-      return nextRec;
-    },
-    async readLog(path) {
-      const list = logs.get(path);
-      if (!list) throw makeErr("NotFound", path);
-      return { events: list.slice(), nextCursor: null };
+    log: {
+      async create(path) {
+        if (!logs.has(path)) logs.set(path, []);
+      },
+      async append(path, content) {
+        ops.push(["appendLog", path]);
+        if (!logs.has(path)) throw makeErr("NotFound", path);
+        const ev = makeEvent(selfHex, `${(seq++).toString(16).padStart(32, "0")}`, content);
+        logs.get(path).push(ev);
+        return ev;
+      },
+      async mutate(path, ownerHex, nonceHex, _parents, op) {
+        ops.push(["mutateLog", path, op.kind, nonceHex]);
+        const list = logs.get(path);
+        if (!list) throw makeErr("NotFound", path);
+        const idx = list.findIndex(
+          (e) => e.subkeyOwnerHex === ownerHex && e.subkeyNonceHex === nonceHex,
+        );
+        if (idx < 0) throw makeErr("NotFound", nonceHex);
+        const prev = list[idx];
+        const nextRec = `${(seq++).toString(16).padStart(64, "0")}`;
+        if (op.kind === "Redact") {
+          list[idx] = {
+            ...prev,
+            latestCausalHeight: prev.latestCausalHeight + 1,
+            latestRecordHex: nextRec,
+            activeRecordHexes: [nextRec],
+            redacted: true,
+            body: undefined,
+          };
+        } else {
+          list[idx] = {
+            ...prev,
+            latestCausalHeight: prev.latestCausalHeight + 1,
+            latestRecordHex: nextRec,
+            activeRecordHexes: [nextRec],
+            redacted: false,
+            body: op.body instanceof Uint8Array ? new Uint8Array(op.body) : enc.encode(op.body),
+          };
+        }
+        return nextRec;
+      },
+      async read(path) {
+        const list = logs.get(path);
+        if (!list) throw makeErr("NotFound", path);
+        return { events: list.slice(), nextCursor: null };
+      },
     },
     seedLogEvent(path, authorHex, nonceHex, jsonObj, extra = {}) {
       if (!logs.has(path)) logs.set(path, []);
@@ -191,7 +193,7 @@ function createInMemoryVfs(selfHex = ALICE) {
       return ev;
     },
   };
-  return vfs;
+  return fs;
 }
 
 test("normalizeMemberName trims, normalizes empty to null, and rejects control/bidi/oversize input", () => {
@@ -266,23 +268,23 @@ test("reduceProfileEvents enforces author-binding and arrival-order-independent 
 });
 
 test("commitSelfProfileInMount writes author_only avatar before log, redacts redundant subkeys, and sweeps own orphans only when conflict-free", async () => {
-  const vfs = createInMemoryVfs(ALICE);
+  const fs = createInMemoryFs(ALICE);
   const base = spaceMembersBasePath(HOME_SPACE);
   const orphanOwn = memberAvatarFileName(ALICE, DIGEST_ORPHAN);
   const bobAvatar = memberAvatarFileName(BOB, DIGEST_1);
-  vfs.files.set(`${base}/avatars/${orphanOwn}`, {
+  fs.files.set(`${base}/avatars/${orphanOwn}`, {
     bytes: new Uint8Array([9, 9]),
     writePolicy: "author_only",
     creatorUserHex: ALICE,
   });
-  vfs.files.set(`${base}/avatars/${bobAvatar}`, {
+  fs.files.set(`${base}/avatars/${bobAvatar}`, {
     bytes: new Uint8Array([8, 8]),
     writePolicy: "author_only",
     creatorUserHex: BOB,
   });
 
   // Seed two competing Alice subkeys so one is redundant.
-  vfs.seedLogEvent(
+  fs.seedLogEvent(
     `${base}/profiles`,
     ALICE,
     "01".repeat(16),
@@ -304,7 +306,7 @@ test("commitSelfProfileInMount writes author_only avatar before log, redacts red
       updated_at_ms: 100,
     },
   );
-  vfs.seedLogEvent(
+  fs.seedLogEvent(
     `${base}/profiles`,
     ALICE,
     "02".repeat(16),
@@ -319,7 +321,7 @@ test("commitSelfProfileInMount writes author_only avatar before log, redacts red
   );
 
   const saved = await commitSelfProfileInMount(
-    vfs,
+    fs,
     base,
     ALICE,
     {
@@ -342,24 +344,24 @@ test("commitSelfProfileInMount writes author_only avatar before log, redacts red
 
   assert.equal(saved.profile_rev, 3);
   // Avatar blob MUST be written with author_only BEFORE mutating the log.
-  const writeIdx = vfs.ops.findIndex(
+  const writeIdx = fs.ops.findIndex(
     (op) => op[0] === "writeBytes" && op[1].includes(memberAvatarFileName(ALICE, DIGEST_2)),
   );
-  const mutateIdx = vfs.ops.findIndex((op) => op[0] === "mutateLog" && op[2] === "Edit");
+  const mutateIdx = fs.ops.findIndex((op) => op[0] === "mutateLog" && op[2] === "Edit");
   assert.ok(writeIdx >= 0 && mutateIdx > writeIdx, "avatar blob must be written before log mutation");
-  assert.equal(vfs.ops[writeIdx][2], "author_only");
+  assert.equal(fs.ops[writeIdx][2], "author_only");
 
   // Redundant subkey was redacted, own orphan was swept, Bob's avatar was NOT touched!
-  assert.ok(vfs.ops.some((op) => op[0] === "mutateLog" && op[2] === "Redact" && op[3] === "02".repeat(16)));
-  assert.equal(vfs.files.has(`${base}/avatars/${orphanOwn}`), false);
-  assert.equal(vfs.files.has(`${base}/avatars/${memberAvatarFileName(ALICE, DIGEST_2)}`), true);
-  assert.equal(vfs.files.has(`${base}/avatars/${bobAvatar}`), true);
+  assert.ok(fs.ops.some((op) => op[0] === "mutateLog" && op[2] === "Redact" && op[3] === "02".repeat(16)));
+  assert.equal(fs.files.has(`${base}/avatars/${orphanOwn}`), false);
+  assert.equal(fs.files.has(`${base}/avatars/${memberAvatarFileName(ALICE, DIGEST_2)}`), true);
+  assert.equal(fs.files.has(`${base}/avatars/${bobAvatar}`), true);
 });
 
-test("setSelfProfileAndPropagateVfs preserves independent Space overrides and setSpaceMemberProfileVfs resets cleanly", async () => {
-  const vfs = createInMemoryVfs(ALICE);
+test("setSelfProfileAndPropagateFs preserves independent Space overrides and setSpaceMemberProfileFs resets cleanly", async () => {
+  const fs = createInMemoryFs(ALICE);
   const api = {
-    vfs,
+    fs,
     env: () => ({ userHex: ALICE, personalSpaceHex: HOME_SPACE, spaceHex: HOME_SPACE }),
     info: () => ({
       personalSpaceHex: HOME_SPACE,
@@ -368,7 +370,7 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
         { mountPoint: `/spaces/${SPACE_A}/.meta/members`, writable: true },
         { mountPoint: `/spaces/${SPACE_B}/.meta/members`, writable: true },
       ],
-      capabilities: ["vfs:mount:rw:/.meta/members"],
+      capabilities: ["fs:mount:rw:/.meta/members"],
     }),
     spaces: {
       async list() {
@@ -394,7 +396,7 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
         };
       },
       async readSafeImage(path) {
-        const bytes = await vfs.readBytes(path);
+        const bytes = await fs.readBytes(path);
         return {
           bytes,
           mime: "image/png",
@@ -411,13 +413,13 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
   };
 
   // 1. Set initial default profile -> propagates to both SPACE_A and SPACE_B
-  await setSelfProfileAndPropagateVfs(api, {
+  await setSelfProfileAndPropagateFs(api, {
     displayName: "Alice Default",
     avatarBytes: new Uint8Array([1, 2, 3, 4]),
   });
 
   // 2. Override ONLY display name in SPACE_A
-  const spAOverride = await setSpaceMemberProfileVfs(
+  const spAOverride = await setSpaceMemberProfileFs(
     api,
     { displayName: "Alice Ops" },
     { spaceHex: SPACE_A },
@@ -427,9 +429,9 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
   assert.equal(spAOverride.hasSpaceAvatarOverride, false);
 
   // 3. Update default display name -> propagates to SPACE_B, does NOT clobber SPACE_A override!
-  await setSelfProfileAndPropagateVfs(api, { displayName: "Alice Renamed" });
-  const profA = await readSelfProfileFromVfs(api, { spaceHex: SPACE_A });
-  const profB = await readSelfProfileFromVfs(api, { spaceHex: SPACE_B });
+  await setSelfProfileAndPropagateFs(api, { displayName: "Alice Renamed" });
+  const profA = await readSelfProfileFromFs(api, { spaceHex: SPACE_A });
+  const profB = await readSelfProfileFromFs(api, { spaceHex: SPACE_B });
   assert.equal(profA.defaultDisplayName, "Alice Renamed");
   assert.equal(profA.spaceDisplayName, "Alice Ops");
   assert.equal(profA.hasSpaceNameOverride, true);
@@ -437,7 +439,7 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
   assert.equal(profB.hasSpaceNameOverride, false);
 
   // 4. Reset SPACE_A name override back to default
-  const resetA = await setSpaceMemberProfileVfs(
+  const resetA = await setSpaceMemberProfileFs(
     api,
     { displayName: null },
     { spaceHex: SPACE_A },
@@ -446,19 +448,19 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
   assert.equal(resetA.hasSpaceNameOverride, false);
 });
 
-test("private member aliases persist in personal /data/.config/members/aliases.json (v1), reject self-alias & v2, and override displayName in resolveSpaceMembersFromVfs", async () => {
-  const vfs = createInMemoryVfs(ALICE);
+test("private member aliases persist in personal /data/.config/members/aliases.json (v1), reject self-alias & v2, and override displayName in resolveSpaceMembersFromFs", async () => {
+  const fs = createInMemoryFs(ALICE);
   await assert.rejects(
-    () => writeMemberAliasFile(vfs, HOME_SPACE, ALICE, ALICE, "Me"),
+    () => writeMemberAliasFile(fs, HOME_SPACE, ALICE, ALICE, "Me"),
     /cannot set a local alias on your own identity/,
   );
 
-  await writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, "Bob Security", { nowMs: 1234 });
-  const aliases = await readMemberAliasesFile(vfs, HOME_SPACE);
+  await writeMemberAliasFile(fs, HOME_SPACE, ALICE, BOB, "Bob Security", { nowMs: 1234 });
+  const aliases = await readMemberAliasesFile(fs, HOME_SPACE);
   assert.deepEqual(aliases, { [BOB]: "Bob Security" });
 
   // Resolve combined roster: alias > profileName > null
-  vfs.seedLogEvent(`/spaces/${SPACE_A}/.meta/members/profiles`, BOB, "01".repeat(16), {
+  fs.seedLogEvent(`/spaces/${SPACE_A}/.meta/members/profiles`, BOB, "01".repeat(16), {
     schema_version: 1,
     profile_rev: 1,
     display_name: "Robert",
@@ -467,9 +469,9 @@ test("private member aliases persist in personal /data/.config/members/aliases.j
     updated_at_ms: 100,
   });
 
-  const members = await resolveSpaceMembersFromVfs(
+  const members = await resolveSpaceMembersFromFs(
     {
-      vfs,
+      fs,
       env: () => ({ userHex: ALICE, personalSpaceHex: HOME_SPACE, spaceHex: HOME_SPACE }),
       info: () => ({
         personalSpaceHex: HOME_SPACE,
@@ -507,13 +509,13 @@ test("private member aliases persist in personal /data/.config/members/aliases.j
   assert.equal(bob.displayName, "Bob Security");
 
   // Clear alias -> falls back to profileName
-  await writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, null);
-  assert.deepEqual(await readMemberAliasesFile(vfs, HOME_SPACE), {});
+  await writeMemberAliasFile(fs, HOME_SPACE, ALICE, BOB, null);
+  assert.deepEqual(await readMemberAliasesFile(fs, HOME_SPACE), {});
 
   // Fail closed on version > 1
-  await vfs.writeText(memberAliasesPath(HOME_SPACE), JSON.stringify({ version: 2, aliases: {} }));
+  await fs.writeText(memberAliasesPath(HOME_SPACE), JSON.stringify({ version: 2, aliases: {} }));
   await assert.rejects(
-    () => readMemberAliasesFile(vfs, HOME_SPACE),
+    () => readMemberAliasesFile(fs, HOME_SPACE),
     /newer than supported version 1/,
   );
 
@@ -602,10 +604,10 @@ test("memberProfiles aligns avatar bounds with Rust SafeImageBounds::AVATAR_DEFA
   ]);
   assert.equal(validAtCap.get(ALICE).entry.avatarMeta?.digest, DIGEST_1);
 
-  const vfs = createInMemoryVfs(ALICE);
+  const fs = createInMemoryFs(ALICE);
   // Unknown additive v1 fields in aliases.json survive writeMemberAliasFile roundtrip
   const aliasesFilePath = memberAliasesPath(HOME_SPACE);
-  await vfs.writeText(
+  await fs.writeText(
     aliasesFilePath,
     JSON.stringify({
       schema_version: 1,
@@ -613,18 +615,18 @@ test("memberProfiles aligns avatar bounds with Rust SafeImageBounds::AVATAR_DEFA
       future_note: "keep-me",
     }),
   );
-  await writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, "Bob Updated", { nowMs: 200 });
-  const persisted = JSON.parse(await vfs.readText(aliasesFilePath));
+  await writeMemberAliasFile(fs, HOME_SPACE, ALICE, BOB, "Bob Updated", { nowMs: 200 });
+  const persisted = JSON.parse(await fs.readText(aliasesFilePath));
   assert.equal(persisted.schema_version, 1);
   assert.equal(persisted.future_note, "keep-me");
   assert.equal(persisted.aliases[BOB].alias, "Bob Updated");
 
   // Writing over schema_version: 2 aliases.json MUST fail closed and never overwrite
   const v2Raw = JSON.stringify({ schema_version: 2, aliases: {} });
-  await vfs.writeText(aliasesFilePath, v2Raw);
+  await fs.writeText(aliasesFilePath, v2Raw);
   await assert.rejects(
-    () => writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, "Overwrite Attempt", { nowMs: 300 }),
+    () => writeMemberAliasFile(fs, HOME_SPACE, ALICE, BOB, "Overwrite Attempt", { nowMs: 300 }),
     (err) => err && err.code === "StorageVersionTooNew",
   );
-  assert.equal(await vfs.readText(aliasesFilePath), v2Raw);
+  assert.equal(await fs.readText(aliasesFilePath), v2Raw);
 });

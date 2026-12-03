@@ -13,12 +13,12 @@ use std::sync::{Arc, RwLock};
 
 use peer_fabric::{AccessDomainId, FabricDataPlane, ObjectId, SpaceId};
 use serde::{Deserialize, Serialize};
-use space_vfs::{
-    MountInfo, Namespace, ScopedFuture, StaticTreeBackend, VfsBackend, VfsError, VfsPath,
-    VfsSegment,
+use space_fs::{
+    FsBackend, FsError, FsPath, FsSegment, MountInfo, Namespace, ScopedFuture, StaticTreeBackend,
 };
 use tokio::sync::Mutex;
 
+use crate::fs::{LocalFsBackend, SpaceFsBackend, SpaceResourceBackend, map_fabric_err};
 use crate::runtime_services::grants::{
     GrantPersistence, GrantState, GrantStore, HandleGrant, HandleResourceKind, HostGrantDecision,
     HttpEndpointScheme, ResourceRef, SpaceBinding,
@@ -28,15 +28,14 @@ use crate::runtime_services::manifest::{
     GrantedCapability, LaunchType, PackageRef, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
 };
 use crate::runtime_services::model::{
-    HandleResourceKindInfo, HttpSchemeKind, PermissionCommitInfo, PermissionDecisionKind,
-    PermissionPersistenceKind, PermissionProcessUpdateInfo, PermissionQueryInfo,
-    PermissionStateKind, PermissionTargetInput, PickedHandleInfo, SpaceBindingInfo,
-    SubjectGrantItemInfo, VfsMountInfo,
+    FsMountInfo, HandleResourceKindInfo, HttpSchemeKind, PermissionCommitInfo,
+    PermissionDecisionKind, PermissionPersistenceKind, PermissionProcessUpdateInfo,
+    PermissionQueryInfo, PermissionStateKind, PermissionTargetInput, PickedHandleInfo,
+    SpaceBindingInfo, SubjectGrantItemInfo,
 };
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::{PackageSummary, UpdateIfNotExpandedOutcome};
 use crate::runtime_services::sys_tree::SysTree;
-use crate::vfs::{LocalFsBackend, SpaceResourceBackend, SpaceVfsBackend, map_fabric_err};
 
 pub use app_process::AppProcess;
 #[cfg(kani)]
@@ -69,26 +68,26 @@ pub struct OpenTargetInfo {
     pub writable: bool,
 }
 
-type ResolvedSpaceMountWithEpoch = (Arc<SpaceVfsBackend>, VfsPath, u64);
+type ResolvedSpaceMountWithEpoch = (Arc<SpaceFsBackend>, FsPath, u64);
 
 enum BoundOpenSource {
     Space {
-        space_path: VfsPath,
-        space_backend: Arc<SpaceVfsBackend>,
+        space_path: FsPath,
+        space_backend: Arc<SpaceFsBackend>,
         resource: Option<Arc<SpaceResourceBackend>>,
     },
     NonSpace,
 }
 
 struct BoundOpenFile {
-    file_vfs_path: VfsPath,
+    file_fs_path: FsPath,
     source: BoundOpenSource,
     target_info: OpenTargetInfo,
 }
 
 #[derive(Clone)]
 struct BoundSpaceMount {
-    backend: Arc<SpaceVfsBackend>,
+    backend: Arc<SpaceFsBackend>,
     mount_point: String,
     space_subpath: String,
     writable: bool,
@@ -98,20 +97,20 @@ type ExistingOpenHandle = (Arc<AppProcess>, OpenTargetInfo);
 
 enum BindFileSource {
     Space {
-        space_path: VfsPath,
-        space_backend: Arc<SpaceVfsBackend>,
+        space_path: FsPath,
+        space_backend: Arc<SpaceFsBackend>,
         resource: Option<Arc<SpaceResourceBackend>>,
     },
     NonSpace {
-        backend: Arc<dyn VfsBackend>,
-        backend_path: VfsPath,
+        backend: Arc<dyn FsBackend>,
+        backend_path: FsPath,
     },
 }
 
 struct BindSingleFileParams<'a> {
     source: BindFileSource,
     display_path: String,
-    file_name: &'a VfsSegment,
+    file_name: &'a FsSegment,
     mime: String,
     action: OpenAction,
     writable: bool,
@@ -192,24 +191,24 @@ pub struct PackageUninstallOutcome {
 
 enum ResolvedCallerSource {
     Space {
-        space_path: VfsPath,
-        space_backend: Arc<SpaceVfsBackend>,
+        space_path: FsPath,
+        space_backend: Arc<SpaceFsBackend>,
         source_resource: Option<Arc<SpaceResourceBackend>>,
         display_path: String,
         writable: bool,
     },
     NonSpace {
-        backend: Arc<dyn VfsBackend>,
-        backend_path: VfsPath,
+        backend: Arc<dyn FsBackend>,
+        backend_path: FsPath,
         display_path: String,
         writable: bool,
     },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum VfsAnchorTarget {
+pub enum FsAnchorTarget {
     /// Concrete Space object (`File`, `Dir`, or `AppendLog`) plus any concurrent offline sibling
-    /// objects sharing the same VFS path.
+    /// objects sharing the same FS path.
     SpaceObject {
         domain: AccessDomainId,
         object: ObjectId,
@@ -217,45 +216,45 @@ pub enum VfsAnchorTarget {
         kind: crate::projectors::NodeKind,
     },
     /// Readable Space mount subtree whose target path does not yet exist or is a pending lazy
-    /// subtree (supported for `vfs.watch`).
+    /// subtree (supported for `fs.watch`).
     SpaceSubtree {
         domain: AccessDomainId,
-        space_path: VfsPath,
+        space_path: FsPath,
     },
 }
 
-/// Unified VFS path anchor shared by `vfs.watch`, path-anchored `kernel.pubsub@1`, and
+/// Unified FS path anchor shared by `fs.watch`, path-anchored `kernel.pubsub@1`, and
 /// `kernel.stream@1`. Bound to a single per-mount `(mount_point, mount_generation)` so unrelated
 /// mount additions never cause false invalidation while unmount, downgrade, replacement, shadowing,
 /// or session invalidation invalidates the anchor immediately.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VfsPathAnchor {
-    pub vfs_path: VfsPath,
-    pub mount_point: VfsPath,
+pub struct FsPathAnchor {
+    pub fs_path: FsPath,
+    pub mount_point: FsPath,
     pub mount_generation: u64,
     pub require_writable: bool,
-    pub target: VfsAnchorTarget,
+    pub target: FsAnchorTarget,
 }
 
-impl VfsPathAnchor {
+impl FsPathAnchor {
     pub const fn domain(&self) -> AccessDomainId {
         match &self.target {
-            VfsAnchorTarget::SpaceObject { domain, .. }
-            | VfsAnchorTarget::SpaceSubtree { domain, .. } => *domain,
+            FsAnchorTarget::SpaceObject { domain, .. }
+            | FsAnchorTarget::SpaceSubtree { domain, .. } => *domain,
         }
     }
 
     pub const fn primary_object(&self) -> Option<ObjectId> {
         match &self.target {
-            VfsAnchorTarget::SpaceObject { object, .. } => Some(*object),
-            VfsAnchorTarget::SpaceSubtree { .. } => None,
+            FsAnchorTarget::SpaceObject { object, .. } => Some(*object),
+            FsAnchorTarget::SpaceSubtree { .. } => None,
         }
     }
 
     pub fn object_ids(&self) -> &[ObjectId] {
         match &self.target {
-            VfsAnchorTarget::SpaceObject { siblings, .. } => siblings.as_slice(),
-            VfsAnchorTarget::SpaceSubtree { .. } => &[],
+            FsAnchorTarget::SpaceObject { siblings, .. } => siblings.as_slice(),
+            FsAnchorTarget::SpaceSubtree { .. } => &[],
         }
     }
 }
@@ -286,7 +285,7 @@ pub struct TransferredHandleMount {
     pub display_name: String,
     pub kind: HandleResourceKind,
     pub writable: bool,
-    pub receiver_mounts: Vec<VfsMountInfo>,
+    pub receiver_mounts: Vec<FsMountInfo>,
 }
 
 enum ResolvedTransferTarget {
@@ -303,37 +302,34 @@ enum ResolvedTransferTarget {
 
 struct NamespaceReadBridge(Arc<Namespace>);
 
-impl VfsBackend for NamespaceReadBridge {
-    fn stat<'a>(
-        &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<space_vfs::VfsStat, VfsError>> {
+impl FsBackend for NamespaceReadBridge {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<space_fs::FsStat, FsError>> {
         Box::pin(async move { self.0.stat(path).await })
     }
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<space_vfs::VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<space_fs::FsDirEntry>, FsError>> {
         Box::pin(async move { self.0.readdir(path).await })
     }
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move { self.0.read(path).await })
     }
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<space_fs::FsReadChunk, FsError>> {
         Box::pin(async move { self.0.read_range(path, offset, len).await })
     }
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<space_fs::FsReadChunk, FsError>> {
         Box::pin(async move {
             self.0
                 .read_version_range(path, version_hex, offset, len)
@@ -342,38 +338,38 @@ impl VfsBackend for NamespaceReadBridge {
     }
     fn write<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
-    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
     fn mkdir_with_policy<'a>(
         &'a self,
-        _path: &'a VfsPath,
-        _policy: space_vfs::VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _path: &'a FsPath,
+        _policy: space_fs::FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
     fn write_with_policy<'a>(
         &'a self,
-        _path: &'a VfsPath,
+        _path: &'a FsPath,
         _data: &'a [u8],
-        _policy: space_vfs::VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _policy: space_fs::FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
-    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+    fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
     fn rename<'a>(
         &'a self,
-        _from: &'a VfsPath,
-        _to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::ReadOnly) })
+        _from: &'a FsPath,
+        _to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
     }
 }
 
@@ -416,11 +412,11 @@ impl ProcessManager {
         &self.sys
     }
 
-    pub fn sys_backend(&self) -> &Arc<dyn VfsBackend> {
+    pub fn sys_backend(&self) -> &Arc<dyn FsBackend> {
         self.sys.backend()
     }
 
-    async fn list_ready_root_spaces_with_access(&self) -> Result<Vec<(SpaceId, bool)>, VfsError> {
+    async fn list_ready_root_spaces_with_access(&self) -> Result<Vec<(SpaceId, bool)>, FsError> {
         let domains = self.fabric.list_domains().await.map_err(map_fabric_err)?;
         let mut ready = Vec::new();
         for domain in domains {
@@ -450,23 +446,23 @@ impl ProcessManager {
         self.grants.clear_all_sessions();
     }
 
-    pub fn process(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn process(&self, pid: u64) -> Result<Arc<AppProcess>, FsError> {
         let map = self
             .processes
             .read()
-            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
-        let proc_ref = map.get(&pid).ok_or(VfsError::SessionInvalidated)?;
+            .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
+        let proc_ref = map.get(&pid).ok_or(FsError::SessionInvalidated)?;
         if proc_ref.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
+            return Err(FsError::SessionInvalidated);
         }
         Ok(Arc::clone(proc_ref))
     }
 
-    pub fn kill_process(&self, pid: u64) -> Result<Vec<u64>, VfsError> {
+    pub fn kill_process(&self, pid: u64) -> Result<Vec<u64>, FsError> {
         let mut map = self
             .processes
             .write()
-            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
         if !map.contains_key(&pid) {
             return Ok(Vec::new());
         }
@@ -503,12 +499,12 @@ impl ProcessManager {
     /// Tears down all existing `ProcessKind::Gui` processes (and their descendants) and resets
     /// the GUI instance registry so a newly attached/reloaded frontend workbench starts cleanly.
     /// Background `ProcessKind::Service` units remain running untouched.
-    pub fn reset_gui_session(&self) -> Result<Vec<u64>, VfsError> {
+    pub fn reset_gui_session(&self) -> Result<Vec<u64>, FsError> {
         let gui_pids: Vec<u64> = {
             let map = self
                 .processes
                 .read()
-                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
             map.values()
                 .filter(|p| p.kind == ProcessKind::Gui)
                 .map(|p| p.pid)
@@ -524,11 +520,11 @@ impl ProcessManager {
         Ok(killed)
     }
 
-    pub fn list_processes(&self) -> Result<Vec<ProcessSummary>, VfsError> {
+    pub fn list_processes(&self) -> Result<Vec<ProcessSummary>, FsError> {
         let map = self
             .processes
             .read()
-            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
         let mut out = Vec::new();
         for p in map.values() {
             if !p.namespace.is_invalidated() {
@@ -552,13 +548,13 @@ impl ProcessManager {
         Ok(out)
     }
 
-    async fn space_is_writable(&self, space: SpaceId) -> Result<bool, VfsError> {
+    async fn space_is_writable(&self, space: SpaceId) -> Result<bool, FsError> {
         let info = self
             .fabric
             .domain_info(space.default_domain())
             .await
             .map_err(map_fabric_err)?
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         Ok(!info.parent_access_blocked && matches!(info.local_role, Some(role) if role.can_edit()))
     }
 }
@@ -566,11 +562,11 @@ impl ProcessManager {
 async fn bind_source_to_process(
     target: &AppProcess,
     source: ResolvedCallerSource,
-    file_name: &VfsSegment,
+    file_name: &FsSegment,
     mime: String,
     action: OpenAction,
     writable: bool,
-) -> Result<OpenTargetInfo, VfsError> {
+) -> Result<OpenTargetInfo, FsError> {
     match source {
         ResolvedCallerSource::Space {
             space_path,
@@ -630,8 +626,8 @@ async fn bind_source_to_process(
     }
 }
 
-fn vfs_mount_info_from(m: MountInfo) -> VfsMountInfo {
-    VfsMountInfo {
+fn fs_mount_info_from(m: MountInfo) -> FsMountInfo {
+    FsMountInfo {
         mount_point: m.mount_point.as_str().to_owned(),
         readonly: !m.writable,
         source: m.label,
@@ -738,7 +734,7 @@ fn space_binding_info_from(binding: &SpaceBinding) -> SpaceBindingInfo {
     }
 }
 
-fn space_binding_from_info(info: &SpaceBindingInfo) -> Result<SpaceBinding, VfsError> {
+fn space_binding_from_info(info: &SpaceBindingInfo) -> Result<SpaceBinding, FsError> {
     match info {
         SpaceBindingInfo::All => Ok(SpaceBinding::All),
         SpaceBindingInfo::Selected { space_hexes } => SpaceBinding::from_parts(false, space_hexes),
@@ -751,7 +747,7 @@ fn subject_grant_item_cap(
     space_binding: Option<&SpaceBinding>,
 ) -> SubjectGrantItemInfo {
     let sb = match &cap {
-        GrantedCapability::Vfs(crate::runtime_services::manifest::VfsGrant::Space(_)) => Some(
+        GrantedCapability::Fs(crate::runtime_services::manifest::FsGrant::Space(_)) => Some(
             space_binding
                 .map(space_binding_info_from)
                 .unwrap_or(SpaceBindingInfo::All),

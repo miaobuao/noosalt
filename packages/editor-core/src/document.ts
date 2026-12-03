@@ -132,13 +132,13 @@ export async function readFileBytesStreamed(
   signal: AbortSignal,
   maxBytes = MAX_EDITABLE_BYTES,
 ): Promise<Uint8Array> {
-  const handleId = await api.vfs.open(path, { signal });
+  const handleId = await api.fs.open(path, { signal });
   try {
     const chunks: Uint8Array[] = [];
     let total = 0;
     let offset = 0;
     while (true) {
-      const chunk = await api.vfs.readRange(handleId, offset, READ_CHUNK_BYTES, {
+      const chunk = await api.fs.readRange(handleId, offset, READ_CHUNK_BYTES, {
         signal,
       });
       if (chunk.data.byteLength > 0) {
@@ -161,6 +161,6 @@ export async function readFileBytesStreamed(
     }
     return merged;
   } finally {
-    await api.vfs.close(handleId).catch(() => {});
+    await api.fs.close(handleId).catch(() => {});
   }
 }

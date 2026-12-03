@@ -34,7 +34,7 @@ import { createShellToolsPlugin } from "./plugins/tools/workspace/shell/shellToo
 import { createLiveStreamPlugin } from "./runtime/liveStreamHub.ts";
 
 export interface BootstrapAgentOptions {
-  api: Pick<SpaceKernelApi, "vfs" | "http" | "shell"> & SpaceServicesApiSubset;
+  api: Pick<SpaceKernelApi, "fs" | "http" | "shell"> & SpaceServicesApiSubset;
   initialStorageMode?: SessionStorageMode;
   initialCodemodeMode?: CodemodeMode;
   maxConcurrentBackground?: number;
@@ -61,28 +61,28 @@ export async function bootstrapAgentKernel(opts: BootstrapAgentOptions): Promise
   await kernel.use(createLlmPlugin(opts.api.http));
   await kernel.use(createWorkspacePlugin(opts.api));
   await kernel.use(
-    createThreadStorePlugin(opts.api.vfs, opts.initialStorageMode ?? "local"),
+    createThreadStorePlugin(opts.api.fs, opts.initialStorageMode ?? "local"),
   );
   await kernel.use(permissionPlugin);
-  await kernel.use(createToolRegistryPlugin(opts.api.vfs));
+  await kernel.use(createToolRegistryPlugin(opts.api.fs));
   await kernel.use(agentLoopPlugin);
   await kernel.use(createDelegationPlugin(opts.maxConcurrentBackground));
 
   // All toolsets & extensions register declaratively via ToolCatalog + ContextRegistry + EventBus
-  await kernel.use(createFsToolsPlugin(opts.api.vfs));
+  await kernel.use(createFsToolsPlugin(opts.api.fs));
   await kernel.use(createShellToolsPlugin(opts.api.shell));
   await kernel.use(loadToolsPlugin);
-  await kernel.use(createPlanPlugin(opts.api.vfs));
+  await kernel.use(createPlanPlugin(opts.api.fs));
   await kernel.use(threadToolsPlugin);
   await kernel.use(createMcpPlugin(opts.api.http));
   await kernel.use(createSpaceServicesPlugin(opts.api));
   await kernel.use(createTokenSpeedPlugin());
-  await kernel.use(createSkillsPlugin(opts.api.vfs, { onUpdate: opts.onSkillsChange }));
+  await kernel.use(createSkillsPlugin(opts.api.fs, { onUpdate: opts.onSkillsChange }));
   await kernel.use(
     createCodemodePlugin(opts.initialCodemodeMode ?? "on", opts.onCodemodeChange),
   );
   await kernel.use(
-    createUserExtensionsPlugin(opts.api.vfs, {
+    createUserExtensionsPlugin(opts.api.fs, {
       onUpdate: opts.onExtensionsChange,
       workerFactory: opts.workerFactory,
     }),

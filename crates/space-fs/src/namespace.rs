@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ReadOnlyBackend, SubtreeBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion,
-    VfsLogEvent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind,
-    VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy, VfsWriteStream,
+    FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogFlags,
+    FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsSegment,
+    FsStat, FsWritePolicy, FsWriteStream, ReadOnlyBackend, SubtreeBackend,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -30,22 +30,22 @@ impl HandleId {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MountInfo {
-    pub mount_point: VfsPath,
+    pub mount_point: FsPath,
     pub writable: bool,
     pub label: String,
 }
 
 #[derive(Clone)]
 struct MountEntry {
-    backend: Arc<dyn VfsBackend>,
+    backend: Arc<dyn FsBackend>,
     writable: bool,
     label: String,
     generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VfsHandleMeta {
-    pub path: VfsPath,
+pub struct FsHandleMeta {
+    pub path: FsPath,
     pub size: u64,
     pub version_hex: Option<String>,
     pub writable: bool,
@@ -53,8 +53,8 @@ pub struct VfsHandleMeta {
 
 #[derive(Clone)]
 struct OpenHandle {
-    path: VfsPath,
-    mount_point: VfsPath,
+    path: FsPath,
+    mount_point: FsPath,
     mount_generation: u64,
     writable: bool,
     pinned_version_hex: Option<String>,
@@ -63,9 +63,9 @@ struct OpenHandle {
 
 enum ResolvedTarget {
     Mounted {
-        mount_point: VfsPath,
-        rel_path: VfsPath,
-        backend: Arc<dyn VfsBackend>,
+        mount_point: FsPath,
+        rel_path: FsPath,
+        backend: Arc<dyn FsBackend>,
         writable: bool,
     },
     SynthesizedAncestor,
@@ -76,7 +76,7 @@ enum ResolvedTarget {
 /// demand, and calling `invalidate()` terminates every further operation.
 pub struct Namespace {
     invalidated: AtomicBool,
-    mounts: RwLock<BTreeMap<VfsPath, MountEntry>>,
+    mounts: RwLock<BTreeMap<FsPath, MountEntry>>,
     handles: Mutex<BTreeMap<HandleId, OpenHandle>>,
     next_handle: AtomicU64,
     next_mount_generation: AtomicU64,
@@ -92,18 +92,18 @@ pub const fn verify_mount_generation_state(
     expected_generation: u64,
     current_writable: bool,
     require_writable: bool,
-) -> Result<(), VfsError> {
+) -> Result<(), FsError> {
     if invalidated {
-        return Err(VfsError::SessionInvalidated);
+        return Err(FsError::SessionInvalidated);
     }
     let Some(cur_gen) = current_generation else {
-        return Err(VfsError::NotFound);
+        return Err(FsError::NotFound);
     };
     if !same_mount_point || cur_gen != expected_generation {
-        return Err(VfsError::NotFound);
+        return Err(FsError::NotFound);
     }
     if require_writable && !current_writable {
-        return Err(VfsError::ReadOnly);
+        return Err(FsError::ReadOnly);
     }
     Ok(())
 }
@@ -144,13 +144,13 @@ impl Namespace {
     /// Plan 9 `rfork(RFNAMEG)`: create an independent child namespace cloned from
     /// this namespace's current mount table, with a fresh handle table. Subsequent
     /// `bind`/`unbind` or `invalidate` calls on the child do not mutate the parent.
-    pub fn fork(&self) -> Result<Self, VfsError> {
+    pub fn fork(&self) -> Result<Self, FsError> {
         self.ensure_valid()?;
         let mut next_gen = 1u64;
-        let snapshot: BTreeMap<VfsPath, MountEntry> = self
+        let snapshot: BTreeMap<FsPath, MountEntry> = self
             .mounts
             .read()
-            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?
+            .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?
             .iter()
             .map(|(mp, entry)| {
                 next_gen = next_gen.max(entry.generation.saturating_add(1));
@@ -172,13 +172,13 @@ impl Namespace {
     /// and an allowed root pointing strictly inside a parent mount is sliced through
     /// [`SubtreeBackend`] so sibling directories (such as private app configuration or
     /// credential files) cannot be enumerated or traversed.
-    pub fn fork_scoped(&self, allowed_roots: &[VfsPath]) -> Result<Self, VfsError> {
+    pub fn fork_scoped(&self, allowed_roots: &[FsPath]) -> Result<Self, FsError> {
         self.ensure_valid()?;
         let mounts = self
             .mounts
             .read()
-            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
-        let mut scoped: BTreeMap<VfsPath, MountEntry> = BTreeMap::new();
+            .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?;
+        let mut scoped: BTreeMap<FsPath, MountEntry> = BTreeMap::new();
 
         for root in allowed_roots {
             // 1. Include every existing mount sitting at or strictly beneath `root`.
@@ -190,7 +190,7 @@ impl Namespace {
             // 2. If `root` sits strictly inside an existing mount (longest-prefix match),
             //    expose only that sliced subtree at `root`.
             if !scoped.contains_key(root) {
-                let mut best: Option<(&VfsPath, &MountEntry, VfsPath)> = None;
+                let mut best: Option<(&FsPath, &MountEntry, FsPath)> = None;
                 for (mp, entry) in mounts.iter() {
                     if let Some(rel) = root.strip_prefix(mp)
                         && !rel.is_root()
@@ -204,9 +204,9 @@ impl Namespace {
                     }
                 }
                 if let Some((_, entry, rel)) = best {
-                    let sliced: Arc<dyn VfsBackend> =
+                    let sliced: Arc<dyn FsBackend> =
                         Arc::new(SubtreeBackend::new(Arc::clone(&entry.backend), rel));
-                    let stored: Arc<dyn VfsBackend> = if entry.writable {
+                    let stored: Arc<dyn FsBackend> = if entry.writable {
                         sliced
                     } else {
                         Arc::new(ReadOnlyBackend::new(sliced))
@@ -249,12 +249,12 @@ impl Namespace {
     /// Because each `bind()` assigns a strictly monotonic per-mount `generation`, mounting an
     /// unrelated sibling path preserves existing mount generations while unbinding, downgrading,
     /// replacing, or shadowing a path changes its `(mount_point, generation, writable)` tuple.
-    pub fn mount_generation_at(&self, path: &VfsPath) -> Option<(VfsPath, u64, bool)> {
+    pub fn mount_generation_at(&self, path: &FsPath) -> Option<(FsPath, u64, bool)> {
         if self.is_invalidated() {
             return None;
         }
         let mounts = self.mounts.read().ok()?;
-        let mut best: Option<(&VfsPath, &MountEntry)> = None;
+        let mut best: Option<(&FsPath, &MountEntry)> = None;
         for (mp, entry) in mounts.iter() {
             if path.strip_prefix(mp).is_some() {
                 let replace = best
@@ -268,9 +268,9 @@ impl Namespace {
         best.map(|(mp, entry)| (mp.clone(), entry.generation, entry.writable))
     }
 
-    fn ensure_valid(&self) -> Result<(), VfsError> {
+    fn ensure_valid(&self) -> Result<(), FsError> {
         if self.is_invalidated() {
-            Err(VfsError::SessionInvalidated)
+            Err(FsError::SessionInvalidated)
         } else {
             Ok(())
         }
@@ -278,13 +278,13 @@ impl Namespace {
 
     pub fn bind(
         &self,
-        mount_point: VfsPath,
-        backend: Arc<dyn VfsBackend>,
+        mount_point: FsPath,
+        backend: Arc<dyn FsBackend>,
         writable: bool,
         label: impl Into<String>,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         self.ensure_valid()?;
-        let stored_backend: Arc<dyn VfsBackend> = if writable {
+        let stored_backend: Arc<dyn FsBackend> = if writable {
             backend
         } else {
             Arc::new(ReadOnlyBackend::new(backend))
@@ -292,7 +292,7 @@ impl Namespace {
         let mut mounts = self
             .mounts
             .write()
-            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?;
         let generation = self.next_mount_generation.fetch_add(1, Ordering::SeqCst);
         let replaced = mounts
             .insert(
@@ -311,19 +311,19 @@ impl Namespace {
             let mut handles = self
                 .handles
                 .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
             handles.retain(|_, h| h.mount_point != mount_point);
         }
         Ok(())
     }
 
-    pub fn unbind(&self, mount_point: &VfsPath) -> Result<bool, VfsError> {
+    pub fn unbind(&self, mount_point: &FsPath) -> Result<bool, FsError> {
         self.ensure_valid()?;
         let removed = {
             let mut mounts = self
                 .mounts
                 .write()
-                .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
+                .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?;
             mounts.remove(mount_point).is_some()
         };
         if removed {
@@ -331,27 +331,27 @@ impl Namespace {
             let mut handles = self
                 .handles
                 .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
             handles.retain(|_, h| &h.mount_point != mount_point);
         }
         Ok(removed)
     }
 
-    pub fn active_handle_mounts(&self) -> Result<BTreeSet<VfsPath>, VfsError> {
+    pub fn active_handle_mounts(&self) -> Result<BTreeSet<FsPath>, FsError> {
         self.ensure_valid()?;
         let handles = self
             .handles
             .lock()
-            .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
         Ok(handles.values().map(|h| h.mount_point.clone()).collect())
     }
 
-    pub fn mounts(&self) -> Result<Vec<MountInfo>, VfsError> {
+    pub fn mounts(&self) -> Result<Vec<MountInfo>, FsError> {
         self.ensure_valid()?;
         let mounts = self
             .mounts
             .read()
-            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?;
         Ok(mounts
             .iter()
             .map(|(mp, entry)| MountInfo {
@@ -362,15 +362,15 @@ impl Namespace {
             .collect())
     }
 
-    fn resolve(&self, path: &VfsPath) -> Result<ResolvedTarget, VfsError> {
+    fn resolve(&self, path: &FsPath) -> Result<ResolvedTarget, FsError> {
         self.ensure_valid()?;
         let mounts = self
             .mounts
             .read()
-            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
+            .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?;
 
         // Longest-prefix match over mounted roots.
-        let mut best: Option<(&VfsPath, &MountEntry, VfsPath)> = None;
+        let mut best: Option<(&FsPath, &MountEntry, FsPath)> = None;
         for (mp, entry) in mounts.iter() {
             if let Some(rel) = path.strip_prefix(mp) {
                 let replace = best
@@ -401,19 +401,19 @@ impl Namespace {
                 return Ok(ResolvedTarget::SynthesizedAncestor);
             }
         }
-        Err(VfsError::NotFound)
+        Err(FsError::NotFound)
     }
 
-    fn descendant_mount_children(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
+    fn descendant_mount_children(&self, path: &FsPath) -> Result<Vec<FsDirEntry>, FsError> {
         let mounts = self
             .mounts
             .read()
-            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
-        let mut child_names: BTreeMap<VfsSegment, bool> = BTreeMap::new();
+            .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?;
+        let mut child_names: BTreeMap<FsSegment, bool> = BTreeMap::new();
         for (mp, entry) in mounts.iter() {
             if let Some(rel) = mp.strip_prefix(path)
                 && let Some(first) = rel.segments().next()
-                && let Ok(seg) = VfsSegment::parse(first)
+                && let Ok(seg) = FsSegment::parse(first)
             {
                 let writable_child = child_names.get(&seg).copied().unwrap_or(false)
                     || (rel.segments().count() == 1 && entry.writable);
@@ -422,9 +422,9 @@ impl Namespace {
         }
         Ok(child_names
             .into_iter()
-            .map(|(name, writable)| VfsDirEntry {
+            .map(|(name, writable)| FsDirEntry {
                 name,
-                kind: VfsNodeKind::Directory,
+                kind: FsNodeKind::Directory,
                 size: 0,
                 readonly: !writable,
                 version_hex: None,
@@ -436,11 +436,11 @@ impl Namespace {
             .collect())
     }
 
-    pub async fn stat(&self, path: &VfsPath) -> Result<VfsStat, VfsError> {
+    pub async fn stat(&self, path: &FsPath) -> Result<FsStat, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Ok(VfsStat {
+            ResolvedTarget::SynthesizedAncestor => Ok(FsStat {
                 path: path.clone(),
-                kind: VfsNodeKind::Directory,
+                kind: FsNodeKind::Directory,
                 size: 0,
                 readonly: true,
                 version_hex: None,
@@ -465,7 +465,7 @@ impl Namespace {
         }
     }
 
-    pub async fn readdir(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
+    pub async fn readdir(&self, path: &FsPath) -> Result<Vec<FsDirEntry>, FsError> {
         let extra_mounts = self.descendant_mount_children(path)?;
         let mut items = match self.resolve(path)? {
             ResolvedTarget::SynthesizedAncestor => return Ok(extra_mounts),
@@ -485,7 +485,7 @@ impl Namespace {
             }
         };
         if !extra_mounts.is_empty() {
-            let mut existing: BTreeSet<VfsSegment> = items.iter().map(|e| e.name.clone()).collect();
+            let mut existing: BTreeSet<FsSegment> = items.iter().map(|e| e.name.clone()).collect();
             for m in extra_mounts {
                 if existing.insert(m.name.clone()) {
                     items.push(m);
@@ -496,9 +496,9 @@ impl Namespace {
         Ok(items)
     }
 
-    pub async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
+    pub async fn read(&self, path: &FsPath) -> Result<Vec<u8>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::IsADirectory),
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => backend.read(&rel_path).await,
@@ -507,21 +507,21 @@ impl Namespace {
 
     pub async fn read_range(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         offset: u64,
         len: u64,
-    ) -> Result<VfsReadChunk, VfsError> {
+    ) -> Result<FsReadChunk, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::IsADirectory),
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => backend.read_range(&rel_path, offset, len).await,
         }
     }
 
-    pub async fn write(&self, path: &VfsPath, data: &[u8]) -> Result<(), VfsError> {
+    pub async fn write(&self, path: &FsPath, data: &[u8]) -> Result<(), FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -529,7 +529,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend.write(&rel_path, data).await
             }
@@ -538,11 +538,11 @@ impl Namespace {
 
     pub async fn begin_write_stream(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         expected_version_hex: Option<&str>,
-    ) -> Result<Option<Box<dyn VfsWriteStream>>, VfsError> {
+    ) -> Result<Option<Box<dyn FsWriteStream>>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -550,7 +550,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend
                     .begin_write_stream(&rel_path, expected_version_hex)
@@ -561,12 +561,12 @@ impl Namespace {
 
     pub async fn write_cas(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         data: &[u8],
         expected_version_hex: Option<&str>,
-    ) -> Result<Option<String>, VfsError> {
+    ) -> Result<Option<String>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -574,7 +574,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend
                     .write_cas(&rel_path, data, expected_version_hex)
@@ -583,9 +583,9 @@ impl Namespace {
         }
     }
 
-    pub async fn mkdir(&self, path: &VfsPath) -> Result<(), VfsError> {
+    pub async fn mkdir(&self, path: &FsPath) -> Result<(), FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -593,7 +593,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend.mkdir(&rel_path).await
             }
@@ -602,11 +602,11 @@ impl Namespace {
 
     pub async fn mkdir_with_policy(
         &self,
-        path: &VfsPath,
-        policy: VfsWritePolicy,
-    ) -> Result<(), VfsError> {
+        path: &FsPath,
+        policy: FsWritePolicy,
+    ) -> Result<(), FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -614,7 +614,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend.mkdir_with_policy(&rel_path, policy).await
             }
@@ -623,12 +623,12 @@ impl Namespace {
 
     pub async fn write_with_policy(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         data: &[u8],
-        policy: VfsWritePolicy,
-    ) -> Result<Option<String>, VfsError> {
+        policy: FsWritePolicy,
+    ) -> Result<Option<String>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -636,38 +636,34 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend.write_with_policy(&rel_path, data, policy).await
             }
         }
     }
 
-    pub async fn file_history(&self, path: &VfsPath) -> Result<Vec<VfsFileVersion>, VfsError> {
+    pub async fn file_history(&self, path: &FsPath) -> Result<Vec<FsFileVersion>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::IsADirectory),
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => backend.file_history(&rel_path).await,
         }
     }
 
-    pub async fn read_tips(&self, path: &VfsPath) -> Result<Vec<VfsFileTip>, VfsError> {
+    pub async fn read_tips(&self, path: &FsPath) -> Result<Vec<FsFileTip>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::IsADirectory),
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => backend.read_tips(&rel_path).await,
         }
     }
 
-    pub async fn read_version(
-        &self,
-        path: &VfsPath,
-        version_hex: &str,
-    ) -> Result<Vec<u8>, VfsError> {
+    pub async fn read_version(&self, path: &FsPath, version_hex: &str) -> Result<Vec<u8>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::IsADirectory),
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => backend.read_version(&rel_path, version_hex).await,
@@ -676,13 +672,13 @@ impl Namespace {
 
     pub async fn read_version_range(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         version_hex: &str,
         offset: u64,
         len: u64,
-    ) -> Result<VfsReadChunk, VfsError> {
+    ) -> Result<FsReadChunk, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::IsADirectory),
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => {
@@ -695,12 +691,12 @@ impl Namespace {
 
     pub async fn merge_write(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         parent_version_hexes: &[String],
         data: &[u8],
-    ) -> Result<Option<String>, VfsError> {
+    ) -> Result<Option<String>, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -708,7 +704,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend
                     .merge_write(&rel_path, parent_version_hexes, data)
@@ -717,9 +713,9 @@ impl Namespace {
         }
     }
 
-    pub async fn create_log(&self, path: &VfsPath, flags: VfsLogFlags) -> Result<(), VfsError> {
+    pub async fn create_log(&self, path: &FsPath, flags: FsLogFlags) -> Result<(), FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -727,16 +723,16 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend.create_log(&rel_path, flags).await
             }
         }
     }
 
-    pub async fn append_log(&self, path: &VfsPath, body: &[u8]) -> Result<VfsLogEvent, VfsError> {
+    pub async fn append_log(&self, path: &FsPath, body: &[u8]) -> Result<FsLogEvent, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -744,7 +740,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend.append_log(&rel_path, body).await
             }
@@ -753,14 +749,14 @@ impl Namespace {
 
     pub async fn mutate_log(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         owner_hex: &str,
         nonce_hex: &str,
         parent_record_hexes: &[String],
-        op: VfsLogMutationOp,
-    ) -> Result<String, VfsError> {
+        op: FsLogMutationOp,
+    ) -> Result<String, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -768,7 +764,7 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend
                     .mutate_log(&rel_path, owner_hex, nonce_hex, parent_record_hexes, op)
@@ -779,22 +775,22 @@ impl Namespace {
 
     pub async fn read_log(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         cursor: Option<&str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> Result<VfsLogReadPage, VfsError> {
+        direction: FsLogReadDirection,
+    ) -> Result<FsLogReadPage, FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::IsADirectory),
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => backend.read_log(&rel_path, cursor, limit, direction).await,
         }
     }
 
-    pub async fn remove(&self, path: &VfsPath) -> Result<(), VfsError> {
+    pub async fn remove(&self, path: &FsPath) -> Result<(), FsError> {
         match self.resolve(path)? {
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
             ResolvedTarget::Mounted {
                 rel_path,
                 backend,
@@ -802,14 +798,14 @@ impl Namespace {
                 ..
             } => {
                 if !writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 backend.remove(&rel_path).await
             }
         }
     }
 
-    pub async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+    pub async fn rename(&self, from: &FsPath, to: &FsPath) -> Result<(), FsError> {
         let src = self.resolve(from)?;
         let dst = self.resolve(to)?;
         match (src, dst) {
@@ -828,30 +824,30 @@ impl Namespace {
                 },
             ) => {
                 if !src_writable || !dst_writable {
-                    return Err(VfsError::ReadOnly);
+                    return Err(FsError::ReadOnly);
                 }
                 if src_mp == dst_mp {
                     return src_backend.rename(&src_rel, &dst_rel).await;
                 }
                 let stat = src_backend.stat(&src_rel).await?;
-                if stat.kind == VfsNodeKind::Directory {
-                    return Err(VfsError::IsADirectory);
+                if stat.kind == FsNodeKind::Directory {
+                    return Err(FsError::IsADirectory);
                 }
                 let bytes = src_backend.read(&src_rel).await?;
                 dst_backend.write(&dst_rel, &bytes).await?;
                 src_backend.remove(&src_rel).await
             }
-            _ => Err(VfsError::ReadOnly),
+            _ => Err(FsError::ReadOnly),
         }
     }
 
     fn verify_handle_mount(
         &self,
-        path: &VfsPath,
-        mount_point: &VfsPath,
+        path: &FsPath,
+        mount_point: &FsPath,
         mount_generation: u64,
         require_writable: bool,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         let cur = self.mount_generation_at(path);
         let (same_mp, cur_gen, cur_writable) = match cur {
             Some((mp, g, w)) => (&mp == mount_point, Some(g), w),
@@ -867,29 +863,29 @@ impl Namespace {
         )
     }
 
-    pub async fn open(&self, path: &VfsPath, writable: bool) -> Result<HandleId, VfsError> {
+    pub async fn open(&self, path: &FsPath, writable: bool) -> Result<HandleId, FsError> {
         self.ensure_valid()?;
         let (mount_point, mount_generation, mount_writable) =
-            self.mount_generation_at(path).ok_or(VfsError::NotFound)?;
+            self.mount_generation_at(path).ok_or(FsError::NotFound)?;
         if writable && !mount_writable {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
         let st = self.stat(path).await?;
-        if st.kind == VfsNodeKind::Directory {
-            return Err(VfsError::IsADirectory);
+        if st.kind == FsNodeKind::Directory {
+            return Err(FsError::IsADirectory);
         }
         if writable && st.readonly {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
         // Re-verify the exact mount generation remained bound across the async stat call.
         self.verify_handle_mount(path, &mount_point, mount_generation, writable)?;
         let raw_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let id = HandleId::new(raw_id)
-            .ok_or_else(|| VfsError::Backend("handle id counter exhausted".into()))?;
+            .ok_or_else(|| FsError::Backend("handle id counter exhausted".into()))?;
         let mut handles = self
             .handles
             .lock()
-            .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
         handles.insert(
             id,
             OpenHandle {
@@ -904,14 +900,14 @@ impl Namespace {
         Ok(id)
     }
 
-    pub fn handle_meta(&self, handle: HandleId) -> Result<VfsHandleMeta, VfsError> {
+    pub fn handle_meta(&self, handle: HandleId) -> Result<FsHandleMeta, FsError> {
         self.ensure_valid()?;
         let entry = {
             let handles = self
                 .handles
                 .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            handles.get(&handle).cloned().ok_or(VfsError::NotFound)?
+                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+            handles.get(&handle).cloned().ok_or(FsError::NotFound)?
         };
         self.verify_handle_mount(
             &entry.path,
@@ -919,7 +915,7 @@ impl Namespace {
             entry.mount_generation,
             false,
         )?;
-        Ok(VfsHandleMeta {
+        Ok(FsHandleMeta {
             path: entry.path,
             size: entry.pinned_size,
             version_hex: entry.pinned_version_hex,
@@ -927,14 +923,14 @@ impl Namespace {
         })
     }
 
-    pub async fn read_handle(&self, handle: HandleId) -> Result<Vec<u8>, VfsError> {
+    pub async fn read_handle(&self, handle: HandleId) -> Result<Vec<u8>, FsError> {
         self.ensure_valid()?;
         let (path, mount_point, mount_generation, pinned_version_hex) = {
             let handles = self
                 .handles
                 .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+            let entry = handles.get(&handle).ok_or(FsError::NotFound)?;
             (
                 entry.path.clone(),
                 entry.mount_point.clone(),
@@ -946,7 +942,7 @@ impl Namespace {
         if let Some(version_hex) = pinned_version_hex {
             match self.read_version(&path, &version_hex).await {
                 Ok(bytes) => return Ok(bytes),
-                Err(VfsError::Unsupported) => {}
+                Err(FsError::Unsupported) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -958,14 +954,14 @@ impl Namespace {
         handle: HandleId,
         offset: u64,
         len: u64,
-    ) -> Result<VfsReadChunk, VfsError> {
+    ) -> Result<FsReadChunk, FsError> {
         self.ensure_valid()?;
         let (path, mount_point, mount_generation, pinned_version_hex) = {
             let handles = self
                 .handles
                 .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+            let entry = handles.get(&handle).ok_or(FsError::NotFound)?;
             (
                 entry.path.clone(),
                 entry.mount_point.clone(),
@@ -980,21 +976,21 @@ impl Namespace {
                 .await
             {
                 Ok(chunk) => return Ok(chunk),
-                Err(VfsError::Unsupported) => {}
+                Err(FsError::Unsupported) => {}
                 Err(err) => return Err(err),
             }
         }
         self.read_range(&path, offset, len).await
     }
 
-    pub async fn write_handle(&self, handle: HandleId, data: &[u8]) -> Result<(), VfsError> {
+    pub async fn write_handle(&self, handle: HandleId, data: &[u8]) -> Result<(), FsError> {
         self.ensure_valid()?;
         let (path, mount_point, mount_generation, writable) = {
             let handles = self
                 .handles
                 .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+            let entry = handles.get(&handle).ok_or(FsError::NotFound)?;
             (
                 entry.path.clone(),
                 entry.mount_point.clone(),
@@ -1003,7 +999,7 @@ impl Namespace {
             )
         };
         if !writable {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
         self.verify_handle_mount(&path, &mount_point, mount_generation, true)?;
         self.write(&path, data).await
@@ -1014,14 +1010,14 @@ impl Namespace {
         handle: HandleId,
         data: &[u8],
         expected_version_hex: Option<&str>,
-    ) -> Result<Option<String>, VfsError> {
+    ) -> Result<Option<String>, FsError> {
         self.ensure_valid()?;
         let (path, mount_point, mount_generation, writable) = {
             let handles = self
                 .handles
                 .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+            let entry = handles.get(&handle).ok_or(FsError::NotFound)?;
             (
                 entry.path.clone(),
                 entry.mount_point.clone(),
@@ -1030,22 +1026,19 @@ impl Namespace {
             )
         };
         if !writable {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
         self.verify_handle_mount(&path, &mount_point, mount_generation, true)?;
         self.write_cas(&path, data, expected_version_hex).await
     }
 
-    pub fn close_handle(&self, handle: HandleId) -> Result<(), VfsError> {
+    pub fn close_handle(&self, handle: HandleId) -> Result<(), FsError> {
         self.ensure_valid()?;
         let mut handles = self
             .handles
             .lock()
-            .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-        handles
-            .remove(&handle)
-            .map(|_| ())
-            .ok_or(VfsError::NotFound)
+            .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+        handles.remove(&handle).map(|_| ()).ok_or(FsError::NotFound)
     }
 }
 
@@ -1061,10 +1054,10 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let ns = Namespace::new();
-            let dir1 = VfsPath::parse("/d1").unwrap();
-            let file = VfsPath::parse("/d1/note.txt").unwrap();
+            let dir1 = FsPath::parse("/d1").unwrap();
+            let file = FsPath::parse("/d1/note.txt").unwrap();
             let mem = Arc::new(MemoryBackend::new());
-            mem.write(&VfsPath::parse("/note.txt").unwrap(), b"hello")
+            mem.write(&FsPath::parse("/note.txt").unwrap(), b"hello")
                 .await
                 .unwrap();
 
@@ -1078,10 +1071,10 @@ mod tests {
 
             assert!(ns.unbind(&dir1).unwrap());
             assert!(ns.active_handle_mounts().unwrap().is_empty());
-            assert_eq!(ns.read_handle(handle).await.err(), Some(VfsError::NotFound));
+            assert_eq!(ns.read_handle(handle).await.err(), Some(FsError::NotFound));
             assert_eq!(
                 ns.write_handle(handle, b"stale").await.err(),
-                Some(VfsError::NotFound)
+                Some(FsError::NotFound)
             );
         });
     }
@@ -1096,46 +1089,41 @@ mod tests {
             let space_mem = Arc::new(MemoryBackend::new());
             let home_mem = Arc::new(MemoryBackend::new());
             space_mem
-                .write(&VfsPath::parse("/readme.md").unwrap(), b"hello")
+                .write(&FsPath::parse("/readme.md").unwrap(), b"hello")
                 .await
                 .unwrap();
             home_mem
-                .write(&VfsPath::parse("/secret.jsonl").unwrap(), b"private")
+                .write(&FsPath::parse("/secret.jsonl").unwrap(), b"private")
                 .await
                 .unwrap();
 
             parent
-                .bind(
-                    VfsPath::parse("/ctx/a").unwrap(),
-                    space_mem,
-                    true,
-                    "space:a",
-                )
+                .bind(FsPath::parse("/ctx/a").unwrap(), space_mem, true, "space:a")
                 .unwrap();
             parent
-                .bind(VfsPath::parse("/home").unwrap(), home_mem, true, "home")
+                .bind(FsPath::parse("/home").unwrap(), home_mem, true, "home")
                 .unwrap();
 
             let child = parent.fork().unwrap();
-            assert!(child.unbind(&VfsPath::parse("/home").unwrap()).unwrap());
+            assert!(child.unbind(&FsPath::parse("/home").unwrap()).unwrap());
 
             // Child can no longer see /home, while parent retains full access.
             assert_eq!(
                 child
-                    .read(&VfsPath::parse("/home/secret.jsonl").unwrap())
+                    .read(&FsPath::parse("/home/secret.jsonl").unwrap())
                     .await,
-                Err(VfsError::NotFound)
+                Err(FsError::NotFound)
             );
             assert_eq!(
                 child
-                    .read(&VfsPath::parse("/ctx/a/readme.md").unwrap())
+                    .read(&FsPath::parse("/ctx/a/readme.md").unwrap())
                     .await
                     .unwrap(),
                 b"hello"
             );
             assert_eq!(
                 parent
-                    .read(&VfsPath::parse("/home/secret.jsonl").unwrap())
+                    .read(&FsPath::parse("/home/secret.jsonl").unwrap())
                     .await
                     .unwrap(),
                 b"private"
@@ -1145,13 +1133,13 @@ mod tests {
             child.invalidate();
             assert_eq!(
                 child
-                    .read(&VfsPath::parse("/ctx/a/readme.md").unwrap())
+                    .read(&FsPath::parse("/ctx/a/readme.md").unwrap())
                     .await,
-                Err(VfsError::SessionInvalidated)
+                Err(FsError::SessionInvalidated)
             );
             assert_eq!(
                 parent
-                    .read(&VfsPath::parse("/ctx/a/readme.md").unwrap())
+                    .read(&FsPath::parse("/ctx/a/readme.md").unwrap())
                     .await
                     .unwrap(),
                 b"hello"
@@ -1171,49 +1159,49 @@ mod tests {
             let var_mem = Arc::new(MemoryBackend::new());
 
             for dir in ["/config", "/sessions", "/scratch"] {
-                home_mem.mkdir(&VfsPath::parse(dir).unwrap()).await.unwrap();
+                home_mem.mkdir(&FsPath::parse(dir).unwrap()).await.unwrap();
             }
             for dir in ["/config", "/scratch"] {
-                var_mem.mkdir(&VfsPath::parse(dir).unwrap()).await.unwrap();
+                var_mem.mkdir(&FsPath::parse(dir).unwrap()).await.unwrap();
             }
 
             home_mem
                 .write(
-                    &VfsPath::parse("/config/providers.json").unwrap(),
+                    &FsPath::parse("/config/providers.json").unwrap(),
                     b"{\"apiKey\":\"sk-top-secret\"}",
                 )
                 .await
                 .unwrap();
             home_mem
                 .write(
-                    &VfsPath::parse("/sessions/s1.jsonl").unwrap(),
+                    &FsPath::parse("/sessions/s1.jsonl").unwrap(),
                     b"private-history",
                 )
                 .await
                 .unwrap();
             home_mem
-                .write(&VfsPath::parse("/scratch/note.txt").unwrap(), b"scratch-ok")
+                .write(&FsPath::parse("/scratch/note.txt").unwrap(), b"scratch-ok")
                 .await
                 .unwrap();
             open_mem
-                .write(&VfsPath::parse("/readme.md").unwrap(), b"open-ok")
+                .write(&FsPath::parse("/readme.md").unwrap(), b"open-ok")
                 .await
                 .unwrap();
             var_mem
                 .write(
-                    &VfsPath::parse("/config/mcp.json").unwrap(),
+                    &FsPath::parse("/config/mcp.json").unwrap(),
                     b"bearer-secret",
                 )
                 .await
                 .unwrap();
             var_mem
-                .write(&VfsPath::parse("/scratch/tmp.txt").unwrap(), b"var-ok")
+                .write(&FsPath::parse("/scratch/tmp.txt").unwrap(), b"var-ok")
                 .await
                 .unwrap();
 
             parent
                 .bind(
-                    VfsPath::parse("/spaces/personal/data/.config/agent").unwrap(),
+                    FsPath::parse("/spaces/personal/data/.config/agent").unwrap(),
                     home_mem,
                     true,
                     "home",
@@ -1221,34 +1209,34 @@ mod tests {
                 .unwrap();
             parent
                 .bind(
-                    VfsPath::parse("/open/ws1").unwrap(),
+                    FsPath::parse("/open/ws1").unwrap(),
                     open_mem,
                     true,
                     "handle:ws1",
                 )
                 .unwrap();
             parent
-                .bind(VfsPath::parse("/var").unwrap(), var_mem, true, "var")
+                .bind(FsPath::parse("/var").unwrap(), var_mem, true, "var")
                 .unwrap();
 
             let allowed = vec![
-                VfsPath::parse("/open").unwrap(),
-                VfsPath::parse("/var/scratch").unwrap(),
-                VfsPath::parse("/spaces/personal/data/.config/agent/scratch").unwrap(),
+                FsPath::parse("/open").unwrap(),
+                FsPath::parse("/var/scratch").unwrap(),
+                FsPath::parse("/spaces/personal/data/.config/agent/scratch").unwrap(),
             ];
             let scoped = parent.fork_scoped(&allowed).unwrap();
 
             // Allowed roots remain readable and writable.
             assert_eq!(
                 scoped
-                    .read(&VfsPath::parse("/open/ws1/readme.md").unwrap())
+                    .read(&FsPath::parse("/open/ws1/readme.md").unwrap())
                     .await
                     .unwrap(),
                 b"open-ok"
             );
             assert_eq!(
                 scoped
-                    .read(&VfsPath::parse("/var/scratch/tmp.txt").unwrap())
+                    .read(&FsPath::parse("/var/scratch/tmp.txt").unwrap())
                     .await
                     .unwrap(),
                 b"var-ok"
@@ -1256,7 +1244,7 @@ mod tests {
             assert_eq!(
                 scoped
                     .read(
-                        &VfsPath::parse("/spaces/personal/data/.config/agent/scratch/note.txt")
+                        &FsPath::parse("/spaces/personal/data/.config/agent/scratch/note.txt")
                             .unwrap()
                     )
                     .await
@@ -1265,7 +1253,7 @@ mod tests {
             );
             scoped
                 .write(
-                    &VfsPath::parse("/spaces/personal/data/.config/agent/scratch/out.txt").unwrap(),
+                    &FsPath::parse("/spaces/personal/data/.config/agent/scratch/out.txt").unwrap(),
                     b"written",
                 )
                 .await
@@ -1279,21 +1267,21 @@ mod tests {
                 "/var/config/mcp.json",
                 "/var/config",
             ] {
-                let p = VfsPath::parse(hidden).unwrap();
-                assert_eq!(scoped.stat(&p).await.err(), Some(VfsError::NotFound));
-                assert_eq!(scoped.read(&p).await.err(), Some(VfsError::NotFound));
+                let p = FsPath::parse(hidden).unwrap();
+                assert_eq!(scoped.stat(&p).await.err(), Some(FsError::NotFound));
+                assert_eq!(scoped.read(&p).await.err(), Some(FsError::NotFound));
             }
 
             // Virtual ancestor directory listings expose ONLY the explicitly scoped subtrees.
             let agent_entries = scoped
-                .readdir(&VfsPath::parse("/spaces/personal/data/.config/agent").unwrap())
+                .readdir(&FsPath::parse("/spaces/personal/data/.config/agent").unwrap())
                 .await
                 .unwrap();
             let agent_names: Vec<&str> = agent_entries.iter().map(|e| e.name.as_str()).collect();
             assert_eq!(agent_names, vec!["scratch"]);
 
             let var_entries = scoped
-                .readdir(&VfsPath::parse("/var").unwrap())
+                .readdir(&FsPath::parse("/var").unwrap())
                 .await
                 .unwrap();
             let var_names: Vec<&str> = var_entries.iter().map(|e| e.name.as_str()).collect();
@@ -1303,7 +1291,7 @@ mod tests {
             parent.invalidate();
             assert_eq!(
                 parent.fork_scoped(&allowed).err(),
-                Some(VfsError::SessionInvalidated)
+                Some(FsError::SessionInvalidated)
             );
         });
     }

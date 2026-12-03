@@ -6,13 +6,13 @@ use std::time::Duration;
 use bashkit::terminal::{Terminal, TerminalSize, TerminalStatus};
 use bashkit::{Bash, BashBuilder, ExecutionLimits, PosixFs};
 use serde::{Deserialize, Serialize};
-use space_vfs::{Namespace, VfsPath};
+use space_fs::{FsPath, Namespace};
 
 use crate::builtins::AppCopyBuiltin;
+use crate::fs_adapter::SpaceNamespaceBackend;
 use crate::permission_fs::{
     FsPermissionHook, PermissionFsBackend, ShellFsPolicy, ShellFsPolicyHandle,
 };
-use crate::vfs_adapter::SpaceNamespaceBackend;
 
 const DEFAULT_MAX_COMMANDS: usize = 50_000;
 const DEFAULT_MAX_LOOP_ITERATIONS: usize = 250_000;
@@ -24,7 +24,7 @@ pub struct ShellOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
-    pub cwd: VfsPath,
+    pub cwd: FsPath,
 }
 
 /// Non-zero terminal grid dimensions (eliminates degenerate 0-row or 0-column PTYs).
@@ -92,13 +92,13 @@ pub struct TerminalCommandRecord {
     pub exit_code: i32,
 }
 
-pub fn build_space_bash(ns: Arc<Namespace>, initial_cwd: Option<&VfsPath>) -> BashBuilder {
+pub fn build_space_bash(ns: Arc<Namespace>, initial_cwd: Option<&FsPath>) -> BashBuilder {
     build_space_bash_with_policy(ns, initial_cwd, ShellFsPolicyHandle::read_write())
 }
 
 pub fn build_space_bash_with_policy(
     ns: Arc<Namespace>,
-    initial_cwd: Option<&VfsPath>,
+    initial_cwd: Option<&FsPath>,
     policy: ShellFsPolicyHandle,
 ) -> BashBuilder {
     build_space_bash_with_policy_and_hook(ns, initial_cwd, policy, None)
@@ -106,7 +106,7 @@ pub fn build_space_bash_with_policy(
 
 pub fn build_space_bash_with_policy_and_hook(
     ns: Arc<Namespace>,
-    initial_cwd: Option<&VfsPath>,
+    initial_cwd: Option<&FsPath>,
     policy: ShellFsPolicyHandle,
     hook: Option<Arc<dyn FsPermissionHook>>,
 ) -> BashBuilder {
@@ -148,7 +148,7 @@ pub struct ShellSession {
     bash: Bash,
     ns: Arc<Namespace>,
     policy: ShellFsPolicyHandle,
-    cwd: VfsPath,
+    cwd: FsPath,
 }
 
 impl ShellSession {
@@ -163,11 +163,11 @@ impl ShellSession {
             bash,
             ns,
             policy,
-            cwd: VfsPath::root(),
+            cwd: FsPath::root(),
         }
     }
 
-    pub fn cwd(&self) -> &VfsPath {
+    pub fn cwd(&self) -> &FsPath {
         &self.cwd
     }
 
@@ -179,21 +179,21 @@ impl ShellSession {
         self.policy.get()
     }
 
-    pub async fn execute(&mut self, cwd_override: Option<&VfsPath>, script: &str) -> ShellOutput {
+    pub async fn execute(&mut self, cwd_override: Option<&FsPath>, script: &str) -> ShellOutput {
         self.execute_with_policy(cwd_override, script, self.policy.get())
             .await
     }
 
     pub async fn execute_with_policy(
         &mut self,
-        cwd_override: Option<&VfsPath>,
+        cwd_override: Option<&FsPath>,
         script: &str,
         policy: ShellFsPolicy,
     ) -> ShellOutput {
         if self.ns.is_invalidated() {
             return ShellOutput {
                 stdout: String::new(),
-                stderr: "vfs session invalidated\n".to_owned(),
+                stderr: "fs session invalidated\n".to_owned(),
                 exit_code: 1,
                 cwd: self.cwd.clone(),
             };
@@ -232,7 +232,7 @@ impl ShellSession {
             Ok(res) => {
                 if let Some(env) = res.final_env
                     && let Some(pwd) = env.get("PWD")
-                    && let Ok(parsed) = VfsPath::parse(pwd)
+                    && let Ok(parsed) = FsPath::parse(pwd)
                 {
                     self.cwd = parsed;
                 }
@@ -259,11 +259,7 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub fn new(
-        ns: Arc<Namespace>,
-        initial_cwd: Option<&VfsPath>,
-        dims: TerminalDimensions,
-    ) -> Self {
+    pub fn new(ns: Arc<Namespace>, initial_cwd: Option<&FsPath>, dims: TerminalDimensions) -> Self {
         let builder = build_space_bash(Arc::clone(&ns), initial_cwd);
         let term = Terminal::with_size(
             builder,

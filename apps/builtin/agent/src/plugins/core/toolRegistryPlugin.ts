@@ -82,7 +82,7 @@ function shouldEmitRepeatReminder(streak: number): boolean {
  * and nested `codemode` sandbox invocations.
  */
 export function createToolRegistryPlugin(
-  vfs?: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeText">,
+  fs?: Pick<SpaceKernelApi["fs"], "mkdir" | "writeText">,
 ): Plugin {
   return {
     id: "core:tools",
@@ -262,7 +262,7 @@ export function createToolRegistryPlugin(
         // 5) SpillPolicy for oversized outputs
         if (spec.spillPolicy !== "never") {
           const spilled = await applyToolOutputSpillPolicy({
-            vfs,
+            fs,
             threadId: ctx.threadId,
             toolCallId: callId,
             toolName: spec.name,

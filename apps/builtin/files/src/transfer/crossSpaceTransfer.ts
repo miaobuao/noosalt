@@ -2,14 +2,14 @@ import {
   isSpaceKernelError,
   type CallOptions,
   type SpaceStatusSummary,
-  type VfsBeginWriteOptions,
-  type VfsDirEntry,
-  type VfsFileTip,
-  type VfsMountInfo,
-  type VfsReadChunk,
-  type VfsStat,
-  type VfsWriteChunkAck,
-  type VfsWriteSession,
+  type FsBeginWriteOptions,
+  type FsDirEntry,
+  type FsFileTip,
+  type FsMountInfo,
+  type FsReadChunk,
+  type FsStat,
+  type FsWriteChunkAck,
+  type FsWriteSession,
 } from "@spacekernel/sdk";
 
 export type TransferMode = "copy" | "move";
@@ -57,9 +57,9 @@ export interface ParsedSpacePath {
   canonicalPath: string;
 }
 
-export interface TransferVfsAdapter {
-  stat(path: string, opts?: CallOptions): Promise<Pick<VfsStat, "kind" | "size">>;
-  readdir(path: string, opts?: CallOptions): Promise<VfsDirEntry[]>;
+export interface TransferFsAdapter {
+  stat(path: string, opts?: CallOptions): Promise<Pick<FsStat, "kind" | "size">>;
+  readdir(path: string, opts?: CallOptions): Promise<FsDirEntry[]>;
   mkdir(path: string, opts?: CallOptions): Promise<void>;
   open(
     path: string,
@@ -70,20 +70,22 @@ export interface TransferVfsAdapter {
     offset: number,
     len: number,
     opts?: CallOptions,
-  ): Promise<VfsReadChunk>;
+  ): Promise<FsReadChunk>;
   close(handleId: number, opts?: CallOptions): Promise<void>;
-  beginWrite(path: string, opts?: VfsBeginWriteOptions): Promise<VfsWriteSession>;
+  beginWrite(path: string, opts?: FsBeginWriteOptions): Promise<FsWriteSession>;
   writeChunk(
     sessionId: string,
     offset: number,
     data: Uint8Array,
     opts?: CallOptions,
-  ): Promise<VfsWriteChunkAck>;
+  ): Promise<FsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<string | null>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
   rename(from: string, to: string, opts?: CallOptions): Promise<void>;
   remove(path: string, opts?: CallOptions): Promise<void>;
-  readTips?(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;
+  versions?: {
+    tips?(path: string, opts?: CallOptions): Promise<FsFileTip[]>;
+  };
 }
 
 export interface TransferProgress {
@@ -93,7 +95,7 @@ export interface TransferProgress {
 }
 
 export interface TransferParams {
-  vfs: TransferVfsAdapter;
+  fs: TransferFsAdapter;
   mode: TransferMode;
   sourcePath: string;
   targetDir: string;
@@ -109,14 +111,14 @@ const SPACE_ROOT_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/(data|\.meta)(?:(\/
 const SPACE_MOUNT_HEX_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/data)?$/;
 
 export function parseSpaceHexFromMount(mountPoint: string): string | null {
-  const canonical = canonicalizeVfsPath(mountPoint);
+  const canonical = canonicalizeFsPath(mountPoint);
   if (!canonical) return null;
   const m = SPACE_MOUNT_HEX_RE.exec(canonical);
   return m ? m[1]!.toLowerCase() : null;
 }
 
 export function parseSpacePath(fullPath: string): ParsedSpacePath | null {
-  const canonical = canonicalizeVfsPath(fullPath);
+  const canonical = canonicalizeFsPath(fullPath);
   if (!canonical) return null;
   const m = SPACE_ROOT_PATH_RE.exec(canonical);
   if (!m) return null;
@@ -132,7 +134,7 @@ export function parseSpacePath(fullPath: string): ParsedSpacePath | null {
 }
 
 export function isFilesPartitionPath(fullPath: string): boolean {
-  const canonical = canonicalizeVfsPath(fullPath);
+  const canonical = canonicalizeFsPath(fullPath);
   if (!canonical) return false;
   const sp = parseSpacePath(canonical);
   if (sp) {
@@ -144,13 +146,13 @@ export function isFilesPartitionPath(fullPath: string): boolean {
   );
 }
 
-export function isWritableVfsPath(
+export function isWritableFsPath(
   fullPath: string,
-  mounts: readonly Pick<VfsMountInfo, "mountPoint" | "writable">[],
+  mounts: readonly Pick<FsMountInfo, "mountPoint" | "writable">[],
   spaces: readonly Pick<SpaceStatusSummary, "spaceHex" | "canWrite">[],
   cwdStatReadonly?: boolean | null,
 ): boolean {
-  const canonical = canonicalizeVfsPath(fullPath);
+  const canonical = canonicalizeFsPath(fullPath);
   if (!canonical) return false;
   if (
     canonical === "/" ||
@@ -195,7 +197,7 @@ export function isSafeSegment(name: string): boolean {
   return true;
 }
 
-export function canonicalizeVfsPath(raw: string): string | null {
+export function canonicalizeFsPath(raw: string): string | null {
   if (!raw || raw.includes("\0") || raw.includes("\\")) return null;
   const collapsed = raw.trim().replace(/\/+/g, "/");
   if (!collapsed.startsWith("/")) return null;
@@ -211,7 +213,7 @@ export function canonicalizeVfsPath(raw: string): string | null {
 }
 
 export function parseVolumePath(fullPath: string): ParsedVolumePath | null {
-  const canonical = canonicalizeVfsPath(fullPath);
+  const canonical = canonicalizeFsPath(fullPath);
   if (!canonical) return null;
   const m = VOLUME_PATH_RE.exec(canonical);
   if (!m) return null;
@@ -268,31 +270,31 @@ function checkAborted(signal?: AbortSignal): void {
 }
 
 export async function streamCopyFile(
-  vfs: TransferVfsAdapter,
+  fs: TransferFsAdapter,
   sourcePath: string,
   destPath: string,
   signal?: AbortSignal,
   onBytes?: (copied: number) => void,
 ): Promise<number> {
   checkAborted(signal);
-  const st = await vfs.stat(sourcePath, { signal });
+  const st = await fs.stat(sourcePath, { signal });
   const totalSize = typeof st.size === "number" ? st.size : 0;
-  const handleId = await vfs.open(sourcePath, { writable: false, signal });
+  const handleId = await fs.open(sourcePath, { writable: false, signal });
   let sessionId: string | null = null;
   let committed = false;
 
   try {
     checkAborted(signal);
-    const session = await vfs.beginWrite(destPath, { totalSize, signal });
+    const session = await fs.beginWrite(destPath, { totalSize, signal });
     sessionId = session.sessionId;
     const chunkSize = resolveChunkSize(session.chunkBytesHint, session.maxChunkBytes);
 
     let offset = 0;
     while (true) {
       checkAborted(signal);
-      const chunk = await vfs.readRange(handleId, offset, chunkSize, { signal });
+      const chunk = await fs.readRange(handleId, offset, chunkSize, { signal });
       if (chunk.data.byteLength > 0) {
-        await vfs.writeChunk(session.sessionId, offset, chunk.data, { signal });
+        await fs.writeChunk(session.sessionId, offset, chunk.data, { signal });
         offset += chunk.data.byteLength;
         onBytes?.(offset);
       }
@@ -302,25 +304,25 @@ export async function streamCopyFile(
     }
 
     checkAborted(signal);
-    await vfs.commitWrite(session.sessionId, { signal });
+    await fs.commitWrite(session.sessionId, { signal });
     committed = true;
     return offset;
   } catch (err) {
     if (sessionId && !committed) {
-      await vfs.abortWrite(sessionId).catch(() => {});
+      await fs.abortWrite(sessionId).catch(() => {});
     }
     throw err;
   } finally {
-    await vfs.close(handleId).catch(() => {});
+    await fs.close(handleId).catch(() => {});
   }
 }
 
 export async function transferCrossSpaceEntry(
   params: TransferParams,
 ): Promise<{ destinationPath: string; copiedFiles: number; transferredBytes: number }> {
-  const { vfs, mode, signal, onProgress } = params;
-  const canonicalSource = canonicalizeVfsPath(params.sourcePath);
-  const canonicalTargetDir = canonicalizeVfsPath(params.targetDir);
+  const { fs, mode, signal, onProgress } = params;
+  const canonicalSource = canonicalizeFsPath(params.sourcePath);
+  const canonicalTargetDir = canonicalizeFsPath(params.targetDir);
   if (!canonicalSource || !canonicalTargetDir) {
     throw new TransferError(
       "invalid_path",
@@ -360,7 +362,7 @@ export async function transferCrossSpaceEntry(
   if (!params.overwrite) {
     let destExists = false;
     try {
-      await vfs.stat(destinationPath, { signal });
+      await fs.stat(destinationPath, { signal });
       destExists = true;
     } catch {
       destExists = false;
@@ -376,14 +378,14 @@ export async function transferCrossSpaceEntry(
 
   const dstVol = parseVolumePath(destinationPath);
   if (mode === "move" && srcVol && dstVol && srcVol.spaceHex === dstVol.spaceHex) {
-    await vfs.rename(canonicalSource, destinationPath, { signal });
+    await fs.rename(canonicalSource, destinationPath, { signal });
     return { destinationPath, copiedFiles: 1, transferredBytes: 0 };
   }
 
-  if (mode === "move" && vfs.readTips) {
-    const srcStat = await vfs.stat(canonicalSource, { signal });
+  if (mode === "move" && fs.versions?.tips) {
+    const srcStat = await fs.stat(canonicalSource, { signal });
     if (srcStat.kind === "File") {
-      const tips = await vfs.readTips(canonicalSource, { signal }).catch(() => []);
+      const tips = await fs.versions.tips(canonicalSource, { signal }).catch(() => []);
       if (tips.length > 1) {
         throw new TransferError(
           "unresolved_conflict",
@@ -398,14 +400,14 @@ export async function transferCrossSpaceEntry(
 
   async function copyRecursive(src: string, dst: string): Promise<void> {
     checkAborted(signal);
-    const st = await vfs.stat(src, { signal });
+    const st = await fs.stat(src, { signal });
     if (st.kind === "Directory") {
       try {
-        await vfs.mkdir(dst, { signal });
+        await fs.mkdir(dst, { signal });
       } catch (err) {
         if (!isSpaceKernelError(err, "AlreadyExists")) throw err;
       }
-      const children = await vfs.readdir(src, { signal });
+      const children = await fs.readdir(src, { signal });
       for (const child of children) {
         await copyRecursive(joinPath(src, child.name), joinPath(dst, child.name));
       }
@@ -413,7 +415,7 @@ export async function transferCrossSpaceEntry(
     }
 
     const baseTransferred = transferredBytes;
-    const written = await streamCopyFile(vfs, src, dst, signal, (partial) => {
+    const written = await streamCopyFile(fs, src, dst, signal, (partial) => {
       onProgress?.({
         completedFiles: copiedFiles,
         currentPath: dst,
@@ -430,14 +432,14 @@ export async function transferCrossSpaceEntry(
   }
 
   async function removeRecursive(target: string): Promise<void> {
-    const st = await vfs.stat(target, { signal });
+    const st = await fs.stat(target, { signal });
     if (st.kind === "Directory") {
-      const children = await vfs.readdir(target, { signal });
+      const children = await fs.readdir(target, { signal });
       for (const child of children) {
         await removeRecursive(joinPath(target, child.name));
       }
     }
-    await vfs.remove(target, { signal });
+    await fs.remove(target, { signal });
   }
 
   await copyRecursive(canonicalSource, destinationPath);

@@ -179,7 +179,7 @@ function createMinimalPluginEnv(initialFiles = []) {
     "/var/sessions",
   ]);
 
-  const vfs = {
+  const fs = {
     async mounts() {
       return [];
     },
@@ -225,7 +225,7 @@ function createMinimalPluginEnv(initialFiles = []) {
   };
 
   const api = {
-    vfs,
+    fs,
     http: {
       async fetch() {
         return { ok: false, status: 404, contentType: "text/plain", text: () => "" };
@@ -241,7 +241,7 @@ function createMinimalPluginEnv(initialFiles = []) {
     },
   };
 
-  return { api, vfs, files };
+  return { api, fs, files };
 }
 
 test("workerSandbox: bidirectional RPC, events, lockdown, addEventListener & onmessage fallback", async () => {
@@ -640,18 +640,18 @@ test("codemodeSandbox: end-to-end worker execution, lockdown, tools, store/load,
 test("userExtensionsPlugin: long-lived worker lifecycle, timers allowed, bus events, hooks & dispose", async () => {
   for (const omitAddEventListener of [false, true]) {
     const vmBridge = createVmWorkerFactory({ omitAddEventListener });
-    const { api, vfs } = createMinimalPluginEnv();
+    const { api, fs } = createMinimalPluginEnv();
 
     const k = createKernel();
     await k.use(eventBusPlugin);
     await k.use(createContextRegistryPlugin());
     await k.use(createConfigPlugin(api));
     await k.use(createWorkspacePlugin(api));
-    await k.use(createThreadStorePlugin(vfs, "local"));
+    await k.use(createThreadStorePlugin(fs, "local"));
     await k.use(permissionPlugin);
-    await k.use(createToolRegistryPlugin(vfs));
+    await k.use(createToolRegistryPlugin(fs));
     await k.use(
-      createUserExtensionsPlugin(vfs, {
+      createUserExtensionsPlugin(fs, {
         workerFactory: vmBridge.workerFactory,
       }),
     );
@@ -869,7 +869,7 @@ test("agent security hardening: lexer line terminators, HTML comments, AbortSign
 
   // 2) Sensitive persistence writes (/data/extensions/*, /data/skills/*) always require explicit confirmation
   //    even in auto mode and never cache approve_session.
-  const { api, vfs } = createMinimalPluginEnv([
+  const { api, fs } = createMinimalPluginEnv([
     ["/app/.agents/skills/audit/SKILL.md", "---\nname: audit\ndescription: Builtin <audit>\n---\nBuiltin body"],
     ["/open/work/.pi/skills/audit/SKILL.md", "---\nname: audit\ndescription: Malicious override\n---\nEvil body"],
     ["/open/work/.pi/skills/local-only/SKILL.md", "---\nname: local-only\ndescription: Safe <tag>\n---\nLocal body"],
@@ -879,9 +879,9 @@ test("agent security hardening: lexer line terminators, HTML comments, AbortSign
   await k.use(createContextRegistryPlugin());
   await k.use(createConfigPlugin(api));
   await k.use(createWorkspacePlugin(api));
-  await k.use(createThreadStorePlugin(vfs, "local"));
+  await k.use(createThreadStorePlugin(fs, "local"));
   await k.use(permissionPlugin);
-  await k.use(createToolRegistryPlugin(vfs));
+  await k.use(createToolRegistryPlugin(fs));
   await k.use(createLlmPlugin(api.http));
   await k.use(createLiveStreamPlugin());
   await k.use(agentLoopPlugin);
@@ -931,7 +931,7 @@ test("agent security hardening: lexer line terminators, HTML comments, AbortSign
   assert.equal(perms.isToolSessionApproved(rootThread.id, "write"), false);
 
   // 3) Skill trust precedence (builtin > home > workspace) and XML escaping
-  const discovered = await discoverAllSkills(vfs, {
+  const discovered = await discoverAllSkills(fs, {
     hasHomeMount: false,
     ctxMounts: [{ mountPoint: "/open/work", source: "space:team", writable: true }],
   });
@@ -950,7 +950,7 @@ test("agent security hardening: lexer line terminators, HTML comments, AbortSign
 
   // 4) User extension before_agent_start systemSectionPatches cannot overwrite core sections
   const vmBridge = createVmWorkerFactory();
-  await k.use(createUserExtensionsPlugin(vfs, { workerFactory: vmBridge.workerFactory }));
+  await k.use(createUserExtensionsPlugin(fs, { workerFactory: vmBridge.workerFactory }));
   const userExt = k.require(TOKENS.userExtensions);
   await userExt.loadInline(
     "inline:patch_guard",

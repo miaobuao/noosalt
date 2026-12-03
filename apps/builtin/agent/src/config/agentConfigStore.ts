@@ -1,9 +1,9 @@
 /**
- * Self-contained E2EE Agent configuration store backed directly by Space Kernel VFS
+ * Self-contained E2EE Agent configuration store backed directly by Space Kernel FS
  * (`/data/config/providers.json` & `/data/config/mcp.json` in Personal Space,
  * falling back to `/var/config/` when `/data` is unavailable).
  *
- * Uses `vfs.readTips` + `vfs.mergeWrite` for deterministic multi-device merge
+ * Uses `fs.readTips` + `fs.mergeWrite` for deterministic multi-device merge
  * (last-writer-wins per record id by `updatedAtMs` + tombstone preservation).
  */
 import {
@@ -473,12 +473,12 @@ const configUnknownFields = new Map<string, Record<string, unknown>>();
 async function loadMergedConfigItems<
   T extends { id: string; updatedAtMs: number },
 >(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   path: string,
   useTips: boolean,
 ): Promise<StoredSyncRecord<T>[]> {
   const res = await readMergedSpaceFile<VersionedConfigDoc<StoredSyncRecord<T>>>({
-    vfs,
+    fs,
     path,
     useTips,
     parse: parseConfigDoc<T>,
@@ -498,14 +498,14 @@ async function loadMergedConfigItems<
 async function saveMergedConfigItems<
   T extends { id: string; updatedAtMs: number },
 >(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   dir: string,
   path: string,
   useTips: boolean,
   items: StoredSyncRecord<T>[],
 ): Promise<StoredSyncRecord<T>[]> {
   const res = await writeMergedSpaceFile<VersionedConfigDoc<StoredSyncRecord<T>>>({
-    vfs,
+    fs,
     dir,
     path,
     useTips,
@@ -525,12 +525,12 @@ async function saveMergedConfigItems<
 }
 
 export async function loadProviders(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   hasHomeMount: boolean,
 ): Promise<LlmProviderProfile[]> {
   const dir = configRoot(hasHomeMount);
   const all = await loadMergedConfigItems<LlmProviderProfile>(
-    vfs,
+    fs,
     `${dir}/providers.json`,
     hasHomeMount,
   );
@@ -538,14 +538,14 @@ export async function loadProviders(
 }
 
 export async function upsertProvider(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   hasHomeMount: boolean,
   profile: LlmProviderProfile,
 ): Promise<LlmProviderProfile[]> {
   const dir = configRoot(hasHomeMount);
   const path = `${dir}/providers.json`;
   const existing = await loadMergedConfigItems<LlmProviderProfile>(
-    vfs,
+    fs,
     path,
     hasHomeMount,
   );
@@ -558,19 +558,19 @@ export async function upsertProvider(
     { schema_version: 1, items: existing },
     { schema_version: 1, items: [updated] },
   ]);
-  const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
+  const saved = await saveMergedConfigItems(fs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function deleteProvider(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   hasHomeMount: boolean,
   id: string,
 ): Promise<LlmProviderProfile[]> {
   const dir = configRoot(hasHomeMount);
   const path = `${dir}/providers.json`;
   const existing = await loadMergedConfigItems<LlmProviderProfile>(
-    vfs,
+    fs,
     path,
     hasHomeMount,
   );
@@ -583,17 +583,17 @@ export async function deleteProvider(
     { schema_version: 1, items: existing },
     { schema_version: 1, items: [tombstone] },
   ]);
-  const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
+  const saved = await saveMergedConfigItems(fs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function loadMcpServers(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   hasHomeMount: boolean,
 ): Promise<McpServerProfile[]> {
   const dir = configRoot(hasHomeMount);
   const all = await loadMergedConfigItems<McpServerProfile>(
-    vfs,
+    fs,
     `${dir}/mcp.json`,
     hasHomeMount,
   );
@@ -601,14 +601,14 @@ export async function loadMcpServers(
 }
 
 export async function upsertMcpServer(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   hasHomeMount: boolean,
   server: McpServerProfile,
 ): Promise<McpServerProfile[]> {
   const dir = configRoot(hasHomeMount);
   const path = `${dir}/mcp.json`;
   const existing = await loadMergedConfigItems<McpServerProfile>(
-    vfs,
+    fs,
     path,
     hasHomeMount,
   );
@@ -627,19 +627,19 @@ export async function upsertMcpServer(
     { schema_version: 1, items: existing },
     { schema_version: 1, items: [updated] },
   ]);
-  const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
+  const saved = await saveMergedConfigItems(fs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 
 export async function deleteMcpServer(
-  vfs: SpaceKernelApi["vfs"],
+  fs: SpaceKernelApi["fs"],
   hasHomeMount: boolean,
   id: string,
 ): Promise<McpServerProfile[]> {
   const dir = configRoot(hasHomeMount);
   const path = `${dir}/mcp.json`;
   const existing = await loadMergedConfigItems<McpServerProfile>(
-    vfs,
+    fs,
     path,
     hasHomeMount,
   );
@@ -652,7 +652,7 @@ export async function deleteMcpServer(
     { schema_version: 1, items: existing },
     { schema_version: 1, items: [tombstone] },
   ]);
-  const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
+  const saved = await saveMergedConfigItems(fs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
 }
 

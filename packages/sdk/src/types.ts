@@ -11,9 +11,9 @@ export type PackageInstallStatus =
   | "NotInstalled"
   | "Installed"
   | "UpdateAvailable";
-export type VfsNodeKind = "File" | "Directory" | "AppendLog";
-export type VfsLogReadDirection = "Forward" | "Backward";
-export type VfsMountMode = "ro" | "rw";
+export type FsNodeKind = "File" | "Directory" | "AppendLog";
+export type FsLogReadDirection = "Forward" | "Backward";
+export type FsMountMode = "ro" | "rw";
 export type SpaceBinding =
   | { kind: "all" }
   | { kind: "selected"; spaceHexes: string[] };
@@ -44,15 +44,15 @@ export type KernelContract =
 
 export type SpaceAppCapabilityGrant =
   | {
-      id: "vfs:mount";
+      id: "fs:mount";
       arguments?: {
         path?: string;
-        mode?: VfsMountMode;
+        mode?: FsMountMode;
       };
       reason?: LocalizedText;
     }
   | {
-      id: "vfs:local";
+      id: "fs:local";
       reason: LocalizedText;
     }
   | {
@@ -75,7 +75,7 @@ export type SpaceAppCapabilityGrant =
       reason: LocalizedText;
     };
 
-export interface VfsLogEventBase {
+export interface FsLogEventBase {
   subkeyOwnerHex: string;
   subkeyNonceHex: string;
   subkeyIdHex: string;
@@ -86,26 +86,26 @@ export interface VfsLogEventBase {
   hasConflict: boolean;
 }
 
-export type VfsLogEvent =
-  | (VfsLogEventBase & { redacted: true; body?: undefined })
-  | (VfsLogEventBase & { redacted: false; body: Uint8Array });
+export type FsLogEvent =
+  | (FsLogEventBase & { redacted: true; body?: undefined })
+  | (FsLogEventBase & { redacted: false; body: Uint8Array });
 
-export interface VfsLogReadPage {
-  events: VfsLogEvent[];
+export interface FsLogReadPage {
+  events: FsLogEvent[];
   nextCursor: string | null;
 }
 
-export interface VfsCreateLogOptions extends CallOptions {
+export interface FsCreateLogOptions extends CallOptions {
   flags?: number;
 }
 
-export interface VfsReadLogOptions extends CallOptions {
+export interface FsReadLogOptions extends CallOptions {
   cursor?: string | null;
   limit?: number;
-  direction?: VfsLogReadDirection;
+  direction?: FsLogReadDirection;
 }
 
-export type VfsLogMutationOp =
+export type FsLogMutationOp =
   | { kind: "Edit"; body: Uint8Array | string }
   | { kind: "Redact" };
 
@@ -134,11 +134,11 @@ export interface DomainInviteDeliveryResult {
   deliveryStatus: "Pending" | "CustodianStored" | "Delivered";
 }
 
-export interface VfsWatchOptions extends CallOptions {
+export interface FsWatchOptions extends CallOptions {
   recursive?: boolean;
 }
 
-export interface VfsWatchEvent {
+export interface FsWatchEvent {
   watchId: string;
   path: string;
   lagged: boolean;
@@ -792,7 +792,7 @@ export interface HttpFetchResponse {
   json: <T = unknown>() => T;
 }
 
-export interface VfsMountInfo {
+export interface FsMountInfo {
   mountPoint: string;
   writable: boolean;
   source: string;
@@ -876,7 +876,7 @@ export interface LaunchedProcessBase {
   launchType: LaunchType;
   treeHashHex: string;
   entryPath: string;
-  mounts: VfsMountInfo[];
+  mounts: FsMountInfo[];
   capabilities: string[];
   httpHosts?: string[];
 }
@@ -908,7 +908,7 @@ export interface WmTargetUpdatedEvent {
 export interface WmMountsUpdatedEvent {
   kind: "mounts-updated";
   pid: number;
-  mounts: VfsMountInfo[];
+  mounts: FsMountInfo[];
 }
 
 export interface WmNavigateBackEvent {
@@ -932,73 +932,73 @@ export interface ProcessSummary {
   activeTarget: OpenTarget | null;
 }
 
-export type VfsWritePolicy =
+export type FsWritePolicy =
   | "managers_only"
   | "author_only"
   | "domain_editors"
   | `group:${string}`;
 
-export interface VfsMkdirOptions extends CallOptions {
-  writePolicy?: VfsWritePolicy;
+export interface FsMkdirOptions extends CallOptions {
+  writePolicy?: FsWritePolicy;
 }
 
-export interface VfsWriteOptions extends CallOptions {
-  writePolicy?: VfsWritePolicy;
+export interface FsWriteOptions extends CallOptions {
+  writePolicy?: FsWritePolicy;
 }
 
-interface VfsDirEntryBase {
+interface FsDirEntryBase {
   name: string;
   size: number;
   readonly: boolean;
   resourceHex?: string | null;
   entryHex?: string | null;
-  writePolicy?: VfsWritePolicy | null;
+  writePolicy?: FsWritePolicy | null;
   creatorUserHex?: string | null;
 }
 
-export type VfsDirEntry =
-  | (VfsDirEntryBase & { kind: "File" })
-  | (VfsDirEntryBase & { kind: "Directory" })
-  | (VfsDirEntryBase & { kind: "AppendLog" });
+export type FsDirEntry =
+  | (FsDirEntryBase & { kind: "File" })
+  | (FsDirEntryBase & { kind: "Directory" })
+  | (FsDirEntryBase & { kind: "AppendLog" });
 
-interface VfsStatBase {
+interface FsStatBase {
   path: string;
   size: number;
   readonly: boolean;
   resourceHex?: string | null;
   entryHex?: string | null;
-  writePolicy?: VfsWritePolicy | null;
+  writePolicy?: FsWritePolicy | null;
   creatorUserHex?: string | null;
 }
 
-export type VfsStat =
-  | (VfsStatBase & { kind: "File"; versionHex?: string | null })
-  | (VfsStatBase & { kind: "Directory" })
-  | (VfsStatBase & { kind: "AppendLog"; versionHex?: string | null });
+export type FsStat =
+  | (FsStatBase & { kind: "File"; versionHex?: string | null })
+  | (FsStatBase & { kind: "Directory" })
+  | (FsStatBase & { kind: "AppendLog"; versionHex?: string | null });
 
-export interface VfsReadChunk {
+export interface FsReadChunk {
   data: Uint8Array;
   totalSize: number;
   eof: boolean;
 }
 
-export interface VfsFileTip {
+export interface FsFileTip {
   versionHex: string;
   size: number;
 }
 
-export interface VfsBeginWriteOptions extends CallOptions {
+export interface FsBeginWriteOptions extends CallOptions {
   expectedVersionHex?: string | null;
   totalSize?: number | null;
 }
 
-export interface VfsWriteSession {
+export interface FsWriteSession {
   sessionId: string;
   maxChunkBytes: number;
   chunkBytesHint: number;
 }
 
-export interface VfsWriteChunkAck {
+export interface FsWriteChunkAck {
   sessionId: string;
   receivedBytes: number;
 }
@@ -1126,14 +1126,14 @@ export type SysOpenResult =
   | { status: "no_handler"; mime: string; targetName: string }
   | { status: "cancelled" };
 
-export interface VfsCopyStreamOptions extends CallOptions {
+export interface FsCopyStreamOptions extends CallOptions {
   chunkBytes?: number;
   expectedVersionHex?: string | null;
   totalSize?: number | null;
   onProgress?: (transferredBytes: number, totalBytes: number | null) => void;
 }
 
-export interface VfsCopyStreamResult {
+export interface FsCopyStreamResult {
   bytesCopied: number;
   versionHex: string | null;
 }
@@ -1517,7 +1517,7 @@ export interface PartialSessionMeta {
   name?: string;
   iconDataUrl?: string | null;
   kind?: ProcessKind;
-  mounts?: VfsMountInfo[];
+  mounts?: FsMountInfo[];
   capabilities?: string[];
   launchTarget?: OpenTarget | null;
   env?: Partial<AppEnv>;
@@ -1534,7 +1534,7 @@ export interface SessionMeta {
   name?: string;
   iconDataUrl?: string | null;
   kind?: ProcessKind;
-  mounts: VfsMountInfo[];
+  mounts: FsMountInfo[];
   capabilities: string[];
   launchTarget: OpenTarget | null;
   env: AppEnv;
@@ -1552,7 +1552,7 @@ export interface SpawnProcessOptions extends CallOptions {
 export interface ShellExecOptions extends CallOptions {
   readOnly?: boolean;
   /**
-   * Optional list of VFS subtree roots visible to this shell invocation.
+   * Optional list of FS subtree roots visible to this shell invocation.
    * When provided, the kernel forks a strictly scoped child namespace containing
    * only mounts at or sliced beneath these roots; sibling paths outside these
    * roots do not exist in the shell namespace.
@@ -1606,16 +1606,16 @@ export interface SpaceKernelApi {
       opts?: CallOptions,
     ) => Promise<() => Promise<void>>;
   };
-  vfs: {
-    stat: (path: string, opts?: CallOptions) => Promise<VfsStat>;
-    readdir: (path: string, opts?: CallOptions) => Promise<VfsDirEntry[]>;
+  fs: {
+    stat: (path: string, opts?: CallOptions) => Promise<FsStat>;
+    readdir: (path: string, opts?: CallOptions) => Promise<FsDirEntry[]>;
     readText: (path: string, opts?: CallOptions) => Promise<string>;
     readBytes: (path: string, opts?: CallOptions) => Promise<Uint8Array>;
-    writeText: (path: string, text: string, opts?: VfsWriteOptions) => Promise<void>;
+    writeText: (path: string, text: string, opts?: FsWriteOptions) => Promise<void>;
     writeBytes: (
       path: string,
       bytes: Uint8Array,
-      opts?: VfsWriteOptions,
+      opts?: FsWriteOptions,
     ) => Promise<void>;
     open: (
       path: string,
@@ -1626,76 +1626,80 @@ export interface SpaceKernelApi {
       offset: number,
       len: number,
       opts?: CallOptions,
-    ) => Promise<VfsReadChunk>;
+    ) => Promise<FsReadChunk>;
     /**
      * Returns a host-local HTTP 206 streaming URL backed by an open read-only
      * `handleId` on Native hosts, or `null` on Web hosts (where streaming uses
-     * `readRange`). Calling `vfs.close(handleId)` immediately revokes the URL.
+     * `readRange`). Calling `fs.close(handleId)` immediately revokes the URL.
      */
     getReadUrl: (handleId: number, opts?: CallOptions) => Promise<string | null>;
-    writeCas: (
-      path: string,
-      content: Uint8Array | string,
-      expectedVersionHex: string | null,
-      opts?: CallOptions,
-    ) => Promise<string | null>;
-    beginWrite: (path: string, opts?: VfsBeginWriteOptions) => Promise<VfsWriteSession>;
+    beginWrite: (path: string, opts?: FsBeginWriteOptions) => Promise<FsWriteSession>;
     writeChunk: (
       sessionId: string,
       offset: number,
       data: Uint8Array,
       opts?: CallOptions,
-    ) => Promise<VfsWriteChunkAck>;
+    ) => Promise<FsWriteChunkAck>;
     commitWrite: (sessionId: string, opts?: CallOptions) => Promise<string | null>;
     abortWrite: (sessionId: string, opts?: CallOptions) => Promise<void>;
     copyStream: (
       srcPath: string,
       dstPath: string,
-      opts?: VfsCopyStreamOptions,
-    ) => Promise<VfsCopyStreamResult>;
+      opts?: FsCopyStreamOptions,
+    ) => Promise<FsCopyStreamResult>;
     close: (handleId: number, opts?: CallOptions) => Promise<void>;
-    readTips: (path: string, opts?: CallOptions) => Promise<VfsFileTip[]>;
-    readVersionBytes: (
-      path: string,
-      versionHex: string,
-      opts?: CallOptions,
-    ) => Promise<Uint8Array>;
-    readVersionText: (
-      path: string,
-      versionHex: string,
-      opts?: CallOptions,
-    ) => Promise<string>;
-    mergeWrite: (
-      path: string,
-      parentVersionHexes: string[],
-      content: Uint8Array | string,
-      opts?: CallOptions,
-    ) => Promise<string | null>;
-    mkdir: (path: string, opts?: VfsMkdirOptions) => Promise<void>;
+    mkdir: (path: string, opts?: FsMkdirOptions) => Promise<void>;
     remove: (path: string, opts?: CallOptions) => Promise<void>;
     rename: (from: string, to: string, opts?: CallOptions) => Promise<void>;
-    mounts: (opts?: CallOptions) => Promise<VfsMountInfo[]>;
-    history: (path: string, opts?: CallOptions) => Promise<FileVersion[]>;
-    createLog: (path: string, opts?: VfsCreateLogOptions) => Promise<void>;
-    appendLog: (
-      path: string,
-      content: Uint8Array | string,
-      opts?: CallOptions,
-    ) => Promise<VfsLogEvent>;
-    mutateLog: (
-      path: string,
-      ownerHex: string,
-      nonceHex: string,
-      parentRecordHexes: string[],
-      op: VfsLogMutationOp,
-      opts?: CallOptions,
-    ) => Promise<string>;
-    readLog: (path: string, opts?: VfsReadLogOptions) => Promise<VfsLogReadPage>;
+    mounts: (opts?: CallOptions) => Promise<FsMountInfo[]>;
     watch: (
       path: string,
-      onChange: (ev: VfsWatchEvent) => void,
-      opts?: VfsWatchOptions,
+      onChange: (ev: FsWatchEvent) => void,
+      opts?: FsWatchOptions,
     ) => Promise<() => Promise<void>>;
+    versions: {
+      list: (path: string, opts?: CallOptions) => Promise<FileVersion[]>;
+      tips: (path: string, opts?: CallOptions) => Promise<FsFileTip[]>;
+      readBytes: (
+        path: string,
+        versionHex: string,
+        opts?: CallOptions,
+      ) => Promise<Uint8Array>;
+      readText: (
+        path: string,
+        versionHex: string,
+        opts?: CallOptions,
+      ) => Promise<string>;
+      writeCas: (
+        path: string,
+        content: Uint8Array | string,
+        expectedVersionHex: string | null,
+        opts?: CallOptions,
+      ) => Promise<string | null>;
+      merge: (
+        path: string,
+        parentVersionHexes: string[],
+        content: Uint8Array | string,
+        opts?: CallOptions,
+      ) => Promise<string | null>;
+    };
+    log: {
+      create: (path: string, opts?: FsCreateLogOptions) => Promise<void>;
+      append: (
+        path: string,
+        content: Uint8Array | string,
+        opts?: CallOptions,
+      ) => Promise<FsLogEvent>;
+      mutate: (
+        path: string,
+        ownerHex: string,
+        nonceHex: string,
+        parentRecordHexes: string[],
+        op: FsLogMutationOp,
+        opts?: CallOptions,
+      ) => Promise<string>;
+      read: (path: string, opts?: FsReadLogOptions) => Promise<FsLogReadPage>;
+    };
   };
   sys: {
     open: (
@@ -1829,14 +1833,14 @@ export interface SpaceKernelApi {
       offset: number,
       len: number,
       opts?: CallOptions,
-    ) => Promise<VfsReadChunk>;
+    ) => Promise<FsReadChunk>;
     setAssetBytes: (
       slot: string,
       fileName: string,
       bytes: Uint8Array,
       opts?: CallOptions,
     ) => Promise<HostAssetSnapshot>;
-    commitAssetFromVfs: (
+    commitAssetFromFs: (
       slot: string,
       path: string,
       opts?: CallOptions,

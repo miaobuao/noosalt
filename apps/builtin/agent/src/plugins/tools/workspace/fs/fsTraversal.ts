@@ -33,7 +33,7 @@ export function compileGlobMatcher(rawPattern: string): {
  * `/(data|var)/scratch/<dir>/...` root exist before writing a nested file.
  */
 export async function ensureParentDirs(
-  vfs: Pick<SpaceKernelApi["vfs"], "mkdir">,
+  fs: Pick<SpaceKernelApi["fs"], "mkdir">,
   targetPath: string,
 ): Promise<void> {
   const parts = targetPath.split("/").filter(Boolean);
@@ -47,7 +47,7 @@ export async function ensureParentDirs(
   for (let i = startIdx; i < parts.length - 1; i += 1) {
     current = `${current}/${parts[i]}`;
     try {
-      await vfs.mkdir(current);
+      await fs.mkdir(current);
     } catch {
       // Directory already exists or mount is read-only (writeText surfaces error)
     }

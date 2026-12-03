@@ -16,7 +16,7 @@ import {
   type BindingEntry,
   type PackageSummary,
   type SpaceStatusSummary,
-  type VfsDirEntry,
+  type FsDirEntry,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import {
@@ -273,7 +273,7 @@ export function App() {
     discovered: PackageSummary[];
     writableHexes: string[];
   }> {
-    const mounts = await spacekernel.vfs.mounts();
+    const mounts = await spacekernel.fs.mounts();
     const APP_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})\/data\/apps$/;
     const discovered: PackageSummary[] = [];
     const writableHexes: string[] = [];
@@ -284,9 +284,9 @@ export function App() {
       if (mount.writable) {
         writableHexes.push(sourceSpaceHex);
       }
-      let entries: VfsDirEntry[] = [];
+      let entries: FsDirEntry[] = [];
       try {
-        entries = await spacekernel.vfs.readdir(mount.mountPoint);
+        entries = await spacekernel.fs.readdir(mount.mountPoint);
       } catch {
         continue;
       }
@@ -302,9 +302,9 @@ export function App() {
         }
       }
     }
-    let bundledEntries: VfsDirEntry[] = [];
+    let bundledEntries: FsDirEntry[] = [];
     try {
-      bundledEntries = await spacekernel.vfs.readdir("/sys/apps");
+      bundledEntries = await spacekernel.fs.readdir("/sys/apps");
     } catch {
       bundledEntries = [];
     }
@@ -353,7 +353,7 @@ export function App() {
         spaceList.find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
         "";
       if (pHex) try {
-        const syncRes = await loadAndReconcileStoreSync(spacekernel.vfs, pHex);
+        const syncRes = await loadAndReconcileStoreSync(spacekernel.fs, pHex);
         if (gen !== refreshGen) return;
         const recon = computeCrossDeviceReconciliation({
           localInstalled: installed || [],
@@ -362,7 +362,7 @@ export function App() {
         });
         setRemoteOnlyKeys(recon.remoteOnlyKeys);
         if (recon.localBindingsToExport.length > 0) {
-          await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) => {
+          await mutateStoreSyncDocument(spacekernel.fs, pHex, (doc) => {
             let next = doc;
             for (const b of recon.localBindingsToExport) {
               next = recordDefaultBindingInDoc(next, {
@@ -497,7 +497,7 @@ export function App() {
       refreshAll().catch(() => {});
       const personalHex = (readyMeta?.personalSpaceHex ?? spacekernel.info().personalSpaceHex ?? "").trim();
       if (personalHex) {
-        void spacekernel.vfs
+        void spacekernel.fs
           .watch(
             `/spaces/${personalHex}/data/.config/app-store`,
             () => {
@@ -515,7 +515,7 @@ export function App() {
     if (list.length === 0) return;
     const ac = new AbortController();
     for (const sp of list) {
-      void spacekernel.vfs
+      void spacekernel.fs
         .watch(
           `/spaces/${sp.spaceHex}/data/apps`,
           () => {
@@ -537,7 +537,7 @@ export function App() {
     const dirName = segments[segments.length - 1] || pkg.appId;
     await runAction(async () => {
       setNoticeMsg(null);
-      await publishPackageBetweenSpaces(spacekernel.vfs, {
+      await publishPackageBetweenSpaces(spacekernel.fs, {
         sourceSpaceHex: pkg.sourceSpaceHex!,
         sourceDirName: dirName,
         targetSpaceHex,
@@ -615,7 +615,7 @@ export function App() {
       );
       const pHex = personalSpaceHex();
       if (pHex) {
-        await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
+        await mutateStoreSyncDocument(spacekernel.fs, pHex, (doc) =>
           recordUninstalledInDoc(doc, id, sourceSpaceHex),
         ).catch(() => {});
       }
@@ -643,7 +643,7 @@ export function App() {
         );
         const pHex = personalSpaceHex();
         if (pHex) {
-          await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
+          await mutateStoreSyncDocument(spacekernel.fs, pHex, (doc) =>
             recordInstalledInDoc(doc, {
               appId: id,
               sourceSpaceHex,
@@ -1018,7 +1018,7 @@ export function App() {
               await spacekernel.bindings.clear(scope, matchKind, key);
               const pHex = personalSpaceHex();
               if (scope === "Global" && pHex) {
-                await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
+                await mutateStoreSyncDocument(spacekernel.fs, pHex, (doc) =>
                   recordDefaultClearedInDoc(doc, matchKind, key),
                 ).catch(() => {});
               }

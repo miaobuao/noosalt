@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import type { VfsMountInfo } from "@spacekernel/sdk";
+import type { FsMountInfo } from "@spacekernel/sdk";
 import {
   Dialog,
   FolderIcon,
@@ -42,7 +42,7 @@ export interface WorkspaceModalSubmitPayload {
 
 export function WorkspaceModal(props: {
   state: WorkspaceModalState;
-  liveMounts: VfsMountInfo[];
+  liveMounts: FsMountInfo[];
   hasScratchMount: boolean;
   t: () => AgentMessages;
   onClose: () => void;

@@ -2,12 +2,12 @@ import {
   isSpaceKernelError,
   spacekernel,
   type CallOptions,
-  type VfsBeginWriteOptions,
-  type VfsDirEntry,
-  type VfsReadChunk,
-  type VfsStat,
-  type VfsWriteChunkAck,
-  type VfsWriteSession,
+  type FsBeginWriteOptions,
+  type FsDirEntry,
+  type FsReadChunk,
+  type FsStat,
+  type FsWriteChunkAck,
+  type FsWriteSession,
 } from "@spacekernel/sdk";
 
 export type UploadPhase =
@@ -97,32 +97,32 @@ export interface UploadConflictInfo {
 export type UploadSource =
   | { kind: "file"; relativePath: string; file: File }
   | { kind: "bytes"; relativePath: string; bytes: Uint8Array }
-  | { kind: "vfs"; relativePath: string; sourcePath: string; size: number };
+  | { kind: "fs"; relativePath: string; sourcePath: string; size: number };
 
 export interface UploadRunnerMessages {
   dirConflictWithFile: string;
   fileConflictWithDir: string;
 }
 
-export interface UploadVfsAdapter {
+export interface UploadFsAdapter {
   mkdir(path: string, opts?: CallOptions): Promise<void>;
-  stat(path: string, opts?: CallOptions): Promise<Pick<VfsStat, "kind"> & { size?: number }>;
-  readdir(path: string, opts?: CallOptions): Promise<VfsDirEntry[]>;
+  stat(path: string, opts?: CallOptions): Promise<Pick<FsStat, "kind"> & { size?: number }>;
+  readdir(path: string, opts?: CallOptions): Promise<FsDirEntry[]>;
   open?(path: string, opts?: { writable?: boolean; signal?: AbortSignal }): Promise<number>;
   readRange?(
     handleId: number,
     offset: number,
     len: number,
     opts?: CallOptions,
-  ): Promise<VfsReadChunk>;
+  ): Promise<FsReadChunk>;
   close?(handleId: number, opts?: CallOptions): Promise<void>;
-  beginWrite(path: string, opts?: VfsBeginWriteOptions): Promise<VfsWriteSession>;
+  beginWrite(path: string, opts?: FsBeginWriteOptions): Promise<FsWriteSession>;
   writeChunk(
     sessionId: string,
     offset: number,
     data: Uint8Array,
     opts?: CallOptions,
-  ): Promise<VfsWriteChunkAck>;
+  ): Promise<FsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<string | null>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
 }
@@ -130,24 +130,24 @@ export interface UploadVfsAdapter {
 const MAX_WALK_DEPTH = 32;
 const MAX_WALK_ENTRIES = 20_000;
 
-export async function collectVfsDirectoryEntries(
-  vfs: Pick<UploadVfsAdapter, "readdir">,
+export async function collectFsDirectoryEntries(
+  fs: Pick<UploadFsAdapter, "readdir">,
   sourceRootPath: string,
   rootPrefix: string,
   signal: AbortSignal,
   onScanProgress?: (files: number, dirs: number) => void,
 ): Promise<{
   directories: string[];
-  files: Array<{ kind: "vfs"; relativePath: string; sourcePath: string; size: number }>;
+  files: Array<{ kind: "fs"; relativePath: string; sourcePath: string; size: number }>;
 }> {
   const directories: string[] = [];
-  const files: Array<{ kind: "vfs"; relativePath: string; sourcePath: string; size: number }> = [];
+  const files: Array<{ kind: "fs"; relativePath: string; sourcePath: string; size: number }> = [];
   const cleanPrefix = rootPrefix.replace(/^\/+|\/+$/g, "");
   if (cleanPrefix) {
     directories.push(cleanPrefix);
   }
-  const queue: Array<{ vfsPath: string; relDir: string; depth: number }> = [
-    { vfsPath: sourceRootPath, relDir: cleanPrefix, depth: 0 },
+  const queue: Array<{ fsPath: string; relDir: string; depth: number }> = [
+    { fsPath: sourceRootPath, relDir: cleanPrefix, depth: 0 },
   ];
 
   while (queue.length > 0) {
@@ -156,7 +156,7 @@ export async function collectVfsDirectoryEntries(
     }
     const cur = queue.shift()!;
     if (cur.depth > MAX_WALK_DEPTH) continue;
-    const entries = await vfs.readdir(cur.vfsPath, { signal });
+    const entries = await fs.readdir(cur.fsPath, { signal });
     for (const entry of entries) {
       if (signal.aborted) {
         throw createAbortError();
@@ -168,16 +168,16 @@ export async function collectVfsDirectoryEntries(
       if (files.length + directories.length >= MAX_WALK_ENTRIES) {
         break;
       }
-      const nextVfsPath = joinVfsPath(cur.vfsPath, entry.name);
+      const nextFsPath = joinFsPath(cur.fsPath, entry.name);
       const nextRel = cur.relDir ? `${cur.relDir}/${entry.name}` : entry.name;
       if (entry.kind === "Directory") {
         directories.push(nextRel);
-        queue.push({ vfsPath: nextVfsPath, relDir: nextRel, depth: cur.depth + 1 });
+        queue.push({ fsPath: nextFsPath, relDir: nextRel, depth: cur.depth + 1 });
       } else {
         files.push({
-          kind: "vfs",
+          kind: "fs",
           relativePath: nextRel,
-          sourcePath: nextVfsPath,
+          sourcePath: nextFsPath,
           size: Math.max(0, Number(entry.size ?? 0)),
         });
       }
@@ -192,17 +192,17 @@ export interface RunUploadBatchParams {
   targetDir: string;
   directories: string[];
   files: UploadSource[];
-  initialTargetEntries?: VfsDirEntry[];
+  initialTargetEntries?: FsDirEntry[];
   signal: AbortSignal;
   messages: UploadRunnerMessages;
   resolveConflict: (info: UploadConflictInfo) => Promise<ConflictResolution>;
   onProgress: (patch: UploadBatchPatch) => void;
   onShouldRefresh?: () => void;
   formatError?: (err: unknown) => string;
-  vfs?: UploadVfsAdapter;
+  fs?: UploadFsAdapter;
 }
 
-export function joinVfsPath(base: string, rel: string): string {
+export function joinFsPath(base: string, rel: string): string {
   const cleanBase = base === "/" ? "" : base.replace(/\/+$/, "");
   const cleanRel = rel.replace(/^\/+/, "");
   if (!cleanRel) return cleanBase || "/";
@@ -298,7 +298,7 @@ function uploadSourceSize(item: UploadSource): number {
 }
 
 async function streamUploadItem(
-  vfs: UploadVfsAdapter,
+  fs: UploadFsAdapter,
   destPath: string,
   item: UploadSource,
   signal: AbortSignal,
@@ -307,16 +307,16 @@ async function streamUploadItem(
   if (signal.aborted) {
     throw createAbortError();
   }
-  if (item.kind === "vfs") {
-    if (!vfs.open || !vfs.readRange || !vfs.close) {
-      throw new Error("streaming VFS read adapter is required for VFS source copy");
+  if (item.kind === "fs") {
+    if (!fs.open || !fs.readRange || !fs.close) {
+      throw new Error("streaming FS read adapter is required for FS source copy");
     }
     let expectedSize = uploadSourceSize(item);
-    const readHandle = await vfs.open(item.sourcePath, { writable: false, signal });
+    const readHandle = await fs.open(item.sourcePath, { writable: false, signal });
     let sessionId: string | null = null;
     let committed = false;
     try {
-      const session = await vfs.beginWrite(destPath, {
+      const session = await fs.beginWrite(destPath, {
         totalSize: expectedSize,
         signal,
       });
@@ -330,7 +330,7 @@ async function streamUploadItem(
         if (signal.aborted) {
           throw createAbortError();
         }
-        const chunk = await vfs.readRange(readHandle, offset, chunkSize, { signal });
+        const chunk = await fs.readRange(readHandle, offset, chunkSize, { signal });
         if (typeof chunk.totalSize === "number" && chunk.totalSize > expectedSize) {
           expectedSize = chunk.totalSize;
         }
@@ -338,7 +338,7 @@ async function streamUploadItem(
           if (signal.aborted) {
             throw createAbortError();
           }
-          await vfs.writeChunk(session.sessionId, offset, chunk.data, { signal });
+          await fs.writeChunk(session.sessionId, offset, chunk.data, { signal });
           offset += chunk.data.byteLength;
           onChunkProgress(offset, Math.max(expectedSize, offset));
         }
@@ -349,21 +349,21 @@ async function streamUploadItem(
       if (signal.aborted) {
         throw createAbortError();
       }
-      await vfs.commitWrite(session.sessionId, { signal });
+      await fs.commitWrite(session.sessionId, { signal });
       committed = true;
       return offset;
     } catch (err) {
       if (sessionId !== null && !committed) {
-        await vfs.abortWrite(sessionId).catch(() => {});
+        await fs.abortWrite(sessionId).catch(() => {});
       }
       throw err;
     } finally {
-      await vfs.close(readHandle).catch(() => {});
+      await fs.close(readHandle).catch(() => {});
     }
   }
 
   const totalSize = uploadSourceSize(item);
-  const session = await vfs.beginWrite(destPath, { totalSize, signal });
+  const session = await fs.beginWrite(destPath, { totalSize, signal });
   const chunkSize = resolveUploadChunkSize(
     session.chunkBytesHint,
     session.maxChunkBytes,
@@ -383,19 +383,19 @@ async function streamUploadItem(
       if (signal.aborted) {
         throw createAbortError();
       }
-      await vfs.writeChunk(session.sessionId, offset, chunk, { signal });
+      await fs.writeChunk(session.sessionId, offset, chunk, { signal });
       offset = end;
       onChunkProgress(offset, totalSize);
     }
     if (signal.aborted) {
       throw createAbortError();
     }
-    await vfs.commitWrite(session.sessionId, { signal });
+    await fs.commitWrite(session.sessionId, { signal });
     committed = true;
     return totalSize;
   } catch (err) {
     if (!committed) {
-      await vfs.abortWrite(session.sessionId).catch(() => {});
+      await fs.abortWrite(session.sessionId).catch(() => {});
     }
     throw err;
   }
@@ -444,7 +444,7 @@ export async function runUploadBatch(
   } = params;
   const toErrorMessage = (err: unknown): string =>
     formatError ? formatError(err) : err instanceof Error ? err.message : String(err);
-  const vfs: UploadVfsAdapter = params.vfs ?? spacekernel.vfs;
+  const fs: UploadFsAdapter = params.fs ?? spacekernel.fs;
 
   const orderedDirs = collectOrderedDirectories(params.directories, files);
   const emptyDirs = findEmptyDirectories(orderedDirs, files);
@@ -538,10 +538,10 @@ export async function runUploadBatch(
 
   const knownDirs = new Set<string>([targetDir]);
   const blockedRelPrefixes: string[] = [];
-  const dirEntryCache = new Map<string, Map<string, VfsDirEntry>>();
+  const dirEntryCache = new Map<string, Map<string, FsDirEntry>>();
 
   if (initialTargetEntries) {
-    const targetMap = new Map<string, VfsDirEntry>();
+    const targetMap = new Map<string, FsDirEntry>();
     for (const entry of initialTargetEntries) {
       targetMap.set(entry.name, entry);
     }
@@ -614,7 +614,7 @@ export async function runUploadBatch(
 
   const ensureDir = async (relDir: string): Promise<boolean> => {
     if (!relDir) return true;
-    const fullDir = joinVfsPath(targetDir, relDir);
+    const fullDir = joinFsPath(targetDir, relDir);
     if (knownDirs.has(fullDir)) return true;
     if (isRelBlocked(relDir)) return false;
 
@@ -625,7 +625,7 @@ export async function runUploadBatch(
     }
 
     try {
-      await vfs.mkdir(fullDir, { signal });
+      await fs.mkdir(fullDir, { signal });
       knownDirs.add(fullDir);
       dirEntryCache.set(fullDir, new Map());
       refreshPending = true;
@@ -637,7 +637,7 @@ export async function runUploadBatch(
       if (isCancelledError(err, signal)) throw err;
       if (isSpaceKernelError(err, "AlreadyExists")) {
         try {
-          const st = await vfs.stat(fullDir, { signal });
+          const st = await fs.stat(fullDir, { signal });
           if (st.kind === "Directory") {
             knownDirs.add(fullDir);
             if (trackedDirTaskId) {
@@ -660,12 +660,12 @@ export async function runUploadBatch(
 
   const getParentEntries = async (
     fullParentDir: string,
-  ): Promise<Map<string, VfsDirEntry>> => {
+  ): Promise<Map<string, FsDirEntry>> => {
     const cached = dirEntryCache.get(fullParentDir);
     if (cached) return cached;
-    const map = new Map<string, VfsDirEntry>();
+    const map = new Map<string, FsDirEntry>();
     try {
-      const list = await vfs.readdir(fullParentDir, { signal });
+      const list = await fs.readdir(fullParentDir, { signal });
       for (const entry of list) {
         map.set(entry.name, entry);
       }
@@ -708,9 +708,9 @@ export async function runUploadBatch(
       const relParent =
         slashIdx > 0 ? item.relativePath.slice(0, slashIdx) : "";
       const fileName = baseName(item.relativePath);
-      const destPath = joinVfsPath(targetDir, item.relativePath);
+      const destPath = joinFsPath(targetDir, item.relativePath);
       const fullParentDir = relParent
-        ? joinVfsPath(targetDir, relParent)
+        ? joinFsPath(targetDir, relParent)
         : targetDir;
 
       if (relParent && isRelBlocked(relParent)) {
@@ -789,7 +789,7 @@ export async function runUploadBatch(
 
       try {
         const uploadedSize = await streamUploadItem(
-          vfs,
+          fs,
           destPath,
           item,
           signal,

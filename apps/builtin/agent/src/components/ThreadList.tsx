@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
-import type { VfsMountInfo } from "@spacekernel/sdk";
+import type { FsMountInfo } from "@spacekernel/sdk";
 import {
   ChevronRightIcon,
   EditIcon,
@@ -40,7 +40,7 @@ export function ThreadList(props: {
   threads: ThreadRowItem[];
   workspaces?: AgentWorkspace[];
   activeWorkspaceId?: string;
-  liveMounts?: VfsMountInfo[];
+  liveMounts?: FsMountInfo[];
   currentThreadId: string;
   sideThreadId: string | null;
   runningThreadIds: Set<string>;

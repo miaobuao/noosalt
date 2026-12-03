@@ -169,7 +169,7 @@ function safeRevoke(revokeFn: (url: string) => void, url: string): void {
 }
 
 /**
- * Zero-trust bounded LRU loader for member avatars stored in VFS.
+ * Zero-trust bounded LRU loader for member avatars stored in FS.
  *
  * - Reads images exclusively through `api.media.readSafeImage` with strict avatar bounds.
  * - Verifies unsalted BLAKE3 `digest`, byte ceiling (`<= 512 KiB`), authoritative sniffed

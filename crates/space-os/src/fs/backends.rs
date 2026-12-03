@@ -1,5 +1,5 @@
-//! Concrete `space_vfs::VfsBackend` implementations backed strictly by [`FabricDataPlane`]
-//! and `crate::projectors` (`SpaceVfsBackend`, `SpaceResourceBackend`).
+//! Concrete `space_fs::FsBackend` implementations backed strictly by [`FabricDataPlane`]
+//! and `crate::projectors` (`SpaceFsBackend`, `SpaceResourceBackend`).
 //! Strictly isolated: MUST NOT import `crate::runtime_services`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,10 +17,10 @@ use peer_fabric::{
     SubkeyOriginQuery, SubkeyOriginSummary, TipsPageLimit, TipsQuery, TypeId, UserId, WireValue,
     WritePolicy,
 };
-use space_vfs::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
-    VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage,
-    VfsNodeKind, VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy, VfsWriteStream,
+use space_fs::{
+    FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogEventContent,
+    FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath,
+    FsReadChunk, FsSegment, FsStat, FsWritePolicy, FsWriteStream, ScopedFuture,
 };
 
 use crate::projectors::{
@@ -31,73 +31,73 @@ use crate::projectors::{
     file_content_len, project_dir, project_file, project_file_history, record_content_len,
 };
 
-pub fn map_fabric_err(err: FabricError) -> VfsError {
+pub fn map_fabric_err(err: FabricError) -> FsError {
     match err {
-        FabricError::Unauthorized => VfsError::PermissionDenied,
+        FabricError::Unauthorized => FsError::PermissionDenied,
         FabricError::Rejected(k) => match k {
             peer_fabric::KernelError::Unauthorized
             | peer_fabric::KernelError::SubkeyUnauthorized
-            | peer_fabric::KernelError::DeviceRetired => VfsError::PermissionDenied,
+            | peer_fabric::KernelError::DeviceRetired => FsError::PermissionDenied,
             peer_fabric::KernelError::UnknownDomain | peer_fabric::KernelError::UnknownObject => {
-                VfsError::NotFound
+                FsError::NotFound
             }
             peer_fabric::KernelError::MissingPhaseSecret
-            | peer_fabric::KernelError::MissingBlobChunk => VfsError::MissingObject,
-            other => VfsError::Backend(format!("{other:?}")),
+            | peer_fabric::KernelError::MissingBlobChunk => FsError::MissingObject,
+            other => FsError::Backend(format!("{other:?}")),
         },
         FabricError::RoutedToLocalWork(reason) => {
             map_fabric_err(FabricError::Rejected(reason.as_kernel_error()))
         }
         FabricError::Node(n) => match n {
-            peer_fabric::NodeError::Locked => VfsError::PermissionDenied,
+            peer_fabric::NodeError::Locked => FsError::PermissionDenied,
             peer_fabric::NodeError::Kernel(k) => map_fabric_err(FabricError::Rejected(k)),
             peer_fabric::NodeError::Hal(peer_fabric::HalError::VersionTooNew {
                 found,
                 supported,
-            }) => VfsError::VersionTooNew { found, supported },
-            other => VfsError::Backend(format!("{other:?}")),
+            }) => FsError::VersionTooNew { found, supported },
+            other => FsError::Backend(format!("{other:?}")),
         },
-        FabricError::Transport(s) => VfsError::Backend(s),
-        FabricError::VersionMismatch(_) => VfsError::Unsupported,
+        FabricError::Transport(s) => FsError::Backend(s),
+        FabricError::VersionMismatch(_) => FsError::Unsupported,
     }
 }
 
-pub fn base_policy_to_vfs(policy: BaseWritePolicy) -> VfsWritePolicy {
+pub fn base_policy_to_fs(policy: BaseWritePolicy) -> FsWritePolicy {
     match policy {
-        BaseWritePolicy::ManagersOnly => VfsWritePolicy::ManagersOnly,
-        BaseWritePolicy::AuthorOnly => VfsWritePolicy::AuthorOnly,
-        BaseWritePolicy::DomainEditors => VfsWritePolicy::DomainEditors,
-        BaseWritePolicy::Group(g) => VfsWritePolicy::Group(*g.as_bytes()),
+        BaseWritePolicy::ManagersOnly => FsWritePolicy::ManagersOnly,
+        BaseWritePolicy::AuthorOnly => FsWritePolicy::AuthorOnly,
+        BaseWritePolicy::DomainEditors => FsWritePolicy::DomainEditors,
+        BaseWritePolicy::Group(g) => FsWritePolicy::Group(*g.as_bytes()),
     }
 }
 
-pub fn vfs_policy_to_base(policy: VfsWritePolicy) -> BaseWritePolicy {
+pub fn fs_policy_to_base(policy: FsWritePolicy) -> BaseWritePolicy {
     match policy {
-        VfsWritePolicy::ManagersOnly => BaseWritePolicy::ManagersOnly,
-        VfsWritePolicy::AuthorOnly => BaseWritePolicy::AuthorOnly,
-        VfsWritePolicy::DomainEditors => BaseWritePolicy::DomainEditors,
-        VfsWritePolicy::Group(bytes) => BaseWritePolicy::Group(GroupId::from_bytes(bytes)),
+        FsWritePolicy::ManagersOnly => BaseWritePolicy::ManagersOnly,
+        FsWritePolicy::AuthorOnly => BaseWritePolicy::AuthorOnly,
+        FsWritePolicy::DomainEditors => BaseWritePolicy::DomainEditors,
+        FsWritePolicy::Group(bytes) => BaseWritePolicy::Group(GroupId::from_bytes(bytes)),
     }
 }
 
-pub fn node_kind_to_vfs(kind: NodeKind) -> VfsNodeKind {
+pub fn node_kind_to_fs(kind: NodeKind) -> FsNodeKind {
     match kind {
-        NodeKind::File => VfsNodeKind::File,
-        NodeKind::Dir => VfsNodeKind::Directory,
-        NodeKind::AppendLog => VfsNodeKind::AppendLog,
+        NodeKind::File => FsNodeKind::File,
+        NodeKind::Dir => FsNodeKind::Directory,
+        NodeKind::AppendLog => FsNodeKind::AppendLog,
     }
 }
 
-fn parse_record_id_hex(raw: &str) -> Result<RecordId, VfsError> {
-    RecordId::from_hex(raw).map_err(|_| VfsError::InvalidInput("invalid 32-byte record hex".into()))
+fn parse_record_id_hex(raw: &str) -> Result<RecordId, FsError> {
+    RecordId::from_hex(raw).map_err(|_| FsError::InvalidInput("invalid 32-byte record hex".into()))
 }
 
-fn map_log_event(ev: &LogEventView) -> VfsLogEvent {
+fn map_log_event(ev: &LogEventView) -> FsLogEvent {
     let content = match &ev.content {
-        LogEventContent::Active { body, .. } => VfsLogEventContent::Active(body.clone()),
-        LogEventContent::Redacted => VfsLogEventContent::Redacted,
+        LogEventContent::Active { body, .. } => FsLogEventContent::Active(body.clone()),
+        LogEventContent::Redacted => FsLogEventContent::Redacted,
     };
-    VfsLogEvent {
+    FsLogEvent {
         subkey_owner_hex: hex::encode(ev.event_subkey.owner_user.as_bytes()),
         subkey_nonce_hex: hex::encode(ev.event_subkey.nonce),
         subkey_id_hex: hex::encode(ev.subkey_id.as_bytes()),
@@ -118,17 +118,17 @@ fn encode_log_cursor(causal_height: u64, record_id: RecordId) -> String {
     format!("{causal_height:016x}:{}", hex::encode(record_id.as_bytes()))
 }
 
-fn parse_log_cursor(raw: &str) -> Result<ObjectRecordCursor, VfsError> {
+fn parse_log_cursor(raw: &str) -> Result<ObjectRecordCursor, FsError> {
     let Some((h_hex, r_hex)) = raw.split_once(':') else {
-        return Err(VfsError::InvalidInput("invalid log cursor format".into()));
+        return Err(FsError::InvalidInput("invalid log cursor format".into()));
     };
     if h_hex.len() != 16 {
-        return Err(VfsError::InvalidInput("invalid log cursor height".into()));
+        return Err(FsError::InvalidInput("invalid log cursor height".into()));
     }
     let causal_height = u64::from_str_radix(h_hex, 16)
-        .map_err(|_| VfsError::InvalidInput("invalid log cursor height".into()))?;
+        .map_err(|_| FsError::InvalidInput("invalid log cursor height".into()))?;
     let record_id = RecordId::from_hex(r_hex)
-        .map_err(|_| VfsError::InvalidInput("invalid log cursor record id".into()))?;
+        .map_err(|_| FsError::InvalidInput("invalid log cursor record id".into()))?;
     Ok(ObjectRecordCursor {
         causal_height,
         record_id,
@@ -163,7 +163,7 @@ impl SiblingOriginStream {
         fabric: &Arc<dyn FabricDataPlane>,
         direction: ScanDirection,
         batch_limit: ObjectRecordPageLimit,
-    ) -> Result<Option<SubkeyOriginSummary>, VfsError> {
+    ) -> Result<Option<SubkeyOriginSummary>, FsError> {
         if self.buffer.is_empty() && !self.exhausted {
             let page = fabric
                 .query_subkey_origins(SubkeyOriginQuery {
@@ -195,7 +195,7 @@ async fn project_log_subkey_incremental(
     domain: AccessDomainId,
     object: ObjectId,
     subkey_id: SubkeyId,
-) -> Result<Option<LogEventView>, VfsError> {
+) -> Result<Option<LogEventView>, FsError> {
     let mut reducer = LogSubkeyReducer::new(domain, object, subkey_id);
     let mut cursor = None;
     loop {
@@ -242,7 +242,7 @@ pub enum QuarantineReason {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuarantinedDirEntry {
     pub name: String,
-    pub kind: VfsNodeKind,
+    pub kind: FsNodeKind,
     pub target_object_hex: String,
     pub entry_subkey_owner_hex: String,
     pub entry_subkey_nonce_hex: String,
@@ -280,10 +280,10 @@ struct CachedProjection<T> {
 }
 
 impl<T> CachedProjection<T> {
-    fn write_policy(&self) -> Option<VfsWritePolicy> {
+    fn write_policy(&self) -> Option<FsWritePolicy> {
         self.genesis
             .as_ref()
-            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)))
+            .map(|(g, _)| base_policy_to_fs(extract_base_write_policy(g.write_policy)))
     }
 
     fn creator_user_hex(&self) -> Option<String> {
@@ -311,8 +311,8 @@ pub struct ResolvedObjectRef {
 #[derive(Debug)]
 enum StreamingWriteDestination {
     CreateNew {
-        path: VfsPath,
-        write_policy: Option<VfsWritePolicy>,
+        path: FsPath,
+        write_policy: Option<FsWritePolicy>,
         flags: NodeFlags,
     },
     UpdateExisting {
@@ -340,9 +340,9 @@ impl SpaceStreamingWriteTarget {
     }
 }
 
-/// `space_vfs::VfsBackend` bound to a single `AccessDomain` (root Space or managed child domain).
+/// `space_fs::FsBackend` bound to a single `AccessDomain` (root Space or managed child domain).
 #[derive(Clone)]
-pub struct SpaceVfsBackend {
+pub struct SpaceFsBackend {
     fabric: Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     explicit_root: Option<ObjectId>,
@@ -350,7 +350,7 @@ pub struct SpaceVfsBackend {
     cache: Arc<Mutex<ProjectionCache>>,
 }
 
-impl SpaceVfsBackend {
+impl SpaceFsBackend {
     pub fn new(
         fabric: Arc<dyn FabricDataPlane>,
         domain: AccessDomainId,
@@ -402,7 +402,7 @@ impl SpaceVfsBackend {
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> Result<Option<Vec<RecordId>>, VfsError> {
+    ) -> Result<Option<Vec<RecordId>>, FsError> {
         let page = self
             .fabric
             .read_tips(TipsQuery {
@@ -426,11 +426,11 @@ impl SpaceVfsBackend {
     ) -> Result<
         (
             Arc<DirProjection>,
-            Option<VfsWritePolicy>,
+            Option<FsWritePolicy>,
             Option<String>,
             Option<(ObjectGenesisV1, DomainControlId)>,
         ),
-        VfsError,
+        FsError,
     > {
         let exact_tips = self.fetch_exact_tips(domain, object).await?;
         if let Some(ref tips) = exact_tips
@@ -453,7 +453,7 @@ impl SpaceVfsBackend {
         let genesis = extract_object_genesis_with_phase(&recs);
         let write_policy = genesis
             .as_ref()
-            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+            .map(|(g, _)| base_policy_to_fs(extract_base_write_policy(g.write_policy)));
         let creator_user_hex = genesis
             .as_ref()
             .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
@@ -483,11 +483,11 @@ impl SpaceVfsBackend {
     ) -> Result<
         (
             Arc<FileProjection>,
-            Option<VfsWritePolicy>,
+            Option<FsWritePolicy>,
             Option<String>,
             Option<(ObjectGenesisV1, DomainControlId)>,
         ),
-        VfsError,
+        FsError,
     > {
         let exact_tips = self.fetch_exact_tips(domain, object).await?;
         if let Some(ref tips) = exact_tips
@@ -510,7 +510,7 @@ impl SpaceVfsBackend {
         let genesis = extract_object_genesis_with_phase(&recs);
         let write_policy = genesis
             .as_ref()
-            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+            .map(|(g, _)| base_policy_to_fs(extract_base_write_policy(g.write_policy)));
         let creator_user_hex = genesis
             .as_ref()
             .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
@@ -533,7 +533,7 @@ impl SpaceVfsBackend {
         Ok((proj, write_policy, creator_user_hex, genesis))
     }
 
-    async fn resolve_root_dir(&self) -> Result<ObjectId, VfsError> {
+    async fn resolve_root_dir(&self) -> Result<ObjectId, FsError> {
         if let Some(root) = self.explicit_root {
             return Ok(root);
         }
@@ -542,11 +542,11 @@ impl SpaceVfsBackend {
             .domain_info(self.domain)
             .await
             .map_err(map_fabric_err)?
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         info.domain_roots
             .first()
             .copied()
-            .ok_or(VfsError::MissingObject)
+            .ok_or(FsError::MissingObject)
     }
 
     async fn is_domain_readonly(&self, domain: AccessDomainId) -> bool {
@@ -563,13 +563,13 @@ impl SpaceVfsBackend {
         domain: AccessDomainId,
         object: ObjectId,
         _kind: NodeKind,
-    ) -> Result<Option<(ObjectGenesisV1, DomainControlId)>, VfsError> {
+    ) -> Result<Option<(ObjectGenesisV1, DomainControlId)>, FsError> {
         match self.fabric.get_object_head(domain, object).await {
             Ok(Some(head)) => Ok(Some((head.genesis, head.genesis_policy_phase))),
             Ok(None) => Ok(None),
             Err(err) => match map_fabric_err(err) {
                 // Partial replica missing the child object or its records MUST fail closed as missing genesis.
-                VfsError::NotFound | VfsError::MissingObject => Ok(None),
+                FsError::NotFound | FsError::MissingObject => Ok(None),
                 other => Err(other),
             },
         }
@@ -580,7 +580,7 @@ impl SpaceVfsBackend {
         parent_policy: Option<BaseWritePolicy>,
         entry: &DirEntryView,
         genesis_opt: Option<&(ObjectGenesisV1, DomainControlId)>,
-    ) -> Result<EntryVerdict, VfsError> {
+    ) -> Result<EntryVerdict, FsError> {
         if entry.target_domain != self.domain {
             return Ok(EntryVerdict::Forbidden);
         }
@@ -659,7 +659,7 @@ impl SpaceVfsBackend {
         &self,
         parent_policy: Option<BaseWritePolicy>,
         entry: &DirEntryView,
-    ) -> Result<EntryVerdict, VfsError> {
+    ) -> Result<EntryVerdict, FsError> {
         if entry.target_domain != self.domain {
             return Ok(EntryVerdict::Forbidden);
         }
@@ -676,7 +676,7 @@ impl SpaceVfsBackend {
         parent_obj: ObjectId,
         parent_recs: &[OpenedRecord],
         name: &DirEntryName,
-    ) -> Result<bool, VfsError> {
+    ) -> Result<bool, FsError> {
         let parent_policy =
             extract_object_genesis(parent_recs).map(|g| extract_base_write_policy(g.write_policy));
         let parent_proj = project_dir(parent_domain, parent_obj, parent_recs);
@@ -696,13 +696,13 @@ impl SpaceVfsBackend {
 
     async fn walk(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
     ) -> Result<
         (
             ResolvedObjectRef,
             Option<(AccessDomainId, ObjectId, DirEntryView)>,
         ),
-        VfsError,
+        FsError,
     > {
         let (primary, parent_info, _) = self.walk_with_siblings(path).await?;
         Ok((primary, parent_info))
@@ -710,14 +710,14 @@ impl SpaceVfsBackend {
 
     async fn walk_with_siblings(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
     ) -> Result<
         (
             ResolvedObjectRef,
             Option<(AccessDomainId, ObjectId, DirEntryView)>,
             Vec<ResolvedObjectRef>,
         ),
-        VfsError,
+        FsError,
     > {
         let mut cur_domain = self.domain;
         let mut cur_obj = self.resolve_root_dir().await?;
@@ -751,10 +751,10 @@ impl SpaceVfsBackend {
             for e in &root_proj.entries {
                 if matches!(
                     e.name.as_str(),
-                    crate::vfs::DATA_DIR_NAME | crate::vfs::META_DIR_NAME
+                    crate::fs::DATA_DIR_NAME | crate::fs::META_DIR_NAME
                 ) {
                     protected_top_level_roots.insert(e.target_object);
-                    if e.name.as_str() == crate::vfs::META_DIR_NAME {
+                    if e.name.as_str() == crate::fs::META_DIR_NAME {
                         meta_dir_root = Some(e.target_object);
                     }
                 }
@@ -771,10 +771,10 @@ impl SpaceVfsBackend {
 
         for seg in path.segments() {
             if cur_kind != NodeKind::Dir {
-                return Err(VfsError::NotADirectory);
+                return Err(FsError::NotADirectory);
             }
             let (proj, cur_policy, _, _) = self.load_dir_cached(cur_domain, cur_obj).await?;
-            let cur_base_policy = cur_policy.map(vfs_policy_to_base);
+            let cur_base_policy = cur_policy.map(fs_policy_to_base);
             let mut visible_matches: Vec<&DirEntryView> = Vec::new();
             for entry in &proj.entries {
                 if entry.name != seg {
@@ -782,25 +782,25 @@ impl SpaceVfsBackend {
                 }
                 // Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
                 if entry.target_domain != self.domain {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 // Reject directory cycles and links targeting DomainRoot.
                 if visited.contains(&entry.target_object)
                     || domain_roots.contains(&entry.target_object)
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 // Top-level structural roots (`data/`, `.meta/`) are reachable ONLY directly from DomainRoot.
                 if protected_top_level_roots.contains(&entry.target_object)
                     && !domain_roots.contains(&cur_obj)
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 // System `.meta/*` entries are reachable ONLY directly from `.meta/`.
                 if protected_meta_entries.contains(&entry.target_object)
                     && Some(cur_obj) != meta_dir_root
                 {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(FsError::PermissionDenied);
                 }
                 match self.classify_dir_entry(cur_base_policy, entry).await? {
                     EntryVerdict::Visible => {
@@ -812,12 +812,12 @@ impl SpaceVfsBackend {
                         continue;
                     }
                     EntryVerdict::Forbidden => {
-                        return Err(VfsError::PermissionDenied);
+                        return Err(FsError::PermissionDenied);
                     }
                 }
             }
             let (entry, step_siblings) = match visible_matches.len() {
-                0 => return Err(VfsError::NotFound),
+                0 => return Err(FsError::NotFound),
                 1 => (visible_matches[0].clone(), Vec::new()),
                 _ => {
                     if visible_matches.iter().all(|e| e.kind == NodeKind::Dir)
@@ -846,12 +846,12 @@ impl SpaceVfsBackend {
                             .collect();
                         (visible_matches[0].clone(), sibs)
                     } else {
-                        return Err(VfsError::Conflict);
+                        return Err(FsError::Conflict);
                     }
                 }
             };
             if !visited.insert(entry.target_object) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
 
             parent_info = Some((cur_domain, cur_obj, entry.clone()));
@@ -883,8 +883,8 @@ impl SpaceVfsBackend {
     /// invalid container policy, type mismatch, or missing genesis) for explicit cleanup.
     pub async fn list_quarantined_entries(
         &self,
-        path: &VfsPath,
-    ) -> Result<Vec<QuarantinedDirEntry>, VfsError> {
+        path: &FsPath,
+    ) -> Result<Vec<QuarantinedDirEntry>, FsError> {
         let local_role = self
             .fabric
             .domain_info(self.domain)
@@ -892,14 +892,14 @@ impl SpaceVfsBackend {
             .map_err(map_fabric_err)?
             .and_then(|i| i.local_role);
         if !matches!(local_role, Some(Role::Owner | Role::Manager)) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let (node, _) = self.walk(path).await?;
         if node.kind != NodeKind::Dir {
-            return Err(VfsError::NotADirectory);
+            return Err(FsError::NotADirectory);
         }
         let (proj, dir_policy, _, _) = self.load_dir_cached(node.domain, node.object).await?;
-        let parent_base = dir_policy.map(vfs_policy_to_base);
+        let parent_base = dir_policy.map(fs_policy_to_base);
         let mut out = Vec::new();
         for entry in &proj.entries {
             if entry.target_domain != self.domain {
@@ -910,7 +910,7 @@ impl SpaceVfsBackend {
             {
                 out.push(QuarantinedDirEntry {
                     name: entry.name.as_str().to_owned(),
-                    kind: node_kind_to_vfs(entry.kind),
+                    kind: node_kind_to_fs(entry.kind),
                     target_object_hex: hex::encode(entry.target_object.as_bytes()),
                     entry_subkey_owner_hex: hex::encode(entry.entry_subkey.owner_user.as_bytes()),
                     entry_subkey_nonce_hex: hex::encode(entry.entry_subkey.nonce),
@@ -937,19 +937,19 @@ impl SpaceVfsBackend {
         subkey: Option<SubkeyClaimV1>,
         payload: RecordPayloadV1,
         retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
-    ) -> Result<RecordId, VfsError> {
+    ) -> Result<RecordId, FsError> {
         let mut frontier: Vec<RecordId> = raw_parents
             .into_iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         if frontier.is_empty() {
-            return Err(VfsError::InvalidInput("parents must not be empty".into()));
+            return Err(FsError::InvalidInput("parents must not be empty".into()));
         }
         let cap = max_parents.clamp(1, MAX_MERGEABLE_PARENTS as usize);
         while frontier.len() > cap {
             if cap < 2 {
-                return Err(VfsError::InvalidInput(
+                return Err(FsError::InvalidInput(
                     "object dag policy max_parents=1 cannot reduce multiple parents".into(),
                 ));
             }
@@ -961,7 +961,7 @@ impl SpaceVfsBackend {
                 if chunk.len() == cap || (chunk.len() >= 2 && reduce_tail) {
                     let chunk_parents =
                         BoundedCanonicalSet::try_new(chunk.to_vec()).map_err(|_| {
-                            VfsError::Backend("reduction chunk exceeds record parent cap".into())
+                            FsError::Backend("reduction chunk exceeds record parent cap".into())
                         })?;
                     let reduced_id = fabric
                         .append_record(AppendRecordRequest {
@@ -982,7 +982,7 @@ impl SpaceVfsBackend {
             frontier = next_frontier;
         }
         let parents = BoundedCanonicalSet::try_new(frontier)
-            .map_err(|_| VfsError::Backend("parent cap error".into()))?;
+            .map_err(|_| FsError::Backend("parent cap error".into()))?;
         fabric
             .append_record(AppendRecordRequest {
                 domain,
@@ -1002,7 +1002,7 @@ impl SpaceVfsBackend {
         object: ObjectId,
         known_genesis: Option<&ObjectGenesisV1>,
         default_cap: u16,
-    ) -> Result<usize, VfsError> {
+    ) -> Result<usize, FsError> {
         if let Some(g) = known_genesis {
             return Ok(g.dag_policy.max_parents());
         }
@@ -1018,9 +1018,9 @@ impl SpaceVfsBackend {
 
     pub async fn remove_quarantined_entry(
         &self,
-        parent_path: &VfsPath,
+        parent_path: &FsPath,
         entry_hex: &str,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         let local_role = self
             .fabric
             .domain_info(self.domain)
@@ -1028,20 +1028,20 @@ impl SpaceVfsBackend {
             .map_err(map_fabric_err)?
             .and_then(|i| i.local_role);
         if !matches!(local_role, Some(Role::Owner | Role::Manager)) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let target_sid = SubkeyId::from_hex(entry_hex)
-            .map_err(|_| VfsError::InvalidInput("invalid entry_hex".into()))?;
+            .map_err(|_| FsError::InvalidInput("invalid entry_hex".into()))?;
         let (node, _) = self.walk(parent_path).await?;
         if node.kind != NodeKind::Dir {
-            return Err(VfsError::NotADirectory);
+            return Err(FsError::NotADirectory);
         }
         let (proj, _, _, genesis) = self.load_dir_cached(node.domain, node.object).await?;
         let entry = proj
             .entries
             .iter()
             .find(|e| e.subkey_id == target_sid)
-            .ok_or(VfsError::NotFound)?;
+            .ok_or(FsError::NotFound)?;
         let dir_max_parents = genesis
             .as_ref()
             .map(|(g, _)| g.dag_policy.max_parents())
@@ -1051,7 +1051,7 @@ impl SpaceVfsBackend {
         };
         let payload = RecordPayloadV1::Inline(
             InlinePayload::new(op.to_canonical_bytes())
-                .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+                .map_err(|e| FsError::Backend(format!("{e:?}")))?,
         );
         let _ = Self::append_with_parent_reduction(
             &self.fabric,
@@ -1067,7 +1067,7 @@ impl SpaceVfsBackend {
         Ok(())
     }
 
-    pub async fn resolve_object_ref(&self, path: &VfsPath) -> Result<ResolvedObjectRef, VfsError> {
+    pub async fn resolve_object_ref(&self, path: &FsPath) -> Result<ResolvedObjectRef, FsError> {
         self.walk(path).await.map(|(r, _)| r)
     }
 
@@ -1075,8 +1075,8 @@ impl SpaceVfsBackend {
     /// (for identically-named concurrent `Dir` or `AppendLog` nodes).
     pub async fn resolve_object_refs_with_siblings(
         &self,
-        path: &VfsPath,
-    ) -> Result<(ResolvedObjectRef, Vec<ObjectId>), VfsError> {
+        path: &FsPath,
+    ) -> Result<(ResolvedObjectRef, Vec<ObjectId>), FsError> {
         let (primary, _, siblings) = self.walk_with_siblings(path).await?;
         let mut ids: Vec<ObjectId> = Vec::with_capacity(siblings.len().max(1));
         ids.push(primary.object);
@@ -1089,13 +1089,13 @@ impl SpaceVfsBackend {
     }
 
     /// Lists authorized direct child `(target_object, kind)` entries inside `dir_obj` (same domain
-    /// only) for lightweight VFS subtree watch indexing. Returns `Ok(None)` when `dir_obj` is not
+    /// only) for lightweight FS subtree watch indexing. Returns `Ok(None)` when `dir_obj` is not
     /// a `core.dir@1` object, and applies the exact same Byzantine structural-root and quarantine
     /// filters as `walk_with_siblings` so unauthorized hard-links can never leak watch activity.
     pub async fn dir_child_objects(
         &self,
         dir_obj: ObjectId,
-    ) -> Result<Option<Vec<(ObjectId, NodeKind)>>, VfsError> {
+    ) -> Result<Option<Vec<(ObjectId, NodeKind)>>, FsError> {
         let (proj, cur_policy, _, genesis) = self.load_dir_cached(self.domain, dir_obj).await?;
         let Some((spec, _)) = genesis else {
             return Ok(None);
@@ -1123,10 +1123,10 @@ impl SpaceVfsBackend {
             for e in &root_proj.entries {
                 if matches!(
                     e.name.as_str(),
-                    crate::vfs::DATA_DIR_NAME | crate::vfs::META_DIR_NAME
+                    crate::fs::DATA_DIR_NAME | crate::fs::META_DIR_NAME
                 ) {
                     protected_top_level_roots.insert(e.target_object);
-                    if e.name.as_str() == crate::vfs::META_DIR_NAME {
+                    if e.name.as_str() == crate::fs::META_DIR_NAME {
                         meta_dir_root = Some(e.target_object);
                     }
                 }
@@ -1141,7 +1141,7 @@ impl SpaceVfsBackend {
             }
         }
 
-        let cur_base_policy = cur_policy.map(vfs_policy_to_base);
+        let cur_base_policy = cur_policy.map(fs_policy_to_base);
         let mut out = Vec::with_capacity(proj.entries.len());
         for entry in &proj.entries {
             if entry.target_domain != self.domain {
@@ -1177,7 +1177,7 @@ impl SpaceVfsBackend {
     /// Inspects raw directory entries without requiring child genesis records to have arrived
     /// yet so out-of-order sync arrival of `(root, .meta, info.json)` always triggers a
     /// `SpaceChanged` refresh hint once the final piece arrives. All actual reads of Space
-    /// metadata still go through full Byzantine-verified `SpaceVfsBackend::read`.
+    /// metadata still go through full Byzantine-verified `SpaceFsBackend::read`.
     pub(crate) async fn space_metadata_watch_objects(&self) -> BTreeSet<ObjectId> {
         let mut out = BTreeSet::new();
         let Ok(Some(info)) = self.fabric.domain_info(self.domain).await else {
@@ -1192,7 +1192,7 @@ impl SpaceVfsBackend {
             if let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_obj).await {
                 for entry in &root_proj.entries {
                     if entry.target_domain == self.domain
-                        && entry.name.as_str() == crate::vfs::META_DIR_NAME
+                        && entry.name.as_str() == crate::fs::META_DIR_NAME
                     {
                         out.insert(entry.target_object);
                         meta_dirs.insert(entry.target_object);
@@ -1214,14 +1214,14 @@ impl SpaceVfsBackend {
 
     async fn resolve_parent(
         &self,
-        path: &VfsPath,
-    ) -> Result<(ResolvedObjectRef, DirEntryName), VfsError> {
-        let parent_path = path.parent().ok_or(VfsError::InvalidPath)?;
-        let raw_name = path.file_name().ok_or(VfsError::InvalidPath)?;
-        let name = DirEntryName::parse(raw_name).map_err(|_| VfsError::InvalidPath)?;
+        path: &FsPath,
+    ) -> Result<(ResolvedObjectRef, DirEntryName), FsError> {
+        let parent_path = path.parent().ok_or(FsError::InvalidPath)?;
+        let raw_name = path.file_name().ok_or(FsError::InvalidPath)?;
+        let name = DirEntryName::parse(raw_name).map_err(|_| FsError::InvalidPath)?;
         let (parent, _) = self.walk(&parent_path).await?;
         if parent.kind != NodeKind::Dir {
-            return Err(VfsError::NotADirectory);
+            return Err(FsError::NotADirectory);
         }
         Ok((parent, name))
     }
@@ -1231,7 +1231,7 @@ impl SpaceVfsBackend {
         domain: AccessDomainId,
         object: ObjectId,
         kind: NodeKind,
-    ) -> Result<(u64, Option<String>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+    ) -> Result<(u64, Option<String>, Option<FsWritePolicy>, Option<String>), FsError> {
         let (size, version_hex, write_policy, creator_user_hex, _) =
             self.object_meta_with_genesis(domain, object, kind).await?;
         Ok((size, version_hex, write_policy, creator_user_hex))
@@ -1246,11 +1246,11 @@ impl SpaceVfsBackend {
         (
             u64,
             Option<String>,
-            Option<VfsWritePolicy>,
+            Option<FsWritePolicy>,
             Option<String>,
             Option<(ObjectGenesisV1, DomainControlId)>,
         ),
-        VfsError,
+        FsError,
     > {
         match kind {
             NodeKind::Dir => {
@@ -1272,9 +1272,9 @@ impl SpaceVfsBackend {
                     .await
                     .map_err(map_fabric_err)?
                 else {
-                    return Err(VfsError::MissingObject);
+                    return Err(FsError::MissingObject);
                 };
-                let write_policy = Some(base_policy_to_vfs(extract_base_write_policy(
+                let write_policy = Some(base_policy_to_fs(extract_base_write_policy(
                     head.genesis.write_policy,
                 )));
                 let creator_user_hex = Some(hex::encode(head.genesis.creator_user.as_bytes()));
@@ -1317,7 +1317,7 @@ impl SpaceVfsBackend {
         target_object: ObjectId,
         kind: NodeKind,
         flags: NodeFlags,
-    ) -> Result<RecordId, VfsError> {
+    ) -> Result<RecordId, FsError> {
         let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let dir_max_parents = self
             .resolve_object_max_parents(dir_domain, dir_obj, None, MAX_MERGEABLE_PARENTS)
@@ -1339,7 +1339,7 @@ impl SpaceVfsBackend {
         let mut tip_ids: Vec<RecordId> = tips_page.items().iter().map(|s| s.record_id).collect();
         tip_ids.truncate(dir_max_parents.clamp(1, MAX_MERGEABLE_PARENTS as usize));
         let parents = BoundedCanonicalSet::try_new(tip_ids)
-            .map_err(|_| VfsError::Backend("parent cap error".into()))?;
+            .map_err(|_| FsError::Backend("parent cap error".into()))?;
         let entry_subkey = SubkeyClaimV1 {
             owner_user: user,
             nonce: self.next_nonce(name.as_bytes()),
@@ -1354,13 +1354,13 @@ impl SpaceVfsBackend {
         };
         let payload = RecordPayloadV1::Inline(
             InlinePayload::new(op.to_canonical_bytes())
-                .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+                .map_err(|e| FsError::Backend(format!("{e:?}")))?,
         );
         let retained = BoundedCanonicalSet::singleton(RetentionRef::Object {
             domain: target_domain,
             object: target_object,
         })
-        .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
+        .map_err(|_| FsError::Backend("retention ref limit exceeded".into()))?;
         self.fabric
             .append_record(AppendRecordRequest {
                 domain: dir_domain,
@@ -1384,24 +1384,24 @@ impl SpaceVfsBackend {
             RecordPayloadV1,
             BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
         ),
-        VfsError,
+        FsError,
     > {
         if !data.is_empty()
             && data.len() <= MAX_INLINE_RECORD_BYTES
             && compression == BlobCompressionPolicy::default()
         {
             let inline =
-                InlinePayload::from_slice(data).map_err(|e| VfsError::Backend(format!("{e:?}")))?;
+                InlinePayload::from_slice(data).map_err(|e| FsError::Backend(format!("{e:?}")))?;
             return Ok((
                 RecordPayloadV1::Inline(inline),
                 BoundedCanonicalSet::empty(),
             ));
         }
         if data.is_empty() {
-            let blob = BlobRef::new(domain, Vec::new())
-                .map_err(|e| VfsError::Backend(format!("{e:?}")))?;
+            let blob =
+                BlobRef::new(domain, Vec::new()).map_err(|e| FsError::Backend(format!("{e:?}")))?;
             let retained = BoundedCanonicalSet::singleton(RetentionRef::Blob(blob.clone()))
-                .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
+                .map_err(|_| FsError::Backend("retention ref limit exceeded".into()))?;
             return Ok((RecordPayloadV1::External(blob), retained));
         }
         let sid = self
@@ -1419,11 +1419,11 @@ impl SpaceVfsBackend {
             .await
             .map_err(map_fabric_err)?;
         let retained = BoundedCanonicalSet::singleton(RetentionRef::Blob(blob.clone()))
-            .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
+            .map_err(|_| FsError::Backend("retention ref limit exceeded".into()))?;
         Ok((RecordPayloadV1::External(blob), retained))
     }
 
-    async fn read_file_content(&self, content: FileContentView) -> Result<Vec<u8>, VfsError> {
+    async fn read_file_content(&self, content: FileContentView) -> Result<Vec<u8>, FsError> {
         match content {
             FileContentView::Empty => Ok(Vec::new()),
             FileContentView::Inline(bytes) => Ok(bytes),
@@ -1444,9 +1444,9 @@ impl SpaceVfsBackend {
         content: FileContentView,
         offset: u64,
         len: u64,
-    ) -> Result<VfsReadChunk, VfsError> {
+    ) -> Result<FsReadChunk, FsError> {
         match content {
-            FileContentView::Empty => VfsReadChunk::new(Vec::new(), 0, true),
+            FileContentView::Empty => FsReadChunk::new(Vec::new(), 0, true),
             FileContentView::Inline(bytes) => {
                 let total_size = bytes.len() as u64;
                 let start = usize::try_from(offset)
@@ -1459,12 +1459,12 @@ impl SpaceVfsBackend {
                         .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                         .min(bytes.len())
                 };
-                VfsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
+                FsReadChunk::new(bytes[start..end].to_vec(), total_size, end >= bytes.len())
             }
             FileContentView::External(blob) => {
                 let total_size = blob.total_logical_length();
                 if offset >= total_size {
-                    return VfsReadChunk::new(Vec::new(), total_size, true);
+                    return FsReadChunk::new(Vec::new(), total_size, true);
                 }
                 let avail = total_size.saturating_sub(offset);
                 let req_len = if len == 0 { avail } else { len.min(avail) };
@@ -1474,26 +1474,26 @@ impl SpaceVfsBackend {
                     .await
                     .map_err(map_fabric_err)?;
                 let eof = offset.saturating_add(data.len() as u64) >= total_size;
-                VfsReadChunk::new(data, total_size, eof)
+                FsReadChunk::new(data, total_size, eof)
             }
         }
     }
 
     async fn write_file_internal(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         data: &[u8],
         expected_version_hex: Option<&str>,
-        requested_policy: Option<VfsWritePolicy>,
+        requested_policy: Option<FsWritePolicy>,
         explicit_parents: Option<&[String]>,
-    ) -> Result<String, VfsError> {
+    ) -> Result<String, FsError> {
         match self.walk(path).await {
             Ok((existing, _)) => {
                 if existing.kind == NodeKind::Dir {
-                    return Err(VfsError::IsADirectory);
+                    return Err(FsError::IsADirectory);
                 }
                 if existing.kind != NodeKind::File {
-                    return Err(VfsError::Unsupported);
+                    return Err(FsError::Unsupported);
                 }
                 let recs = self
                     .fabric
@@ -1505,9 +1505,9 @@ impl SpaceVfsBackend {
                     && let Some(genesis) = genesis.as_ref()
                 {
                     let cur_pol =
-                        base_policy_to_vfs(extract_base_write_policy(genesis.write_policy));
+                        base_policy_to_fs(extract_base_write_policy(genesis.write_policy));
                     if req_pol != cur_pol {
-                        return Err(VfsError::PermissionDenied);
+                        return Err(FsError::PermissionDenied);
                     }
                 }
                 let file_max_parents = genesis
@@ -1529,11 +1529,11 @@ impl SpaceVfsBackend {
                             // D4: Strict CAS MUST reject unresolved concurrent branches (`tips.len() != 1`)
                             // and ONLY consume the explicitly observed parent tip!
                             if tips.len() != 1 {
-                                return Err(VfsError::Conflict);
+                                return Err(FsError::Conflict);
                             }
                             let observed_tip = tips[0];
                             if hex::encode(observed_tip.as_bytes()) != exp_hex {
-                                return Err(VfsError::Conflict);
+                                return Err(FsError::Conflict);
                             }
                             vec![observed_tip]
                         }
@@ -1561,9 +1561,9 @@ impl SpaceVfsBackend {
                 .await?;
                 Ok(hex::encode(rid.as_bytes()))
             }
-            Err(VfsError::NotFound) => {
+            Err(FsError::NotFound) => {
                 if expected_version_hex.is_some() || explicit_parents.is_some() {
-                    return Err(VfsError::Conflict);
+                    return Err(FsError::Conflict);
                 }
                 let (parent, name) = self.resolve_parent(path).await?;
                 let (_, _, parent_policy, _) = self
@@ -1571,18 +1571,18 @@ impl SpaceVfsBackend {
                     .await?;
                 let effective_policy = requested_policy
                     .or(parent_policy)
-                    .unwrap_or(VfsWritePolicy::DomainEditors);
+                    .unwrap_or(FsWritePolicy::DomainEditors);
                 let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
                 let (payload, retained) = self
                     .encode_file_payload(parent.domain, data, BlobCompressionPolicy::default())
                     .await?;
                 let file_type =
-                    TypeId::new(TYPE_CORE_FILE).map_err(|e| VfsError::Backend(e.to_string()))?;
+                    TypeId::new(TYPE_CORE_FILE).map_err(|e| FsError::Backend(e.to_string()))?;
                 let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-                    .map_err(|e| VfsError::Backend(e.to_string()))?;
+                    .map_err(|e| FsError::Backend(e.to_string()))?;
                 let spec = ObjectGenesisV1 {
                     type_id: file_type,
-                    write_policy: WritePolicy::Direct(vfs_policy_to_base(effective_policy)),
+                    write_policy: WritePolicy::Direct(fs_policy_to_base(effective_policy)),
                     dag_policy,
                     flags: NodeFlags::NONE.to_object_flags(),
                     creator_user: user,
@@ -1612,11 +1612,11 @@ impl SpaceVfsBackend {
 
     async fn mkdir_internal(
         &self,
-        path: &VfsPath,
-        requested_policy: Option<VfsWritePolicy>,
-    ) -> Result<(), VfsError> {
+        path: &FsPath,
+        requested_policy: Option<FsWritePolicy>,
+    ) -> Result<(), FsError> {
         if path.is_root() {
-            return Err(VfsError::AlreadyExists);
+            return Err(FsError::AlreadyExists);
         }
         let (parent, name) = self.resolve_parent(path).await?;
         let parent_recs = self
@@ -1628,13 +1628,13 @@ impl SpaceVfsBackend {
             .has_visible_entry_named(parent.domain, parent.object, &parent_recs, &name)
             .await?
         {
-            return Err(VfsError::AlreadyExists);
+            return Err(FsError::AlreadyExists);
         }
         let parent_base = extract_object_genesis(&parent_recs)
             .map(|g| extract_base_write_policy(g.write_policy))
-            .ok_or(VfsError::PermissionDenied)?;
+            .ok_or(FsError::PermissionDenied)?;
         let effective_base = requested_policy
-            .map(vfs_policy_to_base)
+            .map(fs_policy_to_base)
             .unwrap_or(parent_base);
         let local_role = self
             .fabric
@@ -1643,12 +1643,12 @@ impl SpaceVfsBackend {
             .map_err(map_fabric_err)?
             .and_then(|i| i.local_role);
         if !allows_container_write_policy(Some(parent_base), effective_base, local_role) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
+        let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| FsError::Backend(e.to_string()))?;
         let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-            .map_err(|e| VfsError::Backend(e.to_string()))?;
+            .map_err(|e| FsError::Backend(e.to_string()))?;
         let spec = ObjectGenesisV1 {
             type_id: dir_type,
             write_policy: WritePolicy::SubkeyAuthorOnly {
@@ -1680,21 +1680,21 @@ impl SpaceVfsBackend {
 
     pub async fn create_log_with_policy(
         &self,
-        path: &VfsPath,
-        flags: VfsLogFlags,
-        policy: VfsWritePolicy,
-    ) -> Result<(), VfsError> {
+        path: &FsPath,
+        flags: FsLogFlags,
+        policy: FsWritePolicy,
+    ) -> Result<(), FsError> {
         self.create_log_internal(path, flags, Some(policy)).await
     }
 
     async fn create_log_internal(
         &self,
-        path: &VfsPath,
-        flags: VfsLogFlags,
-        requested_policy: Option<VfsWritePolicy>,
-    ) -> Result<(), VfsError> {
+        path: &FsPath,
+        flags: FsLogFlags,
+        requested_policy: Option<FsWritePolicy>,
+    ) -> Result<(), FsError> {
         if path.is_root() {
-            return Err(VfsError::AlreadyExists);
+            return Err(FsError::AlreadyExists);
         }
         let (parent, name) = self.resolve_parent(path).await?;
         let parent_recs = self
@@ -1706,13 +1706,13 @@ impl SpaceVfsBackend {
             .has_visible_entry_named(parent.domain, parent.object, &parent_recs, &name)
             .await?
         {
-            return Err(VfsError::AlreadyExists);
+            return Err(FsError::AlreadyExists);
         }
         let parent_base = extract_object_genesis(&parent_recs)
             .map(|g| extract_base_write_policy(g.write_policy))
-            .ok_or(VfsError::PermissionDenied)?;
+            .ok_or(FsError::PermissionDenied)?;
         let effective_base = requested_policy
-            .map(vfs_policy_to_base)
+            .map(fs_policy_to_base)
             .unwrap_or(parent_base);
         let local_role = self
             .fabric
@@ -1721,13 +1721,13 @@ impl SpaceVfsBackend {
             .map_err(map_fabric_err)?
             .and_then(|i| i.local_role);
         if !allows_container_write_policy(Some(parent_base), effective_base, local_role) {
-            return Err(VfsError::PermissionDenied);
+            return Err(FsError::PermissionDenied);
         }
         let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let log_type = TypeId::new(TYPE_CORE_LOG).map_err(|e| VfsError::Backend(e.to_string()))?;
-        let node_flags = NodeFlags::from_bits(flags.bits()).map_err(|_| VfsError::Unsupported)?;
+        let log_type = TypeId::new(TYPE_CORE_LOG).map_err(|e| FsError::Backend(e.to_string()))?;
+        let node_flags = NodeFlags::from_bits(flags.bits()).map_err(|_| FsError::Unsupported)?;
         let dag_policy = DagPolicy::mergeable(DEFAULT_LOG_MERGEABLE_PARENTS)
-            .map_err(|e| VfsError::Backend(e.to_string()))?;
+            .map_err(|e| FsError::Backend(e.to_string()))?;
         let spec = ObjectGenesisV1 {
             type_id: log_type,
             write_policy: WritePolicy::SubkeyAuthorOnly {
@@ -1759,18 +1759,18 @@ impl SpaceVfsBackend {
 
     pub async fn begin_streaming_write(
         &self,
-        path: &VfsPath,
+        path: &FsPath,
         expected_version_hex: Option<&str>,
         compression: BlobCompressionPolicy,
-    ) -> Result<SpaceStreamingWriteTarget, VfsError> {
+    ) -> Result<SpaceStreamingWriteTarget, FsError> {
         let expected_version = expected_version_hex.map(parse_record_id_hex).transpose()?;
         let (domain, destination, flags) = match self.walk(path).await {
             Ok((existing, _)) => {
                 if existing.kind == NodeKind::Dir {
-                    return Err(VfsError::IsADirectory);
+                    return Err(FsError::IsADirectory);
                 }
                 if existing.kind != NodeKind::File {
-                    return Err(VfsError::Unsupported);
+                    return Err(FsError::Unsupported);
                 }
                 if let Some(exp_rid) = expected_version {
                     let recs = self
@@ -1781,7 +1781,7 @@ impl SpaceVfsBackend {
                     let proj = project_file(&recs);
                     let tips = proj.tips();
                     if tips.len() != 1 || tips[0] != exp_rid {
-                        return Err(VfsError::Conflict);
+                        return Err(FsError::Conflict);
                     }
                 }
                 (
@@ -1793,9 +1793,9 @@ impl SpaceVfsBackend {
                     existing.flags,
                 )
             }
-            Err(VfsError::NotFound) => {
+            Err(FsError::NotFound) => {
                 if expected_version.is_some() {
-                    return Err(VfsError::Conflict);
+                    return Err(FsError::Conflict);
                 }
                 let (parent, _) = self.resolve_parent(path).await?;
                 (
@@ -1811,7 +1811,7 @@ impl SpaceVfsBackend {
             Err(other) => return Err(other),
         };
         if self.is_domain_readonly(domain).await {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
         let effective_compression = if flags.is_no_compress() {
             BlobCompressionPolicy::Off
@@ -1834,7 +1834,7 @@ impl SpaceVfsBackend {
         &self,
         target: &SpaceStreamingWriteTarget,
         data: &[u8],
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         self.fabric
             .write_blob_chunk(target.session_id, Bytes::copy_from_slice(data))
             .await
@@ -1844,7 +1844,7 @@ impl SpaceVfsBackend {
     pub async fn commit_streaming_write(
         &self,
         target: SpaceStreamingWriteTarget,
-    ) -> Result<String, VfsError> {
+    ) -> Result<String, FsError> {
         let SpaceStreamingWriteTarget {
             domain,
             session_id,
@@ -1862,7 +1862,7 @@ impl SpaceVfsBackend {
             }
         };
         let retained = BoundedCanonicalSet::singleton(RetentionRef::Blob(blob.clone()))
-            .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
+            .map_err(|_| FsError::Backend("retention ref limit exceeded".into()))?;
         let payload = RecordPayloadV1::External(blob);
 
         match destination {
@@ -1883,7 +1883,7 @@ impl SpaceVfsBackend {
                 let target_parents = match expected_version {
                     Some(exp_rid) => {
                         if tips.len() != 1 || tips[0] != exp_rid {
-                            return Err(VfsError::Conflict);
+                            return Err(FsError::Conflict);
                         }
                         vec![exp_rid]
                     }
@@ -1917,22 +1917,22 @@ impl SpaceVfsBackend {
                     .has_visible_entry_named(parent.domain, parent.object, &parent_recs, &name)
                     .await?
                 {
-                    return Err(VfsError::AlreadyExists);
+                    return Err(FsError::AlreadyExists);
                 }
                 let (_, _, parent_policy, _) = self
                     .object_meta(parent.domain, parent.object, NodeKind::Dir)
                     .await?;
                 let effective_policy = write_policy
                     .or(parent_policy)
-                    .unwrap_or(VfsWritePolicy::DomainEditors);
+                    .unwrap_or(FsWritePolicy::DomainEditors);
                 let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
                 let file_type =
-                    TypeId::new(TYPE_CORE_FILE).map_err(|e| VfsError::Backend(e.to_string()))?;
+                    TypeId::new(TYPE_CORE_FILE).map_err(|e| FsError::Backend(e.to_string()))?;
                 let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-                    .map_err(|e| VfsError::Backend(e.to_string()))?;
+                    .map_err(|e| FsError::Backend(e.to_string()))?;
                 let spec = ObjectGenesisV1 {
                     type_id: file_type,
-                    write_policy: WritePolicy::Direct(vfs_policy_to_base(effective_policy)),
+                    write_policy: WritePolicy::Direct(fs_policy_to_base(effective_policy)),
                     dag_policy,
                     flags: flags.to_object_flags(),
                     creator_user: user,
@@ -1962,7 +1962,7 @@ impl SpaceVfsBackend {
     pub async fn abort_streaming_write(
         &self,
         target: SpaceStreamingWriteTarget,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), FsError> {
         self.fabric
             .abort_blob_write(target.session_id)
             .await
@@ -1971,29 +1971,29 @@ impl SpaceVfsBackend {
 }
 
 struct SpaceWriteStreamHandle {
-    backend: SpaceVfsBackend,
+    backend: SpaceFsBackend,
     target: Option<SpaceStreamingWriteTarget>,
     written_bytes: u64,
 }
 
-impl VfsWriteStream for SpaceWriteStreamHandle {
+impl FsWriteStream for SpaceWriteStreamHandle {
     fn write_chunk<'a>(
         &'a mut self,
         offset: u64,
         chunk: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if offset != self.written_bytes {
-                return Err(VfsError::Conflict);
+                return Err(FsError::Conflict);
             }
             let next_total = self
                 .written_bytes
                 .checked_add(chunk.len() as u64)
-                .ok_or_else(|| VfsError::InvalidInput("write offset overflow".into()))?;
+                .ok_or_else(|| FsError::InvalidInput("write offset overflow".into()))?;
             let target = self
                 .target
                 .as_mut()
-                .ok_or_else(|| VfsError::Backend("space write stream already closed".into()))?;
+                .ok_or_else(|| FsError::Backend("space write stream already closed".into()))?;
             self.backend
                 .feed_streaming_write_chunk(target, chunk)
                 .await?;
@@ -2002,17 +2002,17 @@ impl VfsWriteStream for SpaceWriteStreamHandle {
         })
     }
 
-    fn commit(mut self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, VfsError>> {
+    fn commit(mut self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, FsError>> {
         Box::pin(async move {
             let target = self
                 .target
                 .take()
-                .ok_or_else(|| VfsError::Backend("space write stream already closed".into()))?;
+                .ok_or_else(|| FsError::Backend("space write stream already closed".into()))?;
             self.backend.commit_streaming_write(target).await.map(Some)
         })
     }
 
-    fn abort(mut self: Box<Self>) -> ScopedFuture<'static, Result<(), VfsError>> {
+    fn abort(mut self: Box<Self>) -> ScopedFuture<'static, Result<(), FsError>> {
         Box::pin(async move {
             if let Some(target) = self.target.take() {
                 self.backend.abort_streaming_write(target).await?;
@@ -2022,17 +2022,17 @@ impl VfsWriteStream for SpaceWriteStreamHandle {
     }
 }
 
-impl VfsBackend for SpaceVfsBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for SpaceFsBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             let (size, version_hex, write_policy, creator_user_hex) = self
                 .object_meta(node.domain, node.object, node.kind)
                 .await?;
             let readonly = self.is_domain_readonly(node.domain).await;
-            Ok(VfsStat {
+            Ok(FsStat {
                 path: path.clone(),
-                kind: node_kind_to_vfs(node.kind),
+                kind: node_kind_to_fs(node.kind),
                 size,
                 readonly,
                 version_hex,
@@ -2046,16 +2046,16 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind != NodeKind::Dir {
-                return Err(VfsError::NotADirectory);
+                return Err(FsError::NotADirectory);
             }
             let (proj, parent_policy, _, _) =
                 self.load_dir_cached(node.domain, node.object).await?;
-            let parent_base_policy = parent_policy.map(vfs_policy_to_base);
+            let parent_base_policy = parent_policy.map(fs_policy_to_base);
             let domain_readonly = self.is_domain_readonly(self.domain).await;
             let mut out = Vec::with_capacity(proj.entries.len());
             for entry in &proj.entries {
@@ -2073,7 +2073,7 @@ impl VfsBackend for SpaceVfsBackend {
                             .await;
                         let (sz, vh, wp, cr, genesis) = match meta_res {
                             Ok(meta) => meta,
-                            Err(VfsError::NotFound | VfsError::MissingObject) => {
+                            Err(FsError::NotFound | FsError::MissingObject) => {
                                 (0, None, None, None, None)
                             }
                             Err(err) => return Err(err),
@@ -2086,10 +2086,10 @@ impl VfsBackend for SpaceVfsBackend {
                             EntryVerdict::Quarantined(_) | EntryVerdict::Forbidden => continue,
                         }
                     };
-                let name = VfsSegment::parse(entry.name.as_str())?;
-                out.push(VfsDirEntry {
+                let name = FsSegment::parse(entry.name.as_str())?;
+                out.push(FsDirEntry {
                     name,
-                    kind: node_kind_to_vfs(entry.kind),
+                    kind: node_kind_to_fs(entry.kind),
                     size,
                     readonly,
                     version_hex,
@@ -2103,14 +2103,14 @@ impl VfsBackend for SpaceVfsBackend {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind == NodeKind::Dir {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if node.kind != NodeKind::File {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             }
             let (proj, _, _, _) = self.load_file_cached(node.domain, node.object).await?;
             self.read_file_content(proj.content().clone()).await
@@ -2119,17 +2119,17 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind == NodeKind::Dir {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if node.kind != NodeKind::File {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             }
             let (proj, _, _, _) = self.load_file_cached(node.domain, node.object).await?;
             self.read_file_content_range(proj.content().clone(), offset, len)
@@ -2139,9 +2139,9 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             self.write_file_internal(path, data, None, None, None)
                 .await?;
@@ -2151,9 +2151,9 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn begin_write_stream<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         Box::pin(async move {
             let target = self
                 .begin_streaming_write(path, expected_version_hex, BlobCompressionPolicy::default())
@@ -2162,16 +2162,16 @@ impl VfsBackend for SpaceVfsBackend {
                 backend: self.clone(),
                 target: Some(target),
                 written_bytes: 0,
-            }) as Box<dyn VfsWriteStream>))
+            }) as Box<dyn FsWriteStream>))
         })
     }
 
     fn write_cas<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             let ver = self
                 .write_file_internal(path, data, expected_version_hex, None, None)
@@ -2180,24 +2180,24 @@ impl VfsBackend for SpaceVfsBackend {
         })
     }
 
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move { self.mkdir_internal(path, None).await })
     }
 
     fn mkdir_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move { self.mkdir_internal(path, Some(policy)).await })
     }
 
     fn write_with_policy<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-        policy: VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             let ver = self
                 .write_file_internal(path, data, None, Some(policy), None)
@@ -2206,11 +2206,11 @@ impl VfsBackend for SpaceVfsBackend {
         })
     }
 
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+    fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             let (node, parent_info) = self.walk(path).await?;
             let Some((dir_domain, dir_obj, entry)) = parent_info else {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             };
             if node.kind == NodeKind::Dir {
                 let child_recs = self
@@ -2222,7 +2222,7 @@ impl VfsBackend for SpaceVfsBackend {
                     .entries
                     .is_empty()
                 {
-                    return Err(VfsError::InvalidInput("directory not empty".into()));
+                    return Err(FsError::InvalidInput("directory not empty".into()));
                 }
             }
             let dir_max_parents = self
@@ -2233,7 +2233,7 @@ impl VfsBackend for SpaceVfsBackend {
             };
             let payload = RecordPayloadV1::Inline(
                 InlinePayload::new(op.to_canonical_bytes())
-                    .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+                    .map_err(|e| FsError::Backend(format!("{e:?}")))?,
             );
             let _ = Self::append_with_parent_reduction(
                 &self.fabric,
@@ -2252,22 +2252,22 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn rename<'a>(
         &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        from: &'a FsPath,
+        to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             if from.is_root() || to.is_root() {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             if from == to {
                 return Ok(());
             }
             if to.strip_prefix(from).is_some() {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             }
             let (_, src_parent_info) = self.walk(from).await?;
             let Some((src_dir_domain, src_dir_obj, entry)) = src_parent_info else {
-                return Err(VfsError::InvalidPath);
+                return Err(FsError::InvalidPath);
             };
             let (dst_parent, new_name) = self.resolve_parent(to).await?;
             let dst_recs = self
@@ -2279,7 +2279,7 @@ impl VfsBackend for SpaceVfsBackend {
                 .has_visible_entry_named(dst_parent.domain, dst_parent.object, &dst_recs, &new_name)
                 .await?
             {
-                return Err(VfsError::AlreadyExists);
+                return Err(FsError::AlreadyExists);
             }
             let src_max_parents = self
                 .resolve_object_max_parents(
@@ -2297,13 +2297,13 @@ impl VfsBackend for SpaceVfsBackend {
                 };
                 let payload = RecordPayloadV1::Inline(
                     InlinePayload::new(op.to_canonical_bytes())
-                        .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+                        .map_err(|e| FsError::Backend(format!("{e:?}")))?,
                 );
                 let retained = BoundedCanonicalSet::singleton(RetentionRef::Object {
                     domain: entry.target_domain,
                     object: entry.target_object,
                 })
-                .map_err(|_| VfsError::Backend("retention ref limit exceeded".into()))?;
+                .map_err(|_| FsError::Backend("retention ref limit exceeded".into()))?;
                 let _ = Self::append_with_parent_reduction(
                     &self.fabric,
                     src_dir_domain,
@@ -2333,7 +2333,7 @@ impl VfsBackend for SpaceVfsBackend {
             };
             let payload = RecordPayloadV1::Inline(
                 InlinePayload::new(rem.to_canonical_bytes())
-                    .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+                    .map_err(|e| FsError::Backend(format!("{e:?}")))?,
             );
             let _ = Self::append_with_parent_reduction(
                 &self.fabric,
@@ -2352,12 +2352,12 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn file_history<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind != NodeKind::File {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let recs = self
                 .fabric
@@ -2366,7 +2366,7 @@ impl VfsBackend for SpaceVfsBackend {
                 .map_err(map_fabric_err)?;
             Ok(project_file_history(&recs)
                 .into_iter()
-                .map(|v| VfsFileVersion {
+                .map(|v| FsFileVersion {
                     version_hex: hex::encode(v.record_id.as_bytes()),
                     author_user_hex: hex::encode(v.author_user.as_bytes()),
                     author_device_hex: hex::encode(v.author_device.as_bytes()),
@@ -2379,12 +2379,12 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn read_tips<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind != NodeKind::File {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let recs = self
                 .fabric
@@ -2400,7 +2400,7 @@ impl VfsBackend for SpaceVfsBackend {
                     .find(|r| r.record_id == tip)
                     .map(record_content_len)
                     .unwrap_or(0);
-                out.push(VfsFileTip {
+                out.push(FsFileTip {
                     version_hex: hex::encode(tip.as_bytes()),
                     size,
                 });
@@ -2411,13 +2411,13 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn read_version<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
-    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind != NodeKind::File {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let target_rid = parse_record_id_hex(version_hex)?;
             let rec = self
@@ -2425,9 +2425,9 @@ impl VfsBackend for SpaceVfsBackend {
                 .get_record(node.domain, target_rid)
                 .await
                 .map_err(map_fabric_err)?
-                .ok_or(VfsError::NotFound)?;
+                .ok_or(FsError::NotFound)?;
             if rec.signed.context.object != node.object {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.read_file_content(extract_record_file_content(&rec))
                 .await
@@ -2436,15 +2436,15 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind != NodeKind::File {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             let target_rid = parse_record_id_hex(version_hex)?;
             let rec = self
@@ -2452,9 +2452,9 @@ impl VfsBackend for SpaceVfsBackend {
                 .get_record(node.domain, target_rid)
                 .await
                 .map_err(map_fabric_err)?
-                .ok_or(VfsError::NotFound)?;
+                .ok_or(FsError::NotFound)?;
             if rec.signed.context.object != node.object {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.read_file_content_range(extract_record_file_content(&rec), offset, len)
                 .await
@@ -2463,10 +2463,10 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn merge_write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         parent_version_hexes: &'a [String],
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             let ver = self
                 .write_file_internal(path, data, None, None, Some(parent_version_hexes))
@@ -2477,21 +2477,21 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn create_log<'a>(
         &'a self,
-        path: &'a VfsPath,
-        flags: VfsLogFlags,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        path: &'a FsPath,
+        flags: FsLogFlags,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move { self.create_log_internal(path, flags, None).await })
     }
 
     fn append_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         body: &'a [u8],
-    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
         Box::pin(async move {
             let (node, _) = self.walk(path).await?;
             if node.kind != NodeKind::AppendLog {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             }
             let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
             let log_max_parents = self
@@ -2543,7 +2543,7 @@ impl VfsBackend for SpaceVfsBackend {
                 }
             }
             if chosen_parents.is_empty() {
-                return Err(VfsError::MissingObject);
+                return Err(FsError::MissingObject);
             }
             let event_subkey = SubkeyClaimV1 {
                 owner_user: user,
@@ -2551,9 +2551,9 @@ impl VfsBackend for SpaceVfsBackend {
             };
             let payload = LogPayloadV1::Put(body.to_vec());
             let inline = InlinePayload::new(payload.to_canonical_bytes())
-                .map_err(|e| VfsError::InvalidInput(format!("log payload invalid: {e:?}")))?;
+                .map_err(|e| FsError::InvalidInput(format!("log payload invalid: {e:?}")))?;
             let parents = BoundedCanonicalSet::try_new(chosen_parents)
-                .map_err(|_| VfsError::Backend("parent cap error".into()))?;
+                .map_err(|_| FsError::Backend("parent cap error".into()))?;
             let rid = self
                 .fabric
                 .append_record(AppendRecordRequest {
@@ -2568,7 +2568,7 @@ impl VfsBackend for SpaceVfsBackend {
                 .map_err(map_fabric_err)?;
             let sid = event_subkey.subkey_id(node.domain, node.object);
             let rid_hex = hex::encode(rid.as_bytes());
-            Ok(VfsLogEvent {
+            Ok(FsLogEvent {
                 subkey_owner_hex: hex::encode(user.as_bytes()),
                 subkey_nonce_hex: hex::encode(event_subkey.nonce),
                 subkey_id_hex: hex::encode(sid.as_bytes()),
@@ -2576,29 +2576,29 @@ impl VfsBackend for SpaceVfsBackend {
                 latest_causal_height: 0,
                 latest_record_hex: rid_hex.clone(),
                 active_record_hexes: vec![rid_hex],
-                content: VfsLogEventContent::Active(body.to_vec()),
+                content: FsLogEventContent::Active(body.to_vec()),
             })
         })
     }
 
     fn mutate_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         owner_hex: &'a str,
         nonce_hex: &'a str,
         parent_record_hexes: &'a [String],
-        op: VfsLogMutationOp,
-    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        op: FsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, FsError>> {
         Box::pin(async move {
             let (primary, _, siblings) = self.walk_with_siblings(path).await?;
             if primary.kind != NodeKind::AppendLog {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             }
             let target_subkey = SubkeyClaimV1 {
                 owner_user: UserId::from_hex(owner_hex)
-                    .map_err(|_| VfsError::InvalidInput("invalid owner_hex".into()))?,
+                    .map_err(|_| FsError::InvalidInput("invalid owner_hex".into()))?,
                 nonce: *SubkeyId::from_hex(nonce_hex)
-                    .map_err(|_| VfsError::InvalidInput("invalid nonce_hex".into()))?
+                    .map_err(|_| FsError::InvalidInput("invalid nonce_hex".into()))?
                     .as_bytes(),
             };
             let mut node = primary;
@@ -2636,11 +2636,11 @@ impl VfsBackend for SpaceVfsBackend {
                 )
                 .await?;
             let payload = match op {
-                VfsLogMutationOp::Edit(bytes) => LogPayloadV1::Put(bytes),
-                VfsLogMutationOp::Redact => LogPayloadV1::Redact,
+                FsLogMutationOp::Edit(bytes) => LogPayloadV1::Put(bytes),
+                FsLogMutationOp::Redact => LogPayloadV1::Redact,
             };
             let inline = InlinePayload::new(payload.to_canonical_bytes()).map_err(|e| {
-                VfsError::InvalidInput(format!("log mutation payload invalid: {e:?}"))
+                FsError::InvalidInput(format!("log mutation payload invalid: {e:?}"))
             })?;
             let rid = Self::append_with_parent_reduction(
                 &self.fabric,
@@ -2659,23 +2659,23 @@ impl VfsBackend for SpaceVfsBackend {
 
     fn read_log<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         cursor: Option<&'a str>,
         limit: u32,
-        direction: VfsLogReadDirection,
-    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        direction: FsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         Box::pin(async move {
             let (primary, _, siblings) = self.walk_with_siblings(path).await?;
             if primary.kind != NodeKind::AppendLog {
-                return Err(VfsError::Unsupported);
+                return Err(FsError::Unsupported);
             }
             let start_cursor = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
                 Some(raw) => Some(parse_log_cursor(raw)?),
                 None => None,
             };
             let scan_dir = match direction {
-                VfsLogReadDirection::Forward => ScanDirection::Forward,
-                VfsLogReadDirection::Backward => ScanDirection::Backward,
+                FsLogReadDirection::Forward => ScanDirection::Forward,
+                FsLogReadDirection::Backward => ScanDirection::Backward,
             };
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
             let batch_limit = ObjectRecordPageLimit::clamped(
@@ -2703,7 +2703,7 @@ impl VfsBackend for SpaceVfsBackend {
 
             let max_corrupt_skips = lim.saturating_mul(4).max(256);
             let mut skipped_corrupt = 0usize;
-            let mut page_events: Vec<VfsLogEvent> = Vec::with_capacity(lim.min(256));
+            let mut page_events: Vec<FsLogEvent> = Vec::with_capacity(lim.min(256));
             let mut last_origin: Option<(u64, RecordId)> = None;
             let mut has_more = false;
 
@@ -2776,7 +2776,7 @@ impl VfsBackend for SpaceVfsBackend {
             } else {
                 None
             };
-            Ok(VfsLogReadPage {
+            Ok(FsLogReadPage {
                 events: page_events,
                 next_cursor,
             })
@@ -2789,7 +2789,7 @@ pub struct SpaceResourceBackend {
     fabric: Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     object: ObjectId,
-    file_name: VfsSegment,
+    file_name: FsSegment,
     writable: bool,
 }
 
@@ -2798,7 +2798,7 @@ impl SpaceResourceBackend {
         fabric: Arc<dyn FabricDataPlane>,
         domain: AccessDomainId,
         object: ObjectId,
-        file_name: VfsSegment,
+        file_name: FsSegment,
         writable: bool,
     ) -> Self {
         Self {
@@ -2818,23 +2818,23 @@ impl SpaceResourceBackend {
         self.object
     }
 
-    fn matches_file(&self, rel: &VfsPath) -> bool {
+    fn matches_file(&self, rel: &FsPath) -> bool {
         !rel.is_root()
             && rel.segments().count() == 1
             && rel.segments().next() == Some(self.file_name.as_str())
     }
 
-    fn helper_backend(&self) -> SpaceVfsBackend {
-        SpaceVfsBackend::for_domain(Arc::clone(&self.fabric), self.domain)
+    fn helper_backend(&self) -> SpaceFsBackend {
+        SpaceFsBackend::for_domain(Arc::clone(&self.fabric), self.domain)
     }
 
     pub async fn begin_streaming_write(
         &self,
         expected_version_hex: Option<&str>,
         compression: BlobCompressionPolicy,
-    ) -> Result<SpaceStreamingWriteTarget, VfsError> {
+    ) -> Result<SpaceStreamingWriteTarget, FsError> {
         if !self.writable {
-            return Err(VfsError::ReadOnly);
+            return Err(FsError::ReadOnly);
         }
         let expected_version = expected_version_hex.map(parse_record_id_hex).transpose()?;
         let recs = self
@@ -2847,7 +2847,7 @@ impl SpaceResourceBackend {
         if let Some(exp_rid) = expected_version
             && (tips.len() != 1 || tips[0] != exp_rid)
         {
-            return Err(VfsError::Conflict);
+            return Err(FsError::Conflict);
         }
         let flags = extract_object_genesis(&recs)
             .map(|g| NodeFlags::from_object_flags(g.flags))
@@ -2873,13 +2873,13 @@ impl SpaceResourceBackend {
     }
 }
 
-impl VfsBackend for SpaceResourceBackend {
-    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+impl FsBackend for SpaceResourceBackend {
+    fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Ok(VfsStat {
-                    path: VfsPath::root(),
-                    kind: VfsNodeKind::Directory,
+                return Ok(FsStat {
+                    path: FsPath::root(),
+                    kind: FsNodeKind::Directory,
                     size: 0,
                     readonly: true,
                     version_hex: None,
@@ -2890,16 +2890,16 @@ impl VfsBackend for SpaceResourceBackend {
                 });
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let helper = self.helper_backend();
             let (size, version_hex, write_policy, creator_user_hex) = helper
                 .object_meta(self.domain, self.object, NodeKind::File)
                 .await?;
             let dom_ro = helper.is_domain_readonly(self.domain).await;
-            Ok(VfsStat {
+            Ok(FsStat {
                 path: path.clone(),
-                kind: VfsNodeKind::File,
+                kind: FsNodeKind::File,
                 size,
                 readonly: !self.writable || dom_ro,
                 version_hex,
@@ -2913,19 +2913,19 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn readdir<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             if self.matches_file(path) {
-                return Err(VfsError::NotADirectory);
+                return Err(FsError::NotADirectory);
             }
             if !path.is_root() {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let st = self
-                .stat(&VfsPath::root().join_validated_segment(&self.file_name))
+                .stat(&FsPath::root().join_validated_segment(&self.file_name))
                 .await?;
-            Ok(vec![VfsDirEntry {
+            Ok(vec![FsDirEntry {
                 name: self.file_name.clone(),
                 kind: st.kind,
                 size: st.size,
@@ -2939,13 +2939,13 @@ impl VfsBackend for SpaceResourceBackend {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let recs = self
                 .fabric
@@ -2961,16 +2961,16 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn read_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let recs = self
                 .fabric
@@ -2986,9 +2986,9 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
             self.write_cas(path, data, None).await?;
             Ok(())
@@ -2997,18 +2997,18 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn begin_write_stream<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<Box<dyn VfsWriteStream>>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             let target = self
                 .begin_streaming_write(expected_version_hex, BlobCompressionPolicy::default())
@@ -3017,25 +3017,25 @@ impl VfsBackend for SpaceResourceBackend {
                 backend: self.helper_backend(),
                 target: Some(target),
                 written_bytes: 0,
-            }) as Box<dyn VfsWriteStream>))
+            }) as Box<dyn FsWriteStream>))
         })
     }
 
     fn write_cas<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         data: &'a [u8],
         expected_version_hex: Option<&'a str>,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if path.is_root() {
-                return Err(VfsError::IsADirectory);
+                return Err(FsError::IsADirectory);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             let recs = self
                 .fabric
@@ -3052,11 +3052,11 @@ impl VfsBackend for SpaceResourceBackend {
             let target_parents = match expected_version_hex {
                 Some(exp_hex) => {
                     if tips.len() != 1 {
-                        return Err(VfsError::Conflict);
+                        return Err(FsError::Conflict);
                     }
                     let observed_tip = tips[0];
                     if hex::encode(observed_tip.as_bytes()) != exp_hex {
-                        return Err(VfsError::Conflict);
+                        return Err(FsError::Conflict);
                     }
                     vec![observed_tip]
                 }
@@ -3074,7 +3074,7 @@ impl VfsBackend for SpaceResourceBackend {
                 .helper_backend()
                 .encode_file_payload(self.domain, data, compression)
                 .await?;
-            let rid = SpaceVfsBackend::append_with_parent_reduction(
+            let rid = SpaceFsBackend::append_with_parent_reduction(
                 &self.fabric,
                 self.domain,
                 self.object,
@@ -3089,29 +3089,29 @@ impl VfsBackend for SpaceResourceBackend {
         })
     }
 
-    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::PermissionDenied) })
+    fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
-    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::PermissionDenied) })
+    fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
     fn rename<'a>(
         &'a self,
-        _from: &'a VfsPath,
-        _to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async { Err(VfsError::PermissionDenied) })
+        _from: &'a FsPath,
+        _to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
     fn file_history<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         Box::pin(async move {
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let recs = self
                 .fabric
@@ -3120,7 +3120,7 @@ impl VfsBackend for SpaceResourceBackend {
                 .map_err(map_fabric_err)?;
             Ok(project_file_history(&recs)
                 .into_iter()
-                .map(|v| VfsFileVersion {
+                .map(|v| FsFileVersion {
                     version_hex: hex::encode(v.record_id.as_bytes()),
                     author_user_hex: hex::encode(v.author_user.as_bytes()),
                     author_device_hex: hex::encode(v.author_device.as_bytes()),
@@ -3133,11 +3133,11 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn read_tips<'a>(
         &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         Box::pin(async move {
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let recs = self
                 .fabric
@@ -3153,7 +3153,7 @@ impl VfsBackend for SpaceResourceBackend {
                     .find(|r| r.record_id == tip)
                     .map(record_content_len)
                     .unwrap_or(0);
-                out.push(VfsFileTip {
+                out.push(FsFileTip {
                     version_hex: hex::encode(tip.as_bytes()),
                     size,
                 });
@@ -3164,12 +3164,12 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn read_version<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
-    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let target_rid = parse_record_id_hex(version_hex)?;
             let rec = self
@@ -3177,9 +3177,9 @@ impl VfsBackend for SpaceResourceBackend {
                 .get_record(self.domain, target_rid)
                 .await
                 .map_err(map_fabric_err)?
-                .ok_or(VfsError::NotFound)?;
+                .ok_or(FsError::NotFound)?;
             if rec.signed.context.object != self.object {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.helper_backend()
                 .read_file_content(extract_record_file_content(&rec))
@@ -3189,14 +3189,14 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn read_version_range<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         version_hex: &'a str,
         offset: u64,
         len: u64,
-    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
             if !self.matches_file(path) {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             let target_rid = parse_record_id_hex(version_hex)?;
             let rec = self
@@ -3204,9 +3204,9 @@ impl VfsBackend for SpaceResourceBackend {
                 .get_record(self.domain, target_rid)
                 .await
                 .map_err(map_fabric_err)?
-                .ok_or(VfsError::NotFound)?;
+                .ok_or(FsError::NotFound)?;
             if rec.signed.context.object != self.object {
-                return Err(VfsError::NotFound);
+                return Err(FsError::NotFound);
             }
             self.helper_backend()
                 .read_file_content_range(extract_record_file_content(&rec), offset, len)
@@ -3216,16 +3216,16 @@ impl VfsBackend for SpaceResourceBackend {
 
     fn merge_write<'a>(
         &'a self,
-        path: &'a VfsPath,
+        path: &'a FsPath,
         parent_version_hexes: &'a [String],
         data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+    ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
             if !self.writable {
-                return Err(VfsError::ReadOnly);
+                return Err(FsError::ReadOnly);
             }
             if !self.matches_file(path) {
-                return Err(VfsError::PermissionDenied);
+                return Err(FsError::PermissionDenied);
             }
             let mut parents_vec = Vec::with_capacity(parent_version_hexes.len());
             for h in parent_version_hexes {
@@ -3253,7 +3253,7 @@ impl VfsBackend for SpaceResourceBackend {
                 .helper_backend()
                 .encode_file_payload(self.domain, data, compression)
                 .await?;
-            let rid = SpaceVfsBackend::append_with_parent_reduction(
+            let rid = SpaceFsBackend::append_with_parent_reduction(
                 &self.fabric,
                 self.domain,
                 self.object,

@@ -48,7 +48,7 @@ export interface LightboxImageItem {
   src?: string;
   /** Ready embedded Motion Photo video URL if already extracted. */
   motionVideoUrl?: string;
-  /** Lazy async loader for VFS-backed or on-demand images. */
+  /** Lazy async loader for FS-backed or on-demand images. */
   load?: (signal: AbortSignal) => Promise<LightboxLoadedImage>;
 }
 

@@ -18,7 +18,7 @@ export type SetBackdropResult =
  */
 export async function setHostBackdropViaService(
   api: Pick<SpaceKernelApi, "permissions" | "srv">,
-  vfsPath: string,
+  fsPath: string,
   slot = "workbench.backdrop",
   opts?: CallOptions,
 ): Promise<SetBackdropResult> {
@@ -52,7 +52,7 @@ export async function setHostBackdropViaService(
       "setBackdrop",
       { slot },
       {
-        handles: [{ path: vfsPath, writable: false, scope: "call" }],
+        handles: [{ path: fsPath, writable: false, scope: "call" }],
         signal: opts?.signal,
       },
     );

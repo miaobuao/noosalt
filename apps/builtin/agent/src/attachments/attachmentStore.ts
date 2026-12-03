@@ -35,7 +35,7 @@ const CODE_MIME_OVERRIDES: Record<string, string> = {
 interface StagedAttachmentBase {
   id: string;
   name: string;
-  vfsPath: string;
+  fsPath: string;
   mimeType: string;
   sizeBytes: number;
 }
@@ -56,7 +56,7 @@ export type UserBubbleSegment =
   | { type: "image"; label: string; path: string }
   | { type: "file"; label: string; path: string };
 
-const SAFE_VFS_LINK_RE =
+const SAFE_FS_LINK_RE =
   /(!)?\[([^\]\n]{1,200})\]\((\/(?:spaces\/[0-9a-fA-F]{64}\/data\/\.config\/agent\/attachments|var\/attachments|open|ctx|var)\/[^\s)]+)\)/g;
 
 export function sanitizeSessionSegment(sessionId: string): string {
@@ -113,7 +113,7 @@ export function attachmentsDirForSession(
   return `${root}/${sanitizeSessionSegment(sessionId)}`;
 }
 
-export function isAttachmentVfsPath(rawPath: string): boolean {
+export function isAttachmentFsPath(rawPath: string): boolean {
   const clean = rawPath.trim();
   if (clean === "/var/attachments" || clean.startsWith("/var/attachments/")) {
     return true;
@@ -305,12 +305,12 @@ function sanitizeMarkdownLabel(raw: string): string {
 }
 
 export function formatAttachmentMarkdown(
-  att: Pick<StagedAttachment, "kind" | "name" | "vfsPath">,
+  att: Pick<StagedAttachment, "kind" | "name" | "fsPath">,
 ): string {
   const safeLabel = sanitizeMarkdownLabel(att.name);
   return att.kind === "image"
-    ? `![${safeLabel}](${att.vfsPath})`
-    : `[${safeLabel}](${att.vfsPath})`;
+    ? `![${safeLabel}](${att.fsPath})`
+    : `[${safeLabel}](${att.fsPath})`;
 }
 
 export function buildAttachmentId(): string {
@@ -415,7 +415,7 @@ export function formatImageDimensionNote(info: {
 
 /**
  * Converts static clipboard-pasted raster images to compact WebP at original resolution
- * before storing them in VFS. Skips animated images and falls back to the original bytes
+ * before storing them in FS. Skips animated images and falls back to the original bytes
  * if WebP encoding is unavailable or larger than the input.
  */
 export async function convertPastedImageToWebp(
@@ -478,7 +478,7 @@ export interface ResizedModelImage {
 
 /**
  * Produces an in-memory model-facing image copy bounded to safe provider limits
- * (2000×2000 and 4.5 MB by default) without ever mutating persisted VFS files.
+ * (2000×2000 and 4.5 MB by default) without ever mutating persisted FS files.
  * Images already within bounds are passed through untouched.
  */
 export async function resizeImageForModel(
@@ -637,8 +637,8 @@ export async function resizeImageForModel(
   }
 }
 
-export async function stageAttachmentToVfs(
-  vfs: Pick<SpaceKernelApi["vfs"], "mkdir" | "writeBytes">,
+export async function stageAttachmentToFs(
+  fs: Pick<SpaceKernelApi["fs"], "mkdir" | "writeBytes">,
   opts: {
     storageMode: SessionStorageMode;
     sessionId: string;
@@ -681,7 +681,7 @@ export async function stageAttachmentToVfs(
   const dir = attachmentsDirForSession(opts.storageMode, opts.sessionId);
   for (const folder of [rootDir, dir]) {
     try {
-      await vfs.mkdir(folder);
+      await fs.mkdir(folder);
     } catch {
       // Directory already exists
     }
@@ -691,15 +691,15 @@ export async function stageAttachmentToVfs(
   const isVisionImg = isSupportedVisionImageMime(finalMime);
   const base64Data = isVisionImg ? uint8ArrayToBase64(finalBytes) : undefined;
 
-  const vfsPath = `${dir}/${id}-${safeName}`;
+  const fsPath = `${dir}/${id}-${safeName}`;
   // Pass an isolated copy so SDK postMessage transferables cannot neuter finalBytes.
-  await vfs.writeBytes(vfsPath, finalBytes.slice());
+  await fs.writeBytes(fsPath, finalBytes.slice());
 
   if (isVisionImg && base64Data !== undefined) {
     return {
       id,
       name: safeName,
-      vfsPath,
+      fsPath,
       mimeType: finalMime,
       kind: "image",
       sizeBytes,
@@ -712,7 +712,7 @@ export async function stageAttachmentToVfs(
   return {
     id,
     name: safeName,
-    vfsPath,
+    fsPath,
     mimeType: finalMime,
     kind: "file",
     sizeBytes,
@@ -721,16 +721,16 @@ export async function stageAttachmentToVfs(
 
 /**
  * Splits a user message's Markdown display text into plain text segments,
- * VFS image embeds (`![label](/data/attachments/...)`), and VFS file links (`[label](/ctx/...)`).
+ * FS image embeds (`![label](/data/attachments/...)`), and FS file links (`[label](/ctx/...)`).
  */
 export function parseUserMessageSegments(text: string): UserBubbleSegment[] {
   if (!text) return [];
   const out: UserBubbleSegment[] = [];
   let cursor = 0;
-  SAFE_VFS_LINK_RE.lastIndex = 0;
+  SAFE_FS_LINK_RE.lastIndex = 0;
 
   let match: RegExpExecArray | null;
-  while ((match = SAFE_VFS_LINK_RE.exec(text)) !== null) {
+  while ((match = SAFE_FS_LINK_RE.exec(text)) !== null) {
     if (match.index > cursor) {
       out.push({ type: "text", text: text.slice(cursor, match.index) });
     }
@@ -798,7 +798,7 @@ export function extractImageContentsFromAttachments(
 
 /**
  * Prepares staged image attachments for an LLM request right before submission,
- * applying in-memory bounds scaling when oversized without mutating persisted VFS files.
+ * applying in-memory bounds scaling when oversized without mutating persisted FS files.
  */
 export async function prepareAttachmentsForLlm(
   attachments: StagedAttachment[],
@@ -828,7 +828,7 @@ export async function prepareAttachmentsForLlm(
     });
     if (resized.exceedsMaxBytes) {
       omitNotes.push(
-        `[Image "${att.name}" (${formatSize(resized.bytes.byteLength)}) exceeds the ${formatSize(maxBytes)} image payload limit and was omitted from the vision payload. Original file remains at ${att.vfsPath}.]`,
+        `[Image "${att.name}" (${formatSize(resized.bytes.byteLength)}) exceeds the ${formatSize(maxBytes)} image payload limit and was omitted from the vision payload. Original file remains at ${att.fsPath}.]`,
       );
       continue;
     }
@@ -905,7 +905,7 @@ function serializeBlockContent(block: SerializableNodeLike): string {
 
 /**
  * Converts a contenteditable DOM tree (or mock DOM node structure) into pure Markdown
- * with `![name](vfsPath)` image links and `[name](vfsPath)` file links at exact positions.
+ * with `![name](fsPath)` image links and `[name](fsPath)` file links at exact positions.
  */
 export function serializeEditorToMarkdown(root: SerializableNodeLike): string {
   if (!root || !root.childNodes || root.childNodes.length === 0) return "";

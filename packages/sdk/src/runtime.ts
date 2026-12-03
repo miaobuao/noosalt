@@ -56,17 +56,17 @@ import type {
   StreamEvent,
   StreamServiceConnection,
   SubjectPermissions,
-  VfsBeginWriteOptions,
-  VfsCopyStreamOptions,
-  VfsCopyStreamResult,
-  VfsLogEvent,
-  VfsLogMutationOp,
-  VfsMountInfo,
-  VfsReadChunk,
-  VfsWatchEvent,
-  VfsWatchOptions,
-  VfsWriteChunkAck,
-  VfsWriteSession,
+  FsBeginWriteOptions,
+  FsCopyStreamOptions,
+  FsCopyStreamResult,
+  FsLogEvent,
+  FsLogMutationOp,
+  FsMountInfo,
+  FsReadChunk,
+  FsWatchEvent,
+  FsWatchOptions,
+  FsWriteChunkAck,
+  FsWriteSession,
   WindowMeta,
   WmEvent,
   WmLaunchOptions,
@@ -75,10 +75,10 @@ import type {
 import { collectTransferables } from "./transferables.ts";
 import {
   CONTRACT_MEMBERS_DIRECTORY,
-  readSelfProfileFromVfs,
-  resolveSpaceMembersFromVfs,
-  setSelfProfileAndPropagateVfs,
-  setSpaceMemberProfileVfs,
+  readSelfProfileFromFs,
+  resolveSpaceMembersFromFs,
+  setSelfProfileAndPropagateFs,
+  setSpaceMemberProfileFs,
 } from "./memberProfiles.ts";
 
 export const SPACEKERNEL_FRAME_MIME = "application/x-spacekernel-frame";
@@ -405,7 +405,7 @@ function parseWmEvent(raw: unknown): WmEvent | null {
       return {
         kind: "mounts-updated",
         pid: raw.pid,
-        mounts: raw.mounts as VfsMountInfo[],
+        mounts: raw.mounts as FsMountInfo[],
       };
     case "navigate-back":
       return { kind: "navigate-back" };
@@ -471,7 +471,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       : toUint8Array(content);
   }
 
-  function normalizeLogEvent(raw: Record<string, unknown>): VfsLogEvent {
+  function normalizeLogEvent(raw: Record<string, unknown>): FsLogEvent {
     const base = {
       subkeyOwnerHex: String(raw.subkeyOwnerHex ?? ""),
       subkeyNonceHex: String(raw.subkeyNonceHex ?? ""),
@@ -561,7 +561,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     { resolve: (v: unknown) => void; reject: (err: Error) => void; cleanup?: () => void }
   >();
   const envListeners = new Set<(meta: SessionMeta) => void>();
-  const vfsWatchListeners = new Map<string, { path: string; fn: (ev: VfsWatchEvent) => void }>();
+  const fsWatchListeners = new Map<string, { path: string; fn: (ev: FsWatchEvent) => void }>();
   const openTargetListeners = new Set<(target: OpenTarget) => void>();
   const packagesChangeListeners = new Set<(ev: PackagesChangeEvent) => void>();
   const wmEventListeners = new Set<(ev: WmEvent) => void>();
@@ -1009,10 +1009,10 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       notifyEnvListeners();
       return true;
     }
-    if (msg.event === "vfs-watch") {
+    if (msg.event === "fs-watch") {
       const lagged = Boolean(msg.lagged);
       if (typeof msg.watchId === "string" && msg.watchId.length > 0) {
-        const entry = vfsWatchListeners.get(msg.watchId);
+        const entry = fsWatchListeners.get(msg.watchId);
         if (entry) {
           try {
             entry.fn({
@@ -1025,7 +1025,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           }
         }
       } else if (lagged) {
-        for (const [watchId, entry] of vfsWatchListeners.entries()) {
+        for (const [watchId, entry] of fsWatchListeners.entries()) {
           try {
             entry.fn({ watchId, path: entry.path, lagged: true });
           } catch {
@@ -2308,12 +2308,12 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         };
       },
     },
-    vfs: {
-      stat: (path, opts) => call("vfs.stat", { path }, undefined, opts),
-      readdir: (path, opts) => call("vfs.readdir", { path }, undefined, opts),
+    fs: {
+      stat: (path, opts) => call("fs.stat", { path }, undefined, opts),
+      readdir: (path, opts) => call("fs.readdir", { path }, undefined, opts),
       readText: async (path, opts) => {
         const res = await call<{ text: string }>(
-          "vfs.read",
+          "fs.read",
           { path, encoding: "utf8" },
           undefined,
           opts,
@@ -2322,7 +2322,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       },
       readBytes: async (path, opts) => {
         const res = await call<Uint8Array | { bytes?: unknown }>(
-          "vfs.read",
+          "fs.read",
           { path, encoding: "bytes" },
           undefined,
           opts,
@@ -2339,7 +2339,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       },
       writeText: (path, text, opts) =>
         call(
-          "vfs.write",
+          "fs.write",
           opts?.writePolicy !== undefined
             ? { path, text, writePolicy: opts.writePolicy }
             : { path, text },
@@ -2348,7 +2348,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         ),
       writeBytes: (path, bytes, opts) =>
         call(
-          "vfs.write",
+          "fs.write",
           opts?.writePolicy !== undefined
             ? { path, bytes: toUint8Array(bytes), writePolicy: opts.writePolicy }
             : { path, bytes: toUint8Array(bytes) },
@@ -2357,14 +2357,14 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         ),
       open: (path, opts) =>
         call(
-          "vfs.open",
+          "fs.open",
           { path, writable: !!opts?.writable },
           undefined,
           opts,
         ),
       readRange: async (handleId, offset, len, opts) => {
-        const res = await call<VfsReadChunk>(
-          "vfs.readRange",
+        const res = await call<FsReadChunk>(
+          "fs.readRange",
           { handleId, offset, len },
           undefined,
           opts,
@@ -2377,7 +2377,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       },
       getReadUrl: async (handleId, opts) => {
         const res = await call<{ url?: unknown } | string | null>(
-          "vfs.getReadUrl",
+          "fs.getReadUrl",
           { handleId },
           undefined,
           opts,
@@ -2388,18 +2388,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         }
         return null;
       },
-      writeCas: (path, content, expectedVersionHex, opts) =>
-        call(
-          "vfs.writeCas",
-          {
-            path,
-            bytes: normalizeContentBytes(content),
-            expectedVersionHex,
-          },
-          undefined,
-          opts,
-        ),
-      beginWrite: async (path: string, opts?: VfsBeginWriteOptions) => {
+      beginWrite: async (path: string, opts?: FsBeginWriteOptions) => {
         const { rest, callOpts } = stripCallOptions(
           opts as Record<string, unknown> | undefined,
         );
@@ -2410,8 +2399,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         if (rest.totalSize !== undefined && rest.totalSize !== null) {
           params.totalSize = rest.totalSize;
         }
-        const res = await call<VfsWriteSession>(
-          "vfs.beginWrite",
+        const res = await call<FsWriteSession>(
+          "fs.beginWrite",
           params,
           undefined,
           callOpts,
@@ -2429,8 +2418,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         opts?: CallOptions,
       ) => {
         const chunk = toUint8Array(data).slice();
-        const res = await call<VfsWriteChunkAck>(
-          "vfs.writeChunk",
+        const res = await call<FsWriteChunkAck>(
+          "fs.writeChunk",
           { sessionId, offset, data: chunk },
           undefined,
           opts,
@@ -2441,14 +2430,14 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         };
       },
       commitWrite: (sessionId: string, opts?: CallOptions) =>
-        call<string | null>("vfs.commitWrite", { sessionId }, undefined, opts),
+        call<string | null>("fs.commitWrite", { sessionId }, undefined, opts),
       abortWrite: (sessionId: string, opts?: CallOptions) =>
-        call<void>("vfs.abortWrite", { sessionId }, undefined, opts),
+        call<void>("fs.abortWrite", { sessionId }, undefined, opts),
       copyStream: async (
         srcPath: string,
         dstPath: string,
-        opts?: VfsCopyStreamOptions,
-      ): Promise<VfsCopyStreamResult> => {
+        opts?: FsCopyStreamOptions,
+      ): Promise<FsCopyStreamResult> => {
         const signal = opts?.signal;
         if (signal?.aborted) {
           throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
@@ -2460,7 +2449,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
             : null;
         if (expectedTotal === null) {
           try {
-            const st = await api.vfs.stat(srcPath, callOpts);
+            const st = await api.fs.stat(srcPath, callOpts);
             if (typeof st.size === "number" && Number.isFinite(st.size) && st.size >= 0) {
               expectedTotal = st.size;
             }
@@ -2468,11 +2457,11 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
             // Optional size hint; readRange reports totalSize on first chunk.
           }
         }
-        const readHandle = await api.vfs.open(srcPath, { writable: false, signal });
+        const readHandle = await api.fs.open(srcPath, { writable: false, signal });
         let sessionId: string | null = null;
         let committed = false;
         try {
-          const session = await api.vfs.beginWrite(dstPath, {
+          const session = await api.fs.beginWrite(dstPath, {
             expectedVersionHex: opts?.expectedVersionHex ?? null,
             totalSize: expectedTotal,
             signal,
@@ -2493,12 +2482,12 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
             if (signal?.aborted) {
               throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
             }
-            const chunk = await api.vfs.readRange(readHandle, offset, chunkSize, callOpts);
+            const chunk = await api.fs.readRange(readHandle, offset, chunkSize, callOpts);
             if (knownTotal === null && typeof chunk.totalSize === "number") {
               knownTotal = chunk.totalSize;
             }
             if (chunk.data.byteLength > 0) {
-              await api.vfs.writeChunk(session.sessionId, offset, chunk.data, callOpts);
+              await api.fs.writeChunk(session.sessionId, offset, chunk.data, callOpts);
               offset += chunk.data.byteLength;
               opts?.onProgress?.(offset, knownTotal);
             }
@@ -2506,127 +2495,142 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
               break;
             }
           }
-          const versionHex = await api.vfs.commitWrite(session.sessionId, callOpts);
+          const versionHex = await api.fs.commitWrite(session.sessionId, callOpts);
           committed = true;
           return { bytesCopied: offset, versionHex };
         } finally {
           if (sessionId !== null && !committed) {
-            await api.vfs.abortWrite(sessionId).catch(() => {});
+            await api.fs.abortWrite(sessionId).catch(() => {});
           }
-          await api.vfs.close(readHandle).catch(() => {});
+          await api.fs.close(readHandle).catch(() => {});
         }
       },
-      close: (handleId, opts) => call("vfs.close", { handleId }, undefined, opts),
-      readTips: (path, opts) => call("vfs.readTips", { path }, undefined, opts),
-      readVersionBytes: async (path, versionHex, opts) => {
-        const res = await call<Uint8Array | { bytes?: unknown }>(
-          "vfs.readVersion",
-          { path, versionHex, encoding: "bytes" },
-          undefined,
-          opts,
-        );
-        if (
-          res &&
-          typeof res === "object" &&
-          "bytes" in res &&
-          res.bytes !== undefined
-        ) {
-          return toUint8Array(res.bytes);
-        }
-        return toUint8Array(res);
-      },
-      readVersionText: async (path, versionHex, opts) => {
-        const res = await call<{ text: string }>(
-          "vfs.readVersion",
-          { path, versionHex, encoding: "utf8" },
-          undefined,
-          opts,
-        );
-        return res.text;
-      },
-      mergeWrite: (path, parentVersionHexes, content, opts) =>
-        call(
-          "vfs.mergeWrite",
-          {
-            path,
-            parentVersionHexes,
-            bytes: normalizeContentBytes(content),
-          },
-          undefined,
-          opts,
-        ),
+      close: (handleId, opts) => call("fs.close", { handleId }, undefined, opts),
       mkdir: (path, opts) =>
         call(
-          "vfs.mkdir",
+          "fs.mkdir",
           opts?.writePolicy !== undefined
             ? { path, writePolicy: opts.writePolicy }
             : { path },
           undefined,
           opts,
         ),
-      remove: (path, opts) => call("vfs.remove", { path }, undefined, opts),
-      rename: (from, to, opts) => call("vfs.rename", { from, to }, undefined, opts),
+      remove: (path, opts) => call("fs.remove", { path }, undefined, opts),
+      rename: (from, to, opts) => call("fs.rename", { from, to }, undefined, opts),
       mounts: async (opts) => {
-        const list = await call<VfsMountInfo[]>("vfs.mounts", {}, undefined, opts);
+        const list = await call<FsMountInfo[]>("fs.mounts", {}, undefined, opts);
         if (Array.isArray(list)) {
           sessionMeta.mounts = list;
         }
         return list;
       },
-      history: (path, opts) => call("vfs.history", { path }, undefined, opts),
-      createLog: (path, opts) =>
-        call(
-          "vfs.createLog",
-          opts?.flags !== undefined ? { path, flags: opts.flags } : { path },
-          undefined,
-          opts,
-        ),
-      appendLog: async (path, content, opts) => {
-        const res = await call<Record<string, unknown>>(
-          "vfs.appendLog",
-          { path, bytes: normalizeContentBytes(content) },
-          undefined,
-          opts,
-        );
-        return normalizeLogEvent(res);
+      versions: {
+        list: (path, opts) => call("fs.history", { path }, undefined, opts),
+        tips: (path, opts) => call("fs.readTips", { path }, undefined, opts),
+        readBytes: async (path, versionHex, opts) => {
+          const res = await call<Uint8Array | { bytes?: unknown }>(
+            "fs.readVersion",
+            { path, versionHex, encoding: "bytes" },
+            undefined,
+            opts,
+          );
+          if (
+            res &&
+            typeof res === "object" &&
+            "bytes" in res &&
+            res.bytes !== undefined
+          ) {
+            return toUint8Array(res.bytes);
+          }
+          return toUint8Array(res);
+        },
+        readText: async (path, versionHex, opts) => {
+          const res = await call<{ text: string }>(
+            "fs.readVersion",
+            { path, versionHex, encoding: "utf8" },
+            undefined,
+            opts,
+          );
+          return res.text;
+        },
+        writeCas: (path, content, expectedVersionHex, opts) =>
+          call(
+            "fs.writeCas",
+            {
+              path,
+              bytes: normalizeContentBytes(content),
+              expectedVersionHex,
+            },
+            undefined,
+            opts,
+          ),
+        merge: (path, parentVersionHexes, content, opts) =>
+          call(
+            "fs.mergeWrite",
+            {
+              path,
+              parentVersionHexes,
+              bytes: normalizeContentBytes(content),
+            },
+            undefined,
+            opts,
+          ),
       },
-      mutateLog: (path, ownerHex, nonceHex, parentRecordHexes, op: VfsLogMutationOp, opts) => {
-        const params: Record<string, unknown> = {
-          path,
-          ownerHex,
-          nonceHex,
-          parentRecordHexes,
-          kind: op.kind,
-        };
-        if (op.kind === "Edit") {
-          params.bytes = normalizeContentBytes(op.body);
-        }
-        return call<string>("vfs.mutateLog", params, undefined, opts);
-      },
-      readLog: async (path, opts) => {
-        const params: Record<string, unknown> = { path };
-        if (opts?.cursor !== undefined && opts.cursor !== null) {
-          params.cursor = opts.cursor;
-        }
-        if (opts?.limit !== undefined) {
-          params.limit = opts.limit;
-        }
-        if (opts?.direction !== undefined) {
-          params.direction = opts.direction;
-        }
-        const res = await call<{
-          events: Array<Record<string, unknown>>;
-          nextCursor?: string | null;
-        }>("vfs.readLog", params, undefined, opts);
-        return {
-          events: (res.events || []).map((ev) => normalizeLogEvent(ev)),
-          nextCursor: res.nextCursor ?? null,
-        };
+      log: {
+        create: (path, opts) =>
+          call(
+            "fs.createLog",
+            opts?.flags !== undefined ? { path, flags: opts.flags } : { path },
+            undefined,
+            opts,
+          ),
+        append: async (path, content, opts) => {
+          const res = await call<Record<string, unknown>>(
+            "fs.appendLog",
+            { path, bytes: normalizeContentBytes(content) },
+            undefined,
+            opts,
+          );
+          return normalizeLogEvent(res);
+        },
+        mutate: (path, ownerHex, nonceHex, parentRecordHexes, op: FsLogMutationOp, opts) => {
+          const params: Record<string, unknown> = {
+            path,
+            ownerHex,
+            nonceHex,
+            parentRecordHexes,
+            kind: op.kind,
+          };
+          if (op.kind === "Edit") {
+            params.bytes = normalizeContentBytes(op.body);
+          }
+          return call<string>("fs.mutateLog", params, undefined, opts);
+        },
+        read: async (path, opts) => {
+          const params: Record<string, unknown> = { path };
+          if (opts?.cursor !== undefined && opts.cursor !== null) {
+            params.cursor = opts.cursor;
+          }
+          if (opts?.limit !== undefined) {
+            params.limit = opts.limit;
+          }
+          if (opts?.direction !== undefined) {
+            params.direction = opts.direction;
+          }
+          const res = await call<{
+            events: Array<Record<string, unknown>>;
+            nextCursor?: string | null;
+          }>("fs.readLog", params, undefined, opts);
+          return {
+            events: (res.events || []).map((ev) => normalizeLogEvent(ev)),
+            nextCursor: res.nextCursor ?? null,
+          };
+        },
       },
       watch: async (
         path: string,
-        onChange: (ev: VfsWatchEvent) => void,
-        opts?: VfsWatchOptions,
+        onChange: (ev: FsWatchEvent) => void,
+        opts?: FsWatchOptions,
       ): Promise<() => Promise<void>> => {
         const signal = opts?.signal;
         if (signal?.aborted) {
@@ -2635,17 +2639,17 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         // Do not pass `signal` to the in-flight RPC so an abort during registration never
         // drops `watchId` and leaks a kernel watch slot; unwind immediately if aborted below.
         const res = await call<{ watchId: string; path: string; recursive: boolean }>(
-          "vfs.watch",
+          "fs.watch",
           { path, recursive: Boolean(opts?.recursive) },
         );
         const watchId = String(res.watchId);
         const resolvedPath = typeof res.path === "string" ? res.path : path;
         if (signal?.aborted) {
-          await call("vfs.unwatch", { watchId }).catch(() => {});
+          await call("fs.unwatch", { watchId }).catch(() => {});
           throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
         }
         let active = true;
-        vfsWatchListeners.set(watchId, { path: resolvedPath, fn: onChange });
+        fsWatchListeners.set(watchId, { path: resolvedPath, fn: onChange });
         const onAbort = () => {
           void unwatch();
         };
@@ -2655,8 +2659,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           if (signal) {
             signal.removeEventListener("abort", onAbort);
           }
-          vfsWatchListeners.delete(watchId);
-          await call("vfs.unwatch", { watchId }).catch(() => {});
+          fsWatchListeners.delete(watchId);
+          await call("fs.unwatch", { watchId }).catch(() => {});
         };
         if (signal) {
           signal.addEventListener("abort", onAbort, { once: true });
@@ -2923,8 +2927,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           undefined,
           opts,
         ),
-      commitAssetFromVfs: (slot, path, opts) =>
-        call("host.commitAssetFromVfs", { slot, path }, undefined, opts),
+      commitAssetFromFs: (slot, path, opts) =>
+        call("host.commitAssetFromFs", { slot, path }, undefined, opts),
       clearAsset: (slot, opts) =>
         call<void>("host.clearAsset", { slot }, undefined, opts),
     },
@@ -3081,16 +3085,16 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
               await conn.close().catch(() => {});
             }
           } catch {
-            // Fall back to direct VFS + cryptographic domain roster if provider is unavailable or revoked.
+            // Fall back to direct FS + cryptographic domain roster if provider is unavailable or revoked.
           }
         }
-        return resolveSpaceMembersFromVfs(api, opts);
+        return resolveSpaceMembersFromFs(api, opts);
       },
-      getSelfProfile: (opts) => readSelfProfileFromVfs(api, opts),
+      getSelfProfile: (opts) => readSelfProfileFromFs(api, opts),
       setSelfProfile: (patch, opts) =>
-        setSelfProfileAndPropagateVfs(api, patch, opts),
+        setSelfProfileAndPropagateFs(api, patch, opts),
       setSpaceProfile: (patch, opts) =>
-        setSpaceMemberProfileVfs(api, patch, opts),
+        setSpaceMemberProfileFs(api, patch, opts),
       createInvite: (opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as unknown as Record<string, unknown>,

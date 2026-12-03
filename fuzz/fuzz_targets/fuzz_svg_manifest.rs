@@ -102,7 +102,7 @@ fuzz_target!(|data: &[u8]| {
         }
         if with_raw_root {
             caps.push(
-                r#"{"id":"vfs:mount","arguments":{"path":"/data","mode":"ro"},"reason":{"en":"Browse data"}}"#
+                r#"{"id":"fs:mount","arguments":{"path":"/data","mode":"ro"},"reason":{"en":"Browse data"}}"#
                     .to_owned(),
             );
         }
@@ -119,7 +119,7 @@ fuzz_target!(|data: &[u8]| {
         if with_wm && with_raw_root {
             assert!(
                 parsed.is_err(),
-                "privilege isolation violated: vfs:mount(/data) combined with kernel.wm@1"
+                "privilege isolation violated: fs:mount(/data) combined with kernel.wm@1"
             );
         }
 

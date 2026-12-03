@@ -135,7 +135,7 @@ fn resolve_domains_parent(
 ) -> Result<AccessDomainId, ClientError> {
     let proc_ref = pm
         .process(conn.pid)
-        .map_err(|e| ClientError::from_vfs("domains target space", &e))?;
+        .map_err(|e| ClientError::from_fs("domains target space", &e))?;
     let personal_domain = proc_ref.personal_space.default_domain();
     let Some(target_space) = space_hex.map(SpaceHex::into_inner) else {
         return Ok(personal_domain);
@@ -170,7 +170,7 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .process(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.listMembers", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.listMembers", &e))?;
             if !proc_ref.has_kernel_contract(KernelContract::DomainsRead) {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,
@@ -206,7 +206,7 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.listChildren", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.listChildren", &e))?;
             let owner_tag = proc_ref.package_ref.canonical_key();
             let children = fabric
                 .list_children(parent_domain, Some(owner_tag))
@@ -223,12 +223,12 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.createChild", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.createChild", &e))?;
             // Fail-fast BEFORE creating the domain or sending invitations when mounting is requested!
             if p.mount {
                 let _ = pm
                     .ensure_domains_read(conn.pid)
-                    .map_err(|e| ClientError::from_vfs("domains.createChild mount precheck", &e))?;
+                    .map_err(|e| ClientError::from_fs("domains.createChild mount precheck", &e))?;
             }
             let owner_tag = proc_ref.package_ref.canonical_key();
 
@@ -310,7 +310,7 @@ pub(super) async fn handle_domains_call(
                 let (mp, _) = pm
                     .mount_child_domain(conn.pid, child_domain, p.mount_point.as_deref(), true)
                     .await
-                    .map_err(|e| ClientError::from_vfs("domains.createChild mount", &e))?;
+                    .map_err(|e| ClientError::from_fs("domains.createChild mount", &e))?;
                 Some(mp)
             } else {
                 None
@@ -330,7 +330,7 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.mountChild", &e))?;
             let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let info = fabric
@@ -349,7 +349,7 @@ pub(super) async fn handle_domains_call(
             let (mp, eff_writable) = pm
                 .mount_child_domain(conn.pid, child_domain, p.mount_point.as_deref(), p.writable)
                 .await
-                .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.mountChild", &e))?;
             ok_typed(&MountedChildWire {
                 domain_hex: p.domain_hex,
                 mount_point: mp,
@@ -360,7 +360,7 @@ pub(super) async fn handle_domains_call(
             let p: UnmountChildParams = decode_params(params_json)?;
             let _ = resolve_domains_parent(pm, conn, p.space_hex)?;
             pm.ensure_domains_read(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.unmountChild", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.unmountChild", &e))?;
             let mp = match p.mount_point {
                 Some(mp) => mp,
                 None => {
@@ -372,14 +372,14 @@ pub(super) async fn handle_domains_call(
             };
             let unmounted_domain = pm
                 .unmount_child_domain(conn.pid, &mp)
-                .map_err(|e| ClientError::from_vfs("domains.unmountChild", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.unmountChild", &e))?;
             if let Some(domain) = unmounted_domain {
                 let dropped = service_bus.prune_unmounted_domain_for_pid(conn.pid, domain, pm);
                 super::state::release_bus_resources(fabric, dropped).await;
                 if let Ok(proc_ref) = pm.process(conn.pid) {
                     let epoch = proc_ref.namespace.mount_revocation_epoch();
                     streaming
-                        .abort_stale_vfs_writes_for_pid(fabric, conn.pid, epoch)
+                        .abort_stale_fs_writes_for_pid(fabric, conn.pid, epoch)
                         .await;
                 }
             }
@@ -392,7 +392,7 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.inviteMembers", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.inviteMembers", &e))?;
             let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let info = fabric
@@ -439,7 +439,7 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.removeMember", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.removeMember", &e))?;
             let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let user = p.user_hex.into_inner();
@@ -467,7 +467,7 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.advanceParentAnchor", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.advanceParentAnchor", &e))?;
             let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let info = fabric
@@ -496,7 +496,7 @@ pub(super) async fn handle_domains_call(
             let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
-                .map_err(|e| ClientError::from_vfs("domains.syncDomains", &e))?;
+                .map_err(|e| ClientError::from_fs("domains.syncDomains", &e))?;
             let owner_tag = proc_ref.package_ref.canonical_key();
             fabric
                 .trigger_sync()

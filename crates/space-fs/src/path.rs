@@ -3,15 +3,15 @@ use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
-use crate::VfsError;
+use crate::FsError;
 
-/// Validated single canonical VFS path segment.
+/// Validated single canonical FS path segment.
 /// Guaranteed non-empty, neither `.` nor `..`, and free of `/`, `\`, `\0`, and ASCII control bytes.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 #[serde(transparent)]
-pub struct VfsSegment(String);
+pub struct FsSegment(String);
 
-impl<'de> Deserialize<'de> for VfsSegment {
+impl<'de> Deserialize<'de> for FsSegment {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -21,8 +21,8 @@ impl<'de> Deserialize<'de> for VfsSegment {
     }
 }
 
-impl VfsSegment {
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+impl FsSegment {
+    pub fn parse(raw: &str) -> Result<Self, FsError> {
         validate_segment_bytes(raw.as_bytes())?;
         Ok(Self(raw.to_owned()))
     }
@@ -36,7 +36,7 @@ impl VfsSegment {
     }
 }
 
-impl Deref for VfsSegment {
+impl Deref for FsSegment {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -44,52 +44,52 @@ impl Deref for VfsSegment {
     }
 }
 
-impl AsRef<str> for VfsSegment {
+impl AsRef<str> for FsSegment {
     fn as_ref(&self) -> &str {
         &self.0
     }
 }
 
-impl std::borrow::Borrow<str> for VfsSegment {
+impl std::borrow::Borrow<str> for FsSegment {
     fn borrow(&self) -> &str {
         &self.0
     }
 }
 
-impl fmt::Display for VfsSegment {
+impl fmt::Display for FsSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl PartialEq<str> for VfsSegment {
+impl PartialEq<str> for FsSegment {
     fn eq(&self, other: &str) -> bool {
         self.0 == other
     }
 }
 
-impl PartialEq<&str> for VfsSegment {
+impl PartialEq<&str> for FsSegment {
     fn eq(&self, other: &&str) -> bool {
         self.0 == *other
     }
 }
 
-impl PartialEq<String> for VfsSegment {
+impl PartialEq<String> for FsSegment {
     fn eq(&self, other: &String) -> bool {
         self.0 == *other
     }
 }
 
-impl TryFrom<&str> for VfsSegment {
-    type Error = VfsError;
+impl TryFrom<&str> for FsSegment {
+    type Error = FsError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::parse(value)
     }
 }
 
-impl TryFrom<String> for VfsSegment {
-    type Error = VfsError;
+impl TryFrom<String> for FsSegment {
+    type Error = FsError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         validate_segment_bytes(value.as_bytes())?;
@@ -101,9 +101,9 @@ impl TryFrom<String> for VfsSegment {
 /// Always begins with `/`, never ends with `/` (except `"/"`), and rejects `.` /
 /// `..` / `\` / `\0` / control characters / empty segments cleanly.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
-pub struct VfsPath(String);
+pub struct FsPath(String);
 
-impl<'de> Deserialize<'de> for VfsPath {
+impl<'de> Deserialize<'de> for FsPath {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -113,21 +113,21 @@ impl<'de> Deserialize<'de> for VfsPath {
     }
 }
 
-impl VfsPath {
+impl FsPath {
     pub fn root() -> Self {
         Self("/".to_owned())
     }
 
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+    pub fn parse(raw: &str) -> Result<Self, FsError> {
         validate_path_bytes(raw.as_bytes())?;
         Ok(Self(raw.to_owned()))
     }
 
     /// Normalize user input (e.g. resolving relative path against `cwd` and
     /// stripping redundant trailing `/` while strictly rejecting `..`, `\`, `\0`).
-    pub fn resolve(cwd: &Self, input: &str) -> Result<Self, VfsError> {
+    pub fn resolve(cwd: &Self, input: &str) -> Result<Self, FsError> {
         let resolved = resolve_path_bytes(cwd.0.as_bytes(), input.as_bytes())?;
-        let text = String::from_utf8(resolved).map_err(|_| VfsError::InvalidPath)?;
+        let text = String::from_utf8(resolved).map_err(|_| FsError::InvalidPath)?;
         Ok(Self(text))
     }
 
@@ -156,15 +156,15 @@ impl VfsPath {
         self.0.rsplit('/').next()
     }
 
-    pub fn file_segment(&self) -> Option<VfsSegment> {
-        self.file_name().map(|s| VfsSegment(s.to_owned()))
+    pub fn file_segment(&self) -> Option<FsSegment> {
+        self.file_name().map(|s| FsSegment(s.to_owned()))
     }
 
-    pub fn segment_values(&self) -> Vec<VfsSegment> {
-        self.segments().map(|s| VfsSegment(s.to_owned())).collect()
+    pub fn segment_values(&self) -> Vec<FsSegment> {
+        self.segments().map(|s| FsSegment(s.to_owned())).collect()
     }
 
-    pub fn join_validated_segment(&self, segment: &VfsSegment) -> Self {
+    pub fn join_validated_segment(&self, segment: &FsSegment) -> Self {
         let seg = segment.as_str();
         if self.is_root() {
             let mut out = String::with_capacity(1 + seg.len());
@@ -180,7 +180,7 @@ impl VfsPath {
         }
     }
 
-    /// Infallibly join a validated relative-rooted `VfsPath` (`rel`) beneath `self`.
+    /// Infallibly join a validated relative-rooted `FsPath` (`rel`) beneath `self`.
     pub fn join_path(&self, rel: &Self) -> Self {
         let joined = join_path_bytes(self.0.as_bytes(), rel.0.as_bytes());
         match String::from_utf8(joined) {
@@ -189,17 +189,17 @@ impl VfsPath {
         }
     }
 
-    pub fn join_segment(&self, segment: &str) -> Result<Self, VfsError> {
-        let seg = VfsSegment::parse(segment)?;
+    pub fn join_segment(&self, segment: &str) -> Result<Self, FsError> {
+        let seg = FsSegment::parse(segment)?;
         Ok(self.join_validated_segment(&seg))
     }
 
-    pub fn join(&self, relative: &str) -> Result<Self, VfsError> {
+    pub fn join(&self, relative: &str) -> Result<Self, FsError> {
         if relative == "/" || relative.is_empty() {
             return Ok(self.clone());
         }
         if relative.starts_with('/') {
-            return Err(VfsError::InvalidPath);
+            return Err(FsError::InvalidPath);
         }
         let mut cur = self.clone();
         for seg in relative.split('/') {
@@ -219,13 +219,13 @@ impl VfsPath {
     }
 }
 
-impl fmt::Display for VfsPath {
+impl fmt::Display for FsPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-fn validate_segment_bytes(segment: &[u8]) -> Result<(), VfsError> {
+fn validate_segment_bytes(segment: &[u8]) -> Result<(), FsError> {
     if segment.is_empty()
         || segment == b"."
         || segment == b".."
@@ -233,21 +233,21 @@ fn validate_segment_bytes(segment: &[u8]) -> Result<(), VfsError> {
             .iter()
             .any(|&b| matches!(b, b'/' | b'\\' | 0x00..=0x1f | 0x7f))
     {
-        return Err(VfsError::InvalidPath);
+        return Err(FsError::InvalidPath);
     }
     Ok(())
 }
 
-fn validate_path_bytes(raw: &[u8]) -> Result<(), VfsError> {
+fn validate_path_bytes(raw: &[u8]) -> Result<(), FsError> {
     let Some((&b'/', rest)) = raw.split_first() else {
-        return Err(VfsError::InvalidPath);
+        return Err(FsError::InvalidPath);
     };
     if rest.is_empty() {
         return Ok(());
     }
     // Keep canonical paths without a trailing slash to avoid ambiguous lookup keys.
     if rest.last() == Some(&b'/') {
-        return Err(VfsError::InvalidPath);
+        return Err(FsError::InvalidPath);
     }
     let mut start = 0;
     for (i, &b) in rest.iter().enumerate() {
@@ -300,13 +300,13 @@ fn join_path_bytes(base: &[u8], rel: &[u8]) -> Vec<u8> {
     out
 }
 
-fn resolve_path_bytes(cwd: &[u8], input: &[u8]) -> Result<Vec<u8>, VfsError> {
+fn resolve_path_bytes(cwd: &[u8], input: &[u8]) -> Result<Vec<u8>, FsError> {
     if input.is_empty() {
-        return Err(VfsError::InvalidPath);
+        return Err(FsError::InvalidPath);
     }
     for &b in input {
         if b == b'\\' || b < 0x20 || b == 0x7f {
-            return Err(VfsError::InvalidPath);
+            return Err(FsError::InvalidPath);
         }
     }
     let mut end = input.len();
@@ -368,11 +368,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serde_deserialize_enforces_vfs_path_validation() {
-        let root: VfsPath = serde_json::from_str(r#""/""#).unwrap();
-        assert_eq!(root, VfsPath::root());
+    fn serde_deserialize_enforces_fs_path_validation() {
+        let root: FsPath = serde_json::from_str(r#""/""#).unwrap();
+        assert_eq!(root, FsPath::root());
 
-        let ok: VfsPath = serde_json::from_str(r#""/space/docs/readme.md""#).unwrap();
+        let ok: FsPath = serde_json::from_str(r#""/space/docs/readme.md""#).unwrap();
         assert_eq!(ok.as_str(), "/space/docs/readme.md");
         assert_eq!(
             serde_json::to_string(&ok).unwrap(),
@@ -393,7 +393,7 @@ mod tests {
             r#""/a\nb""#,
         ] {
             assert!(
-                serde_json::from_str::<VfsPath>(invalid).is_err(),
+                serde_json::from_str::<FsPath>(invalid).is_err(),
                 "expected invalid JSON path {invalid} to be rejected"
             );
         }
@@ -410,10 +410,10 @@ mod proptest_adversarial {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
         #[test]
-        fn proptest_vfspath_parse_and_resolve_never_panic_and_enforce_canonical_invariants(
+        fn proptest_fspath_parse_and_resolve_never_panic_and_enforce_canonical_invariants(
             raw in "[/\\\\.\\x00\\x01\\x1f\\x7fa-zA-Z0-9_\\-\u{202E}\u{200B}é\u{0301}中]{0,96}"
         ) {
-            if let Ok(parsed) = VfsPath::parse(&raw) {
+            if let Ok(parsed) = FsPath::parse(&raw) {
                 let s = parsed.as_str();
                 prop_assert!(s.starts_with('/'));
                 prop_assert!(!s.contains('\\'));
@@ -426,16 +426,16 @@ mod proptest_adversarial {
                     prop_assert_ne!(seg, ".");
                     prop_assert_ne!(seg, "..");
                 }
-                prop_assert_eq!(VfsPath::parse(s), Ok(parsed.clone()));
+                prop_assert_eq!(FsPath::parse(s), Ok(parsed.clone()));
                 if let Some(parent) = parsed.parent() {
                     let tail = parsed.strip_prefix(&parent).expect("parent must be prefix");
                     prop_assert!(!tail.is_root());
                 }
             }
 
-            let base = VfsPath::parse("/space/dir").unwrap();
-            if let Ok(resolved) = VfsPath::resolve(&base, &raw) {
-                prop_assert_eq!(VfsPath::parse(resolved.as_str()), Ok(resolved.clone()));
+            let base = FsPath::parse("/space/dir").unwrap();
+            if let Ok(resolved) = FsPath::resolve(&base, &raw) {
+                prop_assert_eq!(FsPath::parse(resolved.as_str()), Ok(resolved.clone()));
                 for seg in resolved.segments() {
                     prop_assert_ne!(seg, ".");
                     prop_assert_ne!(seg, "..");
@@ -448,9 +448,9 @@ mod proptest_adversarial {
             seg_a in "[a-z0-9_\\-]{1,12}",
             seg_b in "[a-z0-9_\\-]{1,12}",
         ) {
-            let prefix = VfsPath::parse(&format!("/{seg_a}")).unwrap();
-            let sibling = VfsPath::parse(&format!("/{seg_a}{seg_b}")).unwrap();
-            let child = VfsPath::parse(&format!("/{seg_a}/{seg_b}")).unwrap();
+            let prefix = FsPath::parse(&format!("/{seg_a}")).unwrap();
+            let sibling = FsPath::parse(&format!("/{seg_a}{seg_b}")).unwrap();
+            let child = FsPath::parse(&format!("/{seg_a}/{seg_b}")).unwrap();
 
             prop_assert!(sibling.strip_prefix(&prefix).is_none());
             let stripped = child.strip_prefix(&prefix).expect("direct child must strip");
@@ -494,7 +494,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(8)]
-    fn vfspath_parse_safety_and_canonical_invariants() {
+    fn fspath_parse_safety_and_canonical_invariants() {
         let buf: [u8; 6] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
@@ -529,7 +529,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn vfspath_strip_prefix_no_partial_segment_match() {
+    fn fspath_strip_prefix_no_partial_segment_match() {
         let path_buf: [u8; 4] = kani::any();
         let path_len: usize = kani::any();
         kani::assume(path_len <= path_buf.len());
@@ -569,7 +569,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn vfspath_resolve_canonical_and_relative_non_escape() {
+    fn fspath_resolve_canonical_and_relative_non_escape() {
         let cwd: &[u8] = if kani::any::<bool>() { b"/" } else { b"/a" };
 
         let raw_buf: [u8; 2] = kani::any();
@@ -587,7 +587,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn vfspath_join_path_jailing_invariant() {
+    fn fspath_join_path_jailing_invariant() {
         let base: &[u8] = if kani::any::<bool>() { b"/" } else { b"/a" };
         let rel_buf: [u8; 3] = kani::any();
         let rel_len: usize = kani::any();
@@ -610,7 +610,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn vfspath_parent_canonical_invariant() {
+    fn fspath_parent_canonical_invariant() {
         let path_buf: [u8; 4] = kani::any();
         let path_len: usize = kani::any();
         kani::assume(path_len <= path_buf.len());
@@ -630,7 +630,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    fn vfs_clamp_byte_range_u64_total_safety() {
+    fn fs_clamp_byte_range_u64_total_safety() {
         let total_size: u64 = kani::any();
         let offset: u64 = kani::any();
         let len: u64 = kani::any();
@@ -652,7 +652,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    fn vfs_http_byte_range_u64_total_safety() {
+    fn fs_http_byte_range_u64_total_safety() {
         let total_size: u64 = kani::any();
         let start_opt: Option<u64> = kani::any();
         let end_opt: Option<u64> = kani::any();
@@ -678,7 +678,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn vfs_single_file_confinement_rejects_siblings_and_nested_paths() {
+    fn fs_single_file_confinement_rejects_siblings_and_nested_paths() {
         let target_name: &[u8] = b"a";
         let cand_buf: [u8; 4] = kani::any();
         let cand_len: usize = kani::any();
@@ -707,7 +707,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    fn vfs_mount_generation_revocation_fail_closed() {
+    fn fs_mount_generation_revocation_fail_closed() {
         let invalidated: bool = kani::any();
         let same_mount_point: bool = kani::any();
         let current_generation: Option<u64> = kani::any();

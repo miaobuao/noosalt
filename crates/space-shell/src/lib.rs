@@ -1,5 +1,5 @@
 //! Zero-host-filesystem sandboxed Bash interpreter and PTY terminal executing
-//! strictly against a capability-scoped `space_vfs::Namespace`.
+//! strictly against a capability-scoped `space_fs::Namespace`.
 #![cfg_attr(
     not(test),
     deny(
@@ -11,11 +11,11 @@
 )]
 
 pub mod builtins;
+pub mod fs_adapter;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod permission_fs;
 pub mod session;
-pub mod vfs_adapter;
 
 pub use builtins::{AppCopyBuiltin, UserAppPackageId, is_valid_package_id};
 pub use permission_fs::{
@@ -31,9 +31,7 @@ pub use session::{
 mod tests {
     use std::sync::Arc;
 
-    use space_vfs::{
-        MemoryBackend, Namespace, ReadOnlyBackend, StaticTreeBackend, VfsError, VfsPath,
-    };
+    use space_fs::{FsError, FsPath, MemoryBackend, Namespace, ReadOnlyBackend, StaticTreeBackend};
 
     use super::*;
 
@@ -50,16 +48,16 @@ mod tests {
             .unwrap(),
         );
         let space = Arc::new(MemoryBackend::new());
-        ns.bind(VfsPath::parse("/sys").unwrap(), sys, false, "sys")
+        ns.bind(FsPath::parse("/sys").unwrap(), sys, false, "sys")
             .unwrap();
         ns.bind(
-            VfsPath::parse("/ro").unwrap(),
+            FsPath::parse("/ro").unwrap(),
             Arc::new(ReadOnlyBackend::new(space.clone())),
             false,
             "ro",
         )
         .unwrap();
-        ns.bind(VfsPath::parse("/space").unwrap(), space, true, "space")
+        ns.bind(FsPath::parse("/space").unwrap(), space, true, "space")
             .unwrap();
         ns
     }
@@ -119,11 +117,11 @@ cat /space/docs/list.txt /space/docs/out.txt
             "/space/apps/u.alice.demo/index.html",
         ] {
             assert_eq!(
-                ns.stat(&VfsPath::parse(p).unwrap())
+                ns.stat(&FsPath::parse(p).unwrap())
                     .await
                     .unwrap()
                     .write_policy,
-                Some(space_vfs::VfsWritePolicy::ManagersOnly),
+                Some(space_fs::FsWritePolicy::ManagersOnly),
                 "expected managers_only at {p}"
             );
         }
@@ -138,8 +136,8 @@ cat /space/docs/list.txt /space/docs/out.txt
         let locked = sh.execute(None, "ls /space").await;
         assert_ne!(locked.exit_code, 0);
         assert_eq!(
-            ns.stat(&VfsPath::root()).await,
-            Err(VfsError::SessionInvalidated)
+            ns.stat(&FsPath::root()).await,
+            Err(FsError::SessionInvalidated)
         );
     }
 
@@ -235,11 +233,11 @@ cat /space/docs/list.txt /space/docs/out.txt
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
     async fn app_copy_rejects_non_managers_only_space_apps_and_permission_denied() {
-        use space_vfs::{ScopedFuture, VfsBackend, VfsDirEntry, VfsStat, VfsWritePolicy};
+        use space_fs::{FsBackend, FsDirEntry, FsStat, FsWritePolicy, ScopedFuture};
 
         // 1. Pre-existing /space/apps with DomainEditors must fail closed.
         let ns = test_namespace();
-        ns.mkdir(&VfsPath::parse("/space/apps").unwrap())
+        ns.mkdir(&FsPath::parse("/space/apps").unwrap())
             .await
             .unwrap();
         let mut sh = ShellSession::new(Arc::clone(&ns));
@@ -254,67 +252,61 @@ cat /space/docs/list.txt /space/docs/out.txt
 
         // 2. Backend returning PermissionDenied (e.g. non-Manager writing /space/apps) propagates non-zero error.
         struct DenyManagersOnlyBackend(Arc<MemoryBackend>);
-        impl VfsBackend for DenyManagersOnlyBackend {
-            fn stat<'a>(
-                &'a self,
-                path: &'a VfsPath,
-            ) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+        impl FsBackend for DenyManagersOnlyBackend {
+            fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
                 self.0.stat(path)
             }
             fn readdir<'a>(
                 &'a self,
-                path: &'a VfsPath,
-            ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+                path: &'a FsPath,
+            ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
                 self.0.readdir(path)
             }
-            fn read<'a>(
-                &'a self,
-                path: &'a VfsPath,
-            ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+            fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
                 self.0.read(path)
             }
             fn read_range<'a>(
                 &'a self,
-                path: &'a VfsPath,
+                path: &'a FsPath,
                 offset: u64,
                 len: u64,
-            ) -> ScopedFuture<'a, Result<space_vfs::VfsReadChunk, VfsError>> {
+            ) -> ScopedFuture<'a, Result<space_fs::FsReadChunk, FsError>> {
                 self.0.read_range(path, offset, len)
             }
             fn write<'a>(
                 &'a self,
-                _path: &'a VfsPath,
+                _path: &'a FsPath,
                 _data: &'a [u8],
-            ) -> ScopedFuture<'a, Result<(), VfsError>> {
-                Box::pin(async { Err(VfsError::PermissionDenied) })
+            ) -> ScopedFuture<'a, Result<(), FsError>> {
+                Box::pin(async { Err(FsError::PermissionDenied) })
             }
-            fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-                Box::pin(async { Err(VfsError::PermissionDenied) })
+            fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+                Box::pin(async { Err(FsError::PermissionDenied) })
             }
             fn mkdir_with_policy<'a>(
                 &'a self,
-                _path: &'a VfsPath,
-                _policy: VfsWritePolicy,
-            ) -> ScopedFuture<'a, Result<(), VfsError>> {
-                Box::pin(async { Err(VfsError::PermissionDenied) })
+                _path: &'a FsPath,
+                _policy: FsWritePolicy,
+            ) -> ScopedFuture<'a, Result<(), FsError>> {
+                Box::pin(async { Err(FsError::PermissionDenied) })
             }
             fn write_with_policy<'a>(
                 &'a self,
-                _path: &'a VfsPath,
+                _path: &'a FsPath,
                 _data: &'a [u8],
-                _policy: VfsWritePolicy,
-            ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
-                Box::pin(async { Err(VfsError::PermissionDenied) })
+                _policy: FsWritePolicy,
+            ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
+                Box::pin(async { Err(FsError::PermissionDenied) })
             }
-            fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-                Box::pin(async { Err(VfsError::PermissionDenied) })
+            fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+                Box::pin(async { Err(FsError::PermissionDenied) })
             }
             fn rename<'a>(
                 &'a self,
-                _from: &'a VfsPath,
-                _to: &'a VfsPath,
-            ) -> ScopedFuture<'a, Result<(), VfsError>> {
-                Box::pin(async { Err(VfsError::PermissionDenied) })
+                _from: &'a FsPath,
+                _to: &'a FsPath,
+            ) -> ScopedFuture<'a, Result<(), FsError>> {
+                Box::pin(async { Err(FsError::PermissionDenied) })
             }
         }
 
@@ -330,11 +322,11 @@ cat /space/docs/list.txt /space/docs/out.txt
         );
         let locked_ns = Arc::new(Namespace::new());
         locked_ns
-            .bind(VfsPath::parse("/sys").unwrap(), sys, false, "sys")
+            .bind(FsPath::parse("/sys").unwrap(), sys, false, "sys")
             .unwrap();
         locked_ns
             .bind(
-                VfsPath::parse("/space").unwrap(),
+                FsPath::parse("/space").unwrap(),
                 Arc::new(DenyManagersOnlyBackend(Arc::new(MemoryBackend::new()))),
                 true,
                 "space",
@@ -383,9 +375,9 @@ cat /space/docs/list.txt /space/docs/out.txt
         let _ = std::fs::remove_file(&canary_path);
         // Verify any bashkit-synthesized /etc/passwd does not mirror real host /etc/passwd.
         if let Ok(real_passwd) = std::fs::read_to_string("/etc/passwd") {
-            let vfs_passwd = sh.execute(None, "cat /etc/passwd").await;
+            let fs_passwd = sh.execute(None, "cat /etc/passwd").await;
             assert_ne!(
-                vfs_passwd.stdout, real_passwd,
+                fs_passwd.stdout, real_passwd,
                 "sandbox /etc/passwd must never mirror the real host /etc/passwd"
             );
         }
@@ -404,7 +396,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         // Even `rm -rf` (where POSIX `-f` suppresses non-zero exit codes) must NEVER mutate /sys.
         let _ = sh.execute(None, "rm -rf /sys/apps/sys.demo").await;
         assert_eq!(
-            ns.read(&VfsPath::parse("/sys/apps/sys.demo/index.html").unwrap())
+            ns.read(&FsPath::parse("/sys/apps/sys.demo/index.html").unwrap())
                 .await
                 .unwrap(),
             b"<h1>Demo</h1>"
@@ -470,7 +462,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         // Read-only policy permits ls, find, grep, cat, and wc.
         let ro_read = sh
             .execute_with_policy(
-                Some(&VfsPath::parse("/space").unwrap()),
+                Some(&FsPath::parse("/space").unwrap()),
                 "ls /space/docs && find /space -name '*.txt' && grep -n hello /space/docs/note.txt && cat /space/docs/note.txt | wc -l",
                 ShellFsPolicy::read_only(),
             )
@@ -501,18 +493,18 @@ cat /space/docs/list.txt /space/docs/out.txt
 
         // Verify original contents remain intact and blocked files were never created.
         assert_eq!(
-            ns.read(&VfsPath::parse("/space/docs/note.txt").unwrap())
+            ns.read(&FsPath::parse("/space/docs/note.txt").unwrap())
                 .await
                 .unwrap(),
             b"hello world\nsecond line\n"
         );
         assert!(
-            ns.stat(&VfsPath::parse("/space/docs/new.txt").unwrap())
+            ns.stat(&FsPath::parse("/space/docs/new.txt").unwrap())
                 .await
                 .is_err()
         );
         assert!(
-            ns.stat(&VfsPath::parse("/space/apps/u.alice.blocked").unwrap())
+            ns.stat(&FsPath::parse("/space/apps/u.alice.blocked").unwrap())
                 .await
                 .is_err()
         );
@@ -559,7 +551,7 @@ cat /space/docs/list.txt /space/docs/out.txt
 
         use bashkit::{FsBackend, PosixFs};
 
-        use crate::vfs_adapter::SpaceNamespaceBackend;
+        use crate::fs_adapter::SpaceNamespaceBackend;
 
         struct DenySecretHook;
 
@@ -575,16 +567,16 @@ cat /space/docs/list.txt /space/docs/out.txt
         }
 
         let ns = test_namespace();
-        ns.write(&VfsPath::parse("/space/public.txt").unwrap(), b"pub")
+        ns.write(&FsPath::parse("/space/public.txt").unwrap(), b"pub")
             .await
             .unwrap();
-        ns.write(&VfsPath::parse("/space/secret.txt").unwrap(), b"sec")
+        ns.write(&FsPath::parse("/space/secret.txt").unwrap(), b"sec")
             .await
             .unwrap();
-        ns.mkdir(&VfsPath::parse("/space/nested").unwrap())
+        ns.mkdir(&FsPath::parse("/space/nested").unwrap())
             .await
             .unwrap();
-        ns.write(&VfsPath::parse("/space/nested/secret.txt").unwrap(), b"top")
+        ns.write(&FsPath::parse("/space/nested/secret.txt").unwrap(), b"top")
             .await
             .unwrap();
 
@@ -623,7 +615,7 @@ cat /space/docs/list.txt /space/docs/out.txt
             .unwrap_err();
         assert!(rm_err.to_string().contains("blocked by custom hook"));
         assert_eq!(
-            ns.read(&VfsPath::parse("/space/nested/secret.txt").unwrap())
+            ns.read(&FsPath::parse("/space/nested/secret.txt").unwrap())
                 .await
                 .unwrap(),
             b"top"

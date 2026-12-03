@@ -1,7 +1,7 @@
 //! Pure monotonic local-storage format version gating primitive.
 //!
 //! Zero I/O, zero async, zero platform dependencies: every single-writer local storage boundary
-//! (SQLite, IndexedDB, node substrate metadata, peer fabric metadata, account registry, local VFS)
+//! (SQLite, IndexedDB, node substrate metadata, peer fabric metadata, account registry, local FS)
 //! shares this exact state-machine decision contract without coupling their underlying I/O or
 //! transaction mechanisms.
 

@@ -2,37 +2,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, DomainStorageAccounting, FabricFacade, SpaceId};
-use space_vfs::{VfsBackend, VfsNodeKind, VfsPath};
+use space_fs::{FsBackend, FsNodeKind, FsPath};
 
 use super::error::ClientError;
 use super::host::{build_space_info, get_node, get_node_with_icon_cache, run_on_runtime};
 use super::model::{
     LargeFileInfo, SpaceStorageInfo, StorageItemCategory, StorageOverview, StorageReclaimResult,
 };
-use crate::vfs::SpaceVfsBackend;
+use crate::fs::SpaceFsBackend;
 
 pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_VFS_NODES_PER_WALK: usize = 2_048;
-const MAX_VFS_DEPTH: usize = 32;
+const MAX_FS_NODES_PER_WALK: usize = 2_048;
+const MAX_FS_DEPTH: usize = 32;
 const MAX_SPACE_LARGEST_FILES: usize = 15;
 const MAX_GLOBAL_LARGEST_FILES: usize = 50;
 const MAX_DOMAIN_ANCESTOR_HOPS: usize = 64;
 
-struct VfsWalkSummary {
+struct FsWalkSummary {
     total_file_bytes: u64,
     files: Vec<LargeFileInfo>,
     truncated: bool,
 }
 
-async fn walk_vfs_files_metadata(
-    backend: &SpaceVfsBackend,
-    root_path: &VfsPath,
+async fn walk_fs_files_metadata(
+    backend: &SpaceFsBackend,
+    root_path: &FsPath,
     strip_prefix: &str,
     space_hex: &str,
     space_name: &str,
     category: StorageItemCategory,
-) -> VfsWalkSummary {
-    let mut stack: Vec<(VfsPath, usize)> = vec![(root_path.clone(), 0)];
+) -> FsWalkSummary {
+    let mut stack: Vec<(FsPath, usize)> = vec![(root_path.clone(), 0)];
     let mut visited_dirs: BTreeSet<String> = BTreeSet::new();
     let mut visited_nodes: usize = 0;
     let mut total_file_bytes: u64 = 0;
@@ -49,7 +49,7 @@ async fn walk_vfs_files_metadata(
         };
         for entry in entries {
             visited_nodes = visited_nodes.saturating_add(1);
-            if visited_nodes > MAX_VFS_NODES_PER_WALK {
+            if visited_nodes > MAX_FS_NODES_PER_WALK {
                 truncated = true;
                 break;
             }
@@ -58,14 +58,14 @@ async fn walk_vfs_files_metadata(
                 Err(_) => continue,
             };
             match entry.kind {
-                VfsNodeKind::Directory => {
-                    if depth < MAX_VFS_DEPTH {
+                FsNodeKind::Directory => {
+                    if depth < MAX_FS_DEPTH {
                         stack.push((child_path, depth.saturating_add(1)));
                     } else {
                         truncated = true;
                     }
                 }
-                VfsNodeKind::File => {
+                FsNodeKind::File => {
                     total_file_bytes = total_file_bytes.saturating_add(entry.size);
                     if entry.size > 0 {
                         let raw = child_path.as_str();
@@ -88,8 +88,8 @@ async fn walk_vfs_files_metadata(
                         });
                     }
                 }
-                VfsNodeKind::AppendLog => {
-                    // `VfsDirEntry.size` for AppendLog is event count rather than byte length.
+                FsNodeKind::AppendLog => {
+                    // `FsDirEntry.size` for AppendLog is event count rather than byte length.
                 }
             }
         }
@@ -98,7 +98,7 @@ async fn walk_vfs_files_metadata(
         }
     }
 
-    VfsWalkSummary {
+    FsWalkSummary {
         total_file_bytes,
         files,
         truncated,
@@ -178,7 +178,7 @@ async fn compute_storage_overview(
             Arc::clone(fabric) as Arc<dyn peer_fabric::FabricDataPlane>;
         let sp_info = build_space_info(&data_plane, icon_cache, local_user, info.clone()).await;
         let space_id = SpaceId::from_domain(domain);
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), space_id);
+        let backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), space_id);
 
         let mut space_files_bytes: u64 = 0;
         let mut space_app_data_bytes: u64 = 0;
@@ -187,9 +187,9 @@ async fn compute_storage_overview(
 
         if info.crypto_ready
             && !info.domain_roots.is_empty()
-            && let Ok(data_root) = VfsPath::parse("/data")
+            && let Ok(data_root) = FsPath::parse("/data")
         {
-            let walk = walk_vfs_files_metadata(
+            let walk = walk_fs_files_metadata(
                 &backend,
                 &data_root,
                 "/data",
@@ -224,9 +224,9 @@ async fn compute_storage_overview(
                     child_domain_blob_bytes =
                         child_domain_blob_bytes.saturating_add(dom.live_blob_bytes);
                     let child_backend =
-                        SpaceVfsBackend::for_domain(Arc::clone(&data_plane), dom.domain);
-                    if let Ok(root) = VfsPath::parse("/") {
-                        let walk = walk_vfs_files_metadata(
+                        SpaceFsBackend::for_domain(Arc::clone(&data_plane), dom.domain);
+                    if let Ok(root) = FsPath::parse("/") {
+                        let walk = walk_fs_files_metadata(
                             &child_backend,
                             &root,
                             "",
@@ -447,23 +447,23 @@ mod tests {
 
         // Write an external blob-backed file (> 64 KiB) in Design Studio, then overwrite it
         // so the previous version leaves reclaimable cache chunks!
-        let studio_backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), studio_space);
+        let studio_backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), studio_space);
         let v1_bytes = vec![0x42u8; 80_000];
         studio_backend
-            .write(&VfsPath::parse("/data/deck.pdf").expect("p"), &v1_bytes)
+            .write(&FsPath::parse("/data/deck.pdf").expect("p"), &v1_bytes)
             .await
             .expect("write v1");
         let v2_bytes = vec![0x55u8; 96_000];
         studio_backend
-            .write(&VfsPath::parse("/data/deck.pdf").expect("p"), &v2_bytes)
+            .write(&FsPath::parse("/data/deck.pdf").expect("p"), &v2_bytes)
             .await
             .expect("write v2");
 
         // Write a small inline note in Personal Space.
-        let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), personal_space);
+        let personal_backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), personal_space);
         personal_backend
             .write(
-                &VfsPath::parse("/data/notes.md").expect("p"),
+                &FsPath::parse("/data/notes.md").expect("p"),
                 b"# Hello\nworld",
             )
             .await
@@ -471,20 +471,20 @@ mod tests {
 
         // Write application config/data under Design Studio's /data/.config directory.
         studio_backend
-            .mkdir(&VfsPath::parse("/data/.config").expect("p"))
+            .mkdir(&FsPath::parse("/data/.config").expect("p"))
             .await
             .expect("mkdir .config");
         studio_backend
-            .mkdir(&VfsPath::parse("/data/.config/messenger").expect("p"))
+            .mkdir(&FsPath::parse("/data/.config/messenger").expect("p"))
             .await
             .expect("mkdir messenger");
         studio_backend
-            .mkdir(&VfsPath::parse("/data/.config/messenger/attachments").expect("p"))
+            .mkdir(&FsPath::parse("/data/.config/messenger/attachments").expect("p"))
             .await
             .expect("mkdir attachments");
         studio_backend
             .write(
-                &VfsPath::parse("/data/.config/messenger/attachments/voice.wav").expect("p"),
+                &FsPath::parse("/data/.config/messenger/attachments/voice.wav").expect("p"),
                 &vec![0x77u8; 12_345],
             )
             .await

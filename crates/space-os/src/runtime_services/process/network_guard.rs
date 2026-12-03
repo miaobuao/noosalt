@@ -1,7 +1,7 @@
 use std::num::NonZeroU16;
 
 pub use peer_fabric::{is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6};
-use space_vfs::VfsError;
+use space_fs::FsError;
 
 use super::{ProcessManager, http_scheme_kind_from};
 use crate::runtime_services::grants::{
@@ -95,7 +95,7 @@ impl ProcessManager {
         scheme: HttpEndpointScheme,
         host: &str,
         port: NonZeroU16,
-    ) -> Result<HttpHostPolicyDecision, VfsError> {
+    ) -> Result<HttpHostPolicyDecision, FsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_http_egress() {
             return Ok(HttpHostPolicyDecision::Denied {

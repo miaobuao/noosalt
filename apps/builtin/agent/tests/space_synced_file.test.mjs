@@ -40,7 +40,7 @@ function makeDocHarness(initialContent = '{"version":1,"items":["orig"]}', initi
     return map.get(hex);
   };
 
-  const vfs = {
+  const fs = {
     async mkdir() {},
     async readText(p) {
       return await readTextImpl(p);
@@ -49,24 +49,26 @@ function makeDocHarness(initialContent = '{"version":1,"items":["orig"]}', initi
       writeTextCalls += 1;
       files.set(p, text);
     },
-    async readTips(p) {
-      return await readTipsImpl(p);
-    },
-    async readVersionText(p, hex) {
-      return await readVersionTextImpl(p, hex);
-    },
-    async mergeWrite(p, parents, text) {
-      mergeWriteCalls += 1;
-      lastMergeParents = [...parents];
-      files.set(p, text);
-      return "tip_merged";
+    versions: {
+      async tips(p) {
+        return await readTipsImpl(p);
+      },
+      async readText(p, hex) {
+        return await readVersionTextImpl(p, hex);
+      },
+      async merge(p, parents, text) {
+        mergeWriteCalls += 1;
+        lastMergeParents = [...parents];
+        files.set(p, text);
+        return "tip_merged";
+      },
     },
   };
 
   return {
     path,
     dir,
-    vfs,
+    fs,
     files,
     versions,
     setReadTipsImpl(fn) {
@@ -115,7 +117,7 @@ test("writeMergedSpaceFile: readTips I/O error fails closed without calling writ
   await assert.rejects(
     () =>
       writeMergedSpaceFile({
-        vfs: h.vfs,
+        fs: h.fs,
         dir: h.dir,
         path: h.path,
         useTips: true,
@@ -142,7 +144,7 @@ test("readMergedSpaceFile: readTips I/O error or parse error propagates instead 
   await assert.rejects(
     () =>
       readMergedSpaceFile({
-        vfs: h.vfs,
+        fs: h.fs,
         path: h.path,
         useTips: true,
         parse: parseJson,
@@ -156,7 +158,7 @@ test("readMergedSpaceFile: readTips I/O error or parse error propagates instead 
   await assert.rejects(
     () =>
       readMergedSpaceFile({
-        vfs: hV2.vfs,
+        fs: hV2.fs,
         path: hV2.path,
         useTips: true,
         parse: parseJson,
@@ -181,7 +183,7 @@ test("writeMergedSpaceFile: partial branch read failure or future version tip fa
   await assert.rejects(
     () =>
       writeMergedSpaceFile({
-        vfs: h.vfs,
+        fs: h.fs,
         dir: h.dir,
         path: h.path,
         useTips: true,
@@ -205,7 +207,7 @@ test("writeMergedSpaceFile: partial branch read failure or future version tip fa
   await assert.rejects(
     () =>
       writeMergedSpaceFile({
-        vfs: h.vfs,
+        fs: h.fs,
         dir: h.dir,
         path: h.path,
         useTips: true,
@@ -226,7 +228,7 @@ test("writeMergedSpaceFile: confirmed NotFound creates new file cleanly", async 
   const h = makeDocHarness(null, []);
 
   const readRes = await readMergedSpaceFile({
-    vfs: h.vfs,
+    fs: h.fs,
     path: h.path,
     useTips: true,
     parse: parseJson,
@@ -236,7 +238,7 @@ test("writeMergedSpaceFile: confirmed NotFound creates new file cleanly", async 
   assert.deepEqual(readRes, { exists: false });
 
   const writeRes = await writeMergedSpaceFile({
-    vfs: h.vfs,
+    fs: h.fs,
     dir: h.dir,
     path: h.path,
     useTips: true,
@@ -257,7 +259,7 @@ test("writeMergedSpaceFile: single known tip binds write via mergeWrite instead 
   const h = makeDocHarness('{"version":1,"items":["a"]}', [{ versionHex: "tip_a" }]);
 
   const writeRes = await writeMergedSpaceFile({
-    vfs: h.vfs,
+    fs: h.fs,
     dir: h.dir,
     path: h.path,
     useTips: true,

@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, FabricDataPlane, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
-use space_vfs::{VfsBackend, VfsError, VfsLogEvent, VfsLogReadDirection, VfsNodeKind, VfsPath};
+use space_fs::{FsBackend, FsError, FsLogEvent, FsLogReadDirection, FsNodeKind, FsPath};
 
 use super::error::{ClientError, ClientErrorCode};
 use super::media::{self, ContentDigest, SafeImageBounds, SafeRasterImage, SafeRasterMime};
-use crate::vfs::{
-    SpaceVfsBackend, VersionedJson, ensure_meta_members_layout, resolve_member_avatars_dir,
+use crate::fs::{
+    SpaceFsBackend, VersionedJson, ensure_meta_members_layout, resolve_member_avatars_dir,
     resolve_member_profiles_log,
 };
 
@@ -128,7 +128,7 @@ struct SpaceMemberProfileEntryWire {
 }
 
 impl SpaceMemberProfileEntry {
-    pub fn decode_v1(bytes: &[u8]) -> Result<Self, VfsError> {
+    pub fn decode_v1(bytes: &[u8]) -> Result<Self, FsError> {
         let wire: SpaceMemberProfileEntryWire =
             VersionedJson::decode_v1(bytes, "invalid member profile entry")?;
         Ok(Self {
@@ -141,7 +141,7 @@ impl SpaceMemberProfileEntry {
         })
     }
 
-    pub fn encode_v1(&self) -> Result<Vec<u8>, VfsError> {
+    pub fn encode_v1(&self) -> Result<Vec<u8>, FsError> {
         let wire = SpaceMemberProfileEntryWire {
             profile_rev: self.profile_rev,
             display_name: self.display_name.clone(),
@@ -182,13 +182,13 @@ pub fn member_avatar_file_name(author_hex: &str, digest: ContentDigest) -> Strin
     )
 }
 
-pub fn member_avatar_vfs_path(
+pub fn member_avatar_fs_path(
     author_hex: &str,
     digest: ContentDigest,
-) -> Result<VfsPath, ClientError> {
+) -> Result<FsPath, ClientError> {
     let file_name = member_avatar_file_name(author_hex, digest);
-    VfsPath::parse(&format!("{SPACE_MEMBER_AVATARS_DIR}/{file_name}"))
-        .map_err(|e| ClientError::from_vfs("member avatar path", &e))
+    FsPath::parse(&format!("{SPACE_MEMBER_AVATARS_DIR}/{file_name}"))
+        .map_err(|e| ClientError::from_fs("member avatar path", &e))
 }
 
 fn is_forbidden_display_char(c: char) -> bool {
@@ -229,7 +229,7 @@ pub fn normalize_member_name(raw: Option<&str>) -> Result<Option<String>, Client
 async fn domain_root_backend(
     fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
-) -> Result<Option<SpaceVfsBackend>, ClientError> {
+) -> Result<Option<SpaceFsBackend>, ClientError> {
     let Some(info) = fabric
         .domain_info(domain)
         .await
@@ -240,7 +240,7 @@ async fn domain_root_backend(
     let Some(root) = info.domain_roots.first().copied() else {
         return Ok(None);
     };
-    Ok(Some(SpaceVfsBackend::new(Arc::clone(fabric), domain, root)))
+    Ok(Some(SpaceFsBackend::new(Arc::clone(fabric), domain, root)))
 }
 
 async fn local_user_and_personal_domain(
@@ -267,7 +267,7 @@ fn rank_key(p: &ResolvedSpaceMemberProfile) -> (u64, u64, &str) {
 /// Enforces strict author == subkey owner binding and ranks concurrent subkeys strictly by
 /// `(profile_rev DESC, latest_causal_height DESC, latest_record_hex DESC)` without wall-clock LWW.
 pub fn reduce_profile_events(
-    events: impl IntoIterator<Item = VfsLogEvent>,
+    events: impl IntoIterator<Item = FsLogEvent>,
 ) -> BTreeMap<String, ResolvedSpaceMemberProfile> {
     let mut per_author: BTreeMap<String, Vec<ResolvedSpaceMemberProfile>> = BTreeMap::new();
     for ev in events {
@@ -333,8 +333,8 @@ pub async fn read_space_member_profiles(
     let Some(backend) = domain_root_backend(fabric, domain).await? else {
         return Ok(BTreeMap::new());
     };
-    let path = VfsPath::parse(SPACE_MEMBER_PROFILES_PATH)
-        .map_err(|e| ClientError::from_vfs("parse member profiles path", &e))?;
+    let path = FsPath::parse(SPACE_MEMBER_PROFILES_PATH)
+        .map_err(|e| ClientError::from_fs("parse member profiles path", &e))?;
     let mut cursor: Option<String> = None;
     let mut all_events = Vec::new();
     for _ in 0..MAX_PROFILE_LOG_PAGES {
@@ -343,7 +343,7 @@ pub async fn read_space_member_profiles(
                 &path,
                 cursor.as_deref(),
                 PROFILE_LOG_PAGE_LIMIT,
-                VfsLogReadDirection::Forward,
+                FsLogReadDirection::Forward,
             )
             .await
         {
@@ -355,8 +355,8 @@ pub async fn read_space_member_profiles(
                     break;
                 }
             }
-            Err(VfsError::NotFound) => return Ok(BTreeMap::new()),
-            Err(err) => return Err(ClientError::from_vfs("read member profiles", &err)),
+            Err(FsError::NotFound) => return Ok(BTreeMap::new()),
+            Err(err) => return Err(ClientError::from_fs("read member profiles", &err)),
         }
     }
     Ok(reduce_profile_events(all_events))
@@ -383,13 +383,13 @@ async fn read_verified_member_avatar_in_domain(
     let Some(backend) = domain_root_backend(fabric, domain).await? else {
         return Ok(None);
     };
-    let avatar_path = member_avatar_vfs_path(author_hex, expected_digest)?;
+    let avatar_path = member_avatar_fs_path(author_hex, expected_digest)?;
     let st = match backend.stat(&avatar_path).await {
         Ok(st) => st,
-        Err(VfsError::NotFound) => return Ok(None),
-        Err(err) => return Err(ClientError::from_vfs("stat member avatar", &err)),
+        Err(FsError::NotFound) => return Ok(None),
+        Err(err) => return Err(ClientError::from_fs("stat member avatar", &err)),
     };
-    if st.kind != VfsNodeKind::File
+    if st.kind != FsNodeKind::File
         || st.size == 0
         || st.size > SafeImageBounds::AVATAR_DEFAULT.max_bytes
     {
@@ -400,8 +400,8 @@ async fn read_verified_member_avatar_in_domain(
     }
     let bytes = match backend.read(&avatar_path).await {
         Ok(b) => b,
-        Err(VfsError::NotFound) => return Ok(None),
-        Err(err) => return Err(ClientError::from_vfs("read member avatar", &err)),
+        Err(FsError::NotFound) => return Ok(None),
+        Err(err) => return Err(ClientError::from_fs("read member avatar", &err)),
     };
     let Ok(meta) = media::inspect_raster(&bytes, SafeImageBounds::AVATAR_DEFAULT) else {
         return Ok(None);
@@ -465,22 +465,22 @@ pub async fn initialize_default_display_name(
     }
     if resolve_member_profiles_log(fabric, personal_domain)
         .await
-        .map_err(|e| ClientError::from_vfs("resolve member profiles", &e))?
+        .map_err(|e| ClientError::from_fs("resolve member profiles", &e))?
         .is_none()
         || resolve_member_avatars_dir(fabric, personal_domain)
             .await
-            .map_err(|e| ClientError::from_vfs("resolve member avatars", &e))?
+            .map_err(|e| ClientError::from_fs("resolve member avatars", &e))?
             .is_none()
     {
         let _ = ensure_meta_members_layout(fabric, personal_domain)
             .await
-            .map_err(|e| ClientError::from_vfs("ensure .meta/members layout", &e))?;
+            .map_err(|e| ClientError::from_fs("ensure .meta/members layout", &e))?;
     }
     let backend = domain_root_backend(fabric, personal_domain)
         .await?
         .ok_or_else(|| ClientError::not_found("personal space root not initialized"))?;
-    let log_path = VfsPath::parse(SPACE_MEMBER_PROFILES_PATH)
-        .map_err(|e| ClientError::from_vfs("parse member profiles path", &e))?;
+    let log_path = FsPath::parse(SPACE_MEMBER_PROFILES_PATH)
+        .map_err(|e| ClientError::from_fs("parse member profiles path", &e))?;
     let entry = SpaceMemberProfileEntry {
         profile_rev: 1,
         display_name: normalized,
@@ -491,18 +491,18 @@ pub async fn initialize_default_display_name(
     };
     let body = entry
         .encode_v1()
-        .map_err(|e| ClientError::from_vfs("serialize member profile entry", &e))?;
+        .map_err(|e| ClientError::from_fs("serialize member profile entry", &e))?;
     backend
         .append_log(&log_path, &body)
         .await
-        .map_err(|e| ClientError::from_vfs("append initial member profile", &e))?;
+        .map_err(|e| ClientError::from_fs("append initial member profile", &e))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_vfs::VfsLogEventContent;
+    use space_fs::FsLogEventContent;
 
     #[test]
     fn normalize_member_name_trims_and_rejects_invalid() {
@@ -547,7 +547,7 @@ mod tests {
         // Version 2 fails closed with VersionTooNew.
         assert!(matches!(
             SpaceMemberProfileEntry::decode_v1(br#"{"schema_version":2,"profile_rev":1}"#),
-            Err(VfsError::VersionTooNew {
+            Err(FsError::VersionTooNew {
                 found: Some(f),
                 supported: s,
             }) if f.get() == 2 && s.get() == 1
@@ -556,11 +556,11 @@ mod tests {
         // Version 0 and missing schema_version fail closed with Backend (corrupt), never VersionTooNew.
         assert!(matches!(
             SpaceMemberProfileEntry::decode_v1(br#"{"schema_version":0,"profile_rev":1}"#),
-            Err(VfsError::Backend(_))
+            Err(FsError::Backend(_))
         ));
         assert!(matches!(
             SpaceMemberProfileEntry::decode_v1(br#"{"profile_rev":1,"display_name":"NoVer"}"#),
-            Err(VfsError::Backend(_))
+            Err(FsError::Backend(_))
         ));
 
         // Non-raster MIME and zero dimensions are rejected at deserialization.
@@ -570,7 +570,7 @@ mod tests {
         );
         assert!(matches!(
             SpaceMemberProfileEntry::decode_v1(svg_avatar.as_bytes()),
-            Err(VfsError::Backend(_))
+            Err(FsError::Backend(_))
         ));
         let zero_dim = format!(
             r#"{{"schema_version":1,"profile_rev":1,"avatar":{{"digest":"{}","mime":"image/png","width":0,"height":64,"size_bytes":100,"frames":1,"animated":false}}}}"#,
@@ -578,7 +578,7 @@ mod tests {
         );
         assert!(matches!(
             SpaceMemberProfileEntry::decode_v1(zero_dim.as_bytes()),
-            Err(VfsError::Backend(_))
+            Err(FsError::Backend(_))
         ));
     }
 
@@ -588,7 +588,7 @@ mod tests {
         let bob = "bb".repeat(32);
         let events = vec![
             // Forged mismatch between author and subkey owner must be ignored.
-            VfsLogEvent {
+            FsLogEvent {
                 subkey_owner_hex: bob.clone(),
                 subkey_nonce_hex: "01".repeat(16),
                 subkey_id_hex: "11".repeat(32),
@@ -596,7 +596,7 @@ mod tests {
                 latest_causal_height: 99,
                 latest_record_hex: "ff".repeat(32),
                 active_record_hexes: vec!["ff".repeat(32)],
-                content: VfsLogEventContent::Active(
+                content: FsLogEventContent::Active(
                     SpaceMemberProfileEntry {
                         profile_rev: 99,
                         display_name: Some("Spoofed Bob".into()),
@@ -610,7 +610,7 @@ mod tests {
                 ),
             },
             // Skewed future wall-clock device at profile_rev = 1 must NOT lock out profile_rev = 2!
-            VfsLogEvent {
+            FsLogEvent {
                 subkey_owner_hex: alice.clone(),
                 subkey_nonce_hex: "02".repeat(16),
                 subkey_id_hex: "22".repeat(32),
@@ -618,7 +618,7 @@ mod tests {
                 latest_causal_height: 1,
                 latest_record_hex: "ee".repeat(32),
                 active_record_hexes: vec!["ee".repeat(32)],
-                content: VfsLogEventContent::Active(
+                content: FsLogEventContent::Active(
                     SpaceMemberProfileEntry {
                         profile_rev: 1,
                         display_name: Some("Fast Clock Old".into()),
@@ -632,7 +632,7 @@ mod tests {
                 ),
             },
             // Higher logical profile_rev with earlier wall clock MUST win deterministically.
-            VfsLogEvent {
+            FsLogEvent {
                 subkey_owner_hex: alice.clone(),
                 subkey_nonce_hex: "03".repeat(16),
                 subkey_id_hex: "33".repeat(32),
@@ -640,7 +640,7 @@ mod tests {
                 latest_causal_height: 2,
                 latest_record_hex: "10".repeat(32),
                 active_record_hexes: vec!["10".repeat(32)],
-                content: VfsLogEventContent::Active(
+                content: FsLogEventContent::Active(
                     SpaceMemberProfileEntry {
                         profile_rev: 2,
                         display_name: Some("Alice Latest".into()),

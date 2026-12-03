@@ -7,9 +7,9 @@ import {
   setHostBackdropViaService,
   spacekernel,
   type SpaceStatusSummary,
-  type VfsDirEntry,
-  type VfsMountInfo,
-  type VfsWritePolicy,
+  type FsDirEntry,
+  type FsMountInfo,
+  type FsWritePolicy,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import {
@@ -80,7 +80,7 @@ import {
 import {
   TransferError,
   isFilesPartitionPath,
-  isWritableVfsPath,
+  isWritableFsPath,
   parseSpaceHexFromMount,
   parseSpacePath,
   parseVolumePath,
@@ -90,11 +90,11 @@ import {
 import {
   extractDroppedEntries,
   hasFileDrag,
-  isValidVfsSegment,
+  isValidFsSegment,
   snapshotDataTransfer,
 } from "./upload/dropExtract";
 import {
-  collectVfsDirectoryEntries,
+  collectFsDirectoryEntries,
   runUploadBatch,
   type ConflictResolution,
   type UploadConflictInfo,
@@ -148,7 +148,7 @@ export function App() {
   const meta = useSpaceKernelMeta();
   const dict = createMemo(() => getFilesDict(locale()));
 
-  const [mounts, setMounts] = createSignal<VfsMountInfo[]>([]);
+  const [mounts, setMounts] = createSignal<FsMountInfo[]>([]);
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [placesDoc, setPlacesDoc] = createSignal<PlacesDocument>(emptyPlacesDocument());
   const [placesOpen, setPlacesOpen] = createSignal(
@@ -156,7 +156,7 @@ export function App() {
   );
   const [cwd, setCwd] = createSignal("");
   const [cwdReadonly, setCwdReadonly] = createSignal(false);
-  const [entries, setEntries] = createSignal<VfsDirEntry[]>([]);
+  const [entries, setEntries] = createSignal<FsDirEntry[]>([]);
   const [conflictCounts, setConflictCounts] = createSignal<Map<string, number>>(new Map());
   const [fileConflict, setFileConflict] = createSignal<FileConflictTarget | null>(null);
   const [inspectorTarget, setInspectorTarget] = createSignal<FileInspectorTarget | null>(null);
@@ -262,7 +262,7 @@ export function App() {
     return idx >= 0 ? dirPath.slice(idx + 1) || dict().systemRootLabel : dirPath;
   }
 
-  function sublabelForEntry(item: VfsDirEntry): string | null {
+  function sublabelForEntry(item: FsDirEntry): string | null {
     if (item.kind !== "Directory") return null;
     const cur = cwd();
     if (cur === "/spaces" && /^[0-9a-fA-F]{64}$/.test(item.name)) {
@@ -295,9 +295,9 @@ export function App() {
   const [filterText, setFilterText] = createSignal("");
   const [selectedPath, setSelectedPath] = createSignal<string | null>(null);
   const [contextMenu, setContextMenu] = createSignal<ContextMenuTarget | null>(null);
-  const [cwdPolicy, setCwdPolicy] = createSignal<VfsWritePolicy>("domain_editors");
+  const [cwdPolicy, setCwdPolicy] = createSignal<FsWritePolicy>("domain_editors");
   const [newFolderPolicy, setNewFolderPolicy] =
-    createSignal<VfsWritePolicy>("domain_editors");
+    createSignal<FsWritePolicy>("domain_editors");
   const [showFolderPolicy, setShowFolderPolicy] = createSignal(false);
   const [gridContainerWidth, setGridContainerWidth] = createSignal(640);
 
@@ -326,11 +326,11 @@ export function App() {
   }
 
   function canDropToPath(path: string): boolean {
-    return isWritableVfsPath(path, liveMountsList(), spaces());
+    return isWritableFsPath(path, liveMountsList(), spaces());
   }
 
   const canWrite = createMemo(() =>
-    isWritableVfsPath(cwd(), liveMountsList(), spaces(), cwdReadonly()),
+    isWritableFsPath(cwd(), liveMountsList(), spaces(), cwdReadonly()),
   );
 
   const sortedEntries = createMemo(() => {
@@ -345,7 +345,7 @@ export function App() {
           return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
         });
     }
-    const scored: Array<{ entry: VfsDirEntry; score: number }> = [];
+    const scored: Array<{ entry: FsDirEntry; score: number }> = [];
     for (const entry of entries()) {
       const m = matchFuzzyFields(q, [{ text: entry.name, weight: 20 }]);
       if (m) scored.push({ entry, score: m.score });
@@ -507,7 +507,7 @@ export function App() {
     });
   }
 
-  function scanDirConflicts(dirPath: string, list: VfsDirEntry[]) {
+  function scanDirConflicts(dirPath: string, list: FsDirEntry[]) {
     const gen = ++conflictScanGen;
     const files = list
       .filter((e) => e.kind === "File")
@@ -528,7 +528,7 @@ export function App() {
           chunk.map(async (item) => {
             const full = joinPath(dirPath, item.name);
             try {
-              const tips = await spacekernel.vfs.readTips(full);
+              const tips = await spacekernel.fs.versions.tips(full);
               if (tips.length > 1) {
                 next.set(full, tips.length);
                 batchChanged = true;
@@ -558,8 +558,8 @@ export function App() {
     }
     try {
       const [list, st] = await Promise.all([
-        spacekernel.vfs.readdir(target),
-        spacekernel.vfs.stat(target).catch(() => null),
+        spacekernel.fs.readdir(target),
+        spacekernel.fs.stat(target).catch(() => null),
       ]);
       if (gen !== refreshDirGen) return;
       setEntries(list);
@@ -580,8 +580,8 @@ export function App() {
       setCwd(fallback);
       try {
         const [list, st] = await Promise.all([
-          spacekernel.vfs.readdir(fallback),
-          spacekernel.vfs.stat(fallback).catch(() => null),
+          spacekernel.fs.readdir(fallback),
+          spacekernel.fs.stat(fallback).catch(() => null),
         ]);
         if (gen !== refreshDirGen) return;
         setEntries(list);
@@ -608,7 +608,7 @@ export function App() {
 
   async function refreshVolumesAndPlaces() {
     const [liveMounts, liveSpaces] = await Promise.all([
-      spacekernel.vfs.mounts().catch(() => (mounts().length > 0 ? mounts() : meta().mounts || [])),
+      spacekernel.fs.mounts().catch(() => (mounts().length > 0 ? mounts() : meta().mounts || [])),
       spacekernel.spaces.list().catch(() => spaces()),
     ]);
     const pHex =
@@ -616,7 +616,7 @@ export function App() {
       liveSpaces.find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
       "";
     const reconciledPlaces = pHex
-      ? await loadAndReconcilePlaces(spacekernel.vfs, placesStorePath(pHex)).catch(() =>
+      ? await loadAndReconcilePlaces(spacekernel.fs, placesStorePath(pHex)).catch(() =>
           placesDoc(),
         )
       : placesDoc();
@@ -687,7 +687,7 @@ export function App() {
     try {
       const pinned = isPinnedFolder(fullPath);
       const updated = await mutatePlacesDocument(
-        spacekernel.vfs,
+        spacekernel.fs,
         (cur) =>
           pinned
             ? removePinnedPlace(cur, parsed.spaceHex, parsed.relativePath)
@@ -709,7 +709,7 @@ export function App() {
     if (!pHex) return;
     try {
       const updated = await mutatePlacesDocument(
-        spacekernel.vfs,
+        spacekernel.fs,
         (cur) => removePinnedPlace(cur, pin.spaceHex, pin.relativePath),
         placesStorePath(pHex),
       );
@@ -765,7 +765,7 @@ export function App() {
     const destPath = joinPath(targetDir, clip.name);
     let overwrite = false;
     try {
-      await spacekernel.vfs.stat(destPath);
+      await spacekernel.fs.stat(destPath);
       const ok = await showConfirm({
         title: dict().overwriteTitle(clip.name),
         body: dict().overwriteBody,
@@ -783,7 +783,7 @@ export function App() {
     setTransferStatus(dict().transferringTitle(clip.name));
     try {
       await transferCrossSpaceEntry({
-        vfs: spacekernel.vfs,
+        fs: spacekernel.fs,
         mode: clip.mode,
         sourcePath: clip.sourcePath,
         targetDir,
@@ -813,7 +813,7 @@ export function App() {
   async function openFileEntry(
     fullPath: string,
     forceChooser: boolean,
-    item?: Pick<VfsDirEntry, "name" | "kind" | "size">,
+    item?: Pick<FsDirEntry, "name" | "kind" | "size">,
   ) {
     if (item?.kind === "AppendLog" || !isFilesPartitionPath(fullPath)) {
       setInspectorTarget({
@@ -873,7 +873,7 @@ export function App() {
     if (!(await confirmOverwriteIfNeeded(name))) return;
     const fullPath = joinPath(cwd(), name);
     try {
-      await spacekernel.vfs.writeText(fullPath, "");
+      await spacekernel.fs.writeText(fullPath, "");
       await refreshDir();
     } catch (err) {
       await showError(err);
@@ -884,7 +884,7 @@ export function App() {
 
   async function promptNewFolder() {
     const cur = cwdPolicy();
-    const initialPolicy: VfsWritePolicy =
+    const initialPolicy: FsWritePolicy =
       isPersonalVolume() || (cur === "managers_only" && !canChooseManagersOnly())
         ? "domain_editors"
         : cur;
@@ -902,7 +902,7 @@ export function App() {
     }
     if (!name) return;
     try {
-      await spacekernel.vfs.mkdir(joinPath(cwd(), name), {
+      await spacekernel.fs.mkdir(joinPath(cwd(), name), {
         writePolicy: newFolderPolicy(),
       });
       await refreshDir();
@@ -921,7 +921,7 @@ export function App() {
     });
     if (!newName || newName === currentName) return;
     try {
-      await spacekernel.vfs.rename(
+      await spacekernel.fs.rename(
         fullPath,
         joinPath(parentPath(fullPath), newName),
       );
@@ -940,7 +940,7 @@ export function App() {
     });
     if (!ok) return;
     try {
-      await spacekernel.vfs.remove(fullPath);
+      await spacekernel.fs.remove(fullPath);
       await refreshDir();
     } catch (err) {
       await showError(err);
@@ -1057,16 +1057,16 @@ export function App() {
       const handleIds = picked.map((p) => p.handleId).filter(Boolean);
       const sources: UploadSource[] = [];
       for (const item of picked) {
-        if (!item || !item.displayName || !isValidVfsSegment(item.displayName)) continue;
+        if (!item || !item.displayName || !isValidFsSegment(item.displayName)) continue;
         let size = typeof item.size === "number" && item.size >= 0 ? item.size : 0;
         if (size === 0) {
-          const st = await spacekernel.vfs.stat(item.path).catch(() => null);
+          const st = await spacekernel.fs.stat(item.path).catch(() => null);
           if (st?.kind === "File" && typeof st.size === "number" && st.size >= 0) {
             size = st.size;
           }
         }
         sources.push({
-          kind: "vfs",
+          kind: "fs",
           relativePath: item.displayName,
           sourcePath: item.path,
           size,
@@ -1096,7 +1096,7 @@ export function App() {
             totalDirs: 0,
             createdDirs: 0,
             totalBytes: sources.reduce(
-              (sum, s) => sum + (s.kind === "vfs" ? s.size : 0),
+              (sum, s) => sum + (s.kind === "fs" ? s.size : 0),
               0,
             ),
             uploadedBytes: 0,
@@ -1130,7 +1130,7 @@ export function App() {
       const targetDir = cwd();
       const targetLabel = labelForDir(targetDir);
       const folderName =
-        rootHandle.displayName && isValidVfsSegment(rootHandle.displayName)
+        rootHandle.displayName && isValidFsSegment(rootHandle.displayName)
           ? rootHandle.displayName
           : "";
 
@@ -1159,8 +1159,8 @@ export function App() {
           tasks: [],
         });
         try {
-          const collected = await collectVfsDirectoryEntries(
-            spacekernel.vfs,
+          const collected = await collectFsDirectoryEntries(
+            spacekernel.fs,
             rootHandle.path,
             folderName,
             ac.signal,
@@ -1278,7 +1278,7 @@ export function App() {
           ],
         });
         try {
-          const res = await spacekernel.vfs.copyStream(fullPath, dst.path, {
+          const res = await spacekernel.fs.copyStream(fullPath, dst.path, {
             totalSize,
             signal: ac.signal,
             onProgress: (done, total) => {
@@ -1373,7 +1373,7 @@ export function App() {
       });
       const dst = picked[0];
       if (!dst || !dst.path) return;
-      const safePrefix = folderName && isValidVfsSegment(folderName) ? folderName : "";
+      const safePrefix = folderName && isValidFsSegment(folderName) ? folderName : "";
 
       enqueueUpload(async () => {
         clearDismissTimer();
@@ -1400,8 +1400,8 @@ export function App() {
           tasks: [],
         });
         try {
-          const collected = await collectVfsDirectoryEntries(
-            spacekernel.vfs,
+          const collected = await collectFsDirectoryEntries(
+            spacekernel.fs,
             fullPath,
             safePrefix,
             ac.signal,
@@ -1459,7 +1459,7 @@ export function App() {
     }
   }
 
-  async function exportItemToDevice(item: VfsDirEntry, fullPath: string) {
+  async function exportItemToDevice(item: FsDirEntry, fullPath: string) {
     if (item.kind === "Directory") {
       await exportFolderToDevice(fullPath, item.name);
       return;
@@ -1605,7 +1605,7 @@ export function App() {
 
   function openItemContextMenu(
     e: MouseEvent,
-    item: VfsDirEntry,
+    item: FsDirEntry,
     fullPath: string,
   ) {
     e.preventDefault();
@@ -1721,7 +1721,7 @@ export function App() {
     const dir = cwd();
     if (!dir || (!dir.startsWith("/spaces/") && !dir.startsWith("/open/"))) return;
     const ac = new AbortController();
-    void spacekernel.vfs
+    void spacekernel.fs
       .watch(
         dir,
         () => {
@@ -1735,7 +1735,7 @@ export function App() {
 
   const hasRawEntries = () => entries().length > 0;
   const folderPolicyOptions = createMemo(() => {
-    const opts: Array<{ value: VfsWritePolicy; label: string }> = [
+    const opts: Array<{ value: FsWritePolicy; label: string }> = [
       { value: "domain_editors", label: dict().policyEditors },
       { value: "author_only", label: dict().policyAuthor },
     ];
@@ -2363,7 +2363,7 @@ export function App() {
                   >
                     {dict().folderAccessLabel}
                   </label>
-                  <NsSelect<VfsWritePolicy>
+                  <NsSelect<FsWritePolicy>
                     id="folderWritePolicySelect"
                     value={newFolderPolicy()}
                     onChange={setNewFolderPolicy}

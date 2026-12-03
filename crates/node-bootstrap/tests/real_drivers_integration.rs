@@ -34,7 +34,7 @@ use peer_fabric::{
     EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, FabricEvent, SPACEKERNEL_ALPN,
     StorageClass, UserDropPayloadV1, derive_domain_blind_mailbox, derive_user_blind_mailbox,
 };
-use space_vfs::VfsPath;
+use space_fs::FsPath;
 
 struct TempDirGuard {
     path: PathBuf,
@@ -171,7 +171,7 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
         .expect("create space");
     let ns1 = node1.os.namespace();
     let large_payload = vec![0x5Au8; 96 * 1024]; // > 64 KiB -> External(BlobRef) stored in SQLite `blob_chunks`!
-    ns1.write(&VfsPath::parse("/report.bin").expect("p"), &large_payload)
+    ns1.write(&FsPath::parse("/report.bin").expect("p"), &large_payload)
         .await
         .expect("write external file");
 
@@ -226,11 +226,11 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     // Verify file content survived SQLite crash/restart intact!
     node2
         .os
-        .mount_space(domain, space.data_dir, VfsPath::parse("/").expect("root"))
+        .mount_space(domain, space.data_dir, FsPath::parse("/").expect("root"))
         .expect("mount");
     let ns2 = node2.os.namespace();
     let read_back = ns2
-        .read(&VfsPath::parse("/report.bin").expect("p"))
+        .read(&FsPath::parse("/report.bin").expect("p"))
         .await
         .expect("read after restart");
     assert_eq!(read_back, large_payload);
@@ -390,14 +390,14 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .mount_space(
             parent_domain,
             parent_space.root_dir,
-            VfsPath::parse("/").expect("r"),
+            FsPath::parse("/").expect("r"),
         )
         .expect("mount");
     bob.os
         .mount_space(
             parent_domain,
             parent_space.root_dir,
-            VfsPath::parse("/").expect("r"),
+            FsPath::parse("/").expect("r"),
         )
         .expect("mount");
     share_domain(&alice, &[&bob, &custodian], parent_domain).await;
@@ -434,7 +434,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .take(96 * 1024)
         .collect();
     ns_alice
-        .write(&VfsPath::parse("/shared-big.txt").expect("p"), &big_doc)
+        .write(&FsPath::parse("/shared-big.txt").expect("p"), &big_doc)
         .await
         .expect("write big file");
 
@@ -444,7 +444,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .expect("real QUIC sync_with_peer");
     let ns_bob = bob.os.namespace();
     let bob_big = ns_bob
-        .read(&VfsPath::parse("/shared-big.txt").expect("p"))
+        .read(&FsPath::parse("/shared-big.txt").expect("p"))
         .await
         .expect("bob read big file over real QUIC");
     assert_eq!(bob_big, big_doc);
@@ -499,7 +499,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .expect("create private child");
     ns_alice
         .write(
-            &VfsPath::parse("/priv/secret.txt").expect("p"),
+            &FsPath::parse("/priv/secret.txt").expect("p"),
             b"real-quic-blind-drop-secret",
         )
         .await
@@ -630,11 +630,11 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .mount_space(
             child_domain,
             child_handle.root_dir,
-            VfsPath::parse("/priv").expect("mp"),
+            FsPath::parse("/priv").expect("mp"),
         )
         .expect("mount");
     let secret_back = ns_bob
-        .read(&VfsPath::parse("/priv/secret.txt").expect("p"))
+        .read(&FsPath::parse("/priv/secret.txt").expect("p"))
         .await
         .expect("bob read secret");
     assert_eq!(secret_back, b"real-quic-blind-drop-secret");

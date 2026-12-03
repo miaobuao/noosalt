@@ -2,7 +2,7 @@ import type {
   KernelContract,
   SpaceKernelApi,
   SpaceKernelErrorCode,
-  VfsMountMode,
+  FsMountMode,
 } from "./types.ts";
 
 export type * from "./types.ts";
@@ -35,11 +35,11 @@ export function srvConnectCapKey<C extends KernelContract | string>(
   return `srv:connect:${contract}`;
 }
 
-export function vfsMountCapKey<M extends VfsMountMode, P extends string>(
+export function fsMountCapKey<M extends FsMountMode, P extends string>(
   mode: M,
   path: P,
-): `vfs:mount:${M}:${P}` {
-  return `vfs:mount:${mode}:${path}`;
+): `fs:mount:${M}:${P}` {
+  return `fs:mount:${mode}:${path}`;
 }
 
 export const CAP_SRV_WM = "srv:connect:kernel.wm@1" as const;
@@ -73,13 +73,13 @@ export const CAP_IO_HTTP_PREFIX = "io:http:" as const;
 export const CAP_IO_MEDIA_MICROPHONE = "io:media:microphone" as const;
 export const CAP_IO_SHELL = "io:shell" as const;
 
-export const CAP_VFS_LOCAL = "vfs:local" as const;
-export const CAP_VFS_MOUNT_ROOT_RW = "vfs:mount:rw:/" as const;
-export const CAP_VFS_MOUNT_DATA_RW = "vfs:mount:rw:/data" as const;
-export const CAP_VFS_MOUNT_APPS_RW = "vfs:mount:rw:/data/apps" as const;
-export const CAP_VFS_MOUNT_META_RW = "vfs:mount:rw:/.meta" as const;
-export const CAP_VFS_MOUNT_MEMBERS_RW = "vfs:mount:rw:/.meta/members" as const;
-export const CAP_VFS_MOUNT_MEMBERS_RO = "vfs:mount:ro:/.meta/members" as const;
+export const CAP_FS_LOCAL = "fs:local" as const;
+export const CAP_FS_MOUNT_ROOT_RW = "fs:mount:rw:/" as const;
+export const CAP_FS_MOUNT_DATA_RW = "fs:mount:rw:/data" as const;
+export const CAP_FS_MOUNT_APPS_RW = "fs:mount:rw:/data/apps" as const;
+export const CAP_FS_MOUNT_META_RW = "fs:mount:rw:/.meta" as const;
+export const CAP_FS_MOUNT_MEMBERS_RW = "fs:mount:rw:/.meta/members" as const;
+export const CAP_FS_MOUNT_MEMBERS_RO = "fs:mount:ro:/.meta/members" as const;
 
 export class SpaceKernelError extends Error {
   readonly code: SpaceKernelErrorCode;

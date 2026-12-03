@@ -11,7 +11,7 @@ import { describeCapability, resolveLocalizedAppName } from "./permissionLabels.
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
 
 function isMountCapability(cap: string): boolean {
-  return cap.startsWith("vfs:mount:ro:") || cap.startsWith("vfs:mount:rw:");
+  return cap.startsWith("fs:mount:ro:") || cap.startsWith("fs:mount:rw:");
 }
 
 function defaultSpaceBindingForMount(
@@ -20,7 +20,7 @@ function defaultSpaceBindingForMount(
   personalSpaceHex: string | null,
   spaces: SpaceInfo[],
 ): SpaceBindingInfo {
-  const pathPart = cap.replace(/^vfs:mount:(?:ro|rw):/, "");
+  const pathPart = cap.replace(/^fs:mount:(?:ro|rw):/, "");
   if (pathPart.startsWith("/data/.config/") && personalSpaceHex) {
     return { kind: "selected", spaceHexes: [personalSpaceHex] };
   }
