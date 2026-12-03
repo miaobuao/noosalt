@@ -5,7 +5,7 @@
 header = """
 # Changelog
 
-All notable changes to Noosalt are documented in this file.
+All notable changes are documented in this file.
 """
 body = """
 {%- if version %}

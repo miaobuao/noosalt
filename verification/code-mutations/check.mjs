@@ -20,8 +20,27 @@ import { fileURLToPath } from 'node:url';
 import { CODE_SECURITY_MUTATIONS } from './mutations.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const CACHE_BASE_DIR = path.join(os.tmpdir(), 'spacekernel-code-mutations-v2');
 const MAX_CAPTURED_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+export function resolveCacheBaseDir(env = process.env) {
+  const override = env.CODE_MUTATION_CACHE_DIR?.trim();
+  return override ? path.resolve(override) : path.join(os.tmpdir(), 'spacekernel-code-mutations-v2');
+}
+
+export function parseShardSpec(raw) {
+  if (typeof raw !== 'string' || !/^\d+\/\d+$/.test(raw.trim())) {
+    throw new Error(`Invalid --shard value '${raw}': expected '<index>/<total>' (e.g. '1/4').`);
+  }
+  const [indexStr, totalStr] = raw.trim().split('/');
+  const index = Number.parseInt(indexStr, 10);
+  const total = Number.parseInt(totalStr, 10);
+  if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || index < 1 || index > total) {
+    throw new Error(
+      `Invalid --shard value '${raw}': index must satisfy 1 <= index <= total.`,
+    );
+  }
+  return { index, total };
+}
 
 /**
  * Applies a single mutation to `sourceText`, asserting that `before` appears
@@ -183,9 +202,18 @@ export function groupBaselineSuites(mutations) {
   return [...grouped, ...fallbackSuites];
 }
 
+function getMutantLocalityGroupKey(mutant) {
+  const parsed = parseCargoTestArgs(mutant.cargoArgs);
+  // Keep all space-host mutants together so only one shard compiles desktop WebView dependencies.
+  if (parsed?.pkg === 'space-host') {
+    return 'pkg:space-host';
+  }
+  return mutant.file;
+}
+
 /**
  * Partitions mutations into `workerCount` balanced buckets while keeping mutants that edit
- * the same source file together in one worker for maximum incremental build locality.
+ * the same source file (or heavy leaf host crate) together for maximum build locality.
  */
 export function partitionMutantsIntoBuckets(mutations, workerCount) {
   const jobs = Math.max(1, Math.min(workerCount, mutations.length));
@@ -193,13 +221,14 @@ export function partitionMutantsIntoBuckets(mutations, workerCount) {
     return mutations.length > 0 ? [mutations.slice()] : [];
   }
 
-  const byFile = new Map();
+  const byGroup = new Map();
   for (const mutant of mutations) {
-    const list = byFile.get(mutant.file) ?? [];
+    const key = getMutantLocalityGroupKey(mutant);
+    const list = byGroup.get(key) ?? [];
     list.push(mutant);
-    byFile.set(mutant.file, list);
+    byGroup.set(key, list);
   }
-  const groups = [...byFile.values()].sort((a, b) => b.length - a.length);
+  const groups = [...byGroup.values()].sort((a, b) => b.length - a.length);
   const buckets = Array.from({ length: jobs }, () => []);
 
   for (const group of groups) {
@@ -212,6 +241,15 @@ export function partitionMutantsIntoBuckets(mutations, workerCount) {
     buckets[minIdx].push(...group);
   }
   return buckets.filter((b) => b.length > 0);
+}
+
+/**
+ * Selects the 1-indexed shard bucket from a deterministic balanced partition of `mutations`.
+ */
+export function selectMutationShard(mutations, shard) {
+  const parsed = typeof shard === 'string' ? parseShardSpec(shard) : shard;
+  const buckets = partitionMutantsIntoBuckets(mutations, parsed.total);
+  return buckets[parsed.index - 1] ?? [];
 }
 
 /**
@@ -415,13 +453,14 @@ function runCargoAsync(cargoArgs, { cwd, env }) {
 
 async function runWorkerBucket({
   workerIndex,
+  cacheBaseDir,
   repoRoot,
   trackedFiles,
   mutants,
   cargoBuildJobs,
 }) {
-  const mirrorDir = path.join(CACHE_BASE_DIR, `mirror-w${workerIndex}`);
-  const isolatedTargetDir = path.join(CACHE_BASE_DIR, `target-w${workerIndex}`);
+  const mirrorDir = path.join(cacheBaseDir, `mirror-w${workerIndex}`);
+  const isolatedTargetDir = path.join(cacheBaseDir, `target-w${workerIndex}`);
   mkdirSync(isolatedTargetDir, { recursive: true });
 
   let mtimeClockSec = syncCleanMirror(repoRoot, mirrorDir, trackedFiles);
@@ -492,17 +531,33 @@ export async function runCodeSecurityMutations({
   repoRoot = REPO_ROOT,
   mutations = CODE_SECURITY_MUTATIONS,
   filterId = null,
+  shard = null,
   jobs = null,
 } = {}) {
-  const selected = filterId
+  const filtered = filterId
     ? mutations.filter((m) => m.id === filterId || m.id.includes(filterId))
     : mutations;
-  if (selected.length === 0) {
+  if (filtered.length === 0) {
     throw new Error(`No code-level mutations matched filter '${filterId}'.`);
   }
 
-  validateAllMutationAnchors(repoRoot, selected);
+  validateAllMutationAnchors(repoRoot, filtered);
 
+  const parsedShard = shard ? (typeof shard === 'string' ? parseShardSpec(shard) : shard) : null;
+  const selected = parsedShard ? selectMutationShard(filtered, parsedShard) : filtered;
+  if (selected.length === 0) {
+    if (!filterId) {
+      throw new Error(
+        `Shard ${parsedShard.index}/${parsedShard.total} received 0 mutations out of ${filtered.length}.`,
+      );
+    }
+    console.log(
+      `[code-mutations] Shard ${parsedShard.index}/${parsedShard.total} has 0 mutations for filter '${filterId}'; skipping.`,
+    );
+    return [];
+  }
+
+  const cacheBaseDir = resolveCacheBaseDir();
   const cpuCount = Math.max(1, os.cpus().length);
   const envJobs = process.env.CODE_MUTATIONS_JOBS
     ? Number.parseInt(process.env.CODE_MUTATIONS_JOBS, 10)
@@ -520,15 +575,17 @@ export async function runCodeSecurityMutations({
   const workerCount = buckets.length;
   const cargoBuildJobs = Math.max(2, Math.floor(cpuCount / workerCount));
   const trackedFiles = listTrackedWorkspaceFiles(repoRoot);
+  const shardSuffix = parsedShard ? ` [shard ${parsedShard.index}/${parsedShard.total}]` : '';
 
   console.log(
-    `[code-mutations] Running ${selected.length} security mutant(s) across ${workerCount} parallel worker(s) (CARGO_BUILD_JOBS=${cargoBuildJobs})...`,
+    `[code-mutations] Running ${selected.length} security mutant(s)${shardSuffix} across ${workerCount} parallel worker(s) (CARGO_BUILD_JOBS=${cargoBuildJobs}, cache=${cacheBaseDir})...`,
   );
 
   const bucketOutcomes = await Promise.all(
     buckets.map((mutants, workerIndex) =>
       runWorkerBucket({
         workerIndex,
+        cacheBaseDir,
         repoRoot,
         trackedFiles,
         mutants,
@@ -540,7 +597,7 @@ export async function runCodeSecurityMutations({
 
   evaluateMutationOutcomes(outcomes);
   console.log(
-    `code-mutations: ok (${outcomes.length}/${outcomes.length} cross-layer security mutants compiled cleanly and killed by tests).`,
+    `code-mutations: ok (${outcomes.length}/${outcomes.length} cross-layer security mutants${shardSuffix} compiled cleanly and killed by tests).`,
   );
   return outcomes;
 }
@@ -548,6 +605,8 @@ export async function runCodeSecurityMutations({
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const filterArg = process.argv.find((a) => a.startsWith('--filter='));
   const filterId = filterArg ? filterArg.slice('--filter='.length) : null;
+  const shardArg = process.argv.find((a) => a.startsWith('--shard='));
+  const shard = shardArg ? parseShardSpec(shardArg.slice('--shard='.length)) : null;
   const jobsArg = process.argv.find((a) => a.startsWith('--jobs='));
   const jobs = jobsArg ? Number.parseInt(jobsArg.slice('--jobs='.length), 10) : null;
   const checkAnchorsOnly = process.argv.includes('--anchors-only');
@@ -557,6 +616,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       `code-mutations: anchors ok (${CODE_SECURITY_MUTATIONS.length} unique anchors verified).`,
     );
   } else {
-    await runCodeSecurityMutations({ filterId, jobs });
+    await runCodeSecurityMutations({ filterId, shard, jobs });
   }
 }

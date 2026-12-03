@@ -196,7 +196,7 @@ jobs:
           cargo fetch --locked
           cargo deny --offline --locked check bans licenses sources
           ast-grep scan
-          node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs
+          node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs tool/sync_brand.test.mjs apps/host/scripts/prepare-android-project.test.mjs
 
       - name: Run Rust clippy, workspace tests, and fuzz target compile check
         shell: bash
@@ -337,12 +337,11 @@ jobs:
         with:
           tool: cargo-binstall
 
-      - name: Install resvg, wasm-bindgen-cli, and binaryen (wasm-opt)
+      - name: Install wasm-bindgen-cli and binaryen (wasm-opt)
         shell: bash
         run: |
           set -euo pipefail
           cargo binstall --no-confirm --locked \
-            "resvg@${{ needs.prepare.outputs.resvg_version }}" \
             "wasm-bindgen-cli@${{ needs.prepare.outputs.wasm_bindgen_version }}"
           BIN_VER="${{ needs.prepare.outputs.binaryen_version }}"
           curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BIN_VER}/binaryen-version_${BIN_VER}-x86_64-linux.tar.gz" \
@@ -364,7 +363,7 @@ jobs:
 
       - name: Build Web PWA host shell, content-hashed WASM bundles, and Service Worker
         shell: bash
-        run: node apps/host/scripts/build-web-assets.mjs
+        run: node apps/host/scripts/build-web-assets.mjs --skip-icons
 
       - name: Install Playwright Chromium browser
         shell: bash
