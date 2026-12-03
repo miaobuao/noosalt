@@ -1,7 +1,13 @@
 import { isImageFileName } from "@spacekernel/media-viewer";
 import { isAudioFileName } from "./audioCodec.ts";
-import type { ConversationMessage } from "./chatModel.ts";
-import type { FailedOutgoingDraft } from "./draftStore.ts";
+import {
+  localCalendarDayKey,
+  type ConversationMessage,
+} from "./chatModel.ts";
+import {
+  normalizeDraftAttachments,
+  type FailedOutgoingDraft,
+} from "./draftStore.ts";
 
 export interface ScrollStickSnapshot {
   scrollTop: number;
@@ -76,6 +82,12 @@ export type ChatThreadRow =
       key: string;
     }
   | {
+      kind: "dateDivider";
+      key: string;
+      dayKey: string;
+      timestampMs: number;
+    }
+  | {
       kind: "message";
       key: string;
       message: ConversationMessage;
@@ -105,8 +117,15 @@ export function buildChatThreadRows(params: {
   failedDrafts: readonly FailedOutgoingDraft[];
   selfUserHex: string;
   hasOlderMessages: boolean;
+  includeDateDividers?: boolean;
 }): ChatThreadRow[] {
-  const { conversationId, messages, failedDrafts, hasOlderMessages } = params;
+  const {
+    conversationId,
+    messages,
+    failedDrafts,
+    hasOlderMessages,
+    includeDateDividers = false,
+  } = params;
   if (messages.length === 0 && failedDrafts.length === 0) {
     return [];
   }
@@ -120,19 +139,42 @@ export function buildChatThreadRows(params: {
     });
   }
 
+  let lastDayKey = "";
+
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i]!;
     const author = msg.authorUserHex.trim().toLowerCase();
     const prev = messages[i - 1];
     const next = messages[i + 1];
+    const dayKey = includeDateDividers ? localCalendarDayKey(msg.sentAtMs) : "";
+    const prevDayKey =
+      includeDateDividers && prev ? localCalendarDayKey(prev.sentAtMs) : "";
+    const nextDayKey =
+      includeDateDividers && next ? localCalendarDayKey(next.sentAtMs) : "";
+
+    if (includeDateDividers && dayKey && dayKey !== lastDayKey) {
+      rows.push({
+        kind: "dateDivider",
+        key: `${conversationId}:date:${dayKey}`,
+        dayKey,
+        timestampMs: msg.sentAtMs,
+      });
+      lastDayKey = dayKey;
+    }
+
+    const sameDayAsPrev = !includeDateDividers || dayKey === prevDayKey;
+    const sameDayAsNext = !includeDateDividers || dayKey === nextDayKey;
+
     const isOwn = Boolean(self) && author === self;
     const isGrouped = Boolean(
       prev &&
+        sameDayAsPrev &&
         prev.authorUserHex.trim().toLowerCase() === author &&
         Math.abs(msg.sentAtMs - prev.sentAtMs) < MESSAGE_GROUP_WINDOW_MS,
     );
     const isLastInGroup =
       !next ||
+      !sameDayAsNext ||
       next.authorUserHex.trim().toLowerCase() !== author ||
       Math.abs(next.sentAtMs - msg.sentAtMs) >= MESSAGE_GROUP_WINDOW_MS;
     const clusterPos: MessageClusterPos = !isGrouped
@@ -174,11 +216,15 @@ export function estimateChatThreadRowHeight(
   if (row.kind === "loadOlder") {
     return 44;
   }
+  if (row.kind === "dateDivider") {
+    return 38;
+  }
   if (row.kind === "failed") {
     const bodyLines = row.draft.body
       ? Math.max(1, Math.min(8, Math.ceil(row.draft.body.length / 44)))
       : 0;
-    const attHeight = row.draft.attachment.kind === "none" ? 0 : 28;
+    const atts = normalizeDraftAttachments(row.draft);
+    const attHeight = atts.length * 28;
     return (rowIndex > 0 ? 12 : 0) + 46 + bodyLines * 20 + attHeight;
   }
 
@@ -188,12 +234,21 @@ export function estimateChatThreadRowHeight(
     height += 20;
   }
 
+  if (msg.redacted) {
+    return Math.max(40, height + 40);
+  }
+
+  if (msg.replyTo) {
+    height += 44;
+  }
+
   if (msg.content.kind === "board") {
     height += 248;
   } else {
     const body = msg.content.body;
     const attachments = msg.content.attachments;
     const isMediaOnlyImage =
+      !msg.replyTo &&
       body.length === 0 &&
       attachments.length > 0 &&
       attachments.every((a) => isImageFileName(a.name));

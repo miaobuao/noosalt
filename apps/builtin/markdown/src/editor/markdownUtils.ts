@@ -159,3 +159,102 @@ export function parseMarkdownTable(raw: string): ParsedMarkdownTable | null {
   }
   return { headers, alignments, rows };
 }
+
+const SAFE_RASTER_EXT_TO_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  avif: "image/avif",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+};
+
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+export function isSafeRasterDataUri(src: string): boolean {
+  return SAFE_DATA_IMAGE_RE.test(src.trim());
+}
+
+export function inferSafeRasterMime(pathOrSrc: string): string | null {
+  const clean = pathOrSrc.split(/[?#]/)[0] ?? "";
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0) return null;
+  const ext = clean.slice(dot + 1).toLowerCase();
+  return SAFE_RASTER_EXT_TO_MIME[ext] ?? null;
+}
+
+export function isExternalHref(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://") ||
+    lower.startsWith("mailto:")
+  );
+}
+
+/**
+ * Resolve a Markdown image path against the currently opened document path without allowing
+ * traversal above root. Returns null for external URLs, unsupported schemes, or non-raster paths.
+ */
+export function resolveMarkdownImagePath(
+  docPath: string | null | undefined,
+  rawSrc: string,
+): string | null {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null;
+
+  const cleanSrc = trimmed.split(/[?#]/)[0] ?? "";
+  if (!cleanSrc || !inferSafeRasterMime(cleanSrc)) return null;
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(cleanSrc);
+  } catch {
+    decoded = cleanSrc;
+  }
+
+  const baseParts: string[] = [];
+  if (!decoded.startsWith("/")) {
+    if (!docPath) return null;
+    const docSegments = docPath.split("/").filter(Boolean);
+    docSegments.pop(); // drop current file name
+    baseParts.push(...docSegments);
+  }
+
+  const parts = [...baseParts];
+  for (const seg of decoded.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  if (parts.length === 0) return null;
+  return `/${parts.join("/")}`;
+}
+
+/**
+ * Find the 1-based line number of a heading matching a `#slug` anchor.
+ */
+export function findHeadingLineBySlug(
+  outline: ReadonlyArray<OutlineItem>,
+  hashFragment: string,
+): number | null {
+  const slugify = (s: string) =>
+    s
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]/gu, "")
+      .replace(/\s+/g, "-");
+  const target = slugify(decodeURIComponent(hashFragment.replace(/^#/, "")));
+  if (!target) return null;
+  for (const item of outline) {
+    if (slugify(item.text) === target) return item.line;
+  }
+  return null;
+}

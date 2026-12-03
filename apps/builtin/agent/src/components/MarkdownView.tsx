@@ -10,6 +10,7 @@ import {
   type JSX,
 } from "solid-js";
 import { Lexer, marked, type Token, type Tokens } from "marked";
+import { spacekernel } from "@spacekernel/sdk";
 import { CheckIcon, CopyIcon } from "@spacekernel/ui";
 import { isMermaidLanguage } from "@spacekernel/ui/mermaid";
 import { MermaidDiagram } from "@spacekernel/ui/mermaid/solid";
@@ -82,7 +83,9 @@ function renderInlineTokens(
         const link = tok as Tokens.Link;
         const href = (link.href ?? "").trim();
         const safeHref =
-          href.startsWith("https://") || href.startsWith("http://")
+          href.startsWith("https://") ||
+          href.startsWith("http://") ||
+          href.startsWith("mailto:")
             ? href
             : undefined;
         const label =
@@ -92,10 +95,13 @@ function renderInlineTokens(
         if (safeHref) {
           out.push(
             <a
-              class="text-ui-primary underline"
+              class="text-ui-primary underline cursor-pointer"
               href={safeHref}
-              target="_blank"
               rel="noopener noreferrer"
+              onClick={(ev) => {
+                ev.preventDefault();
+                void spacekernel.sys.open({ url: safeHref }).catch(() => {});
+              }}
             >
               {label}
             </a>,

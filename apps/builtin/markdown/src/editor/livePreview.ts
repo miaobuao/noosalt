@@ -17,13 +17,24 @@ import {
   mountMermaidSvgInto,
   renderMermaidSvg,
 } from "@spacekernel/ui/mermaid";
-import { parseMarkdownTable, type ParsedMarkdownTable } from "./markdownUtils";
+import {
+  isExternalHref,
+  isSafeRasterDataUri,
+  parseMarkdownTable,
+  type ParsedMarkdownTable,
+} from "./markdownUtils";
 
 export interface LivePreviewOptions {
   readingOnly: boolean;
   writable: boolean;
   clickToEditTableHint: string;
   clickToEditDiagramHint: string;
+  clickToEditImageHint?: string;
+  openLinkHint?: string;
+  externalImageNotice?: string;
+  imageUnavailableNotice?: string;
+  onOpenLink?: (url: string) => void;
+  resolveImageUrl?: (src: string) => Promise<string | null>;
 }
 
 class CheckboxWidget extends WidgetType {
@@ -298,6 +309,187 @@ class MermaidWidget extends WidgetType {
 
   override ignoreEvent(): boolean {
     return !this.readingOnly;
+  }
+}
+
+class LinkLaunchWidget extends WidgetType {
+  constructor(
+    readonly url: string,
+    readonly hint: string,
+    readonly onOpenLink: (url: string) => void,
+  ) {
+    super();
+  }
+
+  override eq(other: LinkLaunchWidget): boolean {
+    return other.url === this.url && other.hint === this.hint;
+  }
+
+  override toDOM(): HTMLElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cm-md-link-launch";
+    btn.title = this.hint ? `${this.hint}: ${this.url}` : this.url;
+    btn.setAttribute("aria-label", btn.title);
+    btn.textContent = "↗";
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onOpenLink(this.url);
+    });
+    return btn;
+  }
+
+  override ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class ImageWidget extends WidgetType {
+  private disposed = false;
+
+  constructor(
+    readonly alt: string,
+    readonly src: string,
+    readonly nodeFrom: number,
+    readonly readingOnly: boolean,
+    readonly isBlock: boolean,
+    readonly clickHint: string,
+    readonly externalNotice: string,
+    readonly unavailableNotice: string,
+    readonly resolveImageUrl?: (src: string) => Promise<string | null>,
+    readonly onOpenLink?: (url: string) => void,
+  ) {
+    super();
+  }
+
+  override eq(other: ImageWidget): boolean {
+    return (
+      other.alt === this.alt &&
+      other.src === this.src &&
+      other.nodeFrom === this.nodeFrom &&
+      other.readingOnly === this.readingOnly &&
+      other.isBlock === this.isBlock
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement(this.isBlock ? "figure" : "span");
+    wrap.className = this.isBlock
+      ? "cm-md-image-wrap cm-md-image-block"
+      : "cm-md-image-wrap cm-md-image-inline";
+    wrap.setAttribute("data-md-image-src", this.src);
+
+    const focusSource = (e: MouseEvent) => {
+      if (this.readingOnly) return;
+      e.preventDefault();
+      view.dispatch({
+        selection: EditorSelection.cursor(this.nodeFrom),
+      });
+      view.focus();
+    };
+
+    if (!this.readingOnly && this.clickHint) {
+      wrap.title = this.clickHint;
+    }
+
+    const mountImg = (resolvedSrc: string) => {
+      const img = document.createElement("img");
+      img.className = "cm-md-image";
+      img.src = resolvedSrc;
+      img.alt = this.alt;
+      img.decoding = "async";
+      img.addEventListener("load", () => {
+        if (!this.disposed) view.requestMeasure();
+      });
+      img.addEventListener("error", () => {
+        if (!this.disposed) mountPlaceholder(this.unavailableNotice);
+      });
+      img.addEventListener("mousedown", focusSource);
+      wrap.replaceChildren(img);
+      if (this.isBlock && this.alt.trim()) {
+        const cap = document.createElement("figcaption");
+        cap.className = "cm-md-image-caption";
+        cap.textContent = this.alt.trim();
+        cap.addEventListener("mousedown", focusSource);
+        wrap.appendChild(cap);
+      }
+      view.requestMeasure();
+    };
+
+    const mountPlaceholder = (statusText: string, externalHref?: string) => {
+      const card = document.createElement("span");
+      card.className = "cm-md-image-fallback";
+      card.addEventListener("mousedown", focusSource);
+
+      const label = document.createElement("span");
+      label.className = "cm-md-image-fallback-title";
+      label.textContent = this.alt.trim() || this.src;
+      card.appendChild(label);
+
+      const meta = document.createElement("span");
+      meta.className = "cm-md-image-fallback-meta";
+      meta.textContent = statusText;
+      card.appendChild(meta);
+
+      if (externalHref && this.onOpenLink) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "cm-md-image-open-btn";
+        openBtn.textContent = "↗";
+        openBtn.title = externalHref;
+        openBtn.setAttribute("aria-label", externalHref);
+        openBtn.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.onOpenLink?.(externalHref);
+        });
+        card.appendChild(openBtn);
+      }
+      wrap.replaceChildren(card);
+      view.requestMeasure();
+    };
+
+    const trimmedSrc = this.src.trim();
+    if (isSafeRasterDataUri(trimmedSrc)) {
+      mountImg(trimmedSrc);
+    } else if (isExternalHref(trimmedSrc)) {
+      let host = trimmedSrc;
+      try {
+        host = new URL(trimmedSrc).host || trimmedSrc;
+      } catch {
+        // Keep raw fallback label
+      }
+      mountPlaceholder(`${this.externalNotice} · ${host}`, trimmedSrc);
+    } else if (this.resolveImageUrl) {
+      mountPlaceholder("…");
+      void this.resolveImageUrl(trimmedSrc)
+        .then((resolved) => {
+          if (this.disposed) return;
+          if (resolved) {
+            mountImg(resolved);
+          } else {
+            mountPlaceholder(this.unavailableNotice);
+          }
+        })
+        .catch(() => {
+          if (!this.disposed) {
+            mountPlaceholder(this.unavailableNotice);
+          }
+        });
+    } else {
+      mountPlaceholder(this.unavailableNotice);
+    }
+
+    return wrap;
+  }
+
+  override destroy(): void {
+    this.disposed = true;
+  }
+
+  override ignoreEvent(): boolean {
+    return true;
   }
 }
 
@@ -659,7 +851,54 @@ function buildLiveDecorations(
         return name !== "InlineCode";
       }
 
-      // Links: `[label](url)` -> clean styled label with URL tooltip when inactive.
+      // Images: `![alt](src)` -> live raster figure or safe external placeholder when inactive.
+      if (name === "Image") {
+        const active =
+          !opts.readingOnly && selectionTouchesRange(state, from, to);
+        const urlNode = node.node.getChild("URL");
+        const marks: { from: number; to: number }[] = [];
+        for (let child = node.node.firstChild; child; child = child.nextSibling) {
+          if (child.name === "LinkMark") {
+            marks.push({ from: child.from, to: child.to });
+          }
+        }
+        if (marks.length >= 4 && urlNode) {
+          const openMark = marks[0]!;
+          const closeBracket = marks[1]!;
+          const src = doc.sliceString(urlNode.from, urlNode.to).trim();
+          const alt = doc.sliceString(openMark.to, closeBracket.from);
+          if (!active && src) {
+            const line = doc.lineAt(from);
+            const standalone =
+              line.from <= from &&
+              line.to >= to &&
+              line.text.trim() === doc.sliceString(from, to).trim();
+            decos.push(
+              Decoration.replace({
+                widget: new ImageWidget(
+                  alt,
+                  src,
+                  from,
+                  opts.readingOnly,
+                  standalone,
+                  opts.clickToEditImageHint ?? "Click to edit image Markdown",
+                  opts.externalImageNotice ?? "External image",
+                  opts.imageUnavailableNotice ?? "Image unavailable",
+                  opts.resolveImageUrl,
+                  opts.onOpenLink,
+                ),
+                block: standalone,
+              }).range(from, to),
+            );
+            return false;
+          }
+          decos.push(Decoration.mark({ class: "cm-md-syntax" }).range(from, to));
+          return false;
+        }
+        return true;
+      }
+
+      // Links: `[label](url)` -> clean styled clickable label when inactive.
       if (name === "Link") {
         const active =
           !opts.readingOnly && selectionTouchesRange(state, from, to);
@@ -675,12 +914,21 @@ function buildLiveDecorations(
           const openBracket = marks[0]!;
           const closeBracket = marks[1]!;
           const closeParen = marks[marks.length - 1]!;
-          const url = doc.sliceString(urlNode.from, urlNode.to);
+          const url = doc.sliceString(urlNode.from, urlNode.to).trim();
+          const canLaunch =
+            Boolean(opts.onOpenLink) && (isExternalHref(url) || url.startsWith("#"));
+          const titleHint =
+            canLaunch && opts.openLinkHint
+              ? `${url} — ${opts.openLinkHint}`
+              : url;
           if (openBracket.to < closeBracket.from) {
             decos.push(
               Decoration.mark({
-                class: "cm-md-link",
-                attributes: { title: url },
+                class: opts.readingOnly && canLaunch ? "cm-md-link cm-md-link-clickable" : "cm-md-link",
+                attributes: {
+                  title: titleHint,
+                  "data-md-href": url,
+                },
               }).range(openBracket.to, closeBracket.from),
             );
           }
@@ -688,9 +936,21 @@ function buildLiveDecorations(
             decos.push(
               Decoration.replace({}).range(openBracket.from, openBracket.to),
             );
-            decos.push(
-              Decoration.replace({}).range(closeBracket.from, closeParen.to),
-            );
+            if (!opts.readingOnly && canLaunch && opts.onOpenLink) {
+              decos.push(
+                Decoration.replace({
+                  widget: new LinkLaunchWidget(
+                    url,
+                    opts.openLinkHint ?? "Open link",
+                    opts.onOpenLink,
+                  ),
+                }).range(closeBracket.from, closeParen.to),
+              );
+            } else {
+              decos.push(
+                Decoration.replace({}).range(closeBracket.from, closeParen.to),
+              );
+            }
           } else {
             decos.push(
               Decoration.mark({ class: "cm-md-syntax" }).range(
@@ -722,7 +982,7 @@ function buildLiveDecorations(
  * Uses a `StateField` so multi-line block widgets (GFM tables) are supported cleanly.
  */
 export function createLivePreviewExtension(opts: LivePreviewOptions): Extension {
-  return StateField.define<DecorationSet>({
+  const field = StateField.define<DecorationSet>({
     create(state) {
       return buildLiveDecorations(state, opts);
     },
@@ -738,4 +998,25 @@ export function createLivePreviewExtension(opts: LivePreviewOptions): Extension 
     },
     provide: (f) => EditorView.decorations.from(f),
   });
+
+  if (!opts.onOpenLink) return field;
+
+  const onOpenLink = opts.onOpenLink;
+  const linkHandlers = EditorView.domEventHandlers({
+    mousedown(event) {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const linkEl = target?.closest<HTMLElement>(".cm-md-link[data-md-href]");
+      if (!linkEl) return false;
+      const href = linkEl.getAttribute("data-md-href")?.trim();
+      if (!href) return false;
+      if (opts.readingOnly || event.metaKey || event.ctrlKey) {
+        event.preventDefault();
+        onOpenLink(href);
+        return true;
+      }
+      return false;
+    },
+  });
+
+  return [field, linkHandlers];
 }

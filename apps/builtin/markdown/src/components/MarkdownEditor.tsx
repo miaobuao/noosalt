@@ -109,6 +109,12 @@ export interface MarkdownEditorProps {
   placeholderText: string;
   clickToEditTableHint: string;
   clickToEditDiagramHint: string;
+  clickToEditImageHint?: string;
+  openLinkHint?: string;
+  externalImageNotice?: string;
+  imageUnavailableNotice?: string;
+  onOpenLink?: (url: string) => void;
+  resolveImageUrl?: (src: string) => Promise<string | null>;
   visible: boolean;
   onControllerReady: (controller: MarkdownEditorController) => void;
   onDocChange: (docLength: number) => void;
@@ -256,6 +262,12 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
         writable: !props.readOnly,
         clickToEditTableHint: props.clickToEditTableHint,
         clickToEditDiagramHint: props.clickToEditDiagramHint,
+        clickToEditImageHint: props.clickToEditImageHint,
+        openLinkHint: props.openLinkHint,
+        externalImageNotice: props.externalImageNotice,
+        imageUnavailableNotice: props.imageUnavailableNotice,
+        onOpenLink: props.onOpenLink,
+        resolveImageUrl: props.resolveImageUrl,
       }),
       ...(props.mode === "live" ? [closeBrackets()] : []),
     ];

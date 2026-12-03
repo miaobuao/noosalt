@@ -5,6 +5,7 @@ import {
   parseVersionedJson,
   serializeVersionedJson,
 } from "@spacekernel/sdk";
+import { sanitizeMessageReplyRef, type MessageReplyRef } from "./chatModel.ts";
 
 export interface ChatAttachmentFile {
   name: string;
@@ -14,12 +15,15 @@ export interface ChatAttachmentFile {
 export const DRAFTS_DIR = "/var/drafts";
 export const DRAFT_SCHEMA_VERSION = 1;
 export const DEFAULT_DRAFT_CHUNK_BYTES = 2 * 1024 * 1024;
+export const MAX_PENDING_ATTACHMENTS = 10;
 
 const COMPOSER_DRAFT_KNOWN_KEYS = new Set([
   "schema_version",
   "conversationId",
   "text",
   "attachment",
+  "attachments",
+  "replyTo",
   "draftNonce",
   "updatedAtMs",
 ]);
@@ -31,6 +35,8 @@ const FAILED_DRAFT_KNOWN_KEYS = new Set([
   "body",
   "errorMessage",
   "attachment",
+  "attachments",
+  "replyTo",
   "supersedesComposerNonce",
   "updatedAtMs",
 ]);
@@ -55,6 +61,8 @@ export const NO_DRAFT_ATTACHMENT: DraftAttachment = { kind: "none" };
 export interface ConversationDraft {
   text: string;
   attachment: DraftAttachment;
+  attachments?: DraftAttachment[];
+  replyTo?: MessageReplyRef | null;
 }
 
 export interface FailedOutgoingDraft {
@@ -62,6 +70,8 @@ export interface FailedOutgoingDraft {
   clientMessageId: string;
   body: string;
   attachment: DraftAttachment;
+  attachments?: DraftAttachment[];
+  replyTo?: MessageReplyRef | null;
   errorMessage: string;
 }
 
@@ -82,6 +92,8 @@ interface ComposerDraftRecordV1 {
   conversationId: string;
   text: string;
   attachment: AttachmentMetaV1 | null;
+  attachments?: AttachmentMetaV1[];
+  replyTo?: MessageReplyRef | null;
   draftNonce?: string;
   updatedAtMs: number;
 }
@@ -93,6 +105,8 @@ interface FailedDraftRecordV1 {
   body: string;
   errorMessage: string;
   attachment: AttachmentMetaV1 | null;
+  attachments?: AttachmentMetaV1[];
+  replyTo?: MessageReplyRef | null;
   supersedesComposerNonce?: string;
   updatedAtMs: number;
 }
@@ -105,9 +119,40 @@ export const EMPTY_CONVERSATION_DRAFT: ConversationDraft = {
   attachment: NO_DRAFT_ATTACHMENT,
 };
 
+export function normalizeDraftAttachments(
+  draft: Pick<ConversationDraft, "attachment" | "attachments"> | undefined,
+): DraftAttachment[] {
+  if (!draft) return [];
+  if (Array.isArray(draft.attachments) && draft.attachments.length > 0) {
+    return draft.attachments.filter((a) => a && a.kind !== "none");
+  }
+  if (draft.attachment && draft.attachment.kind !== "none") {
+    return [draft.attachment];
+  }
+  return [];
+}
+
+export function withDraftAttachments(
+  draft: ConversationDraft,
+  nextAttachments: readonly DraftAttachment[],
+): ConversationDraft {
+  const cleaned = nextAttachments
+    .filter((a) => a && a.kind !== "none")
+    .slice(0, MAX_PENDING_ATTACHMENTS);
+  return {
+    ...draft,
+    attachment: cleaned[0] ?? NO_DRAFT_ATTACHMENT,
+    attachments: cleaned.length > 0 ? cleaned : undefined,
+  };
+}
+
 export function hasDraftContent(draft: ConversationDraft | undefined): boolean {
   if (!draft) return false;
-  return draft.text.trim().length > 0 || draft.attachment.kind !== "none";
+  return (
+    draft.text.trim().length > 0 ||
+    normalizeDraftAttachments(draft).length > 0 ||
+    Boolean(draft.replyTo)
+  );
 }
 
 export function encodeDraftKey(raw: string): string {
@@ -169,8 +214,7 @@ async function removeQuietly(fs: DraftFsAdapter, path: string): Promise<void> {
 async function cleanupSupersededParts(
   fs: DraftFsAdapter,
   prefix: string,
-  activeGeneration: string | null,
-  activeCount: number,
+  activeGenerations: ReadonlyMap<string, number>,
 ): Promise<void> {
   let entries: Array<{ name: string; kind: string }> = [];
   try {
@@ -180,8 +224,6 @@ async function cleanupSupersededParts(
   }
   const genPrefix = `${prefix}.g_`;
   const legacyPrefix = `${prefix}.part.`;
-  const activePrefix =
-    activeGeneration !== null ? `${prefix}.g_${activeGeneration}.part.` : null;
 
   for (const entry of entries) {
     if (entry.name.startsWith(legacyPrefix)) {
@@ -189,11 +231,17 @@ async function cleanupSupersededParts(
       continue;
     }
     if (!entry.name.startsWith(genPrefix)) continue;
-    if (activePrefix !== null && entry.name.startsWith(activePrefix)) {
-      const idxStr = entry.name.slice(activePrefix.length);
-      const idx = Number.parseInt(idxStr, 10);
-      if (Number.isInteger(idx) && idx >= 0 && idx < activeCount) {
-        continue;
+    const afterGen = entry.name.slice(genPrefix.length);
+    const partMarker = afterGen.indexOf(".part.");
+    if (partMarker > 0) {
+      const gen = afterGen.slice(0, partMarker);
+      const expectedCount = activeGenerations.get(gen);
+      if (expectedCount !== undefined) {
+        const idxStr = afterGen.slice(partMarker + ".part.".length);
+        const idx = Number.parseInt(idxStr, 10);
+        if (Number.isInteger(idx) && idx >= 0 && idx < expectedCount) {
+          continue;
+        }
       }
     }
     await removeQuietly(fs, `${DRAFTS_DIR}/${entry.name}`);
@@ -203,11 +251,12 @@ async function cleanupSupersededParts(
 async function cleanupGenerationParts(
   fs: DraftFsAdapter,
   prefix: string,
-  meta: AttachmentMetaV1 | null,
+  metas: readonly AttachmentMetaV1[],
 ): Promise<void> {
-  if (!meta) return;
-  for (let i = 0; i < meta.chunkCount; i += 1) {
-    await removeQuietly(fs, chunkPath(prefix, meta.generation, i));
+  for (const meta of metas) {
+    for (let i = 0; i < meta.chunkCount; i += 1) {
+      await removeQuietly(fs, chunkPath(prefix, meta.generation, i));
+    }
   }
 }
 
@@ -312,34 +361,43 @@ async function readExistingDraftUnknownFields(
   path: string,
   knownKeys: ReadonlySet<string>,
   documentName: string,
-): Promise<{ unknownFields: Record<string, unknown>; attachment: AttachmentMetaV1 | null }> {
+): Promise<{
+  unknownFields: Record<string, unknown>;
+  attachments: AttachmentMetaV1[];
+}> {
   let raw: string;
   try {
     raw = await fs.readText(path);
   } catch (err) {
     if (isNotFoundFsError(err)) {
-      return { unknownFields: {}, attachment: null };
+      return { unknownFields: {}, attachments: [] };
     }
     throw err;
   }
   if (!raw.trim()) {
-    return { unknownFields: {}, attachment: null };
+    return { unknownFields: {}, attachments: [] };
   }
   try {
     const env = parseVersionedJson(raw, {
       documentName,
       knownKeys,
-      validate: (obj) =>
-        obj.attachment && typeof obj.attachment === "object"
-          ? (obj.attachment as AttachmentMetaV1)
-          : null,
+      validate: (obj) => {
+        if (Array.isArray(obj.attachments) && obj.attachments.length > 0) {
+          return obj.attachments.filter(
+            (a): a is AttachmentMetaV1 => Boolean(a && typeof a === "object"),
+          );
+        }
+        return obj.attachment && typeof obj.attachment === "object"
+          ? [obj.attachment as AttachmentMetaV1]
+          : [];
+      },
     });
-    return { unknownFields: env.unknownFields, attachment: env.data };
+    return { unknownFields: env.unknownFields, attachments: env.data };
   } catch (err) {
     if (isVersionTooNewError(err)) {
       throw err;
     }
-    return { unknownFields: {}, attachment: null };
+    return { unknownFields: {}, attachments: [] };
   }
 }
 
@@ -379,7 +437,9 @@ export async function saveComposerDraft(
   const cleanId = conversationId.trim();
   if (!cleanId) return;
   const prefix = composerBasePrefix(cleanId);
-  if (draft.text.length === 0 && draft.attachment.kind === "none") {
+  const normalizedAtts = normalizeDraftAttachments(draft);
+  const cleanReplyTo = sanitizeMessageReplyRef(draft.replyTo) ?? null;
+  if (draft.text.length === 0 && normalizedAtts.length === 0 && !cleanReplyTo) {
     await deleteComposerDraft(fs, cleanId);
     return;
   }
@@ -390,28 +450,49 @@ export async function saveComposerDraft(
     COMPOSER_DRAFT_KNOWN_KEYS,
     "composer draft",
   );
-  const preserveCorruptAttachment = draft.attachment.kind === "corrupt";
-  let attMeta: AttachmentMetaV1 | null;
-  if (draft.attachment.kind === "corrupt") {
-    attMeta = existing.attachment ?? {
-      name: draft.attachment.name.length > 0 ? draft.attachment.name : "attachment",
-      size: -1,
-      chunkCount: 1,
-      generation: "corrupt",
-    };
-  } else {
-    attMeta = await writeImmutableAttachmentChunks(
-      fs,
-      prefix,
-      draft.attachment.kind === "ready" ? draft.attachment.file : null,
-      chunkBytes,
-    );
+
+  const writtenMetas: AttachmentMetaV1[] = [];
+  const newlyWrittenMetas: AttachmentMetaV1[] = [];
+  let hasPreservedCorrupt = false;
+
+  try {
+    for (let i = 0; i < normalizedAtts.length; i += 1) {
+      const att = normalizedAtts[i]!;
+      if (att.kind === "corrupt") {
+        hasPreservedCorrupt = true;
+        writtenMetas.push(
+          existing.attachments[i] ?? {
+            name: att.name.length > 0 ? att.name : "attachment",
+            size: -1,
+            chunkCount: 1,
+            generation: `corrupt_${i}`,
+          },
+        );
+      } else if (att.kind === "ready") {
+        const meta = await writeImmutableAttachmentChunks(
+          fs,
+          prefix,
+          att.file,
+          chunkBytes,
+        );
+        if (meta) {
+          writtenMetas.push(meta);
+          newlyWrittenMetas.push(meta);
+        }
+      }
+    }
+  } catch (err) {
+    await cleanupGenerationParts(fs, prefix, newlyWrittenMetas);
+    throw err;
   }
+
   const record: ComposerDraftRecordV1 = {
     schema_version: DRAFT_SCHEMA_VERSION,
     conversationId: cleanId,
     text: draft.text,
-    attachment: attMeta,
+    attachment: writtenMetas[0] ?? null,
+    ...(writtenMetas.length > 1 ? { attachments: writtenMetas } : {}),
+    ...(cleanReplyTo ? { replyTo: cleanReplyTo } : {}),
     draftNonce: nextAttachmentGeneration(),
     updatedAtMs: Date.now(),
   };
@@ -424,18 +505,15 @@ export async function saveComposerDraft(
       ),
     );
   } catch (err) {
-    if (!preserveCorruptAttachment) {
-      await cleanupGenerationParts(fs, prefix, attMeta);
-    }
+    await cleanupGenerationParts(fs, prefix, newlyWrittenMetas);
     throw err;
   }
-  if (!preserveCorruptAttachment) {
-    await cleanupSupersededParts(
-      fs,
-      prefix,
-      attMeta?.generation ?? null,
-      attMeta?.chunkCount ?? 0,
-    );
+  if (!hasPreservedCorrupt) {
+    const activeGens = new Map<string, number>();
+    for (const m of writtenMetas) {
+      activeGens.set(m.generation, m.chunkCount);
+    }
+    await cleanupSupersededParts(fs, prefix, activeGens);
   }
 }
 
@@ -447,7 +525,7 @@ export async function deleteComposerDraft(
   if (!cleanId) return;
   const prefix = composerBasePrefix(cleanId);
   await removeQuietly(fs, metaPath(prefix));
-  await cleanupSupersededParts(fs, prefix, null, 0);
+  await cleanupSupersededParts(fs, prefix, new Map());
 }
 
 export async function saveFailedDraft(
@@ -466,19 +544,34 @@ export async function saveFailedDraft(
     FAILED_DRAFT_KNOWN_KEYS,
     "failed draft",
   );
-  const attMeta = await writeImmutableAttachmentChunks(
-    fs,
-    prefix,
-    draft.attachment.kind === "ready" ? draft.attachment.file : null,
-    chunkBytes,
-  );
+  const normalizedAtts = normalizeDraftAttachments(draft);
+  const writtenMetas: AttachmentMetaV1[] = [];
+  try {
+    for (const att of normalizedAtts) {
+      if (att.kind !== "ready") continue;
+      const meta = await writeImmutableAttachmentChunks(
+        fs,
+        prefix,
+        att.file,
+        chunkBytes,
+      );
+      if (meta) writtenMetas.push(meta);
+    }
+  } catch (err) {
+    await cleanupGenerationParts(fs, prefix, writtenMetas);
+    throw err;
+  }
+
+  const cleanReplyTo = sanitizeMessageReplyRef(draft.replyTo) ?? null;
   const record: FailedDraftRecordV1 = {
     schema_version: DRAFT_SCHEMA_VERSION,
     conversationId: draft.conversationId,
     clientMessageId: cleanMsgId,
     body: draft.body,
     errorMessage: draft.errorMessage,
-    attachment: attMeta,
+    attachment: writtenMetas[0] ?? null,
+    ...(writtenMetas.length > 1 ? { attachments: writtenMetas } : {}),
+    ...(cleanReplyTo ? { replyTo: cleanReplyTo } : {}),
     ...(supersedesComposerNonce ? { supersedesComposerNonce } : {}),
     updatedAtMs: Date.now(),
   };
@@ -491,15 +584,14 @@ export async function saveFailedDraft(
       ),
     );
   } catch (err) {
-    await cleanupGenerationParts(fs, prefix, attMeta);
+    await cleanupGenerationParts(fs, prefix, writtenMetas);
     throw err;
   }
-  await cleanupSupersededParts(
-    fs,
-    prefix,
-    attMeta?.generation ?? null,
-    attMeta?.chunkCount ?? 0,
-  );
+  const activeGens = new Map<string, number>();
+  for (const m of writtenMetas) {
+    activeGens.set(m.generation, m.chunkCount);
+  }
+  await cleanupSupersededParts(fs, prefix, activeGens);
 }
 
 export async function deleteFailedDraft(
@@ -510,7 +602,7 @@ export async function deleteFailedDraft(
   if (!cleanMsgId) return;
   const prefix = failedBasePrefix(cleanMsgId);
   await removeQuietly(fs, metaPath(prefix));
-  await cleanupSupersededParts(fs, prefix, null, 0);
+  await cleanupSupersededParts(fs, prefix, new Map());
 }
 
 /**
@@ -528,6 +620,32 @@ export async function commitOutgoingSendIntent(
   const existingNonce = await readComposerDraftNonce(fs, intent.conversationId);
   await saveFailedDraft(fs, intent, chunkBytes, existingNonce);
   await deleteComposerDraft(fs, intent.conversationId);
+}
+
+async function readAttachmentMetas(
+  fs: DraftFsAdapter,
+  prefix: string,
+  obj: Record<string, unknown>,
+): Promise<{ primary: DraftAttachment; all: DraftAttachment[] }> {
+  const rawMetas: AttachmentMetaV1[] =
+    Array.isArray(obj.attachments) && obj.attachments.length > 0
+      ? obj.attachments.filter(
+          (a): a is AttachmentMetaV1 => Boolean(a && typeof a === "object"),
+        )
+      : obj.attachment && typeof obj.attachment === "object"
+        ? [obj.attachment as AttachmentMetaV1]
+        : [];
+  const loaded: DraftAttachment[] = [];
+  for (const meta of rawMetas) {
+    const att = await readAttachmentChunks(fs, prefix, meta);
+    if (att.kind !== "none") {
+      loaded.push(att);
+    }
+  }
+  return {
+    primary: loaded[0] ?? NO_DRAFT_ATTACHMENT,
+    all: loaded,
+  };
 }
 
 export async function loadAllPersistedDrafts(
@@ -571,20 +689,22 @@ export async function loadAllPersistedDrafts(
       const convId = typeof obj.conversationId === "string" ? obj.conversationId : "";
       const text = typeof obj.text === "string" ? obj.text : "";
       if (!convId) continue;
-      const attMeta =
-        obj.attachment && typeof obj.attachment === "object"
-          ? (obj.attachment as AttachmentMetaV1)
-          : null;
-      const attachment = await readAttachmentChunks(fs, prefix, attMeta);
+      const { primary, all } = await readAttachmentMetas(fs, prefix, obj);
+      const replyTo = sanitizeMessageReplyRef(obj.replyTo) ?? undefined;
       const draftNonce =
         typeof obj.draftNonce === "string" && obj.draftNonce.length > 0
           ? obj.draftNonce
           : undefined;
-      if (attachment.kind !== "none" || text.length > 0) {
+      if (all.length > 0 || text.length > 0 || replyTo) {
         composerEntries.push({
           convId,
           draftNonce,
-          draft: { text, attachment },
+          draft: {
+            text,
+            attachment: primary,
+            ...(all.length > 0 ? { attachments: all } : {}),
+            ...(replyTo ? { replyTo } : {}),
+          },
         });
       }
       continue;
@@ -609,12 +729,9 @@ export async function loadAllPersistedDrafts(
         }
         set.add(obj.supersedesComposerNonce);
       }
-      const attMeta =
-        obj.attachment && typeof obj.attachment === "object"
-          ? (obj.attachment as AttachmentMetaV1)
-          : null;
-      const attachment = await readAttachmentChunks(fs, prefix, attMeta);
-      if (attachment.kind === "none" && body.length === 0) continue;
+      const { primary, all } = await readAttachmentMetas(fs, prefix, obj);
+      const replyTo = sanitizeMessageReplyRef(obj.replyTo) ?? undefined;
+      if (all.length === 0 && body.length === 0) continue;
       const updatedAtMs =
         typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs)
           ? obj.updatedAtMs
@@ -625,7 +742,9 @@ export async function loadAllPersistedDrafts(
           conversationId: convId,
           clientMessageId,
           body,
-          attachment,
+          attachment: primary,
+          ...(all.length > 0 ? { attachments: all } : {}),
+          ...(replyTo ? { replyTo } : {}),
           errorMessage,
         },
       });

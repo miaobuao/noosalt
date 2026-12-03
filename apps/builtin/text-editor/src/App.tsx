@@ -191,6 +191,10 @@ export function App() {
     setIsDirty(current !== saved);
   }
 
+  function currentEditorText(): string {
+    return controller ? controller.getText() : savedText();
+  }
+
   function handleDocChange(docLength: number) {
     if (banner()?.kind === "save-error") setBanner(null);
     recomputeDirty(docLength);
@@ -464,6 +468,57 @@ export function App() {
       }
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function loadHistoryVersionText(versionHex: string): Promise<string> {
+    const curTarget = target();
+    if (!curTarget || !curTarget.path) {
+      throw new Error(dict().historyLoadFailed);
+    }
+    return spacekernel.fs.versions.readText(curTarget.path, versionHex);
+  }
+
+  async function restoreHistoryVersion(
+    _versionHex: string,
+    restoredText: string,
+  ): Promise<void> {
+    const curTarget = target();
+    if (!curTarget || !curTarget.path || !canWrite()) return;
+    const nextEol = currentEol();
+    const nextBytes = encodeDocumentText(restoredText, nextEol, hasBom());
+    try {
+      const nextVer = await spacekernel.fs.versions.writeCas(
+        curTarget.path,
+        nextBytes,
+        loadedVersionHex(),
+      );
+      setSavedText(restoredText);
+      setSavedEol(nextEol);
+      setByteLength(nextBytes.byteLength);
+      setIsDirty(false);
+      setDocState({ kind: "ready" });
+      if (controller) {
+        controller.loadDocument(restoredText, { resetHistory: true });
+      } else {
+        pendingInitialDoc = restoredText;
+      }
+      if (nextVer) {
+        setLoadedVersionHex(nextVer);
+      } else {
+        const st = await spacekernel.fs.stat(curTarget.path).catch(() => null);
+        if (st?.kind === "File" && st.versionHex) {
+          setLoadedVersionHex(st.versionHex);
+        }
+      }
+      setBanner(null);
+      await loadHistory().catch(() => {});
+      setActiveTab("content");
+    } catch (err) {
+      if (isSpaceKernelError(err, "Conflict")) {
+        setBanner({ kind: "remote-conflict" });
+      }
+      throw new Error(localizeError(err, locale(), dict().historyRestoreFailed));
     }
   }
 
@@ -992,6 +1047,13 @@ export function App() {
         myUserHex={env().userHex || ""}
         dict={dict()}
         visible={activeTab() === "history"}
+        currentText={
+          activeTab() === "history" ? currentEditorText() : savedText()
+        }
+        canRestore={canWrite() && target() !== null}
+        isDirty={isDirty()}
+        onLoadVersion={loadHistoryVersionText}
+        onRestoreVersion={restoreHistoryVersion}
       />
 
       <Show when={isEditorVisible()}>

@@ -22,16 +22,21 @@ import { sanitizeAudioMeta } from "./audioCodec.ts";
 import {
   boardBundlePath,
   boardShardDir,
+  canEditMessage,
+  canRedactMessage,
   clampMessageLimit,
   findOwnReactionEvent,
   formatReactionMonthBucket,
   generateBoardId,
+  pickNewerReadWatermark,
   reactionShardDir,
   reactionShardPath,
   reactionTokenKey,
   relativeBoardBundlePath,
   resolveWireBoardBundlePath,
   sanitizeBoardId,
+  sanitizeMentionUserHexes,
+  sanitizeMessageReplyRef,
   sanitizeReactionShardMessageId,
   sanitizeReactionToken,
   slugifyChannelName,
@@ -44,9 +49,11 @@ import {
   type ConversationReceiptsResult,
   type ConversationSummary,
   type MessageContent,
+  type MessageReplyRef,
   type PrivateConversationSummary,
   type ReactionOp,
   type ReactionToken,
+  type ReadWatermark,
   type SpaceChannelSummary,
 } from "./chatModel.ts";
 
@@ -196,6 +203,9 @@ interface MessagePayloadV1 {
   schema_version: 1;
   messageId: string;
   sentAtMs: number;
+  editedAtMs?: number;
+  replyTo?: MessageReplyRef;
+  mentions?: string[];
   content: WireMessageContentV1;
 }
 
@@ -320,13 +330,31 @@ function parseLogEventToMessage(
     const cleanSelf = (selfUserHex ?? "").trim().toLowerCase();
     const isSelfAuthor =
       Boolean(cleanSelf) && ev.authorUserHex.trim().toLowerCase() === cleanSelf;
+    const editedAtMs =
+      typeof parsed.editedAtMs === "number" &&
+      Number.isFinite(parsed.editedAtMs) &&
+      parsed.editedAtMs > 0
+        ? clampSentAtMs(parsed.editedAtMs, nowMs)
+        : undefined;
+    const replyTo = sanitizeMessageReplyRef(parsed.replyTo) ?? undefined;
+    const mentions = sanitizeMentionUserHexes(parsed.mentions);
     return {
       messageId: parsed.messageId,
       recordHex: ev.latestRecordHex,
       authorUserHex: ev.authorUserHex,
       sentAtMs: clampSentAtMs(parsed.sentAtMs, nowMs),
+      ...(editedAtMs !== undefined ? { editedAtMs } : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
       content,
       deliveryStatus: isSelfAuthor ? "Pending" : "Delivered",
+      subkeyOwnerHex: String(ev.subkeyOwnerHex || "").trim().toLowerCase(),
+      subkeyNonceHex: String(ev.subkeyNonceHex || "").trim().toLowerCase(),
+      activeRecordHexes: Array.isArray(ev.activeRecordHexes)
+        ? ev.activeRecordHexes.map((h) => String(h))
+        : ev.latestRecordHex
+          ? [ev.latestRecordHex]
+          : [],
     };
   } catch {
     return null;
@@ -810,6 +838,8 @@ export type AppendMessageInput =
       kind?: "text";
       body: string;
       attachments?: ConversationAttachmentRef[];
+      replyTo?: MessageReplyRef | null;
+      mentions?: string[];
     }
   | {
       clientMessageId: string;
@@ -818,6 +848,40 @@ export type AppendMessageInput =
       title: string;
       background?: BoardBackground;
     };
+
+function buildWireAttachmentsForConversation(
+  attachments: readonly ConversationAttachmentRef[] | undefined,
+  conversationRootPath: string,
+): {
+  wireAttachments: ConversationAttachmentRef[];
+  resolvedAttachments: ConversationAttachmentRef[];
+} {
+  const wireAttachments: ConversationAttachmentRef[] = [];
+  const resolvedAttachments: ConversationAttachmentRef[] = [];
+  for (const a of attachments ?? []) {
+    const wireRelPath = toWireConversationAttachmentPath(
+      a.path,
+      conversationRootPath,
+    );
+    if (!wireRelPath) continue;
+    const resolvedPath = resolveWireConversationAttachmentPath(
+      wireRelPath,
+      conversationRootPath,
+    );
+    if (!resolvedPath) continue;
+    const audioMeta = sanitizeAudioMeta(a.audioMeta);
+    const imageMeta = sanitizeImageMeta(a.imageMeta);
+    const common = {
+      name: a.name,
+      size: Number(a.size) || 0,
+      ...(audioMeta ? { audioMeta } : {}),
+      ...(imageMeta ? { imageMeta } : {}),
+    };
+    wireAttachments.push({ ...common, path: wireRelPath });
+    resolvedAttachments.push({ ...common, path: resolvedPath });
+  }
+  return { wireAttachments, resolvedAttachments };
+}
 
 export async function appendConversationMessage(
   fs: ChatFs,
@@ -836,6 +900,8 @@ export async function appendConversationMessage(
 
   let wireContent: WireMessageContentV1;
   let content: MessageContent;
+  let replyTo: MessageReplyRef | undefined;
+  let mentions: string[] = [];
 
   if (input.kind === "board") {
     const boardId = sanitizeBoardId(input.boardId) ?? generateBoardId();
@@ -867,27 +933,10 @@ export async function appendConversationMessage(
       background,
     };
   } else {
-    const wireAttachments: ConversationAttachmentRef[] = [];
-    const resolvedAttachments: ConversationAttachmentRef[] = [];
-    for (const a of input.attachments ?? []) {
-      const wireRelPath = toWireConversationAttachmentPath(a.path, conv.rootPath);
-      if (!wireRelPath) continue;
-      const resolvedPath = resolveWireConversationAttachmentPath(
-        wireRelPath,
-        conv.rootPath,
-      );
-      if (!resolvedPath) continue;
-      const audioMeta = sanitizeAudioMeta(a.audioMeta);
-      const imageMeta = sanitizeImageMeta(a.imageMeta);
-      const common = {
-        name: a.name,
-        size: Number(a.size) || 0,
-        ...(audioMeta ? { audioMeta } : {}),
-        ...(imageMeta ? { imageMeta } : {}),
-      };
-      wireAttachments.push({ ...common, path: wireRelPath });
-      resolvedAttachments.push({ ...common, path: resolvedPath });
-    }
+    const { wireAttachments, resolvedAttachments } =
+      buildWireAttachmentsForConversation(input.attachments, conv.rootPath);
+    replyTo = sanitizeMessageReplyRef(input.replyTo) ?? undefined;
+    mentions = sanitizeMentionUserHexes(input.mentions);
     wireContent = {
       kind: "text",
       body: input.body,
@@ -904,6 +953,8 @@ export async function appendConversationMessage(
     schema_version: 1,
     messageId: input.clientMessageId,
     sentAtMs,
+    ...(replyTo ? { replyTo } : {}),
+    ...(mentions.length > 0 ? { mentions } : {}),
     content: wireContent,
   };
   const ev = await fs.log.append(messagesPath, JSON.stringify(payload), opts);
@@ -912,9 +963,370 @@ export async function appendConversationMessage(
     recordHex: ev.latestRecordHex,
     authorUserHex: ev.authorUserHex,
     sentAtMs,
+    ...(replyTo ? { replyTo } : {}),
+    ...(mentions.length > 0 ? { mentions } : {}),
     content,
     deliveryStatus: "Pending",
+    subkeyOwnerHex: String(ev.subkeyOwnerHex || "").trim().toLowerCase(),
+    subkeyNonceHex: String(ev.subkeyNonceHex || "").trim().toLowerCase(),
+    activeRecordHexes: Array.isArray(ev.activeRecordHexes)
+      ? ev.activeRecordHexes.map((h) => String(h))
+      : ev.latestRecordHex
+        ? [ev.latestRecordHex]
+        : [],
   };
+}
+
+const MAX_MESSAGE_LOOKUP_PAGES = 6;
+
+function hasMutableSubkey(
+  msg: Pick<
+    ConversationMessage,
+    "subkeyOwnerHex" | "subkeyNonceHex" | "activeRecordHexes"
+  >,
+): boolean {
+  return Boolean(
+    msg.subkeyOwnerHex &&
+      msg.subkeyNonceHex &&
+      Array.isArray(msg.activeRecordHexes) &&
+      msg.activeRecordHexes.length > 0,
+  );
+}
+
+async function findFreshMessageInLog(
+  fs: ChatFs,
+  conv: ConversationSummary,
+  messageId: string,
+  authorUserHex: string,
+  selfUserHex?: string,
+): Promise<ConversationMessage | null> {
+  const cleanRoot = conv.rootPath.trim().replace(/\/+$/, "");
+  const messagesPath = `${cleanRoot}/messages`;
+  const targetAuthor = authorUserHex.trim().toLowerCase();
+  let cursor: string | undefined;
+  for (let pageIdx = 0; pageIdx < MAX_MESSAGE_LOOKUP_PAGES; pageIdx += 1) {
+    const page = await fs.log.read(messagesPath, {
+      limit: 200,
+      direction: "Backward",
+      ...(cursor ? { cursor } : {}),
+    });
+    for (const ev of page.events || []) {
+      const msg = parseLogEventToMessage(ev, conv.rootPath, selfUserHex);
+      if (
+        msg &&
+        msg.messageId === messageId &&
+        msg.authorUserHex.trim().toLowerCase() === targetAuthor &&
+        hasMutableSubkey(msg)
+      ) {
+        return msg;
+      }
+    }
+    const nextCursor =
+      typeof page.nextCursor === "string" &&
+      page.nextCursor.length > 0 &&
+      page.nextCursor !== cursor
+        ? page.nextCursor
+        : null;
+    if (!nextCursor) break;
+    cursor = nextCursor;
+  }
+  return null;
+}
+
+export async function editConversationMessage(
+  fs: ChatFs,
+  conv: ConversationSummary,
+  input: {
+    targetMessage: ConversationMessage;
+    body: string;
+    selfUserHex: string;
+    mentions?: string[];
+  },
+  opts?: CallOptions,
+): Promise<ConversationMessage> {
+  const target = input.targetMessage;
+  if (!canEditMessage(target, input.selfUserHex) || target.content.kind !== "text") {
+    throw new SpaceKernelError(
+      "PermissionDenied",
+      "Only the author can edit a text message",
+    );
+  }
+  const nextBody = input.body.trim();
+  if (!nextBody && target.content.attachments.length === 0) {
+    throw new SpaceKernelError("InvalidInput", "Edited message cannot be empty");
+  }
+
+  const cleanRoot = conv.rootPath.trim().replace(/\/+$/, "");
+  const messagesPath = `${cleanRoot}/messages`;
+
+  const mutateWithSource = async (
+    source: ConversationMessage,
+  ): Promise<ConversationMessage> => {
+    if (source.content.kind !== "text") {
+      throw new SpaceKernelError("InvalidInput", "Cannot edit non-text message");
+    }
+    const { wireAttachments, resolvedAttachments } =
+      buildWireAttachmentsForConversation(source.content.attachments, conv.rootPath);
+    const replyTo = sanitizeMessageReplyRef(source.replyTo) ?? undefined;
+    const mentions =
+      input.mentions !== undefined
+        ? sanitizeMentionUserHexes(input.mentions)
+        : sanitizeMentionUserHexes(source.mentions);
+    const editedAtMs = Math.max(
+      Date.now(),
+      source.sentAtMs,
+      (source.editedAtMs ?? 0) + 1,
+    );
+    const payload: MessagePayloadV1 = {
+      schema_version: 1,
+      messageId: source.messageId,
+      sentAtMs: source.sentAtMs,
+      editedAtMs,
+      ...(replyTo ? { replyTo } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
+      content: {
+        kind: "text",
+        body: nextBody,
+        ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
+      },
+    };
+    const newRecordHex = await fs.log.mutate(
+      messagesPath,
+      source.subkeyOwnerHex!,
+      source.subkeyNonceHex!,
+      source.activeRecordHexes!,
+      { kind: "Edit", body: JSON.stringify(payload) },
+      opts,
+    );
+    return {
+      ...source,
+      recordHex: newRecordHex,
+      editedAtMs,
+      ...(replyTo ? { replyTo } : {}),
+      ...(mentions.length > 0 ? { mentions } : { mentions: undefined }),
+      content: {
+        kind: "text",
+        body: nextBody,
+        attachments: resolvedAttachments,
+      },
+      activeRecordHexes: [newRecordHex],
+    };
+  };
+
+  if (hasMutableSubkey(target)) {
+    try {
+      return await mutateWithSource(target);
+    } catch (err) {
+      if (!isConflictFsError(err)) {
+        throw err;
+      }
+      const fresh = await findFreshMessageInLog(
+        fs,
+        conv,
+        target.messageId,
+        target.authorUserHex,
+        input.selfUserHex,
+      );
+      if (!fresh) {
+        throw err;
+      }
+      return await mutateWithSource(fresh);
+    }
+  }
+
+  const fresh = await findFreshMessageInLog(
+    fs,
+    conv,
+    target.messageId,
+    target.authorUserHex,
+    input.selfUserHex,
+  );
+  if (!fresh) {
+    throw new SpaceKernelError("NotFound", "Target message was not found in log");
+  }
+  return await mutateWithSource(fresh);
+}
+
+export async function redactConversationMessage(
+  fs: ChatFs,
+  conv: ConversationSummary,
+  input: {
+    targetMessage: ConversationMessage;
+    selfUserHex: string;
+    canManageSpace?: boolean;
+  },
+  opts?: CallOptions,
+): Promise<{ messageId: string; recordHex: string }> {
+  const target = input.targetMessage;
+  if (
+    !canRedactMessage(target, input.selfUserHex, Boolean(input.canManageSpace))
+  ) {
+    throw new SpaceKernelError(
+      "PermissionDenied",
+      "Only the message author or a Space manager can recall this message",
+    );
+  }
+  const cleanRoot = conv.rootPath.trim().replace(/\/+$/, "");
+  const messagesPath = `${cleanRoot}/messages`;
+
+  const redactWithSource = async (
+    source: ConversationMessage,
+  ): Promise<{ messageId: string; recordHex: string }> => {
+    const newRecordHex = await fs.log.mutate(
+      messagesPath,
+      source.subkeyOwnerHex!,
+      source.subkeyNonceHex!,
+      source.activeRecordHexes!,
+      { kind: "Redact" },
+      opts,
+    );
+    return { messageId: source.messageId, recordHex: newRecordHex };
+  };
+
+  if (hasMutableSubkey(target)) {
+    try {
+      return await redactWithSource(target);
+    } catch (err) {
+      if (!isConflictFsError(err)) {
+        throw err;
+      }
+      const fresh = await findFreshMessageInLog(
+        fs,
+        conv,
+        target.messageId,
+        target.authorUserHex,
+        input.selfUserHex,
+      );
+      if (!fresh) {
+        throw err;
+      }
+      return await redactWithSource(fresh);
+    }
+  }
+
+  const fresh = await findFreshMessageInLog(
+    fs,
+    conv,
+    target.messageId,
+    target.authorUserHex,
+    input.selfUserHex,
+  );
+  if (!fresh) {
+    throw new SpaceKernelError("NotFound", "Target message was not found in log");
+  }
+  return await redactWithSource(fresh);
+}
+
+export const READ_WATERMARKS_PATH = "/var/chat_read_watermarks.json";
+
+const READ_WATERMARKS_KNOWN_KEYS = new Set([
+  "schema_version",
+  "watermarks",
+  "updatedAtMs",
+]);
+
+interface ReadWatermarksDocV1 {
+  schema_version: 1;
+  watermarks: Record<string, ReadWatermark>;
+  updatedAtMs: number;
+}
+
+function sanitizeWatermarksMap(raw: unknown): Record<string, ReadWatermark> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, ReadWatermark> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || !v || typeof v !== "object" || Array.isArray(v)) continue;
+    const rec = v as Record<string, unknown>;
+    const msgId =
+      typeof rec.upToMessageId === "string" ? rec.upToMessageId.trim() : "";
+    const ts =
+      typeof rec.upToSentAtMs === "number" &&
+      Number.isFinite(rec.upToSentAtMs) &&
+      rec.upToSentAtMs >= 0
+        ? Math.floor(rec.upToSentAtMs)
+        : 0;
+    if (!msgId) continue;
+    out[k] = { upToMessageId: msgId, upToSentAtMs: ts };
+  }
+  return out;
+}
+
+export async function loadLocalReadWatermarks(
+  fs: Pick<ChatFs, "readText">,
+): Promise<Record<string, ReadWatermark>> {
+  try {
+    const raw = await fs.readText(READ_WATERMARKS_PATH);
+    if (!raw.trim()) return {};
+    const env = parseVersionedJson(raw, {
+      documentName: "chat read watermarks",
+      knownKeys: READ_WATERMARKS_KNOWN_KEYS,
+      validate: (obj) => sanitizeWatermarksMap(obj.watermarks),
+    });
+    return env.data;
+  } catch (err) {
+    if (isNotFoundFsError(err) || isVersionTooNewError(err)) {
+      return {};
+    }
+    return {};
+  }
+}
+
+export async function saveLocalReadWatermark(
+  fs: Pick<ChatFs, "mkdir" | "readText" | "writeText">,
+  key: string,
+  watermark: ReadWatermark,
+): Promise<Record<string, ReadWatermark>> {
+  const cleanKey = key.trim();
+  if (!cleanKey || !watermark.upToMessageId.trim()) return {};
+  await ensureDir(fs, "/var");
+  let existingMap: Record<string, ReadWatermark> = {};
+  let unknownFields: Record<string, unknown> = {};
+  try {
+    const raw = await fs.readText(READ_WATERMARKS_PATH);
+    if (raw.trim()) {
+      const env = parseVersionedJson(raw, {
+        documentName: "chat read watermarks",
+        knownKeys: READ_WATERMARKS_KNOWN_KEYS,
+        validate: (obj) => sanitizeWatermarksMap(obj.watermarks),
+      });
+      existingMap = env.data;
+      unknownFields = env.unknownFields;
+    }
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    if (!isNotFoundFsError(err)) {
+      existingMap = {};
+    }
+  }
+  const merged = pickNewerReadWatermark(existingMap[cleanKey], {
+    upToMessageId: watermark.upToMessageId.trim(),
+    upToSentAtMs: Math.max(0, Math.floor(watermark.upToSentAtMs || 0)),
+  });
+  if (!merged) return existingMap;
+  const prev = existingMap[cleanKey];
+  if (
+    prev &&
+    prev.upToMessageId === merged.upToMessageId &&
+    prev.upToSentAtMs === merged.upToSentAtMs
+  ) {
+    return existingMap;
+  }
+  const nextMap = { ...existingMap, [cleanKey]: merged };
+  const doc: ReadWatermarksDocV1 = {
+    schema_version: 1,
+    watermarks: nextMap,
+    updatedAtMs: Date.now(),
+  };
+  await fs.writeText(
+    READ_WATERMARKS_PATH,
+    serializeVersionedJson(
+      doc as unknown as Record<string, unknown>,
+      unknownFields,
+    ),
+  );
+  return nextMap;
 }
 
 function isReceiptAheadOrEqual(

@@ -46,6 +46,10 @@ import { OutlinePanel } from "./components/OutlinePanel";
 import {
   computeMarkdownStats,
   extractOutline,
+  findHeadingLineBySlug,
+  inferSafeRasterMime,
+  isExternalHref,
+  resolveMarkdownImagePath,
   type MarkdownDocStats,
   type OutlineItem,
 } from "./editor/markdownUtils";
@@ -132,6 +136,56 @@ export function App() {
   let loadAbort: AbortController | null = null;
   let syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let statsTimer: ReturnType<typeof setTimeout> | null = null;
+  const imageBlobCache = new Map<string, string | null>();
+  const MAX_INLINE_IMAGE_BYTES = 16 * 1024 * 1024;
+
+  function clearImageBlobCache() {
+    for (const url of imageBlobCache.values()) {
+      if (url) URL.revokeObjectURL(url);
+    }
+    imageBlobCache.clear();
+  }
+
+  async function resolveMarkdownImageUrl(rawSrc: string): Promise<string | null> {
+    const resolvedPath = resolveMarkdownImagePath(target()?.path, rawSrc);
+    if (!resolvedPath) return null;
+    if (imageBlobCache.has(resolvedPath)) {
+      return imageBlobCache.get(resolvedPath) ?? null;
+    }
+    const mime = inferSafeRasterMime(resolvedPath);
+    if (!mime) return null;
+    try {
+      const st = await spacekernel.fs.stat(resolvedPath);
+      if (st.kind !== "File" || st.size <= 0 || st.size > MAX_INLINE_IMAGE_BYTES) {
+        imageBlobCache.set(resolvedPath, null);
+        return null;
+      }
+      const bytes = await spacekernel.fs.readBytes(resolvedPath);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const url = URL.createObjectURL(new Blob([copy], { type: mime }));
+      imageBlobCache.set(resolvedPath, url);
+      return url;
+    } catch {
+      imageBlobCache.set(resolvedPath, null);
+      return null;
+    }
+  }
+
+  function handleOpenMarkdownLink(rawUrl: string) {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith("#")) {
+      const line = findHeadingLineBySlug(outline(), trimmed);
+      if (line !== null) {
+        controller?.gotoLine(line, 1);
+      }
+      return;
+    }
+    if (isExternalHref(trimmed)) {
+      void spacekernel.sys.open({ url: trimmed }).catch(() => {});
+    }
+  }
 
   function clearSyncRetryTimer() {
     if (syncRetryTimer !== null) {
@@ -254,6 +308,10 @@ export function App() {
     setIsDirty(current !== saved);
   }
 
+  function currentEditorText(): string {
+    return controller ? controller.getText() : savedText();
+  }
+
   function handleDocChange(docLength: number) {
     if (banner()?.kind === "save-error") setBanner(null);
     recomputeDirty(docLength);
@@ -330,6 +388,9 @@ export function App() {
     loadAbort = abortController;
 
     setTarget(nextTarget);
+    if (isNewTarget) {
+      clearImageBlobCache();
+    }
     if (isNewTarget || docState().kind !== "ready") {
       setDocState({ kind: "loading" });
       setBanner(null);
@@ -525,6 +586,58 @@ export function App() {
     }
   }
 
+  async function loadHistoryVersionText(versionHex: string): Promise<string> {
+    const curTarget = target();
+    if (!curTarget || !curTarget.path) {
+      throw new Error(dict().historyLoadFailed);
+    }
+    return spacekernel.fs.versions.readText(curTarget.path, versionHex);
+  }
+
+  async function restoreHistoryVersion(
+    _versionHex: string,
+    restoredText: string,
+  ): Promise<void> {
+    const curTarget = target();
+    if (!curTarget || !curTarget.path || !canWrite()) return;
+    const nextEol = currentEol();
+    const nextBytes = encodeDocumentText(restoredText, nextEol, hasBom());
+    try {
+      const nextVer = await spacekernel.fs.versions.writeCas(
+        curTarget.path,
+        nextBytes,
+        loadedVersionHex(),
+      );
+      setSavedText(restoredText);
+      setSavedEol(nextEol);
+      setByteLength(nextBytes.byteLength);
+      setIsDirty(false);
+      setDocState({ kind: "ready" });
+      refreshDerivedMetadata(restoredText);
+      if (controller) {
+        controller.loadDocument(restoredText, { resetHistory: true });
+      } else {
+        pendingInitialDoc = restoredText;
+      }
+      if (nextVer) {
+        setLoadedVersionHex(nextVer);
+      } else {
+        const st = await spacekernel.fs.stat(curTarget.path).catch(() => null);
+        if (st?.kind === "File" && st.versionHex) {
+          setLoadedVersionHex(st.versionHex);
+        }
+      }
+      setBanner(null);
+      await loadHistory().catch(() => {});
+      setActiveTab("editor");
+    } catch (err) {
+      if (isSpaceKernelError(err, "Conflict")) {
+        setBanner({ kind: "remote-conflict" });
+      }
+      throw new Error(localizeError(err, locale(), dict().historyRestoreFailed));
+    }
+  }
+
   async function handleRemoteSync() {
     const cur = target();
     if (!cur || !cur.path) return;
@@ -609,6 +722,7 @@ export function App() {
       clearSyncRetryTimer();
       clearStatsTimer();
       abortPendingLoad();
+      clearImageBlobCache();
       prefsSaver.dispose();
       document.removeEventListener("keydown", onKeyDown);
       offTarget();
@@ -981,6 +1095,12 @@ export function App() {
             placeholderText={dict().startWriting}
             clickToEditTableHint={dict().clickToEditTable}
             clickToEditDiagramHint={dict().clickToEditDiagram}
+            clickToEditImageHint={dict().clickToEditImage}
+            openLinkHint={dict().openLinkHint}
+            externalImageNotice={dict().externalImageNotice}
+            imageUnavailableNotice={dict().imageUnavailableNotice}
+            onOpenLink={handleOpenMarkdownLink}
+            resolveImageUrl={resolveMarkdownImageUrl}
             visible={isEditorVisible()}
             onControllerReady={(ctrl) => {
               controller = ctrl;
@@ -1075,6 +1195,13 @@ export function App() {
             myUserHex={env().userHex || ""}
             dict={dict()}
             visible={activeTab() === "history"}
+            currentText={
+              activeTab() === "history" ? currentEditorText() : savedText()
+            }
+            canRestore={canWrite() && target() !== null}
+            isDirty={isDirty()}
+            onLoadVersion={loadHistoryVersionText}
+            onRestoreVersion={restoreHistoryVersion}
           />
         </div>
       </div>
