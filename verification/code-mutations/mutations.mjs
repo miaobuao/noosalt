@@ -3260,4 +3260,60 @@ export const CODE_SECURITY_MUTATIONS = [
       'offline_invitation_async_loop_across_reboots_and_multi_use_isolation',
     ],
   },
+  {
+    id: 'blind-volunteer-card-pow-bypass',
+    layer: 'peer-fabric',
+    invariant: 'BlindVolunteerCardV1::verify MUST enforce BLAKE3 PoW on volunteer cards to block Sybil directory flooding',
+    file: 'crates/peer-fabric/src/drop/volunteers.rs',
+    before: `        if !verify_volunteer_pow(
+            self.endpoint,
+            self.volunteer_vk,
+            self.seq,
+            self.pow_nonce,
+            DEFAULT_VOLUNTEER_POW_BITS,
+        ) {
+            return false;
+        }`,
+    after: `        if false
+            && !verify_volunteer_pow(
+                self.endpoint,
+                self.volunteer_vk,
+                self.seq,
+                self.pow_nonce,
+                DEFAULT_VOLUNTEER_POW_BITS,
+            )
+        {
+            return false;
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'equal_peer_gossip_pex_volunteer_discovery_persistence_offline_sync_and_anti_griefing',
+    ],
+  },
+  {
+    id: 'blind-volunteer-vk-pinning-bypass',
+    layer: 'peer-fabric',
+    invariant: 'VolunteerDirectoryState::ingest_card MUST pin volunteer_vk per endpoint to reject forged third-party Draining griefing cards',
+    file: 'crates/peer-fabric/src/drop/volunteers.rs',
+    before: `            if existing.card.volunteer_vk != card.volunteer_vk && !stale {
+                return VolunteerIngestAction::Ignored;
+            }`,
+    after: `            if false && existing.card.volunteer_vk != card.volunteer_vk && !stale {
+                return VolunteerIngestAction::Ignored;
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'equal_peer_gossip_pex_volunteer_discovery_persistence_offline_sync_and_anti_griefing',
+    ],
+  },
 ];

@@ -1502,30 +1502,27 @@ impl crate::engine::FabricNode {
         Ok(admitted_total)
     }
 
-    /// Discovers eligible Space-agnostic BlindDrop custodians for `mailbox_id`:
-    /// guarantees at least ONE stable anchor from `blind_anchors` whenever available, then fills
-    /// remaining slots up to `k` from remaining stable anchors and volunteer peers.
+    /// Discovers eligible equal-peer BlindDrop custodians for `mailbox_id` across optional
+    /// configured seeds, Gossip/PEX-discovered active volunteers, and non-Ephemeral connected
+    /// peers ranked purely by `(storage_class DESC, hrw_hash ASC)`.
     pub fn discover_blind_drop_custodians(
         &self,
         mailbox_id: DropBucketId,
         k: usize,
     ) -> Vec<DropCandidate> {
         let stable_anchors = self.blind_anchors_snapshot();
-        let volunteer_peers: Vec<DropCandidate> = self
-            .state
-            .lock()
-            .map(|st| {
-                st.peer_caps
-                    .iter()
-                    .filter(|(_, (_, caps))| caps.storage_class != StorageClass::Ephemeral)
-                    .map(|(&endpoint, (_, caps))| DropCandidate {
+        let mut volunteer_peers = self.active_volunteer_candidates();
+        if let Ok(st) = self.state.lock() {
+            for (&endpoint, (_, caps)) in &st.peer_caps {
+                if caps.storage_class != StorageClass::Ephemeral {
+                    volunteer_peers.push(DropCandidate {
                         endpoint,
                         storage_class: caps.storage_class,
                         is_in_audience: false,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    });
+                }
+            }
+        }
         select_blind_drop_custodians(
             mailbox_id,
             self.endpoint_id(),
@@ -1535,14 +1532,14 @@ impl crate::engine::FabricNode {
         )
     }
 
-    /// Best-effort replication of a local committed `SignedRecordV1` to configured BlindDrop
-    /// anchors/custodians (no-op when no `blind_anchors` are configured).
+    /// Best-effort replication of a local committed `SignedRecordV1` to discovered BlindDrop
+    /// volunteers/custodians (no-op when no active volunteers or seeds exist).
     pub(crate) async fn replicate_record_to_blind_drop(
         &self,
         domain: AccessDomainId,
         signed: SignedRecordV1,
     ) {
-        if self.blind_anchors_snapshot().is_empty() {
+        if !self.has_blind_drop_targets() {
             return;
         }
         let Ok(Some(secret)) = self
@@ -1580,14 +1577,14 @@ impl crate::engine::FabricNode {
         }
     }
 
-    /// Best-effort replication of a `DomainControlRecordV1` to configured BlindDrop custodians.
+    /// Best-effort replication of a `DomainControlRecordV1` to discovered BlindDrop custodians.
     pub(crate) async fn replicate_domain_control_to_blind_drop(
         &self,
         domain: AccessDomainId,
         phase_secret: &node_substrate::PhaseSecret,
         dc: DomainControlRecordV1,
     ) {
-        if self.blind_anchors_snapshot().is_empty() {
+        if !self.has_blind_drop_targets() {
             return;
         }
         let keys = derive_domain_blind_mailbox(domain, phase_secret);
@@ -1620,7 +1617,7 @@ impl crate::engine::FabricNode {
     }
 
     async fn reconcile_blind_drop_outbound(&self) {
-        if self.blind_anchors_snapshot().is_empty() {
+        if !self.has_blind_drop_targets() {
             return;
         }
         let pending_obs = self.pending_obligations();
@@ -1686,6 +1683,7 @@ impl crate::engine::FabricNode {
             }
         }
 
+        self.reconcile_volunteer_mesh().await;
         self.reconcile_blind_drop_outbound().await;
         self.retry_pending_offline_invitation_claims().await;
         self.reconcile_drop_subscriptions().await;

@@ -50,6 +50,7 @@ pub(crate) enum FabricBucket {
     PendingDeps = 5,
     OfflineObl = 6,
     DropGapSync = 7,
+    DropVolunteers = 8,
 }
 
 const FABRIC_META_KEY_STORE_VERSION: &[u8] = b"fabric_store_version";
@@ -878,6 +879,7 @@ impl FabricNode {
                 FabricBucket::PendingDeps,
                 FabricBucket::OfflineObl,
                 FabricBucket::DropGapSync,
+                FabricBucket::DropVolunteers,
             ] {
                 let (entries, _) = kv
                     .scan_prefix(bucket as u8, Vec::new(), None, one)
@@ -1503,6 +1505,25 @@ impl FabricNode {
         {
             let mut subs = self.drop_subscriptions.lock().await;
             subs.clear();
+        }
+        let leave_volunteers = if let Ok(mut drop_st) = self.drop.lock() {
+            let was_joined = drop_st.volunteers.topic_joined;
+            drop_st.volunteers.topic_joined = false;
+            drop_st.volunteers.joined_peers.clear();
+            was_joined
+        } else {
+            false
+        };
+        if leave_volunteers {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort leave of public volunteer topic during teardown"
+            )]
+            let _ = self
+                .node
+                .raw_net()
+                .leave_topic(crate::drop::blind_volunteer_topic_id())
+                .await;
         }
         let (sessions_to_close, endpoints_to_disconnect) = if let Ok(mut st) = self.state.lock() {
             let mut endpoints: BTreeSet<EndpointId> = st.all_sessions.keys().copied().collect();

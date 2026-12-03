@@ -1954,7 +1954,7 @@ impl FabricNode {
             .copied()
             .map(|endpoint| InvitationEntrypoint {
                 endpoint,
-                addrs: Vec::new(),
+                addrs: self.volunteer_addrs(endpoint),
             })
             .collect();
         let invitation = DomainInvitationV1::sign_with_claim_read_vk(
@@ -2504,6 +2504,11 @@ impl FabricNode {
             for ep in self.blind_anchors_snapshot() {
                 if ep != local_ep && !anchor_endpoints.contains(&ep) {
                     anchor_endpoints.push(ep);
+                }
+            }
+            for cand in self.active_volunteer_candidates() {
+                if cand.endpoint != local_ep && !anchor_endpoints.contains(&cand.endpoint) {
+                    anchor_endpoints.push(cand.endpoint);
                 }
             }
 

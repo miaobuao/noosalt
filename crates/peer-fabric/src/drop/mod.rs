@@ -9,9 +9,10 @@
 //! - First-write BLAKE3 PoW on empty mailboxes, 16 MiB per-mailbox FIFO ring eviction, bounded
 //!   global LRU cache eviction (or strict non-evicting commitment quota), monotonic retention pins,
 //!   and `Off | Active | Draining` custodian lifecycle.
-//! - Deadlock-free HRW custodian selection guaranteeing at least one stable anchor when configured,
-//!   long-lived challenge-authenticated `BlindDrop::Subscribe` push streams with RAII cleanup, and
-//!   durable receiver cursors coupled with `Admitted | PendingDependency | DeterministicallyRejected`.
+//! - Deadlock-free equal-peer HRW custodian selection over Gossip/PEX-discovered volunteers and
+//!   optional replaceable seeds, long-lived challenge-authenticated `BlindDrop::Subscribe` push
+//!   streams with RAII cleanup, and durable receiver cursors coupled with
+//!   `Admitted | PendingDependency | DeterministicallyRejected`.
 
 mod bucket;
 mod client_runtime;
@@ -21,6 +22,7 @@ mod envelope;
 mod obligations;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+mod volunteers;
 mod wire;
 
 use std::num::NonZeroU32;
@@ -40,6 +42,11 @@ pub(crate) use custodian::{
 pub use envelope::{
     BlindCipherEnvelopeV1, BlindPayloadV1, DropEnvelopeV1, DropUserEnvelopeV1,
     MAX_OFFLINE_INVITE_PAGES, OfflineInviteAdmissionV1, OfflineInviteClaimV1, UserDropPayloadV1,
+};
+pub(crate) use volunteers::VolunteerDirectoryState;
+pub use volunteers::{
+    BlindVolunteerCardV1, BlindVolunteerGossipV1, DEFAULT_VOLUNTEER_POW_BITS, MAX_KNOWN_VOLUNTEERS,
+    MAX_PEX_CARDS, blind_volunteer_topic_id, solve_volunteer_pow, verify_volunteer_pow,
 };
 pub use wire::{
     BlindDropCustodianMode, BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind,

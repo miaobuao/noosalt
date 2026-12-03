@@ -26,6 +26,26 @@ pub enum BlindDropCustodianMode {
     Draining,
 }
 
+impl WireValue for BlindDropCustodianMode {
+    fn encode(&self, encoder: &mut Encoder) {
+        let tag = match self {
+            Self::Off => 0u64,
+            Self::Active => 1,
+            Self::Draining => 2,
+        };
+        encoder.unsigned(tag);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::Active),
+            2 => Ok(Self::Draining),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
 /// First sub-discriminator under `ConnectionPreambleV1::BlindDrop`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]

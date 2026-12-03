@@ -7,6 +7,8 @@
 //! 4. Anchor `Active -> Draining -> Off` lifecycle transitions (read-only drain preserves queued items).
 //! 5. First-write PoW enforcement, per-mailbox FIFO ring eviction, and global LRU flood resistance.
 //! 6. Self-certifying `mailbox_id` binding and subscribe challenge signature verification.
+//! 7. Equal-peer Gossip/PEX BlindDrop volunteer discovery, reboot persistence, staggered offline
+//!    sync without official anchors, anti-PoW bypass, and pinned-key anti-griefing checks.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
@@ -18,16 +20,19 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DeviceIdentity,
     DomainControlOp, Ed25519PublicKey, EndpointId, GcStepOutcome, GrantAudience, GrantableRole,
-    InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, RecordPayloadV1, Role, SpaceId, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+    InlinePayload, LocalNode, MeshEvent, ObjectFlags, ObjectGenesisV1, RecordPayloadV1, Role,
+    SigningKeyPair, SpaceId, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
+    WritePolicy,
 };
 use peer_fabric::{
     AppendRecordRequest, BlindCipherEnvelopeV1, BlindDropCustodianMode, BlindMailboxKeys,
-    BlindPayloadV1, DEFAULT_BLIND_POW_DIFFICULTY_BITS, DomainGenesisSpec, DropEnvelopeV1,
-    DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricCeremonies, FabricDataPlane, FabricError,
-    FabricNode, InvitationClaimPhase, PeerCaps, ProtocolFlags, StorageClass,
-    derive_domain_blind_mailbox, derive_invite_claim_mailbox_writer, solve_first_write_pow,
-    verify_first_write_pow,
+    BlindPayloadV1, BlindVolunteerCardV1, BlindVolunteerGossipV1,
+    DEFAULT_BLIND_POW_DIFFICULTY_BITS, DEFAULT_VOLUNTEER_POW_BITS, DomainGenesisSpec, DropBucketId,
+    DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricCeremonies,
+    FabricDataPlane, FabricError, FabricNode, InvitationClaimPhase, PeerCaps, ProtocolFlags,
+    StorageClass, blind_volunteer_topic_id, derive_domain_blind_mailbox,
+    derive_invite_claim_mailbox_writer, select_blind_drop_custodians, solve_first_write_pow,
+    verify_first_write_pow, verify_volunteer_pow,
 };
 
 struct BlindNode {
@@ -1331,5 +1336,358 @@ async fn blind_drop_mailbox_id_binding_and_sub_challenge_auth_enforcement() {
     assert!(
         matches!(forged_sub, Err(FabricError::Unauthorized)),
         "Subscribe with wrong read_sk MUST fail Unauthorized"
+    );
+}
+
+/// 7. Zero-official-anchor equal-peer Gossip/PEX volunteer discovery across unrelated Spaces,
+///    persisted volunteer cache across reboots, staggered offline sync, anti-PoW bypass,
+///    pinned-key anti-griefing, and genuine `Draining` propagation.
+#[tokio::test]
+async fn equal_peer_gossip_pex_volunteer_discovery_persistence_offline_sync_and_anti_griefing() {
+    // 0. Equal-peer HRW check: an AlwaysOn seed and an AlwaysOn volunteer compete purely by HRW
+    //    (no privileged anchor forcing slot).
+    let self_ep = EndpointId::from_bytes([0x01; 32]);
+    let seed_ep = EndpointId::from_bytes([0x02; 32]);
+    let vol_ep = EndpointId::from_bytes([0x03; 32]);
+    let mut seed_wins = 0usize;
+    let mut vol_wins = 0usize;
+    for i in 0u8..64 {
+        let bucket = DropBucketId::from_bytes([i; 32]);
+        let picked = select_blind_drop_custodians(
+            bucket,
+            self_ep,
+            &[seed_ep],
+            &[DropCandidate {
+                endpoint: vol_ep,
+                storage_class: StorageClass::AlwaysOn,
+                is_in_audience: false,
+            }],
+            1,
+        );
+        assert_eq!(picked.len(), 1);
+        if picked[0].endpoint == seed_ep {
+            seed_wins += 1;
+        } else if picked[0].endpoint == vol_ep {
+            vol_wins += 1;
+        }
+    }
+    assert!(
+        seed_wins > 0 && vol_wins > 0,
+        "Equal-peer HRW must not force seed slot over equal-tier volunteer (seed={seed_wins}, vol={vol_wins})"
+    );
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(4007, 1_760_000_000_000));
+
+    let mut alice = BlindNode::boot(
+        &hub,
+        UserIdentity::from_seed([71; 32]),
+        71,
+        71,
+        StorageClass::Durable,
+        Arc::clone(&env),
+        true,
+    )
+    .await;
+    let mut bob = BlindNode::boot(
+        &hub,
+        UserIdentity::from_seed([72; 32]),
+        72,
+        72,
+        StorageClass::Durable,
+        Arc::clone(&env),
+        true,
+    )
+    .await;
+    let mut bridge = BlindNode::boot(
+        &hub,
+        UserIdentity::from_seed([73; 32]),
+        73,
+        73,
+        StorageClass::Durable,
+        Arc::clone(&env),
+        true,
+    )
+    .await;
+    let volunteer = BlindNode::boot(
+        &hub,
+        UserIdentity::from_seed([74; 32]),
+        74,
+        74,
+        StorageClass::AlwaysOn,
+        Arc::clone(&env),
+        true,
+    )
+    .await;
+
+    // ZERO `set_blind_anchors` calls anywhere in this test!
+    // Space 1 = {Alice, Bob, Bridge}; Space 2 = {Bridge, Volunteer}.
+    // Partition Alice and Bob from Volunteer during discovery so discovery MUST happen via Bridge PEX!
+    hub.set_partition(alice.endpoint, volunteer.endpoint, true);
+    hub.set_partition(bob.endpoint, volunteer.endpoint, true);
+
+    exchange_user_controls(&[&alice, &bob, &bridge]).await;
+    exchange_user_controls(&[&bridge, &volunteer]).await;
+
+    let space1 = AccessDomainId::from_bytes([0xE1; 32]);
+    alice
+        .fabric
+        .create_domain(DomainGenesisSpec {
+            domain: space1,
+            parent_domain: None,
+            initial_members: BTreeMap::from([
+                (bob.user.user_id(), GrantableRole::Editor),
+                (bridge.user.user_id(), GrantableRole::Editor),
+            ]),
+        })
+        .await
+        .expect("create space1");
+    share_domain(&alice, &[&bob, &bridge], space1).await;
+
+    let space2 = AccessDomainId::from_bytes([0xE2; 32]);
+    bridge
+        .fabric
+        .create_domain(DomainGenesisSpec {
+            domain: space2,
+            parent_domain: None,
+            initial_members: BTreeMap::from([(volunteer.user.user_id(), GrantableRole::Editor)]),
+        })
+        .await
+        .expect("create space2");
+    share_domain(&bridge, &[&volunteer], space2).await;
+
+    // Wire known peers strictly along Space boundaries (Alice/Bob never know Volunteer).
+    bridge.fabric.add_peer(volunteer.endpoint);
+    volunteer.fabric.add_peer(bridge.endpoint);
+    bridge.fabric.add_peer(alice.endpoint);
+    bridge.fabric.add_peer(bob.endpoint);
+    alice.fabric.add_peer(bridge.endpoint);
+    bob.fabric.add_peer(bridge.endpoint);
+
+    // 1. Volunteer opts in and joins the equal-peer public volunteer mesh alongside Bridge.
+    bridge.fabric.reconcile_volunteer_mesh().await;
+    volunteer.fabric.apply_blind_drop_assist_policy(true, 512);
+    volunteer.fabric.reconcile_volunteer_mesh().await;
+
+    assert!(
+        wait_for(|| async {
+            bridge
+                .fabric
+                .active_volunteer_candidates()
+                .iter()
+                .any(|c| c.endpoint == volunteer.endpoint)
+        })
+        .await,
+        "Bridge must learn Volunteer's signed card via volunteer gossip"
+    );
+
+    // 2. Alice and Bob join the volunteer overlay via Bridge (still partitioned from Volunteer!)
+    //    -> Bridge's NeighborUp PEX delivers Volunteer's card across unrelated Spaces!
+    alice.fabric.reconcile_volunteer_mesh().await;
+    bob.fabric.reconcile_volunteer_mesh().await;
+
+    assert!(
+        wait_for(|| async {
+            alice
+                .fabric
+                .active_volunteer_candidates()
+                .iter()
+                .any(|c| c.endpoint == volunteer.endpoint)
+                && bob
+                    .fabric
+                    .active_volunteer_candidates()
+                    .iter()
+                    .any(|c| c.endpoint == volunteer.endpoint)
+        })
+        .await,
+        "Alice and Bob must discover Volunteer strictly via Bridge PEX with zero shared Space and zero official anchors"
+    );
+
+    // 3. Anti-PoW bypass check: valid Ed25519 signature with invalid PoW MUST be rejected!
+    let sybil_ep = EndpointId::from_bytes([0xFE; 32]);
+    let sybil_signer = SigningKeyPair::from_seed([0xFA; 32]);
+    let mut bad_nonce = 0u64;
+    while verify_volunteer_pow(
+        sybil_ep,
+        sybil_signer.verifying_key(),
+        1,
+        bad_nonce,
+        DEFAULT_VOLUNTEER_POW_BITS,
+    ) {
+        bad_nonce = bad_nonce.wrapping_add(1);
+    }
+    let invalid_pow_card = BlindVolunteerCardV1::sign_with_pow_nonce(
+        sybil_ep,
+        StorageClass::AlwaysOn,
+        BlindDropCustodianMode::Active,
+        1,
+        Vec::new(),
+        bad_nonce,
+        &sybil_signer,
+    );
+    assert!(
+        !invalid_pow_card.verify(),
+        "BlindVolunteerCardV1::verify MUST reject valid Ed25519 signature with invalid PoW"
+    );
+    alice
+        .fabric
+        .process_mesh_event(MeshEvent::Message {
+            topic: blind_volunteer_topic_id(),
+            from: bridge.endpoint,
+            frame: bytes::Bytes::from(
+                BlindVolunteerGossipV1::Announce(Box::new(invalid_pow_card)).to_canonical_bytes(),
+            ),
+        })
+        .await
+        .expect("process invalid pow");
+    assert!(
+        !alice
+            .fabric
+            .active_volunteer_candidates()
+            .iter()
+            .any(|c| c.endpoint == sybil_ep),
+        "Volunteer directory MUST reject cards failing PoW"
+    );
+
+    // 4. Anti-griefing pinned `volunteer_vk` check: attacker with a DIFFERENT signer tries to
+    //    forge a valid-PoW Draining update for `volunteer.endpoint` -> MUST be ignored!
+    let attacker_signer = SigningKeyPair::from_seed([0xBA; 32]);
+    let forged_drain = BlindVolunteerCardV1::sign(
+        volunteer.endpoint,
+        StorageClass::AlwaysOn,
+        BlindDropCustodianMode::Draining,
+        999,
+        Vec::new(),
+        &attacker_signer,
+    );
+    assert!(forged_drain.verify());
+    alice
+        .fabric
+        .process_mesh_event(MeshEvent::Message {
+            topic: blind_volunteer_topic_id(),
+            from: bridge.endpoint,
+            frame: bytes::Bytes::from(
+                BlindVolunteerGossipV1::Announce(Box::new(forged_drain)).to_canonical_bytes(),
+            ),
+        })
+        .await
+        .expect("process forged drain");
+    assert!(
+        alice
+            .fabric
+            .active_volunteer_candidates()
+            .iter()
+            .any(|c| c.endpoint == volunteer.endpoint),
+        "Pinned volunteer_vk MUST block third-party Draining griefing cards"
+    );
+
+    // 5. Bridge shuts down permanently; Alice and Bob reboot -> persisted `DropVolunteers`
+    //    survives reboot without Bridge or any official anchor!
+    bridge.shutdown();
+    alice.shutdown();
+    bob.shutdown();
+
+    let mut alice_rebooted = alice
+        .reboot(&hub, StorageClass::Durable, Arc::clone(&env))
+        .await;
+    let bob_rebooted = bob
+        .reboot(&hub, StorageClass::Durable, Arc::clone(&env))
+        .await;
+    assert!(
+        alice_rebooted
+            .fabric
+            .active_volunteer_candidates()
+            .iter()
+            .any(|c| c.endpoint == volunteer.endpoint)
+            && bob_rebooted
+                .fabric
+                .active_volunteer_candidates()
+                .iter()
+                .any(|c| c.endpoint == volunteer.endpoint),
+        "Persisted DropVolunteers must survive reboot without Bridge or static anchors"
+    );
+
+    // 6. Staggered offline sync strictly through PEX-discovered Volunteer (Alice <-> Bob partitioned).
+    hub.set_partition(alice_rebooted.endpoint, volunteer.endpoint, false);
+    hub.set_partition(bob_rebooted.endpoint, volunteer.endpoint, false);
+    hub.set_partition(alice_rebooted.endpoint, bob_rebooted.endpoint, true);
+    hub.set_partition(bob_rebooted.endpoint, volunteer.endpoint, true);
+
+    let payload = RecordPayloadV1::Inline(
+        InlinePayload::new(b"synced-via-equal-peer-volunteer".to_vec()).expect("inline"),
+    );
+    let (_, rec_id) = alice_rebooted
+        .fabric
+        .create_object(
+            space1,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("core.note@1").expect("tid"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                dag_policy: DagPolicy::mergeable(8).expect("dag"),
+                flags: ObjectFlags::NONE,
+                creator_user: alice_rebooted.user.user_id(),
+                creation_nonce: [77; 32],
+                initial_content_root: Some(payload.content_root()),
+            },
+            Some(payload),
+            BoundedCanonicalSet::empty(),
+        )
+        .await
+        .expect("alice write");
+    alice_rebooted.fabric.run_drop_maintenance_tick().await;
+    let space1_dom = alice_rebooted
+        .local
+        .domain_state(space1)
+        .expect("dom")
+        .expect("ex");
+    let space1_secret = alice_rebooted
+        .local
+        .domain_phase_secret(space1, space1_dom.head())
+        .expect("sec")
+        .expect("some");
+    let space1_bucket = derive_domain_blind_mailbox(space1, &space1_secret).mailbox_id;
+    assert!(
+        wait_for(|| async { volunteer.fabric.custodian_stored_count(space1_bucket) > 0 }).await,
+        "Alice must auto-replicate Space 1 record to PEX-discovered Volunteer"
+    );
+
+    // Alice shuts down completely; Bob reconnects ONLY to Volunteer and recovers Alice's record!
+    hub.set_partition(alice_rebooted.endpoint, volunteer.endpoint, true);
+    alice_rebooted.shutdown();
+    hub.set_partition(bob_rebooted.endpoint, volunteer.endpoint, false);
+    bob_rebooted.fabric.run_drop_maintenance_tick().await;
+
+    assert!(
+        wait_for(|| async {
+            bob_rebooted
+                .local
+                .get_record_async(space1, rec_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        })
+        .await,
+        "Bob must recover Alice's offline record from PEX-discovered Volunteer while Alice and Bridge are dead"
+    );
+
+    // 7. Genuine Draining announcement from Volunteer (same pinned `volunteer_vk`, higher seq)
+    //    propagates to Bob and removes Volunteer from active candidates!
+    volunteer.fabric.apply_blind_drop_assist_policy(false, 512);
+    assert!(
+        wait_for(|| async {
+            !bob_rebooted
+                .fabric
+                .active_volunteer_candidates()
+                .iter()
+                .any(|c| c.endpoint == volunteer.endpoint)
+        })
+        .await,
+        "Genuine Draining announcement from Volunteer must remove it from Bob's active volunteer candidates"
+    );
+    assert_eq!(
+        volunteer.fabric.blind_drop_custodian_mode(),
+        BlindDropCustodianMode::Draining,
+        "Volunteer with retained items must enter Draining mode rather than immediately dropping cached items"
     );
 }
