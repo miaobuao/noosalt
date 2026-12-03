@@ -10,16 +10,21 @@ import {
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   ContrastIcon,
   DownloadIcon,
   EmptyState,
   FileTypeIcon,
   FilmIcon,
   FlipHorizontalIcon,
+  FolderIcon,
   ImageIcon,
   InfoIcon,
   Maximize2Icon,
   MoveHorizontalIcon,
+  MusicIcon,
+  NsButton,
   RotateCcwIcon,
   RotateCwIcon,
   Volume2Icon,
@@ -29,10 +34,12 @@ import {
 } from "@spacekernel/ui";
 import {
   MAX_VIEWER_IMAGE_BYTES,
-  MAX_VIEWER_VIDEO_BYTES,
+  StreamingMediaError,
+  attachStreamingMedia,
   computeImageHistogramFromBlob,
   extractMotionPhotoVideo,
   formatMediaBytes,
+  getFileFormatLabel,
   nextBackdropMode,
   parseExifFromBytes,
   probeNaturalSize,
@@ -42,6 +49,7 @@ import {
   type BackdropMode,
   type ExifMetadata,
   type ImageHistogram,
+  type StreamingMediaSession,
 } from "@spacekernel/media-viewer";
 import {
   EmbeddedMediaStage,
@@ -68,17 +76,43 @@ type ViewerState =
     }
   | {
       kind: "video";
-      url: string;
+      streamSeq: number;
+      path: string;
       mime: string;
-      sizeBytes: number;
+    }
+  | {
+      kind: "audio";
+      streamSeq: number;
+      path: string;
+      mime: string;
     }
   | { kind: "too-large"; sizeBytes: number }
+  | { kind: "stream-unsupported"; sizeBytes: number }
   | { kind: "unsupported" }
   | { kind: "error"; message: string };
 
-const READ_CHUNK_SIZE = 1024 * 1024;
+const IMAGE_READ_CHUNK_SIZE = 1024 * 1024;
 
-async function readTargetBytes(
+function parentDirOf(vfsPath: string): string | null {
+  const clean = String(vfsPath || "").replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  if (idx <= 0) return null;
+  return clean.slice(0, idx);
+}
+
+function formatShortDuration(sec?: number): string {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "";
+  const total = Math.floor(sec);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+async function readImageBytes(
   path: string,
   maxBytes: number,
   signal: AbortSignal,
@@ -89,7 +123,7 @@ async function readTargetBytes(
     let offset = 0;
     let totalSize = 0;
     while (!signal.aborted) {
-      const chunk = await spacekernel.vfs.readRange(handleId, offset, READ_CHUNK_SIZE, {
+      const chunk = await spacekernel.vfs.readRange(handleId, offset, IMAGE_READ_CHUNK_SIZE, {
         signal,
       });
       totalSize = chunk.totalSize || offset + chunk.data.byteLength;
@@ -120,6 +154,8 @@ export function App() {
 
   const [sdkReady, setSdkReady] = createSignal(false);
   const [target, setTarget] = createSignal<OpenTarget | null>(null);
+  const [gallery, setGallery] = createSignal<OpenTarget[]>([]);
+  const [galleryIndex, setGalleryIndex] = createSignal(0);
   const [state, setState] = createSignal<ViewerState>({ kind: "empty" });
   const [zoomPercent, setZoomPercent] = createSignal(100);
   const [isFitMode, setIsFitMode] = createSignal(true);
@@ -131,11 +167,13 @@ export function App() {
   );
   const [histogram, setHistogram] = createSignal<ImageHistogram | null>(null);
   const [histogramLoading, setHistogramLoading] = createSignal(false);
-  const [videoMeta, setVideoMeta] = createSignal<{
+  const [mediaMeta, setMediaMeta] = createSignal<{
     width?: number;
     height?: number;
     durationSec?: number;
   }>({});
+  const [streamSizeBytes, setStreamSizeBytes] = createSignal(0);
+  const [streamAttaching, setStreamAttaching] = createSignal(false);
   const [wallpaperBusy, setWallpaperBusy] = createSignal(false);
   const [wallpaperApplied, setWallpaperApplied] = createSignal(false);
   const [saveError, setSaveError] = createSignal<string | null>(null);
@@ -151,13 +189,19 @@ export function App() {
   let stageController: EmbeddedMediaStageController | null = null;
   let activeObjectUrl: string | null = null;
   let activeMotionObjectUrl: string | null = null;
+  let activeStreamSession: StreamingMediaSession | null = null;
   let activeBytes: Uint8Array | null = null;
   let activeMotionBytes: Uint8Array | null = null;
   let loadAbort: AbortController | null = null;
   let loadSeq = 0;
+  let boundStreamSeq = 0;
 
   function revokeActiveMedia() {
     liveCtrl.stop();
+    if (activeStreamSession) {
+      activeStreamSession.dispose();
+      activeStreamSession = null;
+    }
     if (activeObjectUrl) {
       URL.revokeObjectURL(activeObjectUrl);
       activeObjectUrl = null;
@@ -250,19 +294,207 @@ export function App() {
     }
   }
 
-  async function loadTarget(nextTarget: OpenTarget) {
+  async function discoverSiblingGallery(
+    nextTarget: OpenTarget,
+    seq: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const parent = parentDirOf(nextTarget.path);
+    if (!parent) return;
+    try {
+      const entries = await spacekernel.vfs.readdir(parent, { signal });
+      if (seq !== loadSeq || signal.aborted) return;
+      const siblings: OpenTarget[] = entries
+        .filter((e) => e.kind === "File" && resolveMediaSpec(e.name).kind !== "unsupported")
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }))
+        .map((e) => {
+          const fullPath = `${parent}/${e.name}`;
+          const spec = resolveMediaSpec(e.name);
+          const displayParent = parentDirOf(nextTarget.displayPath || nextTarget.path);
+          return {
+            handleId: nextTarget.handleId,
+            path: fullPath,
+            displayPath: displayParent ? `${displayParent}/${e.name}` : fullPath,
+            name: e.name,
+            mime: spec.mime,
+            action: nextTarget.action,
+            writable: nextTarget.writable,
+          };
+        });
+      const idx = siblings.findIndex((item) => item.path === nextTarget.path);
+      if (siblings.length > 1 && idx >= 0) {
+        setGallery(siblings);
+        setGalleryIndex(idx);
+      }
+    } catch {
+      // Single-file /open/<handle> targets have no readable parent directory; stay in single mode.
+    }
+  }
+
+  function stepGallery(delta: -1 | 1): void {
+    const list = gallery();
+    if (list.length <= 1) return;
+    const nextIdx = (galleryIndex() + delta + list.length) % list.length;
+    const nextItem = list[nextIdx];
+    if (!nextItem) return;
+    setGalleryIndex(nextIdx);
+    void loadTarget(nextItem, { preserveGallery: true });
+  }
+
+  async function openViaPicker(kind: "file" | "directory" = "file"): Promise<void> {
+    setSaveError(null);
+    try {
+      const picked = await spacekernel.portal.pick({
+        intent: "open",
+        kind,
+        multiple: kind === "file",
+      });
+      if (kind === "directory") {
+        const dir = picked[0];
+        if (!dir?.path) return;
+        const entries = await spacekernel.vfs.readdir(dir.path);
+        const mediaItems: OpenTarget[] = entries
+          .filter((e) => e.kind === "File" && resolveMediaSpec(e.name).kind !== "unsupported")
+          .sort((a, b) =>
+            a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }),
+          )
+          .map((e) => {
+            const fullPath = `${dir.path.replace(/\/+$/, "")}/${e.name}`;
+            const spec = resolveMediaSpec(e.name);
+            return {
+              handleId: dir.handleId ?? "",
+              path: fullPath,
+              displayPath: `${dir.displayName || dir.path}/${e.name}`,
+              name: e.name,
+              mime: spec.mime,
+              action: "view",
+              writable: dir.writable,
+            };
+          });
+        if (mediaItems.length === 0) return;
+        setGallery(mediaItems);
+        setGalleryIndex(0);
+        void loadTarget(mediaItems[0]!, { preserveGallery: true });
+        return;
+      }
+      const valid: OpenTarget[] = [];
+      for (const item of picked) {
+        if (!item?.path) continue;
+        const name = item.displayName || item.path.split("/").pop() || "media";
+        const spec = resolveMediaSpec(name);
+        if (spec.kind === "unsupported") continue;
+        valid.push({
+          handleId: item.handleId ?? "",
+          path: item.path,
+          displayPath: item.displayName || item.path,
+          name,
+          mime: spec.mime,
+          action: "view",
+          writable: item.writable,
+        });
+      }
+      if (valid.length === 0) return;
+      if (valid.length > 1) {
+        setGallery(valid);
+        setGalleryIndex(0);
+        void loadTarget(valid[0]!, { preserveGallery: true });
+      } else {
+        setGallery([]);
+        setGalleryIndex(0);
+        void loadTarget(valid[0]!);
+      }
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        setSaveError(localizeError(err, locale(), dict().loadFailed));
+      }
+    }
+  }
+
+  function bindStreamingElement(
+    el: HTMLMediaElement,
+    streamSeq: number,
+    path: string,
+    mime: string,
+  ): void {
+    if (streamSeq !== loadSeq || streamSeq === boundStreamSeq) return;
+    const ac = loadAbort;
+    if (!ac || ac.signal.aborted) return;
+    boundStreamSeq = streamSeq;
+
+    void attachStreamingMedia({
+      vfs: spacekernel.vfs,
+      path,
+      mime,
+      mediaEl: el,
+      signal: ac.signal,
+      onError: (err) => {
+        if (streamSeq !== loadSeq || ac.signal.aborted) return;
+        setStreamAttaching(false);
+        setState({
+          kind: "error",
+          message: localizeError(err, locale(), dict().loadFailed),
+        });
+      },
+    })
+      .then((session) => {
+        if (streamSeq !== loadSeq || ac.signal.aborted) {
+          session.dispose();
+          return;
+        }
+        activeStreamSession = session;
+        activeBytes = session.bytes ?? null;
+        if (session.width || session.height || session.durationSec) {
+          setMediaMeta((prev) => ({
+            width: session.width ?? prev.width,
+            height: session.height ?? prev.height,
+            durationSec: session.durationSec ?? prev.durationSec,
+          }));
+        }
+        setStreamSizeBytes(session.totalSize);
+        setStreamAttaching(false);
+      })
+      .catch((err) => {
+        if (streamSeq !== loadSeq || ac.signal.aborted) return;
+        setStreamAttaching(false);
+        if (err instanceof StreamingMediaError && err.code === "STREAM_UNSUPPORTED") {
+          setState({ kind: "stream-unsupported", sizeBytes: err.totalSize });
+          return;
+        }
+        setState({
+          kind: "error",
+          message: localizeError(err, locale(), dict().loadFailed),
+        });
+      });
+  }
+
+  async function loadTarget(
+    nextTarget: OpenTarget,
+    options?: { preserveGallery?: boolean },
+  ) {
     loadAbort?.abort();
     const ac = new AbortController();
     loadAbort = ac;
     const seq = ++loadSeq;
+
+    if (!options?.preserveGallery) {
+      const existingIdx = gallery().findIndex((item) => item.path === nextTarget.path);
+      if (existingIdx >= 0) {
+        setGalleryIndex(existingIdx);
+      } else {
+        setGallery([]);
+        setGalleryIndex(0);
+      }
+    }
 
     setTarget(nextTarget);
     setRotationDeg(0);
     setFlipX(false);
     setHistogram(null);
     setHistogramLoading(false);
-    setVideoMeta({});
-    setState({ kind: "loading" });
+    setMediaMeta({});
+    setStreamSizeBytes(0);
+    setStreamAttaching(false);
+    setSaveError(null);
     revokeActiveMedia();
 
     const spec = resolveMediaSpec(nextTarget.name, nextTarget.mime);
@@ -270,13 +502,28 @@ export function App() {
       setState({ kind: "unsupported" });
       return;
     }
-    const maxBytes =
-      spec.kind === "image" ? MAX_VIEWER_IMAGE_BYTES : MAX_VIEWER_VIDEO_BYTES;
+
+    if (!options?.preserveGallery && gallery().length <= 1) {
+      void discoverSiblingGallery(nextTarget, seq, ac.signal);
+    }
+
+    if (spec.kind === "video" || spec.kind === "audio") {
+      setStreamAttaching(true);
+      setState({
+        kind: spec.kind,
+        streamSeq: seq,
+        path: nextTarget.path,
+        mime: spec.mime,
+      });
+      return;
+    }
+
+    setState({ kind: "loading" });
 
     try {
-      const { bytes, totalSize } = await readTargetBytes(
+      const { bytes, totalSize } = await readImageBytes(
         nextTarget.path,
-        maxBytes,
+        MAX_VIEWER_IMAGE_BYTES,
         ac.signal,
       );
       if (seq !== loadSeq || ac.signal.aborted) return;
@@ -285,11 +532,6 @@ export function App() {
       const url = URL.createObjectURL(blob);
       activeObjectUrl = url;
       activeBytes = bytes;
-
-      if (spec.kind === "video") {
-        setState({ kind: "video", url, mime: spec.mime, sizeBytes: totalSize });
-        return;
-      }
 
       const exif = parseExifFromBytes(bytes);
       const extractedMotion = extractMotionPhotoVideo(bytes);
@@ -362,7 +604,20 @@ export function App() {
         return;
       }
       const s = state();
-      if ((e.key === "i" || e.key === "I") && (s.kind === "image" || s.kind === "video")) {
+      if (
+        (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+        gallery().length > 1 &&
+        targetEl?.tagName !== "VIDEO" &&
+        targetEl?.tagName !== "AUDIO"
+      ) {
+        e.preventDefault();
+        stepGallery(e.key === "ArrowLeft" ? -1 : 1);
+        return;
+      }
+      if (
+        (e.key === "i" || e.key === "I") &&
+        (s.kind === "image" || s.kind === "video" || s.kind === "audio")
+      ) {
         e.preventDefault();
         setInspectorOpen((v) => !v);
         return;
@@ -443,13 +698,25 @@ export function App() {
       return parts.filter(Boolean).join(" · ");
     }
     if (s.kind === "video") {
-      const vm = videoMeta();
+      const vm = mediaMeta();
       const parts: string[] = [];
       if (vm.width && vm.height) parts.push(`${vm.width} × ${vm.height}`);
-      parts.push(formatMediaBytes(s.sizeBytes));
+      if (vm.durationSec) parts.push(formatShortDuration(vm.durationSec));
+      const sz = streamSizeBytes();
+      if (sz > 0) parts.push(formatMediaBytes(sz));
       return parts.filter(Boolean).join(" · ");
     }
-    if (s.kind === "too-large" && s.sizeBytes > 0) {
+    if (s.kind === "audio") {
+      const am = mediaMeta();
+      const parts: string[] = [];
+      const fmt = target() ? getFileFormatLabel(target()!.name) : "";
+      if (fmt) parts.push(fmt);
+      if (am.durationSec) parts.push(formatShortDuration(am.durationSec));
+      const sz = streamSizeBytes();
+      if (sz > 0) parts.push(formatMediaBytes(sz));
+      return parts.filter(Boolean).join(" · ");
+    }
+    if ((s.kind === "too-large" || s.kind === "stream-unsupported") && s.sizeBytes > 0) {
       return formatMediaBytes(s.sizeBytes);
     }
     return "";
@@ -485,16 +752,28 @@ export function App() {
       };
     }
     if (s.kind === "video") {
-      const vm = videoMeta();
+      const vm = mediaMeta();
       return {
         kind: "video" as const,
         fileName: t.name,
         filePath: t.displayPath || t.path,
         mime: s.mime,
-        sizeBytes: s.sizeBytes,
+        sizeBytes: streamSizeBytes(),
         width: vm.width,
         height: vm.height,
         durationSec: vm.durationSec,
+        exif: null,
+      };
+    }
+    if (s.kind === "audio") {
+      const am = mediaMeta();
+      return {
+        kind: "audio" as const,
+        fileName: t.name,
+        filePath: t.displayPath || t.path,
+        mime: s.mime,
+        sizeBytes: streamSizeBytes(),
+        durationSec: am.durationSec,
         exif: null,
       };
     }
@@ -514,6 +793,34 @@ export function App() {
           </div>
 
           <div class="mv-toolbar">
+          <Show when={gallery().length > 1}>
+            <div class="mv-group mv-gallery-group" data-testid="mv-gallery-nav">
+              <button
+                type="button"
+                class="mv-btn"
+                title={dict().prevMedia}
+                aria-label={dict().prevMedia}
+                data-testid="mv-gallery-prev"
+                onClick={() => stepGallery(-1)}
+              >
+                <ChevronLeftIcon size={15} />
+              </button>
+              <span class="mv-gallery-counter" data-testid="mv-gallery-counter">
+                {galleryIndex() + 1} / {gallery().length}
+              </span>
+              <button
+                type="button"
+                class="mv-btn"
+                title={dict().nextMedia}
+                aria-label={dict().nextMedia}
+                data-testid="mv-gallery-next"
+                onClick={() => stepGallery(1)}
+              >
+                <ChevronRightIcon size={15} />
+              </button>
+            </div>
+          </Show>
+
           <Show when={activeMotionUrl()}>
             <div class="mv-group mv-live-group">
               <button
@@ -590,7 +897,7 @@ export function App() {
             <div class="mv-group">
               <button
                 type="button"
-                class="mv-btn"
+                class="mv-btn mv-fit-window-btn"
                 title={dict().fitWindow}
                 aria-label={dict().fitWindow}
                 data-testid="mv-fit-window"
@@ -630,7 +937,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                class={`mv-btn${flipX() ? " active" : ""}`}
+                class={`mv-btn mv-flip-btn${flipX() ? " active" : ""}`}
                 title={dict().flipHorizontal}
                 aria-label={dict().flipHorizontal}
                 data-testid="mv-flip"
@@ -640,7 +947,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                class={`mv-btn${backdrop() !== "auto" ? " active" : ""}`}
+                class={`mv-btn mv-backdrop-btn${backdrop() !== "auto" ? " active" : ""}`}
                 title={backdropTitle()}
                 aria-label={backdropTitle()}
                 data-testid="mv-backdrop"
@@ -688,6 +995,18 @@ export function App() {
                   <InfoIcon size={14} />
                 </button>
               </Show>
+              <button
+                type="button"
+                class="mv-btn"
+                title={dict().openFolder}
+                aria-label={dict().openFolder}
+                data-testid="mv-open-folder-btn"
+                onClick={() => {
+                  openViaPicker("directory").catch(() => {});
+                }}
+              >
+                <FolderIcon size={14} />
+              </button>
               <button
                 type="button"
                 class="mv-btn"
@@ -742,6 +1061,32 @@ export function App() {
                 <EmptyState
                   icon={<ImageIcon size={36} strokeWidth={1.6} />}
                   title={dict().emptyTitle}
+                  actions={
+                    <div class="mv-empty-actions">
+                      <NsButton
+                        variant="primary"
+                        size="sm"
+                        data-testid="mv-open-empty"
+                        onClick={() => {
+                          openViaPicker("file").catch(() => {});
+                        }}
+                      >
+                        <ImageIcon size={14} />
+                        <span>{dict().openMedia}</span>
+                      </NsButton>
+                      <NsButton
+                        variant="outlined"
+                        size="sm"
+                        data-testid="mv-open-folder-empty"
+                        onClick={() => {
+                          openViaPicker("directory").catch(() => {});
+                        }}
+                      >
+                        <FolderIcon size={14} />
+                        <span>{dict().openFolder}</span>
+                      </NsButton>
+                    </div>
+                  }
                 />
               );
             }
@@ -785,22 +1130,108 @@ export function App() {
               );
             }
             if (s.kind === "video") {
+              const videoState = s;
               return (
-                <video
-                  class="mv-video"
-                  data-testid="mv-video"
-                  src={s.url}
-                  controls
-                  playsinline
-                  onLoadedMetadata={(e) => {
-                    const el = e.currentTarget;
-                    setVideoMeta({
-                      width: el.videoWidth || undefined,
-                      height: el.videoHeight || undefined,
-                      durationSec: Number.isFinite(el.duration) ? el.duration : undefined,
-                    });
-                  }}
-                />
+                <div class="mv-video-wrap">
+                  <Show when={streamAttaching()}>
+                    <div class="mv-stream-pill" data-testid="mv-stream-loading">
+                      <div class="mv-spinner mv-spinner-sm" />
+                      <span>{dict().loading}</span>
+                    </div>
+                  </Show>
+                  <Show when={videoState.streamSeq} keyed>
+                    {(seq) => (
+                      <video
+                        class="mv-video"
+                        data-testid="mv-video"
+                        controls
+                        playsinline
+                        ref={(el) =>
+                          bindStreamingElement(el, seq, videoState.path, videoState.mime)
+                        }
+                        onLoadedMetadata={(e) => {
+                          const el = e.currentTarget;
+                          setMediaMeta((prev) => ({
+                            width: el.videoWidth || prev.width,
+                            height: el.videoHeight || prev.height,
+                            durationSec: Number.isFinite(el.duration)
+                              ? el.duration
+                              : prev.durationSec,
+                          }));
+                        }}
+                      />
+                    )}
+                  </Show>
+                </div>
+              );
+            }
+            if (s.kind === "audio") {
+              const audioState = s;
+              const t = target();
+              const fmt = t ? getFileFormatLabel(t.name) : "";
+              return (
+                <div class="mv-audio-card" data-testid="mv-audio-card">
+                  <div class="mv-audio-emblem" aria-hidden="true">
+                    <MusicIcon size={32} strokeWidth={1.7} />
+                  </div>
+                  <div class="mv-audio-heading">
+                    <div class="mv-audio-title" title={t?.name ?? ""}>
+                      {t?.name ?? ""}
+                    </div>
+                    <div class="mv-audio-submeta">
+                      <Show when={fmt}>
+                        <span class="mv-audio-badge">{fmt}</span>
+                      </Show>
+                      <Show when={mediaMeta().durationSec}>
+                        <span>{formatShortDuration(mediaMeta().durationSec)}</span>
+                      </Show>
+                      <Show when={streamSizeBytes() > 0}>
+                        <span>{formatMediaBytes(streamSizeBytes())}</span>
+                      </Show>
+                    </div>
+                  </div>
+                  <Show when={audioState.streamSeq} keyed>
+                    {(seq) => (
+                      <audio
+                        class="mv-audio"
+                        data-testid="mv-audio"
+                        controls
+                        ref={(el) =>
+                          bindStreamingElement(el, seq, audioState.path, audioState.mime)
+                        }
+                        onLoadedMetadata={(e) => {
+                          const el = e.currentTarget;
+                          setMediaMeta((prev) => ({
+                            ...prev,
+                            durationSec: Number.isFinite(el.duration)
+                              ? el.duration
+                              : prev.durationSec,
+                          }));
+                        }}
+                      />
+                    )}
+                  </Show>
+                </div>
+              );
+            }
+            if (s.kind === "stream-unsupported") {
+              return (
+                <div class="mv-state-box" data-testid="mv-stream-unsupported">
+                  <Show when={target()}>
+                    {(t) => <FileTypeIcon name={t().name} isDir={false} size={56} />}
+                  </Show>
+                  <div class="mv-state-copy">{dict().streamUnsupported}</div>
+                  <NsButton
+                    variant="outlined"
+                    size="sm"
+                    onClick={() => {
+                      saveCurrentFile().catch(() => {});
+                    }}
+                  >
+                    <DownloadIcon size={14} />
+                    <span>{dict().saveAs}</span>
+                  </NsButton>
+                </div>
               );
             }
             if (s.kind === "too-large") {
@@ -825,6 +1256,29 @@ export function App() {
             }
             return <div class="mv-state-box">{s.message}</div>;
           })()}
+
+          <Show when={gallery().length > 1}>
+            <button
+              type="button"
+              class="mv-stage-nav mv-stage-nav-prev"
+              title={dict().prevMedia}
+              aria-label={dict().prevMedia}
+              data-testid="mv-stage-prev"
+              onClick={() => stepGallery(-1)}
+            >
+              <ChevronLeftIcon size={20} />
+            </button>
+            <button
+              type="button"
+              class="mv-stage-nav mv-stage-nav-next"
+              title={dict().nextMedia}
+              aria-label={dict().nextMedia}
+              data-testid="mv-stage-next"
+              onClick={() => stepGallery(1)}
+            >
+              <ChevronRightIcon size={20} />
+            </button>
+          </Show>
         </main>
 
         <Show when={inspectorMeta()}>

@@ -16,7 +16,7 @@ export interface MediaInspectorProps {
   fileName: string;
   filePath?: string;
   mime: string;
-  kind: "image" | "video";
+  kind: "image" | "video" | "audio";
   sizeBytes: number;
   width?: number;
   height?: number;

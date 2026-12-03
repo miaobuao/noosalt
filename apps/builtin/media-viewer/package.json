@@ -1,7 +1,7 @@
 {
   "name": "sys.media-viewer",
   "version": "0.1.0",
-  "description": "Least-privilege image and video viewer with gesture zoom, rotation, flip, and studio backdrops",
+  "description": "Least-privilege image, video, and audio viewer with streaming playback, gesture zoom, rotation, flip, and studio backdrops",
   "private": true,
   "type": "module",
   "spaceApp": {
@@ -11,8 +11,8 @@
       "zh": "媒体查看器"
     },
     "description": {
-      "en": "Least-privilege image and video viewer with gesture zoom, rotation, flip, and studio backdrops",
-      "zh": "最小权限图片与视频查看器，支持手势缩放、长图阅读、旋转翻转与多底色切换"
+      "en": "Least-privilege image, video, and audio viewer with streaming playback, gesture zoom, rotation, flip, and studio backdrops",
+      "zh": "最小权限图片、视频与音频查看器，支持流式播放、手势缩放、长图阅读、旋转翻转与多底色切换"
     },
     "icon": "assets/icon.svg",
     "units": [
@@ -54,7 +54,8 @@
             ],
             "mimeTypes": [
               "image/*",
-              "video/*"
+              "video/*",
+              "audio/*"
             ],
             "extensions": [
               ".png",
@@ -73,7 +74,15 @@
               ".mov",
               ".ogv",
               ".mkv",
-              ".avi"
+              ".avi",
+              ".mp3",
+              ".m4a",
+              ".aac",
+              ".wav",
+              ".flac",
+              ".ogg",
+              ".oga",
+              ".opus"
             ]
           }
         ]
