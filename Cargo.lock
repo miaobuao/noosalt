@@ -1466,12 +1466,19 @@ name = "driver-iroh"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "ed25519-dalek 2.2.0",
  "futures-util",
+ "hex",
  "iroh",
  "iroh-gossip",
  "n0-future",
  "node-substrate",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
+ "url",
+ "web-time",
  "zeroize",
 ]
 
@@ -5747,6 +5754,29 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 7.0.8",
+]
+
+[[package]]
+name = "space-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "node-bootstrap",
+ "serde",
+ "serde_json",
+ "space-os",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
