@@ -18,7 +18,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use space_os::runtime_services::error::{ClientError, ClientErrorCode};
 use space_os::runtime_services::host_dispatch::dispatch_host_command;
-use space_os::runtime_services::model::{AppBundleFileInfo, LaunchedProcessInfo, VfsMountInfo};
+use space_os::runtime_services::model::{
+    AppBundleFileInfo, LaunchedProcessInfo, OpenTargetInfo, VfsMountInfo,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -190,6 +192,7 @@ pub struct OriginDesignState {
 pub struct LocalOriginConfig {
     pub node_id: u64,
     pub process: LaunchedProcessInfo,
+    pub launch_target: Option<OpenTargetInfo>,
     pub frame_ancestors: String,
     pub sdk_js_bytes: Vec<u8>,
     pub ui_kit_css_bytes: Option<Vec<u8>>,
@@ -209,6 +212,7 @@ struct ServerInner {
     pid: u64,
     port: u16,
     summary: LaunchedProcessSummary,
+    launch_target: Option<OpenTargetInfo>,
     entry_html: String,
     ui_kit: bool,
     capabilities: RwLock<Vec<String>>,
@@ -583,6 +587,7 @@ pub async fn start_local_origin_server(
         pid: config.process.pid,
         port,
         summary: summary.clone(),
+        launch_target: config.launch_target,
         entry_html: config.process.entry_html,
         ui_kit: config.process.ui_kit,
         capabilities: RwLock::new(config.process.capabilities),
@@ -910,21 +915,30 @@ fn handle_boot_sdk(inner: &ServerInner, method: &Method, path: &str) -> Response
         );
     }
 
-    let meta = json!({
-        "abiVersion": 1,
-        "pid": inner.pid,
-        "ppid": inner.summary.ppid,
-        "appId": inner.summary.app_id,
-        "sourceSpaceHex": inner.summary.source_space_hex,
-        "personalSpaceHex": inner.summary.personal_space_hex,
-        "name": inner.summary.name,
-        "iconDataUrl": inner.summary.icon_data_url,
-        "kind": inner.summary.kind,
-        "mounts": mounts,
-        "capabilities": caps,
-        "tokens": design.tokens,
-        "env": env,
-    });
+    let mut meta_obj = serde_json::Map::new();
+    meta_obj.insert("abiVersion".to_owned(), json!(1));
+    meta_obj.insert("pid".to_owned(), json!(inner.pid));
+    meta_obj.insert("ppid".to_owned(), json!(inner.summary.ppid));
+    meta_obj.insert("appId".to_owned(), json!(inner.summary.app_id));
+    meta_obj.insert(
+        "sourceSpaceHex".to_owned(),
+        json!(inner.summary.source_space_hex),
+    );
+    meta_obj.insert(
+        "personalSpaceHex".to_owned(),
+        json!(inner.summary.personal_space_hex),
+    );
+    meta_obj.insert("name".to_owned(), json!(inner.summary.name));
+    meta_obj.insert("iconDataUrl".to_owned(), json!(inner.summary.icon_data_url));
+    meta_obj.insert("kind".to_owned(), json!(inner.summary.kind));
+    meta_obj.insert("mounts".to_owned(), json!(mounts));
+    meta_obj.insert("capabilities".to_owned(), json!(caps));
+    meta_obj.insert("tokens".to_owned(), json!(design.tokens));
+    meta_obj.insert("env".to_owned(), env);
+    if let Some(ref target) = inner.launch_target {
+        meta_obj.insert("launchTarget".to_owned(), json!(target));
+    }
+    let meta = Value::Object(meta_obj);
 
     let mut boot_cfg = serde_json::Map::new();
     boot_cfg.insert(
@@ -2301,6 +2315,7 @@ mod tests {
                     "srv:connect:kernel.host.assets.read@1".to_owned(),
                     "io:http:*".to_owned(),
                 ]),
+                launch_target: None,
                 frame_ancestors: "tauri://localhost".to_owned(),
                 sdk_js_bytes: b"window.__sdkLoaded = true;".to_vec(),
                 ui_kit_css_bytes: None,
@@ -2561,6 +2576,7 @@ mod tests {
                 LocalOriginConfig {
                     node_id: 1,
                     process: dummy_process(vec![]),
+                    launch_target: None,
                     frame_ancestors: bad_ancestors.to_owned(),
                     sdk_js_bytes: b"".to_vec(),
                     ui_kit_css_bytes: None,
@@ -2618,6 +2634,7 @@ mod tests {
             LocalOriginConfig {
                 node_id: 1,
                 process: dummy_process(vec![]),
+                launch_target: None,
                 frame_ancestors: "tauri://localhost".to_owned(),
                 sdk_js_bytes: b"".to_vec(),
                 ui_kit_css_bytes: None,
@@ -2700,5 +2717,118 @@ mod tests {
             !poisoned_ports.register(41_002),
             "poisoned port allowlist must refuse new port registration"
         );
+    }
+
+    #[tokio::test]
+    async fn boot_sdk_injects_launch_target_and_isolates_multi_node_same_pid_origins() {
+        let ports = Arc::new(AllowedLoopbackPorts::default());
+        let noop_rpc: UiRpcCallback = Arc::new(|_, _, _, _| Box::pin(async { Ok(Value::Null) }));
+        let deny_http = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| {
+            Err(ProxyError::Forbidden("denied".to_owned()))
+        }));
+        let target = OpenTargetInfo {
+            handle_id: "h-doc-1".to_owned(),
+            path: "/open/h-doc-1/notes.md".to_owned(),
+            display_path: "/notes.md".to_owned(),
+            name: "notes.md".to_owned(),
+            mime: "text/markdown".to_owned(),
+            action: space_os::runtime_services::model::OpenActionKind::Edit,
+            writable: true,
+        };
+
+        let h1 = start_local_origin_server(
+            Arc::clone(&ports),
+            LocalOriginConfig {
+                node_id: 10,
+                process: dummy_process(vec![]),
+                launch_target: Some(target.clone()),
+                frame_ancestors: "tauri://localhost".to_owned(),
+                sdk_js_bytes: b"/*sdk*/".to_vec(),
+                ui_kit_css_bytes: None,
+                design: OriginDesignState {
+                    tokens: BTreeMap::new(),
+                    is_dark: false,
+                    env: json!({}),
+                },
+                ui_rpc: Arc::clone(&noop_rpc),
+                http_auth: deny_http.clone(),
+            },
+        )
+        .await
+        .expect("start node 10 origin");
+
+        let h2 = start_local_origin_server(
+            Arc::clone(&ports),
+            LocalOriginConfig {
+                node_id: 20,
+                process: dummy_process(vec![]),
+                launch_target: None,
+                frame_ancestors: "tauri://localhost".to_owned(),
+                sdk_js_bytes: b"/*sdk*/".to_vec(),
+                ui_kit_css_bytes: None,
+                design: OriginDesignState {
+                    tokens: BTreeMap::new(),
+                    is_dark: false,
+                    env: json!({}),
+                },
+                ui_rpc: noop_rpc,
+                http_auth: deny_http,
+            },
+        )
+        .await
+        .expect("start node 20 origin with same pid");
+
+        assert_eq!(h1.pid, h2.pid);
+        assert_ne!(h1.port, h2.port);
+        assert_ne!(h1.origin, h2.origin);
+
+        let client = reqwest::Client::new();
+        let entry1 = client.get(&h1.launch_url).send().await.expect("entry1");
+        assert_eq!(entry1.status(), StatusCode::OK);
+        let html1 = entry1.text().await.expect("html1");
+        let sdk_prefix = "/s/";
+        let start = html1.find(sdk_prefix).expect("sdk url in entry1");
+        let rest = &html1[start..];
+        let end = rest.find('"').expect("closing quote");
+        let sdk_path1 = &rest[..end];
+
+        let sdk_res1 = client
+            .get(format!("{}{sdk_path1}", h1.origin))
+            .send()
+            .await
+            .expect("sdk1");
+        assert_eq!(sdk_res1.status(), StatusCode::OK);
+        let sdk_body1 = sdk_res1.text().await.expect("sdk body1");
+        assert!(sdk_body1.contains("\"launchTarget\""));
+        assert!(sdk_body1.contains("\"/open/h-doc-1/notes.md\""));
+        assert!(sdk_body1.contains("\"handleId\":\"h-doc-1\""));
+
+        // Replay of one-shot boot SDK URL must fail closed with 403.
+        let sdk_replay = client
+            .get(format!("{}{sdk_path1}", h1.origin))
+            .send()
+            .await
+            .expect("sdk replay");
+        assert_eq!(sdk_replay.status(), StatusCode::FORBIDDEN);
+
+        // Node 20 origin (same PID, no launchTarget) must not receive node 10's target.
+        let entry2 = client.get(&h2.launch_url).send().await.expect("entry2");
+        assert_eq!(entry2.status(), StatusCode::OK);
+        let html2 = entry2.text().await.expect("html2");
+        let start2 = html2.find(sdk_prefix).expect("sdk url in entry2");
+        let rest2 = &html2[start2..];
+        let end2 = rest2.find('"').expect("closing quote");
+        let sdk_path2 = &rest2[..end2];
+        let sdk_res2 = client
+            .get(format!("{}{sdk_path2}", h2.origin))
+            .send()
+            .await
+            .expect("sdk2");
+        assert_eq!(sdk_res2.status(), StatusCode::OK);
+        let sdk_body2 = sdk_res2.text().await.expect("sdk body2");
+        assert!(!sdk_body2.contains("\"launchTarget\""));
+
+        h1.shutdown();
+        h2.shutdown();
     }
 }
