@@ -36,6 +36,7 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       brand_name: ${{ steps.brand.outputs.brand_name }}
       brand_slug: ${{ steps.brand.outputs.brand_slug }}
+      volunteer_directory_url: ${{ steps.brand.outputs.volunteer_directory_url }}
       rust_version: ${{ steps.tools.outputs.rust }}
       node_version: ${{ steps.tools.outputs.node }}
       pnpm_version: ${{ steps.tools.outputs.pnpm }}
@@ -293,6 +294,7 @@ jobs:
           TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          SPACE_VOLUNTEER_DIRECTORY_URL: ${{ needs.prepare.outputs.volunteer_directory_url || vars.SPACE_VOLUNTEER_DIRECTORY_URL }}
         run: |
           set -euo pipefail
           (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
@@ -317,6 +319,7 @@ jobs:
         env:
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          SPACE_VOLUNTEER_DIRECTORY_URL: ${{ needs.prepare.outputs.volunteer_directory_url || vars.SPACE_VOLUNTEER_DIRECTORY_URL }}
         run: |
           set -euo pipefail
           cargo build -p space-cli --release --locked
@@ -383,6 +386,7 @@ jobs:
           BRAND_NAME: ${{ needs.prepare.outputs.brand_name }}
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          SPACE_VOLUNTEER_DIRECTORY_URL: ${{ needs.prepare.outputs.volunteer_directory_url || vars.SPACE_VOLUNTEER_DIRECTORY_URL }}
         run: |
           set -euo pipefail
           (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
@@ -418,6 +422,7 @@ jobs:
         env:
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          SPACE_VOLUNTEER_DIRECTORY_URL: ${{ needs.prepare.outputs.volunteer_directory_url || vars.SPACE_VOLUNTEER_DIRECTORY_URL }}
         run: |
           set -euo pipefail
           cargo build -p space-cli --release --target aarch64-apple-darwin --locked
@@ -487,6 +492,8 @@ jobs:
 
       - name: Build Windows portable release executable and CLI
         shell: bash
+        env:
+          SPACE_VOLUNTEER_DIRECTORY_URL: ${{ needs.prepare.outputs.volunteer_directory_url || vars.SPACE_VOLUNTEER_DIRECTORY_URL }}
         run: |
           set -euo pipefail
           cargo build -p space-host --release --features custom-protocol --locked
@@ -616,6 +623,7 @@ jobs:
         shell: bash
         env:
           TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
+          SPACE_VOLUNTEER_DIRECTORY_URL: ${{ needs.prepare.outputs.volunteer_directory_url || vars.SPACE_VOLUNTEER_DIRECTORY_URL }}
         run: |
           set -euo pipefail
           (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" android build \

@@ -421,6 +421,13 @@ impl crate::engine::FabricNode {
             .unwrap_or(BlindDropCustodianMode::Off)
     }
 
+    /// Subscribes to live [`BlindDropCustodianMode`] policy transitions (`Off | Active | Draining`).
+    pub fn subscribe_blind_drop_mode(
+        &self,
+    ) -> tokio::sync::watch::Receiver<BlindDropCustodianMode> {
+        self.blind_drop_mode_tx.subscribe()
+    }
+
     /// Replaces the configured stable BlindDrop anchor endpoints (e.g. from `NetworkManifest`).
     pub fn set_blind_anchors(&self, anchors: impl IntoIterator<Item = EndpointId>) {
         let local_ep = self.endpoint_id();

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "space-directory",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-20",
+  "workers_dev": true,
+  "vars": {
+    "ACTIVE_TTL_MS": "10800000",
+    "STALE_RETENTION_MS": "86400000",
+    "SUBNET_MAX_PER_SNAPSHOT": "2",
+    "SUBNET_MAX_ACTIVE_ENDPOINTS": "8",
+    "SNAPSHOT_LIMIT": "64",
+    "SNAPSHOT_CACHE_SECONDS": "300"
+  },
+  // Create the D1 database once via:
+  //   wrangler d1 create space-volunteer-directory
+  // Then paste the returned database_id below and apply migrations:
+  //   wrangler d1 migrations apply space-volunteer-directory --remote
+  //   wrangler secret put SUBNET_HMAC_SALT
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "space-volunteer-directory",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Optional: uncomment after enabling Cloudflare R2 to publish static volunteers.json
+  // on every cron tick so public reads bypass Worker invocations completely.
+  // "r2_buckets": [
+  //   {
+  //     "binding": "SNAPSHOT_BUCKET",
+  //     "bucket_name": "space-volunteer-snapshots"
+  //   }
+  // ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  }
+}

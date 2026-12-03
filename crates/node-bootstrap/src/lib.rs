@@ -13,8 +13,9 @@
 use driver_iroh::{IrohDriverConfig, IrohNetDriver, ManifestTrustRoot, RelayPolicy, RelayUrl};
 #[cfg(not(target_arch = "wasm32"))]
 use driver_iroh::{
-    ManifestError, default_manifest_url_from_env, fetch_and_verify_manifest, read_cached_manifest,
-    write_cached_manifest,
+    ManifestError, default_manifest_url_from_env, default_volunteer_directory_url_from_env,
+    fetch_and_verify_manifest, fetch_volunteer_cards_cbor, post_volunteer_heartbeat_cbor,
+    read_cached_manifest, write_cached_manifest,
 };
 use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +32,8 @@ use peer_fabric::{
     BlindDropCustodianMode, FABRIC_ALPNS, FabricDataPlane, FabricFacade, FabricFuture, FabricNode,
     PeerCaps, ProtocolFlags, StorageClass,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use peer_fabric::{BlindVolunteerCardV1, WireValue};
 #[cfg(not(target_arch = "wasm32"))]
 use space_os::runtime_services::ClientErrorCode;
 use space_os::{
@@ -358,6 +361,71 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                         sleep(Duration::from_secs(6 * 60 * 60)).await;
                     }
                 })));
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if !req.no_relay
+                && let Some(dir_url) = default_volunteer_directory_url_from_env()
+            {
+                // 1. Cold-start & periodic read-only fetch for ALL native platforms (Desktop, Mobile, CLI).
+                let fetch_url = dir_url.clone();
+                let fabric_for_fetch = Arc::clone(&node.fabric);
+                node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
+                    loop {
+                        if let Ok(raw_cards) = fetch_volunteer_cards_cbor(&fetch_url).await {
+                            let decoded: Vec<BlindVolunteerCardV1> = raw_cards
+                                .into_iter()
+                                .filter_map(|raw| {
+                                    BlindVolunteerCardV1::from_canonical_bytes(&raw).ok()
+                                })
+                                .collect();
+                            if !decoded.is_empty() {
+                                let _ = fabric_for_fetch
+                                    .ingest_external_volunteer_cards(decoded)
+                                    .await;
+                            }
+                        }
+                        sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                })));
+
+                // 2. Opt-in volunteer heartbeat strictly for Desktop & CLI (NEVER Mobile/Web).
+                if !cfg!(any(target_os = "android", target_os = "ios")) {
+                    let hb_url = dir_url;
+                    let fabric_for_hb = Arc::clone(&node.fabric);
+                    node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
+                        let mut mode_rx = fabric_for_hb.subscribe_blind_drop_mode();
+                        let mut first_tick = true;
+                        loop {
+                            if let Some(card) =
+                                fabric_for_hb.build_local_volunteer_card(!first_tick).await
+                            {
+                                let cbor = card.to_canonical_bytes();
+                                if post_volunteer_heartbeat_cbor(&hb_url, &cbor).await.is_err() {
+                                    // Best-effort heartbeat; Gossip/PEX remains the primary overlay.
+                                }
+                            }
+                            first_tick = false;
+                            // 45 minutes + deterministic per-node jitter (0..10 min) keeps
+                            // Cloudflare Workers Free Tier comfortably below 100k req/day.
+                            let mut jitter_bytes = [0u8; 2];
+                            fabric_for_hb.fill_random(&mut jitter_bytes);
+                            let jitter_secs = u64::from(u16::from_be_bytes(jitter_bytes)) % 600;
+                            let wait = Duration::from_secs(45 * 60 + jitter_secs);
+                            let keep_going = n0_future::future::race(
+                                async {
+                                    sleep(wait).await;
+                                    true
+                                },
+                                async { mode_rx.changed().await.is_ok() },
+                            )
+                            .await;
+                            if !keep_going {
+                                break;
+                            }
+                        }
+                    })));
+                }
             }
 
             let reconcile_network: Option<NetworkReconcileHook> = node.iroh.as_ref().map(|drv| {

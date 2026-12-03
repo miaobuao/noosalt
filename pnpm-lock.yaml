@@ -345,6 +345,12 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
+  apps/directory:
+    dependencies:
+      '@noble/hashes':
+        specifier: 2.4.0
+        version: 2.4.0
+
   apps/host:
     dependencies:
       '@spacekernel/ui':
@@ -834,6 +840,10 @@ packages:
     peerDependencies:
       '@emnapi/core': ^1.7.1 || 2.0.0-beta.2
       '@emnapi/runtime': ^1.7.1 || 2.0.0-beta.2
+
+  '@noble/hashes@2.4.0':
+    resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
+    engines: {node: '>= 20.19.0'}
 
   '@opencode-ai/models@0.0.143':
     resolution: {integrity: sha512-ugbgMAaiCA4YsTNvoT+pSxXo0djIE5pFYRKb2ZWx/ey1DPI9RxPwKKdY2waJLjjlG2npwZh2JHnrDKJVxS1tLw==}
@@ -3089,6 +3099,8 @@ snapshots:
       '@emnapi/runtime': 2.0.0-beta.2
       '@tybys/wasm-util': 0.10.5
     optional: true
+
+  '@noble/hashes@2.4.0': {}
 
   '@opencode-ai/models@0.0.143': {}
 

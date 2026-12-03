@@ -1,6 +1,7 @@
 packages:
   - "packages/*"
   - "apps/builtin/*"
+  - "apps/directory"
   - "apps/host"
 minimumReleaseAgeExclude:
   - solid-js@1.9.20

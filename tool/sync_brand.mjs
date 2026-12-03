@@ -234,6 +234,9 @@ export function syncBrand({
     macos_bundle_id: bundleId.macos ? assertSingleLine("bundleId.macos", bundleId.macos) : "",
     linux_bundle_id: bundleId.linux ? assertSingleLine("bundleId.linux", bundleId.linux) : "",
     windows_bundle_id: bundleId.windows ? assertSingleLine("bundleId.windows", bundleId.windows) : "",
+    volunteer_directory_url: brand.volunteerDirectoryUrl
+      ? assertSingleLine("volunteerDirectoryUrl", brand.volunteerDirectoryUrl)
+      : "",
   };
 
   if (githubOutputPath) {
