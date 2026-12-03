@@ -352,7 +352,7 @@ export async function openSpaceAndFile(page, spaceName, fileName, { timeout = 30
     .getByRole("button", { name: fileName, exact: true })
     .first();
   await entryBtn.waitFor({ timeout });
-  await entryBtn.click();
+  await entryBtn.dblclick();
   const editorFrame = page
     .frameLocator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])')
     .first();

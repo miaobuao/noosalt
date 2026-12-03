@@ -64,7 +64,7 @@ test("Portrait Tablet vertical BSP split & Mobile Activity Stack form factors", 
     .waitFor({ state: "detached", timeout: 10000 });
 
   await launchApp(page, workbenchFrame, "sys.files");
-  await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).first().dblclick();
   await workbenchFrame.locator('[data-testid="bsp-split-vertical"]').waitFor({ state: "visible", timeout: 15000 });
   const tabletFilesIframe = page
     .locator('iframe[data-role="window"][data-app-id="sys.files"]:not([inert])')

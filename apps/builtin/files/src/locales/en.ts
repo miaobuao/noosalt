@@ -59,9 +59,20 @@ export const filesEn = {
   cutItem: "Cut",
   pasteHere: (name: string, mode: "copy" | "move") =>
     mode === "move" ? `Move "${name}" here` : `Paste "${name}" here`,
+  pasteCountHere: (count: number, mode: "copy" | "move") =>
+    mode === "move"
+      ? `Move ${count} items here`
+      : `Paste ${count} items here`,
   pasteShort: "Paste",
+  pasteCountShort: (count: number) => `${count} items`,
   clearClipboard: "Clear",
   transferringTitle: (name: string) => `Transferring "${name}"…`,
+  transferringBatchTitle: (done: number, total: number, name: string) =>
+    `Transferring (${done}/${total}): ${name}…`,
+  deletingProgress: (removed: number): string =>
+    removed > 0 ? `Deleting… (${removed})` : "Deleting…",
+  movingTitle: (count: number): string =>
+    count === 1 ? "Moving item…" : `Moving ${count} items…`,
   trustBoundaryTitle: "Move or copy private files into a shared Space?",
   trustBoundaryBody: (
     itemName: string,
@@ -71,6 +82,14 @@ export const filesEn = {
     mode: "copy" | "move",
   ) =>
     `You are about to ${mode === "move" ? "move" : "copy"} "${itemName}" from your private "${sourceName}" volume into shared Space "${targetName}" (${memberCount} ${memberCount === 1 ? "member" : "members"}). Members of "${targetName}" will be able to access it.`,
+  trustBoundaryBatchBody: (
+    count: number,
+    sourceName: string,
+    targetName: string,
+    memberCount: number,
+    mode: "copy" | "move",
+  ) =>
+    `You are about to ${mode === "move" ? "move" : "copy"} ${count} items from your private "${sourceName}" volume into shared Space "${targetName}" (${memberCount} ${memberCount === 1 ? "member" : "members"}). Members of "${targetName}" will be able to access them.`,
   trustBoundaryConfirm: (mode: "copy" | "move"): string =>
     mode === "move" ? "Move to Shared Space" : "Copy to Shared Space",
   conflictBadge: (count: number) => `${count} versions`,
@@ -140,6 +159,33 @@ export const filesEn = {
   viewGrid: "Grid view",
   viewList: "List view",
   searchPlaceholder: "Filter files…",
+  searchRecursivePlaceholder: "Search subfolders…",
+  searchScopeCurrent: "This folder",
+  searchScopeRecursive: "Subfolders",
+  searchRecursiveToggle: "Include subfolders in search",
+  searchClear: "Clear search",
+  searchingSubfolders: (scanned: number) =>
+    scanned > 0 ? `Searching… (${scanned} checked)` : "Searching subfolders…",
+  searchTruncatedHint: (scanned: number) => `Search limit reached (${scanned} checked)`,
+  sortByLabel: "Sort by",
+  sortName: "Name",
+  sortSize: "Size",
+  sortKind: "Type",
+  sortAsc: "Sort ascending",
+  sortDesc: "Sort descending",
+  columnName: "Name",
+  columnType: "Type",
+  columnSize: "Size",
+  fileLabel: "File",
+  selectedCount: (n: number) => (n === 1 ? "1 selected" : `${n} selected`),
+  selectAll: "Select All",
+  clearSelection: "Clear",
+  selectItem: (name: string) => `Select ${name}`,
+  copySelectedCount: (n: number) => `Copy ${n} items`,
+  cutSelectedCount: (n: number) => `Cut ${n} items`,
+  exportSelectedCount: (n: number) => `Export ${n} items to Device…`,
+  deleteSelectedCount: (n: number) => `Delete ${n} items`,
+  exportBatchDone: (n: number) => `Exported ${n} items`,
   emptyFolder: "This folder is empty",
   noMatches: "No matching items",
   folderLabel: "Folder",
@@ -149,14 +195,25 @@ export const filesEn = {
   formatSize: (sz: number) => {
     if (sz < 1024) return `${sz} B`;
     if (sz < 1024 * 1024) return `${(sz / 1024).toFixed(1)} KB`;
-    return `${(sz / (1024 * 1024)).toFixed(1)} MB`;
+    if (sz < 1024 * 1024 * 1024) return `${(sz / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(sz / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   },
   fileNamePlaceholder: "File name",
   folderNamePlaceholder: "Folder name",
   deleteFileTitle: (n: string) => `Delete "${n}"?`,
   deleteFileBody: "This file will be removed from the Space.",
   deleteFolderTitle: (n: string) => `Delete folder "${n}"?`,
-  deleteFolderBody: "This folder must be empty before removing.",
+  deleteFolderBody:
+    "This folder and all nested files and subfolders inside it will be permanently removed from the Space.",
+  deleteBatchTitle: (count: number) => `Delete ${count} selected items?`,
+  deleteBatchBody: (hasDir: boolean): string =>
+    hasDir
+      ? "All selected items, including folders and all nested contents inside them, will be permanently removed from the Space."
+      : "All selected items will be permanently removed from the Space.",
+  removeProtectedRoot: "Cannot delete a protected system or Space root folder.",
+  removeDepthLimit: "Folder nesting exceeds the safe deletion depth limit.",
+  removeEntryLimit:
+    "Selection contains too many nested items to delete in one operation.",
   overwriteTitle: (n: string) => `Replace "${n}"?`,
   overwriteBody: "A file with this name already exists in this folder.",
   noHandlerTitle: "Cannot open file",

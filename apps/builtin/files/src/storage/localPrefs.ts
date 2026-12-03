@@ -1,4 +1,5 @@
 import { createJsonPrefsStore, spacekernel } from "@spacekernel/sdk";
+import type { FilesSortDir, FilesSortKey } from "../ops/fileOps.ts";
 
 const FILES_PREFS_PATH = "/var/files-prefs.json";
 
@@ -7,16 +8,20 @@ export type FilesViewMode = "grid" | "list";
 export interface FilesLocalPrefs {
   schema_version: 1;
   desktopViewMode: FilesViewMode;
+  sortKey: FilesSortKey;
+  sortDir: FilesSortDir;
 }
 
-function defaultFilesPrefs(): FilesLocalPrefs {
+export function defaultFilesPrefs(): FilesLocalPrefs {
   return {
     schema_version: 1,
     desktopViewMode: "grid",
+    sortKey: "name",
+    sortDir: "asc",
   };
 }
 
-function normalizeFilesPrefs(raw: unknown): FilesLocalPrefs {
+export function normalizeFilesPrefs(raw: unknown): FilesLocalPrefs {
   const defaults = defaultFilesPrefs();
   if (!raw || typeof raw !== "object") return defaults;
   const obj = raw as Record<string, unknown>;
@@ -25,9 +30,17 @@ function normalizeFilesPrefs(raw: unknown): FilesLocalPrefs {
     obj.desktopViewMode === "list" || obj.desktopViewMode === "grid"
       ? obj.desktopViewMode
       : "grid";
+  const sortKey: FilesSortKey =
+    obj.sortKey === "name" || obj.sortKey === "size" || obj.sortKey === "kind"
+      ? obj.sortKey
+      : "name";
+  const sortDir: FilesSortDir =
+    obj.sortDir === "asc" || obj.sortDir === "desc" ? obj.sortDir : "asc";
   return {
     schema_version: 1,
     desktopViewMode,
+    sortKey,
+    sortDir,
   };
 }
 
