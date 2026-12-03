@@ -256,4 +256,18 @@ export const zhMessages: HostMessageDict = {
   // Version update banner
   updateAvailableTitle: "有新版本可用，点击重新加载。",
   updateAvailableAction: "重新加载",
+
+  // Remote CLI host authentication
+  remoteAuthTitle: "连接到远程宿主",
+  remoteAuthSubtitle: "请输入命令行宿主启动时输出的访问密钥以打开工作区。",
+  remoteAuthHostLabel: "宿主地址",
+  remoteAuthSecretLabel: "访问密钥",
+  remoteAuthSecretPlaceholder: "粘贴访问密钥",
+  remoteAuthSubmit: "连接",
+  remoteAuthSubmitting: "正在验证…",
+  remoteAuthShowSecret: "显示密钥",
+  remoteAuthHideSecret: "隐藏密钥",
+  remoteAuthInvalidSecret: "访问密钥无效，请核对终端输出后重试。",
+  remoteAuthRateLimited: "失败次数过多，请在 {seconds} 秒后重试。",
+  remoteAuthConnectionError: "无法连接到远程宿主，请检查网络后重试。",
 };

@@ -571,6 +571,20 @@ export interface HostDeviceSummary {
   status: "active" | "management_host" | "retired";
 }
 
+export interface HostNetworkPreferences {
+  useOfficialRelays: boolean;
+  customRelayUrls: string[];
+  manifestUrl: string | null;
+  enableLanDiscovery: boolean;
+}
+
+export interface HostNetworkPreferencesPatch {
+  useOfficialRelays?: boolean;
+  customRelayUrls?: string[];
+  manifestUrl?: string | null;
+  enableLanDiscovery?: boolean;
+}
+
 export interface HostPreferencesState {
   themeMode: HostThemeMode;
   locale: HostLocalePref;
@@ -578,6 +592,7 @@ export interface HostPreferencesState {
   uiScalePct: number;
   effectiveUiScale: number;
   surfacePrefs: Record<string, string>;
+  network: HostNetworkPreferences;
   viewportWidth?: number | null;
   viewportHeight?: number | null;
 }
@@ -588,6 +603,9 @@ export interface HostNodeStatus {
   localAccountCount: number;
   online: boolean;
   syncing: boolean;
+  connectivityState?: "offline" | "reachable" | "known" | "unknown";
+  connectedPeers?: number;
+  knownPeers?: number;
   dataDir: string;
   deviceHex: string | null;
   endpointHex: string | null;
@@ -651,6 +669,7 @@ export interface HostPreferencesPatch {
   uiScaleMode?: HostUiScaleMode;
   uiScalePct?: number;
   surfacePrefs?: Record<string, string | null>;
+  network?: HostNetworkPreferencesPatch;
 }
 
 export interface HostPreferencesSnapshot {
@@ -659,6 +678,7 @@ export interface HostPreferencesSnapshot {
   uiScaleMode: HostUiScaleMode;
   uiScalePct: number;
   surfacePrefs: Record<string, string>;
+  network: HostNetworkPreferences;
 }
 
 export interface CapturedAudioResult {

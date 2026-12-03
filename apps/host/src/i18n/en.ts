@@ -263,6 +263,20 @@ export const enMessages = {
   // Version update banner
   updateAvailableTitle: "A newer version of this app is ready.",
   updateAvailableAction: "Reload",
+
+  // Remote CLI host authentication
+  remoteAuthTitle: "Connect to Remote Host",
+  remoteAuthSubtitle: "Enter the access secret printed by your CLI host to open this workspace.",
+  remoteAuthHostLabel: "Host",
+  remoteAuthSecretLabel: "Access Secret",
+  remoteAuthSecretPlaceholder: "Paste the access secret",
+  remoteAuthSubmit: "Connect",
+  remoteAuthSubmitting: "Connecting…",
+  remoteAuthShowSecret: "Show secret",
+  remoteAuthHideSecret: "Hide secret",
+  remoteAuthInvalidSecret: "Invalid access secret. Check the terminal output and try again.",
+  remoteAuthRateLimited: "Too many failed attempts. Try again in {seconds}s.",
+  remoteAuthConnectionError: "Unable to reach the remote host.",
 } as const;
 
 export type HostMessageKey = keyof typeof enMessages;

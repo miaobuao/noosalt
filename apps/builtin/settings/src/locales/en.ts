@@ -4,6 +4,7 @@ export const settingsEn = {
   navAccount: "Account",
   navDevices: "Devices & Pairing",
   navSpaces: "Spaces",
+  navNetwork: "Network",
   navPermissions: "Permissions",
   navStorage: "Storage",
   themeLabel: "Theme",
@@ -219,6 +220,49 @@ export const settingsEn = {
   permCapSecurityAccount: "Account & device security dialogs",
   permCapSrvAny: "Connect to approved app services",
   permCapSrvContract: (contract: string) => `Connect to ${contract}`,
+  networkTitle: "Network & Relays",
+  networkSubtitle:
+    "Configure relay servers and local discovery for connecting devices across networks.",
+  networkPeersSummary: (connected: number, known: number) =>
+    `${connected} connected · ${known} known`,
+  networkModeDefault: "Default relays",
+  networkModeHybrid: "Default + Custom",
+  networkModeCustom: "Custom relays",
+  networkModeLocalOnly: "Direct / LAN only",
+  networkOfficialRelaysLabel: "Use default relay network",
+  networkOfficialRelaysHint:
+    "Automatically connects devices behind firewalls or NAT through the built-in relay network.",
+  networkPrivateModeWarning:
+    "Default public relays and public discovery are disabled. Add at least one custom relay server below, or keep devices on the same local network.",
+  networkLanDiscoveryLabel: "Local network discovery",
+  networkLanDiscoveryHint:
+    "Discover nearby devices on the same Wi-Fi or local network for direct transfers (desktop and mobile apps; inactive in web browsers).",
+  networkCustomRelaysTitle: "Custom Relay Servers",
+  networkCustomRelaysHint:
+    "Add HTTPS relay URLs to use alongside or instead of the default relays.",
+  networkRelayPlaceholder: "https://relay.example.com",
+  networkRelayAddAction: "Add",
+  networkRelayRemoveLabel: "Remove relay",
+  networkCustomRelaysEmpty: "No custom relay servers added yet.",
+  networkRelayErrorInvalid: "Enter a valid http:// or https:// relay URL.",
+  networkRelayErrorDuplicate: "This relay URL is already in the list.",
+  networkRelayErrorLimit: "You can configure up to 16 custom relay servers.",
+  networkAdvancedTitle: "Advanced",
+  networkAdvancedHint: "Signed network directory URL override",
+  networkManifestUrlLabel: "Signed network directory URL",
+  networkManifestUrlHint:
+    "Optional HTTPS URL pointing to a signed relay directory. Leave blank to use the built-in default.",
+  networkManifestUrlPlaceholder: "https://example.com/network-manifest.json",
+  networkManifestClearAction: "Use default",
+  networkSaveAction: "Save Changes",
+  networkSavingAction: "Saving…",
+  networkResetAction: "Reset",
+  networkSavedStatus: "Saved and applied",
+  networkUnsavedStatus: "Unsaved changes",
+  networkApplyHint: "Relay server changes apply immediately without restarting.",
+  networkSaveError: "Unable to save network settings. Check the entered URLs and try again.",
+  networkSaveErrorRequireRelay:
+    "In a web browser, keep default relays enabled or add at least one custom relay server.",
 };
 
 export type SettingsDict = typeof settingsEn;

@@ -2877,6 +2877,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
             ...(patch.surfacePrefs !== undefined
               ? { surfacePrefs: patch.surfacePrefs }
               : {}),
+            ...(patch.network !== undefined ? { network: patch.network } : {}),
           },
           undefined,
           opts,

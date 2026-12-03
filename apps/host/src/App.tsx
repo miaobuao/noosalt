@@ -39,6 +39,7 @@ import {
   SaveAsDialog,
   triggerBrowserDeviceFilePick,
 } from "./modals/PickerModals.tsx";
+import { RemoteAuthScreen } from "./modals/RemoteAuthScreen.tsx";
 import { SafeModeView } from "./modals/SafeModeView.tsx";
 import {
   CreateSpaceDialog,
@@ -125,12 +126,20 @@ const DEFAULT_PREFS: ClientPreferences = {
   uiScaleMode: "auto",
   uiScalePct: DEFAULT_UI_SCALE_PCT,
   surfacePrefs: {},
+  network: {
+    useOfficialRelays: true,
+    customRelayUrls: [],
+    manifestUrl: null,
+    enableLanDiscovery: true,
+  },
 };
 
 export function App() {
   const bridge = getHostBridge();
 
-  const [bootState, setBootState] = createSignal<"loading" | "ready" | "error">("loading");
+  const [bootState, setBootState] = createSignal<"loading" | "auth_required" | "ready" | "error">(
+    "loading",
+  );
   const [bootErrorCode, setBootErrorCode] = createSignal<ClientErrorCode | null>(null);
   const [bootError, setBootError] = createSignal<string | null>(null);
   const [rootDir, setRootDir] = createSignal("web-default");
@@ -328,7 +337,14 @@ export function App() {
 
   const applyWorkspaceSnapshot = async (ws: AccountsWorkspace) => {
     setWorkspace(ws);
-    setPreferences(ws.preferences);
+    setPreferences({
+      ...DEFAULT_PREFS,
+      ...ws.preferences,
+      network: {
+        ...DEFAULT_PREFS.network,
+        ...ws.preferences?.network,
+      },
+    });
     setHostAssets({});
     const active =
       ws.accounts.find((a) => a.accountId === ws.activeAccountId) ?? ws.accounts[0] ?? null;
@@ -362,6 +378,16 @@ export function App() {
     setBootError(null);
     setBootErrorCode(null);
     try {
+      if (bridge.remoteAuth) {
+        const authStatus = await bridge.remoteAuth.status();
+        if (!authStatus.authenticated) {
+          setNodeId(null);
+          setNodeStatus(null);
+          setSpaces([]);
+          setBootState("auth_required");
+          return;
+        }
+      }
       await bridge.init();
       const dir = await bridge.defaultRootDir();
       setRootDir(dir);
@@ -372,6 +398,13 @@ export function App() {
       ).result;
       await applyWorkspaceSnapshot(ws);
     } catch (err) {
+      if (err instanceof HostClientError && err.code === "SessionInvalidated" && bridge.remoteAuth) {
+        setNodeId(null);
+        setNodeStatus(null);
+        setSpaces([]);
+        setBootState("auth_required");
+        return;
+      }
       if (err instanceof HostClientError) {
         setBootErrorCode(err.code);
         setBootError(
@@ -385,6 +418,7 @@ export function App() {
   };
 
   const handleUpdatePreferences = async (next: ClientPreferences): Promise<ClientPreferences> => {
+    const prev = preferences();
     setPreferences(next);
     try {
       const saved = (
@@ -395,19 +429,20 @@ export function App() {
       ).result;
       setPreferences(saved);
       return saved;
-    } catch {
-      return next;
+    } catch (err) {
+      setPreferences(prev);
+      throw err;
     }
   };
 
   const handleToggleTheme = () => {
     const nextMode = isDark() ? "light" : "dark";
-    void handleUpdatePreferences({ ...preferences(), themeMode: nextMode });
+    void handleUpdatePreferences({ ...preferences(), themeMode: nextMode }).catch(() => {});
   };
 
   const handleToggleLocale = () => {
     const nextLocale = resolvedLocale() === "zh" ? "enUs" : "zhCn";
-    void handleUpdatePreferences({ ...preferences(), locale: nextLocale });
+    void handleUpdatePreferences({ ...preferences(), locale: nextLocale }).catch(() => {});
   };
 
   const handleSwitchAccount = async (accountId: string) => {
@@ -570,6 +605,12 @@ export function App() {
     const unsubVersion = bridge.onVersionMismatch?.(() => {
       setUpdateAvailable(true);
     });
+    const unsubUnauthorized = bridge.remoteAuth?.onUnauthorized(() => {
+      setNodeId(null);
+      setNodeStatus(null);
+      setSpaces([]);
+      setBootState("auth_required");
+    });
 
     let unsubNativeSafeMode: (() => void) | null = null;
     if (bridge.kind === "tauri" && bridge.onNativeSafeMode) {
@@ -623,6 +664,7 @@ export function App() {
       mediaQuery?.removeEventListener("change", onSchemeChange);
       window.removeEventListener("resize", onResize);
       unsubVersion?.();
+      unsubUnauthorized?.();
       pwaHandle?.dispose();
       unsubNativeSafeMode?.();
     });
@@ -699,6 +741,16 @@ export function App() {
           <img src="/favicon.svg" alt="" class="w-10 h-10 animate-pulse" />
           <p class="text-sm font-medium">{messages().bootLoading}</p>
         </div>
+      </Show>
+
+      <Show when={bootState() === "auth_required" && bridge.remoteAuth}>
+        {(remoteAuth) => (
+          <RemoteAuthScreen
+            remoteAuth={remoteAuth()}
+            messages={messages()}
+            onAuthenticated={() => void bootWorkspace()}
+          />
+        )}
       </Show>
 
       <Show when={bootState() === "error"}>
