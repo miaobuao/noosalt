@@ -89,6 +89,29 @@ export function mergeProguardRules(existingContent, trackedRules) {
   return trimmed.length > 0 ? `${trimmed}\n\n${block}` : block;
 }
 
+export function patchAndroidManifestSource(src) {
+  const appTagRe = /<application\b([^>]*)>/;
+  const match = src.match(appTagRe);
+  if (!match) {
+    throw new Error("Unable to patch AndroidManifest.xml: missing <application> tag.");
+  }
+  let attrs = match[1];
+  if (/\bandroid:allowBackup\s*=/.test(attrs)) {
+    attrs = attrs.replace(/\bandroid:allowBackup\s*=\s*"[^"]*"/, 'android:allowBackup="false"');
+  } else {
+    attrs = `${attrs} android:allowBackup="false"`;
+  }
+  if (/\bandroid:fullBackupContent\s*=/.test(attrs)) {
+    attrs = attrs.replace(
+      /\bandroid:fullBackupContent\s*=\s*"[^"]*"/,
+      'android:fullBackupContent="false"',
+    );
+  } else {
+    attrs = `${attrs} android:fullBackupContent="false"`;
+  }
+  return src.replace(appTagRe, `<application${attrs}>`);
+}
+
 export function prepareAndroidProject({
   tauriDir = DEFAULT_TAURI_DIR,
   logger = (line) => process.stdout.write(`${line}\n`),
@@ -142,10 +165,22 @@ export function prepareAndroidProject({
     logger(`patched ${path.relative(tauriDir, mainActivityPath)}`);
   }
 
+  // 4. Patch AndroidManifest.xml to disable Android Auto Backup for encrypted device-bound stores
+  const manifestPath = path.join(appDir, "src", "main", "AndroidManifest.xml");
+  if (fs.existsSync(manifestPath)) {
+    const beforeManifest = fs.readFileSync(manifestPath, "utf8");
+    const afterManifest = patchAndroidManifestSource(beforeManifest);
+    if (afterManifest !== beforeManifest) {
+      fs.writeFileSync(manifestPath, afterManifest, "utf8");
+      logger(`patched ${path.relative(tauriDir, manifestPath)}`);
+    }
+  }
+
   return {
     helperPath: helperDst,
     proguardPath: proguardDst,
     mainActivityPath,
+    manifestPath,
   };
 }
 

@@ -136,6 +136,8 @@ impl SqliteRawStore {
         let dir = dir_path.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)
             .map_err(|e| HalError::Store(format!("create store dir: {e}")))?;
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        exclude_dir_from_apple_backup(&dir);
         let lock = ExclusiveDirLock::acquire(&dir.join("substrate.lock"))?;
         let db_path = dir.join("substrate.sqlite3");
         let mut wal_os = db_path.as_os_str().to_os_string();
@@ -204,6 +206,22 @@ impl SqliteRawStore {
             blobs: BlobBacking::Memory(Mutex::new(BTreeMap::new())),
         })
     }
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn exclude_dir_from_apple_backup(dir: &Path) {
+    // Standard Apple bplist00 representation of `"com.apple.backupd"`, matching
+    // `NSURLIsExcludedFromBackupKey` so iCloud/TimeMachine backups never transfer an
+    // encrypted database without its hardware-bound Keychain master key.
+    const EXCLUDE_XATTR_NAME: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+    const EXCLUDE_XATTR_BPLIST: &[u8] =
+        b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+    let _ = rustix::fs::setxattr(
+        dir,
+        EXCLUDE_XATTR_NAME,
+        EXCLUDE_XATTR_BPLIST,
+        rustix::fs::XattrFlags::empty(),
+    );
 }
 
 #[cfg(unix)]
