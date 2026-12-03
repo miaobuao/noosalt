@@ -267,13 +267,6 @@ export const settingsZh: SettingsDict = {
   networkRelayErrorInvalid: "请输入有效的 http:// 或 https:// 中继地址。",
   networkRelayErrorDuplicate: "该中继地址已在列表中。",
   networkRelayErrorLimit: "最多可配置 16 个自定义中继服务器。",
-  networkAdvancedTitle: "高级配置",
-  networkAdvancedHint: "覆盖签名网络清单地址",
-  networkManifestUrlLabel: "签名网络清单地址",
-  networkManifestUrlHint:
-    "可选的 HTTPS 签名中继清单地址。留空则使用内置默认配置。",
-  networkManifestUrlPlaceholder: "https://example.com/network-manifest.json",
-  networkManifestClearAction: "恢复默认",
   networkSaveAction: "保存更改",
   networkSavingAction: "正在保存…",
   networkResetAction: "重置",

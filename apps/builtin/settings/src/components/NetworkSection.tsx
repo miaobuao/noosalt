@@ -8,7 +8,6 @@ import {
 import {
   AlertTriangleIcon,
   CheckIcon,
-  ChevronDownIcon,
   GlobeIcon,
   NsButton,
   NsSwitch,
@@ -71,11 +70,6 @@ function normalizeRelayUrlInput(raw: string): string | null {
   }
 }
 
-function normalizeManifestUrlDraft(raw: string): string | null {
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
 function networkPrefsEqual(a: HostNetworkPreferences, b: HostNetworkPreferences): boolean {
   if (a.useOfficialRelays !== b.useOfficialRelays) return false;
   if (a.enableLanDiscovery !== b.enableLanDiscovery) return false;
@@ -86,7 +80,6 @@ function networkPrefsEqual(a: HostNetworkPreferences, b: HostNetworkPreferences)
   ) {
     return false;
   }
-  if ((a.manifestUrl ?? null) !== (b.manifestUrl ?? null)) return false;
   if (a.customRelayUrls.length !== b.customRelayUrls.length) return false;
   for (let i = 0; i < a.customRelayUrls.length; i++) {
     if (a.customRelayUrls[i] !== b.customRelayUrls[i]) return false;
@@ -108,10 +101,8 @@ export function NetworkSection(props: NetworkSectionProps) {
   const [customRelayUrls, setCustomRelayUrls] = createSignal<string[]>([
     ...props.network.customRelayUrls,
   ]);
-  const [manifestUrlDraft, setManifestUrlDraft] = createSignal(props.network.manifestUrl ?? "");
   const [newRelayInput, setNewRelayInput] = createSignal("");
   const [relayInputError, setRelayInputError] = createSignal<string | null>(null);
-  const [advancedOpen, setAdvancedOpen] = createSignal(Boolean(props.network.manifestUrl));
   const [saving, setSaving] = createSignal(false);
   const [refreshing, setRefreshing] = createSignal(false);
   const [savedNotice, setSavedNotice] = createSignal(false);
@@ -129,7 +120,6 @@ export function NetworkSection(props: NetworkSectionProps) {
   const draft = createMemo<HostNetworkPreferences>(() => ({
     useOfficialRelays: useOfficialRelays(),
     customRelayUrls: customRelayUrls(),
-    manifestUrl: normalizeManifestUrlDraft(manifestUrlDraft()),
     enableLanDiscovery: enableLanDiscovery(),
     assistOfflineSync: assistOfflineSync(),
     offlineSyncCacheMb: offlineSyncCacheMb(),
@@ -150,8 +140,6 @@ export function NetworkSection(props: NetworkSectionProps) {
       setAssistOfflineSync(net.assistOfflineSync ?? false);
       setOfflineSyncCacheMb(net.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB);
       setCustomRelayUrls([...net.customRelayUrls]);
-      setManifestUrlDraft(net.manifestUrl ?? "");
-      if (net.manifestUrl) setAdvancedOpen(true);
     }
     lastSyncedNet = {
       ...net,
@@ -211,7 +199,6 @@ export function NetworkSection(props: NetworkSectionProps) {
     setAssistOfflineSync(net.assistOfflineSync ?? false);
     setOfflineSyncCacheMb(net.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB);
     setCustomRelayUrls([...net.customRelayUrls]);
-    setManifestUrlDraft(net.manifestUrl ?? "");
     setNewRelayInput("");
     setRelayInputError(null);
     setSaveError(null);
@@ -234,7 +221,6 @@ export function NetworkSection(props: NetworkSectionProps) {
       setAssistOfflineSync(saved.assistOfflineSync ?? false);
       setOfflineSyncCacheMb(saved.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB);
       setCustomRelayUrls([...saved.customRelayUrls]);
-      setManifestUrlDraft(saved.manifestUrl ?? "");
       setSavedNotice(true);
       if (savedTimer !== null) window.clearTimeout(savedTimer);
       savedTimer = window.setTimeout(() => {
@@ -246,8 +232,7 @@ export function NetworkSection(props: NetworkSectionProps) {
       if (
         isSpaceKernelError(err, "InvalidInput") &&
         !current.useOfficialRelays &&
-        current.customRelayUrls.length === 0 &&
-        !current.manifestUrl
+        current.customRelayUrls.length === 0
       ) {
         setSaveError(props.dict.networkSaveErrorRequireRelay);
       } else if (isSpaceKernelError(err, "InvalidInput")) {
@@ -526,75 +511,6 @@ export function NetworkSection(props: NetworkSectionProps) {
                 </div>
               )}
             </For>
-          </div>
-        </Show>
-      </div>
-
-      {/* Advanced: Signed Network Directory URL */}
-      <div class="overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
-        <button
-          type="button"
-          data-testid="network-advanced-toggle"
-          aria-expanded={advancedOpen()}
-          class="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-ui-surface-high/45"
-          onClick={() => setAdvancedOpen((v) => !v)}
-        >
-          <div class="min-w-0">
-            <div class="text-[0.8125rem] font-semibold text-ui-ink">
-              {props.dict.networkAdvancedTitle}
-            </div>
-            <div class="text-[0.72rem] text-ui-muted">
-              {props.dict.networkAdvancedHint}
-            </div>
-          </div>
-          <ChevronDownIcon
-            size={15}
-            class={cn(
-              "shrink-0 text-ui-muted transition-transform duration-150",
-              advancedOpen() && "rotate-180",
-            )}
-          />
-        </button>
-
-        <Show when={advancedOpen()}>
-          <div class="space-y-2 border-t border-ui-border/60 px-4 py-3.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <label
-                for="network-manifest-url"
-                class="text-[0.7813rem] font-medium text-ui-ink"
-              >
-                {props.dict.networkManifestUrlLabel}
-              </label>
-              <Show when={manifestUrlDraft().trim().length > 0}>
-                <button
-                  type="button"
-                  class="cursor-pointer text-[0.72rem] font-medium text-ui-primary hover:underline"
-                  onClick={() => {
-                    setManifestUrlDraft("");
-                    setSaveError(null);
-                    setSavedNotice(false);
-                  }}
-                >
-                  {props.dict.networkManifestClearAction}
-                </button>
-              </Show>
-            </div>
-            <input
-              id="network-manifest-url"
-              type="url"
-              data-testid="network-manifest-url-input"
-              value={manifestUrlDraft()}
-              placeholder={props.dict.networkManifestUrlPlaceholder}
-              onInput={(e) => {
-                setManifestUrlDraft(e.currentTarget.value);
-                setSaveError(null);
-                setSavedNotice(false);
-              }}
-              class="w-full rounded-ui-control border border-ui-border bg-ui-surface px-3 py-1.5 font-mono text-[0.7813rem] text-ui-ink placeholder:text-ui-muted/65 focus:border-ui-primary focus:outline-none"
-            />
-            <p class="text-[0.72rem] leading-relaxed text-ui-muted">
-              {props.dict.networkManifestUrlHint}
-            </p>
           </div>
         </Show>
       </div>

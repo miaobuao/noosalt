@@ -583,7 +583,6 @@ export interface HostDeviceSummary {
 export interface HostNetworkPreferences {
   useOfficialRelays: boolean;
   customRelayUrls: string[];
-  manifestUrl: string | null;
   enableLanDiscovery: boolean;
   assistOfflineSync: boolean;
   offlineSyncCacheMb: number;
@@ -592,7 +591,6 @@ export interface HostNetworkPreferences {
 export interface HostNetworkPreferencesPatch {
   useOfficialRelays?: boolean;
   customRelayUrls?: string[];
-  manifestUrl?: string | null;
   enableLanDiscovery?: boolean;
   assistOfflineSync?: boolean;
   offlineSyncCacheMb?: number;

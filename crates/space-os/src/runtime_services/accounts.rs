@@ -381,31 +381,6 @@ fn is_valid_relay_url_str(raw: &str) -> bool {
     !host_port.is_empty() && !host_port.starts_with(':')
 }
 
-fn is_valid_manifest_url_str(raw: &str) -> bool {
-    if raw.is_empty()
-        || raw.len() > MAX_NETWORK_URL_BYTES
-        || raw.trim() != raw
-        || !raw.bytes().all(|b| b > 0x20 && b < 0x7f)
-        || raw.contains('@')
-    {
-        return false;
-    }
-    if let Some(rest) = raw.strip_prefix("https://") {
-        let host_port = rest.split('/').next().unwrap_or("");
-        return !host_port.is_empty() && !host_port.starts_with(':');
-    }
-    if let Some(rest) = raw.strip_prefix("http://") {
-        let host_port = rest.split('/').next().unwrap_or("");
-        return host_port == "127.0.0.1"
-            || host_port.starts_with("127.0.0.1:")
-            || host_port == "localhost"
-            || host_port.starts_with("localhost:")
-            || host_port == "[::1]"
-            || host_port.starts_with("[::1]:");
-    }
-    false
-}
-
 pub(crate) fn validate_network_preferences(
     input: NetworkPreferences,
 ) -> Result<NetworkPreferences, ClientError> {
@@ -431,24 +406,8 @@ pub(crate) fn validate_network_preferences(
         }
     }
 
-    let manifest_url = match input.manifest_url {
-        Some(raw) => {
-            let trimmed = raw.trim().to_owned();
-            if trimmed.is_empty() {
-                None
-            } else if !is_valid_manifest_url_str(&trimmed) {
-                return Err(ClientError::invalid_input(format!(
-                    "invalid network manifest URL '{trimmed}'"
-                )));
-            } else {
-                Some(trimmed)
-            }
-        }
-        None => None,
-    };
-
     #[cfg(target_arch = "wasm32")]
-    if !input.use_official_relays && custom_relay_urls.is_empty() && manifest_url.is_none() {
+    if !input.use_official_relays && custom_relay_urls.is_empty() {
         return Err(ClientError::invalid_input(
             "Web runtime requires official relays or at least one custom relay URL",
         ));
@@ -477,7 +436,6 @@ pub(crate) fn validate_network_preferences(
     Ok(NetworkPreferences {
         use_official_relays: input.use_official_relays,
         custom_relay_urls,
-        manifest_url,
         enable_lan_discovery: input.enable_lan_discovery,
         assist_offline_sync,
         offline_sync_cache_mb,
@@ -486,20 +444,19 @@ pub(crate) fn validate_network_preferences(
 
 impl WireValue for NetworkPreferences {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(6);
+        encoder.array(5);
         encoder.boolean(self.use_official_relays);
         encoder.array(self.custom_relay_urls.len() as u64);
         for url in &self.custom_relay_urls {
             encoder.text(url);
         }
-        encode_opt_text(encoder, self.manifest_url.as_deref());
         encoder.boolean(self.enable_lan_discovery);
         encoder.boolean(self.assist_offline_sync);
         encoder.unsigned(u64::from(self.offline_sync_cache_mb));
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(6)?;
+        decoder.array(5)?;
         let use_official_relays = decoder.boolean()?;
         let url_len = decoder.bounded_array_len_max(MAX_CUSTOM_RELAY_URLS)?;
         let mut custom_relay_urls = Vec::with_capacity(url_len);
@@ -510,12 +467,6 @@ impl WireValue for NetworkPreferences {
                 return Err(DecodeError::InvalidValue);
             }
             custom_relay_urls.push(u);
-        }
-        let manifest_url = decode_opt_text(decoder, MAX_NETWORK_URL_BYTES)?;
-        if let Some(ref m) = manifest_url
-            && !is_valid_manifest_url_str(m)
-        {
-            return Err(DecodeError::InvalidValue);
         }
         let enable_lan_discovery = decoder.boolean()?;
         let assist_offline_sync = decoder.boolean()?;
@@ -529,7 +480,6 @@ impl WireValue for NetworkPreferences {
         Ok(Self {
             use_official_relays,
             custom_relay_urls,
-            manifest_url,
             enable_lan_discovery,
             assist_offline_sync,
             offline_sync_cache_mb,
@@ -1732,7 +1682,6 @@ mod tests {
                 network: NetworkPreferences {
                     use_official_relays: true,
                     custom_relay_urls: vec!["https://relay.example.com:8443".to_owned()],
-                    manifest_url: Some("https://manifest.example.com/net.json".to_owned()),
                     enable_lan_discovery: false,
                     assist_offline_sync: true,
                     offline_sync_cache_mb: 1024,

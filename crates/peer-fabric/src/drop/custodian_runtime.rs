@@ -428,7 +428,7 @@ impl crate::engine::FabricNode {
         self.blind_drop_mode_tx.subscribe()
     }
 
-    /// Replaces the configured stable BlindDrop anchor endpoints (e.g. from `NetworkManifest`).
+    /// Replaces the configured stable BlindDrop anchor endpoints.
     pub fn set_blind_anchors(&self, anchors: impl IntoIterator<Item = EndpointId>) {
         let local_ep = self.endpoint_id();
         if let Ok(mut st) = self.drop.lock() {
