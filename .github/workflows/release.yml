@@ -312,11 +312,27 @@ jobs:
           chmod +x "$OUT"
           ls -lh "$OUT"
 
-      - name: Upload Linux AppImage
+      - name: Build standalone Linux CLI binary (x86_64)
+        shell: bash
+        env:
+          BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build -p space-cli --release --locked
+          mkdir -p dist
+          OUT="dist/${BRAND_SLUG}-cli-${TAG}-linux-x86_64"
+          cp target/release/space-cli "$OUT"
+          chmod +x "$OUT"
+          ls -lh "$OUT"
+
+      - name: Upload Linux packages
         uses: actions/upload-artifact@v4
         with:
           name: pkg-linux-x86_64
-          path: dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-linux-x86_64.AppImage
+          path: |
+            dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-linux-x86_64.AppImage
+            dist/${{ needs.prepare.outputs.brand_slug }}-cli-${{ needs.prepare.outputs.tag }}-linux-x86_64
           retention-days: 1
 
   build-macos:
@@ -397,11 +413,31 @@ jobs:
             "$OUT"
           ls -lh "$OUT"
 
-      - name: Upload macOS DMG
+      - name: Build standalone macOS Universal CLI binary
+        shell: bash
+        env:
+          BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build -p space-cli --release --target aarch64-apple-darwin --locked
+          cargo build -p space-cli --release --target x86_64-apple-darwin --locked
+          mkdir -p dist
+          OUT="dist/${BRAND_SLUG}-cli-${TAG}-macos-universal"
+          lipo -create \
+            target/aarch64-apple-darwin/release/space-cli \
+            target/x86_64-apple-darwin/release/space-cli \
+            -output "$OUT"
+          chmod +x "$OUT"
+          ls -lh "$OUT"
+
+      - name: Upload macOS packages
         uses: actions/upload-artifact@v4
         with:
           name: pkg-macos-universal
-          path: dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-macos-universal.dmg
+          path: |
+            dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-macos-universal.dmg
+            dist/${{ needs.prepare.outputs.brand_slug }}-cli-${{ needs.prepare.outputs.tag }}-macos-universal
           retention-days: 1
 
   build-windows:
@@ -449,11 +485,14 @@ jobs:
             --version="${{ needs.prepare.outputs.version }}" \
             --build-number="${{ needs.prepare.outputs.build_number }}"
 
-      - name: Build Windows portable release executable
+      - name: Build Windows portable release executable and CLI
         shell: bash
-        run: cargo build -p space-host --release --features custom-protocol --locked
+        run: |
+          set -euo pipefail
+          cargo build -p space-host --release --features custom-protocol --locked
+          cargo build -p space-cli --release --locked
 
-      - name: Stage standalone portable Windows executable
+      - name: Stage standalone portable Windows executables
         shell: pwsh
         env:
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
@@ -464,11 +503,17 @@ jobs:
           Copy-Item -Force "target/release/space-host.exe" $out
           Get-Item $out | Format-List Name, Length
 
-      - name: Upload Windows portable executable
+          $cliOut = "dist/$($env:BRAND_SLUG)-cli-$($env:TAG)-windows-x86_64.exe"
+          Copy-Item -Force "target/release/space-cli.exe" $cliOut
+          Get-Item $cliOut | Format-List Name, Length
+
+      - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:
           name: pkg-windows-x86_64
-          path: dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-windows-x86_64.exe
+          path: |
+            dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-windows-x86_64.exe
+            dist/${{ needs.prepare.outputs.brand_slug }}-cli-${{ needs.prepare.outputs.tag }}-windows-x86_64.exe
           retention-days: 1
 
   build-android:
