@@ -70,9 +70,11 @@ function spaceMonogram(name: string): string {
   return trimmed.length > 0 ? trimmed.slice(0, 1).toUpperCase() : "S";
 }
 
-function isLaunchableSpaceApp(_pkg: PackageSummary, _space: SpaceStatusSummary): boolean {
-  // All apps are unified top-level apps without per-Space scope duplication.
-  return false;
+function isCustomSpacePackage(pkg: PackageSummary, space: SpaceStatusSummary): boolean {
+  return Boolean(
+    pkg.sourceSpaceHex &&
+      pkg.sourceSpaceHex.toLowerCase() === space.spaceHex.toLowerCase(),
+  );
 }
 
 /**
@@ -169,16 +171,26 @@ export function AppDrawer(props: AppDrawerProps) {
       const seen = new Set<string>();
       const rawApps: PackageSummary[] = [];
       for (const pkg of props.spaceAppsByDomain[space.spaceHex] ?? []) {
-        if (!isLaunchableSpaceApp(pkg, space) || seen.has(pkg.appId)) continue;
+        if (!isCustomSpacePackage(pkg, space) || seen.has(pkg.appId)) continue;
         seen.add(pkg.appId);
         rawApps.push(pkg);
       }
-      if (rawApps.length > 0) {
-        out.push({ space, apps: rawApps, index });
-      }
+      out.push({ space, apps: rawApps, index });
     });
     return out;
   });
+
+  const quickSpaceLaunchApps = createMemo(() => {
+    const byId = new Map(props.globalApps.map((a) => [a.appId, a]));
+    const files = byId.get("sys.files") ?? null;
+    const chat = byId.get("sys.chat") ?? null;
+    const members = byId.get("sys.members") ?? null;
+    return { files, chat, members };
+  });
+
+  const hasAnyCustomSpaceApps = createMemo(() =>
+    spacesWithScopedApps().some((e) => e.apps.length > 0),
+  );
 
   const filteredSpaceSections = createMemo(() => {
     const filter = contextFilter();
@@ -188,18 +200,28 @@ export function AppDrawer(props: AppDrawerProps) {
     for (const entry of spacesWithScopedApps()) {
       const { space, apps: rawApps, index } = entry;
       if (filter !== "all" && filter !== space.spaceHex) continue;
-      const apps = q
-        ? rawApps.filter(
-            (app) =>
-              matchFuzzyFields(q, [
-                ...allLocalizedTextValues(app.name).map((text) => ({ text, weight: 20 })),
-                { text: space.name, weight: 12 },
-                { text: app.appId, weight: 4 },
-              ]) !== null,
-          )
-        : rawApps;
-      if (apps.length > 0) {
-        out.push({ space, apps, index });
+      if (!q) {
+        if (rawApps.length > 0) {
+          out.push({ space, apps: rawApps, index });
+        }
+        continue;
+      }
+      const spaceMatched =
+        matchFuzzyFields(q, [
+          { text: space.name, weight: 20 },
+          { text: space.isPersonal ? props.dict.personalBadge : props.dict.sharedBadge, weight: 6 },
+          { text: props.dict.spaces, weight: 2 },
+        ]) !== null;
+      const matchedApps = rawApps.filter(
+        (app) =>
+          matchFuzzyFields(q, [
+            ...allLocalizedTextValues(app.name).map((text) => ({ text, weight: 20 })),
+            { text: space.name, weight: 12 },
+            { text: app.appId, weight: 4 },
+          ]) !== null,
+      );
+      if (spaceMatched || matchedApps.length > 0) {
+        out.push({ space, apps: spaceMatched ? rawApps : matchedApps, index });
       }
     }
     return out;
@@ -224,7 +246,7 @@ export function AppDrawer(props: AppDrawerProps) {
   const hasAnyResults = createMemo(
     () =>
       filteredGlobalApps().length > 0 ||
-      filteredSpaceSections().some((s) => s.apps.length > 0),
+      filteredSpaceSections().length > 0,
   );
 
   function renderTrustPill(space: SpaceStatusSummary) {
@@ -365,7 +387,7 @@ export function AppDrawer(props: AppDrawerProps) {
           </Show>
         </div>
 
-        <Show when={spacesWithScopedApps().length > 0}>
+        <Show when={hasAnyCustomSpaceApps()}>
           <div
             role="tablist"
             aria-label={props.dict.spaces}
@@ -401,7 +423,7 @@ export function AppDrawer(props: AppDrawerProps) {
             >
               {props.dict.systemGlobalGroup}
             </button>
-            <For each={spacesWithScopedApps()}>
+            <For each={spacesWithScopedApps().filter((e) => e.apps.length > 0)}>
               {({ space }) => (
                 <button
                   type="button"
@@ -621,10 +643,41 @@ export function AppDrawer(props: AppDrawerProps) {
                 </Show>
 
                 <Show when={expanded()}>
-                  <div class="ns-anim-slide-down grid grid-cols-2 gap-1.5 min-[260px]:grid-cols-3 min-[340px]:grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7">
-                    <For each={section.apps}>
-                      {(app) => renderAppTile(app, section.space)}
-                    </For>
+                  <div class="ns-anim-slide-down space-y-2">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <For
+                        each={[
+                          quickSpaceLaunchApps().files,
+                          quickSpaceLaunchApps().chat,
+                          section.space.isPersonal ? null : quickSpaceLaunchApps().members,
+                        ].filter((a): a is PackageSummary => a !== null)}
+                      >
+                        {(app) => (
+                          <button
+                            type="button"
+                            data-testid={`drawer-space-open-${section.space.spaceHex.slice(0, 8)}-${app.appId}`}
+                            class="inline-flex items-center gap-1.5 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-low)] px-2.5 py-1.5 text-[0.7188rem] font-medium text-[var(--ui-ink)] transition-colors hover:bg-[var(--ui-surface-high)]"
+                            onClick={(e) => {
+                              props.onLaunchApp(app.appId, section.space.spaceHex, {
+                                split: e.metaKey || e.ctrlKey,
+                                originRect: rectFromEl(e.currentTarget),
+                              });
+                              props.onClose?.();
+                            }}
+                          >
+                            <AppIcon appId={app.appId} iconDataUrl={app.iconDataUrl} size={15} />
+                            <span>{resolveLocalizedText(app.name, locale(), app.appId)}</span>
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                    <Show when={section.apps.length > 0}>
+                      <div class="grid grid-cols-2 gap-1.5 min-[260px]:grid-cols-3 min-[340px]:grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7">
+                        <For each={section.apps}>
+                          {(app) => renderAppTile(app, section.space)}
+                        </For>
+                      </div>
+                    </Show>
                   </div>
                 </Show>
               </section>

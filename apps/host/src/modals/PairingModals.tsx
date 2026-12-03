@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { Check, Copy, Trash2 } from "lucide-solid";
+import { Check, Copy, QrCode, Trash2 } from "lucide-solid";
 import type { HostMessageDict } from "../i18n/en.ts";
 import type {
   ApproverPairingInfo,
@@ -7,7 +7,22 @@ import type {
   HostBridge,
   PairingOfferInfo,
 } from "../transport/types.ts";
+import { QrCodeSvg } from "./QrScannerDialog.tsx";
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
+
+function detectLocalDeviceHint(): string {
+  if (typeof navigator === "undefined") return "";
+  const ua = navigator.userAgent || "";
+  const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  let os = "";
+  if (/Mac OS X|Macintosh/i.test(ua)) os = "macOS";
+  else if (/Windows/i.test(ua)) os = "Windows";
+  else if (/Android/i.test(ua)) os = "Android";
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = "iOS";
+  else if (/Linux/i.test(ua)) os = "Linux";
+  const runtime = isTauri ? "Desktop" : "Web";
+  return os ? `${os} · ${runtime}` : runtime;
+}
 
 function formatGroupedHex(hex: string): string {
   const clean = hex.trim().toLowerCase();
@@ -49,6 +64,8 @@ export function DevicesPairingDialog(props: DevicesPairingDialogProps) {
   const [tab, setTab] = createSignal<"pairing" | "devices">("pairing");
   const [offer, setOffer] = createSignal<PairingOfferInfo | null>(null);
   const [offerCopied, setOfferCopied] = createSignal(false);
+  const [showOfferQr, setShowOfferQr] = createSignal(true);
+  const localDeviceHint = detectLocalDeviceHint();
   const [pairings, setPairings] = createSignal<ApproverPairingInfo[]>([]);
   const [devices, setDevices] = createSignal<DeviceInfo[]>([]);
   const [assistCode, setAssistCode] = createSignal<string | null>(null);
@@ -261,26 +278,46 @@ export function DevicesPairingDialog(props: DevicesPairingDialogProps) {
                       <span class="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--ui-muted)" }}>
                         {props.messages.pairingOfferLabel}
                       </span>
-                      <button
-                        type="button"
-                        class="inline-flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium border cursor-pointer"
-                        style={{
-                          "border-color": "var(--ui-border)",
-                          background: "var(--ui-surface)",
-                          color: "var(--ui-ink)",
-                        }}
-                        onClick={async () => {
-                          await copyText(o().bundleHex);
-                          setOfferCopied(true);
-                          window.setTimeout(() => setOfferCopied(false), 1800);
-                        }}
-                      >
-                        <Show when={offerCopied()} fallback={<Copy size={13} />}>
-                          <Check size={13} />
-                        </Show>
-                        <span>{offerCopied() ? props.messages.copied : props.messages.copy}</span>
-                      </button>
+                      <div class="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-xs font-medium border cursor-pointer"
+                          style={{
+                            "border-color": "var(--ui-border)",
+                            background: "var(--ui-surface)",
+                            color: "var(--ui-ink)",
+                          }}
+                          onClick={() => setShowOfferQr((v) => !v)}
+                        >
+                          <QrCode size={13} />
+                          <span>{showOfferQr() ? props.messages.qrHideCode : props.messages.qrShowCode}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-1.5 px-3 h-7 rounded-lg text-xs font-medium border cursor-pointer"
+                          style={{
+                            "border-color": "var(--ui-border)",
+                            background: "var(--ui-surface)",
+                            color: "var(--ui-ink)",
+                          }}
+                          onClick={async () => {
+                            await copyText(o().bundleHex);
+                            setOfferCopied(true);
+                            window.setTimeout(() => setOfferCopied(false), 1800);
+                          }}
+                        >
+                          <Show when={offerCopied()} fallback={<Copy size={13} />}>
+                            <Check size={13} />
+                          </Show>
+                          <span>{offerCopied() ? props.messages.copied : props.messages.copy}</span>
+                        </button>
+                      </div>
                     </div>
+                    <Show when={showOfferQr()}>
+                      <div class="flex justify-center py-1.5">
+                        <QrCodeSvg value={o().bundleHex} size={184} label={props.messages.pairingOfferLabel} />
+                      </div>
+                    </Show>
                     <pre class="host-mono text-xs whitespace-pre-wrap break-all select-all">
                       {o().bundleHex}
                     </pre>
@@ -454,6 +491,11 @@ export function DevicesPairingDialog(props: DevicesPairingDialogProps) {
                       >
                         <div class="min-w-0 space-y-1">
                           <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-xs font-semibold" style={{ color: "var(--ui-ink)" }}>
+                              {dev.isLocal
+                                ? `${props.messages.deviceLabelLocal}${localDeviceHint ? ` (${localDeviceHint})` : ""}`
+                                : `${props.messages.deviceLabelPeer} #${dev.deviceHex.slice(0, 6)}`}
+                            </span>
                             <Show when={dev.isLocal}>
                               <span
                                 class="px-2 py-0.5 rounded-full text-[11px] font-semibold"

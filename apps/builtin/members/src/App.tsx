@@ -912,17 +912,35 @@ export function App() {
                           </Show>
                         </div>
                       </div>
-                      <Show when={g.lifecycle !== "revoked"}>
-                        <NsButton
-                          variant="text"
-                          disabled={revokingId() === g.grantIdHex}
-                          onClick={() => {
-                            revokeGrant(g.grantIdHex).catch(() => {});
-                          }}
-                        >
-                          {dict().revoke}
-                        </NsButton>
-                      </Show>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <Show when={g.lifecycle === "active" && g.canShowCode}>
+                          <NsButton
+                            variant="tonal"
+                            size="sm"
+                            data-testid={`show-invite-code-${g.grantIdHex.slice(0, 8)}`}
+                            onClick={() => {
+                              const sp = activeSpace();
+                              if (!sp) return;
+                              void spacekernel.members
+                                .showInviteCode(g.grantIdHex, { spaceHex: sp.spaceHex })
+                                .catch(() => {});
+                            }}
+                          >
+                            {dict().showInviteCode}
+                          </NsButton>
+                        </Show>
+                        <Show when={g.lifecycle !== "revoked"}>
+                          <NsButton
+                            variant="text"
+                            disabled={revokingId() === g.grantIdHex}
+                            onClick={() => {
+                              revokeGrant(g.grantIdHex).catch(() => {});
+                            }}
+                          >
+                            {dict().revoke}
+                          </NsButton>
+                        </Show>
+                      </div>
                     </div>
                   )}
                 </For>

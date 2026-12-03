@@ -341,7 +341,24 @@ export class WebHostHttpProxy {
           }
         }
 
-        const resp = await fetch(canonical.href, init);
+        const resp = await fetch(canonical.href, init).catch((fetchErr: unknown) => {
+          if (active.aborted) throw fetchErr;
+          const baseMsg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+          const pageProto =
+            typeof window !== "undefined" ? window.location.protocol.toLowerCase() : "";
+          let hint: string;
+          if (pageProto === "https:" && canonical.protocol === "http:") {
+            hint =
+              "Browser blocked mixed-content HTTP request from an HTTPS page. Use an HTTPS endpoint or the desktop app.";
+          } else if (isLoopbackOrUnspecifiedHostLiteral(canonical.hostname)) {
+            hint =
+              "Local endpoint unreachable or blocked by browser CORS / Private Network Access. Enable CORS on the local server or use the desktop app.";
+          } else {
+            hint =
+              "Browser blocked or could not complete the request (often due to remote CORS headers, a disallowed HTTP redirect, TLS error, or being offline). Use a CORS-enabled endpoint or the desktop app.";
+          }
+          throw new HostClientError("NetworkError", `${baseMsg}. ${hint}`);
+        });
         if (active.aborted) return;
 
         args.onMeta(resp.status, resp.headers.get("content-type") ?? "");

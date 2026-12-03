@@ -50,17 +50,25 @@ test("Chat microphone least-privilege, WAV recording, AudioCard, reactions, and 
     (await chatIframeEl.getAttribute("sandbox")) === "allow-scripts",
     "Chat sys-app iframe must stay sandboxed with allow-scripts only",
   );
+  const parseAllowTokens = (raw) =>
+    String(raw ?? "")
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const chatAllowAttr = await chatIframeEl.getAttribute("allow");
+  const chatAllowTokens = parseAllowTokens(chatAllowAttr);
   assert(
-    (await chatIframeEl.getAttribute("allow")) === "microphone 'none'",
-    `All sandboxed guest iframes must deny direct microphone access (host-mediated only), got: ${await chatIframeEl.getAttribute("allow")}`,
+    chatAllowTokens.includes("microphone 'none'") && chatAllowTokens.includes("camera 'none'"),
+    `All sandboxed guest iframes must deny direct microphone/camera access (host-mediated only), got: ${chatAllowAttr}`,
   );
   const filesAllowAttr = await page
     .locator('iframe[data-role="window"][data-app-id="sys.files"]')
     .first()
     .getAttribute("allow");
+  const filesAllowTokens = parseAllowTokens(filesAllowAttr);
   assert(
-    filesAllowAttr === "microphone 'none'",
-    `Files sys-app iframe without media@1:microphone must deny microphone, got: ${filesAllowAttr}`,
+    filesAllowTokens.includes("microphone 'none'") && filesAllowTokens.includes("camera 'none'"),
+    `Files sys-app iframe without media@1:microphone must deny microphone/camera, got: ${filesAllowAttr}`,
   );
   assert(
     sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.chat/assets/main.js")),

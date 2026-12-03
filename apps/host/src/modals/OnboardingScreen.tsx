@@ -1,5 +1,6 @@
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
+  Camera,
   Eye,
   EyeOff,
   FileUp,
@@ -14,6 +15,7 @@ import {
   Users,
 } from "lucide-solid";
 import type { HostMessageDict } from "../i18n/en.ts";
+import { isCameraQrScanSupported, QrScannerDialog } from "./QrScannerDialog.tsx";
 import {
   type AccountSessionInfo,
   type BundlePreview,
@@ -55,6 +57,7 @@ export function OnboardingScreen(props: OnboardingScreenProps) {
 
   // Pair device state
   const [pairingBundle, setPairingBundle] = createSignal("");
+  const [qrScanOpen, setQrScanOpen] = createSignal(false);
   const [pairingPreview, setPairingPreview] = createSignal<BundlePreview | null>(null);
   const [enrolleeStatus, setEnrolleeStatus] = createSignal<EnrolleePairingInfo | null>(null);
   const [pairingPending, setPairingPending] = createSignal(false);
@@ -245,6 +248,19 @@ export function OnboardingScreen(props: OnboardingScreenProps) {
 
   const isPlaintextCard = () => cardPreview()?.isEncrypted === false;
   const isStandaloneRecover = () => assistBundle().trim().length === 0;
+
+  const recoverValidationHint = (): string | null => {
+    const hasCard = cardFileBytes() !== null || cardArmorInput().trim().length > 0;
+    if (!hasCard) return props.messages.recoverValidationNoCard;
+    if (findDuplicateAccount(cardPreview()?.userHex)) return null;
+    if (!isPlaintextCard() && recoverPassword().length === 0) {
+      return props.messages.recoverValidationNoPassword;
+    }
+    if (isStandaloneRecover() && !standaloneConfirmed()) {
+      return props.messages.recoverValidationConfirmStandalone;
+    }
+    return null;
+  };
 
   const canSubmitRecover = () => {
     if (busy()) return false;
@@ -578,7 +594,25 @@ export function OnboardingScreen(props: OnboardingScreenProps) {
                     {props.messages.joinDesc}
                   </p>
                   <label class="block space-y-1.5">
-                    <span class="text-sm font-medium">{props.messages.pairingBundleLabel}</span>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-sm font-medium">{props.messages.pairingBundleLabel}</span>
+                      <Show when={isCameraQrScanSupported()}>
+                        <button
+                          type="button"
+                          data-testid="pairing-scan-qr-btn"
+                          class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-xs font-medium border cursor-pointer"
+                          style={{
+                            "border-color": "var(--ui-border)",
+                            background: "var(--ui-surface-low)",
+                            color: "var(--ui-ink)",
+                          }}
+                          onClick={() => setQrScanOpen(true)}
+                        >
+                          <Camera size={13} />
+                          <span>{props.messages.qrScanAction}</span>
+                        </button>
+                      </Show>
+                    </div>
                     <textarea
                       rows={4}
                       aria-label={props.messages.pairingBundleLabel}
@@ -849,6 +883,17 @@ export function OnboardingScreen(props: OnboardingScreenProps) {
                     {errorText()}
                   </div>
                 </Show>
+                <Show when={!canSubmitRecover() && !busy() && recoverValidationHint()}>
+                  {(hint) => (
+                    <p
+                      data-testid="recover-validation-hint"
+                      class="text-xs leading-relaxed m-0"
+                      style={{ color: "var(--ui-muted)" }}
+                    >
+                      {hint()}
+                    </p>
+                  )}
+                </Show>
                 <button
                   type="submit"
                   data-testid="recover-submit-btn"
@@ -866,6 +911,15 @@ export function OnboardingScreen(props: OnboardingScreenProps) {
           </div>
         </div>
       </main>
+      <QrScannerDialog
+        open={qrScanOpen()}
+        messages={props.messages}
+        onDetected={(raw) => {
+          setPairingBundle(raw);
+          setQrScanOpen(false);
+        }}
+        onClose={() => setQrScanOpen(false)}
+      />
     </div>
   );
 }

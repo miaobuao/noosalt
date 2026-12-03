@@ -108,6 +108,7 @@ export interface TrustedInviteRequest {
   requestedRole: GrantableRoleKind;
   audience: InviteAudience;
   expiresAtUnixSecs?: number | null;
+  existingInvitation?: CreatedInvitation | null;
   onConfirm: (
     role: GrantableRoleKind,
     audience: InviteAudience,
@@ -130,6 +131,13 @@ export interface GovernanceConfirmRequest {
   role?: GrantableRoleKind;
 }
 
+export interface ExternalUrlConfirmRequest {
+  appName: string;
+  url: string;
+  displayHost: string;
+  protocol: "http:" | "https:" | "mailto:";
+}
+
 export interface HostUiModalsDelegate {
   requestPermissionPrompt(req: PermissionPromptRequest): Promise<PermissionPromptResult>;
   confirmHostPermissionChange(req: HostPermissionConfirmRequest): Promise<boolean>;
@@ -138,5 +146,6 @@ export interface HostUiModalsDelegate {
   showOpenWithChooser(resolution: OpenResolutionInfo): Promise<OpenWithChoice | null>;
   showTrustedInvite(req: TrustedInviteRequest): Promise<TrustedInviteResult | null>;
   confirmGovernanceAction(req: GovernanceConfirmRequest): Promise<boolean>;
+  confirmExternalUrl(req: ExternalUrlConfirmRequest): Promise<boolean>;
   openSecurityAction(action: string, spaceHex?: string): Promise<void>;
 }

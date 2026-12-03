@@ -7,10 +7,12 @@ import {
   RenameAccountDialog,
 } from "./modals/AccountModals.tsx";
 import {
+  ExternalUrlConfirmDialog,
   GovernanceConfirmDialog,
   TrustedInviteDialog,
 } from "./modals/InviteAndGovernanceModals.tsx";
 import type {
+  ExternalUrlConfirmRequest,
   GovernanceConfirmRequest,
   HostPermissionConfirmRequest,
   HostUiModalsDelegate,
@@ -50,6 +52,7 @@ import {
   runDesktopIsolationSelftest,
 } from "./selftest/desktopSelftest.ts";
 import { HostStage } from "./stage/HostStage.tsx";
+import { clearCachedInviteBundlesForNode } from "./stage/rpcDispatcher.ts";
 import {
   applyTokensToDocument,
   buildDesignTokens,
@@ -141,6 +144,8 @@ export function App() {
   );
   const [bootErrorCode, setBootErrorCode] = createSignal<ClientErrorCode | null>(null);
   const [bootError, setBootError] = createSignal<string | null>(null);
+  const [handoverTakenAway, setHandoverTakenAway] = createSignal(false);
+  const [takingOver, setTakingOver] = createSignal(false);
   const [rootDir, setRootDir] = createSignal("web-default");
   const [workspace, setWorkspace] = createSignal<AccountsWorkspace | null>(null);
   const [nodeId, setNodeId] = createSignal<number | null>(null);
@@ -191,6 +196,10 @@ export function App() {
     request: GovernanceConfirmRequest;
     resolve: (ok: boolean) => void;
   } | null>(null);
+  const [externalUrlConfirm, setExternalUrlConfirm] = createSignal<{
+    request: ExternalUrlConfirmRequest;
+    resolve: (ok: boolean) => void;
+  } | null>(null);
 
   // Security action dialogs
   const [createSpaceOpen, setCreateSpaceOpen] = createSignal(false);
@@ -212,6 +221,14 @@ export function App() {
 
   const resolvedLocale = createMemo(() => resolveLocale(preferences().locale));
   const messages = createMemo(() => getMessages(resolvedLocale()));
+
+  createEffect(() => {
+    const lang = resolvedLocale() === "zh" ? "zh-CN" : "en";
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = lang;
+      document.title = messages().appTitle;
+    }
+  });
 
   const effectiveUiScale = createMemo(() =>
     resolveEffectiveUiScale(
@@ -268,6 +285,7 @@ export function App() {
       openWithPrompt() !== null ||
       invitePrompt() !== null ||
       govConfirm() !== null ||
+      externalUrlConfirm() !== null ||
       createSpaceOpen() ||
       joinSpaceOpen() ||
       removeSpaceTarget() !== null ||
@@ -369,10 +387,78 @@ export function App() {
     }
   };
 
+  // Web multi-tab clean lock handover via BroadcastChannel (strictly user-triggered from Tab B)
+  createEffect(() => {
+    if (bridge.kind !== "web" || typeof BroadcastChannel === "undefined") return;
+    const dir = rootDir();
+    if (!dir) return;
+    const channel = new BroadcastChannel(`spacekernel-tab-lock:${dir}`);
+    channel.onmessage = (ev: MessageEvent<unknown>) => {
+      const data = ev.data as { kind?: string; requestId?: string } | null;
+      if (!data || data.kind !== "takeover-request" || !data.requestId) return;
+      const activeId = nodeId();
+      if (activeId === null && bootState() !== "ready") return;
+      const reqId = data.requestId;
+      void (async () => {
+        try {
+          if (activeId !== null) {
+            await bridge.invoke("close_node", { nodeId: activeId }).catch(() => {});
+          }
+        } finally {
+          bridge.releaseForHandover?.();
+          setNodeId(null);
+          setNodeStatus(null);
+          setSpaces([]);
+          setHandoverTakenAway(true);
+          setBootErrorCode("StorageBusy");
+          setBootError(messages().storageMovedMessage);
+          setBootState("error");
+          channel.postMessage({ kind: "takeover-released", requestId: reqId });
+        }
+      })();
+    };
+    onCleanup(() => {
+      channel.close();
+    });
+  });
+
+  const handleTakeoverHere = async () => {
+    if (takingOver() || bridge.kind !== "web") return;
+    setTakingOver(true);
+    setHandoverTakenAway(false);
+    try {
+      if (typeof BroadcastChannel !== "undefined") {
+        const dir = rootDir();
+        const requestId = `takeover-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const channel = new BroadcastChannel(`spacekernel-tab-lock:${dir}`);
+        try {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(resolve, 2500);
+            channel.onmessage = (ev: MessageEvent<unknown>) => {
+              const data = ev.data as { kind?: string; requestId?: string } | null;
+              if (data?.kind === "takeover-released" && data.requestId === requestId) {
+                window.clearTimeout(timer);
+                resolve();
+              }
+            };
+            channel.postMessage({ kind: "takeover-request", requestId });
+          });
+        } finally {
+          channel.close();
+        }
+      }
+      bridge.releaseForHandover?.();
+      await bootWorkspace();
+    } finally {
+      setTakingOver(false);
+    }
+  };
+
   const bootWorkspace = async () => {
     setBootState("loading");
     setBootError(null);
     setBootErrorCode(null);
+    setHandoverTakenAway(false);
     try {
       if (bridge.remoteAuth) {
         const authStatus = await bridge.remoteAuth.status();
@@ -442,6 +528,7 @@ export function App() {
   };
 
   const handleSwitchAccount = async (accountId: string) => {
+    clearCachedInviteBundlesForNode();
     await bridge.teardownForAccountSwitch?.().catch(() => {});
     setNodeId(null);
     await bridge.invoke<string>("set_active_account", {
@@ -457,6 +544,7 @@ export function App() {
   };
 
   const handleAddAccount = async () => {
+    clearCachedInviteBundlesForNode();
     await bridge.teardownForAccountSwitch?.().catch(() => {});
     setNodeId(null);
     const created = (
@@ -493,6 +581,7 @@ export function App() {
   const handleRemoveAccount = async (accountId: string) => {
     const wasActive = workspace()?.activeAccountId === accountId;
     if (wasActive) {
+      clearCachedInviteBundlesForNode();
       await bridge.teardownForAccountSwitch?.().catch(() => {});
       setNodeId(null);
     }
@@ -541,6 +630,10 @@ export function App() {
     confirmGovernanceAction: (request) =>
       new Promise((resolve) => {
         setGovConfirm({ request, resolve });
+      }),
+    confirmExternalUrl: (request) =>
+      new Promise((resolve) => {
+        setExternalUrlConfirm({ request, resolve });
       }),
     openSecurityAction: async (action, spaceHex) => {
       if (action === "safe_mode" || action === "session_rescue") {
@@ -768,8 +861,28 @@ export function App() {
           >
             <h1 class="text-lg font-semibold">{messages().bootErrorTitle}</h1>
             <p class="text-sm break-words" style={{ color: "var(--ui-error)" }}>
-              {bootErrorCode() === "StorageBusy" ? messages().storageBusyMessage : bootError()}
+              {bootErrorCode() === "StorageBusy"
+                ? handoverTakenAway()
+                  ? messages().storageMovedMessage
+                  : messages().storageBusyMessage
+                : bootError()}
             </p>
+            <Show
+              when={
+                bootErrorCode() === "KeyHostUnavailable" ||
+                (bootError() ?? "").includes("KeyHostUnavailable")
+              }
+            >
+              <p
+                class="text-xs leading-relaxed rounded-xl px-3.5 py-2.5"
+                style={{
+                  background: "var(--ui-surface-low)",
+                  color: "var(--ui-muted)",
+                }}
+              >
+                {messages().keyHostUnavailableHint}
+              </p>
+            </Show>
             <div class="flex flex-wrap justify-end gap-2.5">
               <Show when={(workspace()?.accounts.length ?? 0) > 1}>
                 <button
@@ -792,13 +905,36 @@ export function App() {
               >
                 {messages().openSafeMode}
               </button>
+              <Show when={bridge.kind === "web" && bootErrorCode() === "StorageBusy"}>
+                <button
+                  type="button"
+                  data-testid="storage-takeover-btn"
+                  disabled={takingOver()}
+                  class="px-4 h-9 rounded-xl text-sm font-semibold cursor-pointer disabled:opacity-50"
+                  style={{
+                    background: "var(--ui-primary)",
+                    color: "var(--ui-on-primary)",
+                  }}
+                  onClick={() => void handleTakeoverHere()}
+                >
+                  {takingOver() ? messages().storageTakingOver : messages().storageTakeoverAction}
+                </button>
+              </Show>
               <button
                 type="button"
-                class="px-4 h-9 rounded-xl text-sm font-semibold cursor-pointer"
-                style={{
-                  background: "var(--ui-primary)",
-                  color: "var(--ui-on-primary)",
-                }}
+                class={
+                  bridge.kind === "web" && bootErrorCode() === "StorageBusy"
+                    ? "px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
+                    : "px-4 h-9 rounded-xl text-sm font-semibold cursor-pointer"
+                }
+                style={
+                  bridge.kind === "web" && bootErrorCode() === "StorageBusy"
+                    ? { "border-color": "var(--ui-border)" }
+                    : {
+                        background: "var(--ui-primary)",
+                        color: "var(--ui-on-primary)",
+                      }
+                }
                 onClick={() => void bootWorkspace()}
               >
                 {messages().retry}
@@ -853,6 +989,22 @@ export function App() {
                 }}
               >
                 {lockedError()}
+              </p>
+            </Show>
+            <Show
+              when={
+                bridge.kind === "tauri" &&
+                (lockedError() ?? "").toLowerCase().includes("key")
+              }
+            >
+              <p
+                class="text-xs leading-relaxed rounded-xl px-3.5 py-2.5"
+                style={{
+                  background: "var(--ui-surface-low)",
+                  color: "var(--ui-muted)",
+                }}
+              >
+                {messages().keyHostUnavailableHint}
               </p>
             </Show>
             <div class="flex flex-wrap justify-end gap-2.5">
@@ -1089,6 +1241,17 @@ export function App() {
           const cur = govConfirm();
           if (!cur) return;
           setGovConfirm(null);
+          cur.resolve(ok);
+        }}
+      />
+
+      <ExternalUrlConfirmDialog
+        request={externalUrlConfirm()?.request ?? null}
+        messages={messages()}
+        onResolve={(ok) => {
+          const cur = externalUrlConfirm();
+          if (!cur) return;
+          setExternalUrlConfirm(null);
           cur.resolve(ok);
         }}
       />

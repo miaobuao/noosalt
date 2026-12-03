@@ -174,9 +174,13 @@ export const settingsEn = {
   storageSpaceEmpty: "No files stored in this Space yet.",
   storageAppDataDesc: "Private data, media, and cached attachments stored by apps",
   storageLocalCleanupHeading: "Local Cleanup",
-  storageClearLocalCacheTitle: "Clear Local Cache",
+  storageClearLocalCacheTitle: "Clear Local Cache (All Spaces)",
   storageClearLocalCacheDesc:
-    "Removes temporary data on this device only. Synced files stay intact.",
+    "Reclaims temporary cache blobs across all Spaces on this device. Synced files stay intact.",
+  storageCopyPath: "Copy path",
+  safeModeTitle: "Workspace Recovery Console",
+  safeModeHint: "Enter Safe Mode to inspect or repair local storage and launch a rescue session.",
+  safeModeAction: "Open Safe Mode",
   storageRemoveSpaceTitle: "Remove Space from This Device",
   storageRemoveSpaceDesc:
     "Deletes local copies on this device. Other members keep their copies.",

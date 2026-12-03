@@ -2669,13 +2669,17 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       },
     },
     sys: {
-      open: (path, opts) =>
-        call(
+      open: (target, opts) => {
+        if (typeof target === "object" && target !== null && typeof target.url === "string") {
+          return call("sys.open", { url: target.url }, undefined, opts);
+        }
+        return call(
           "sys.open",
-          { path, action: opts?.action, forceChooser: opts?.forceChooser },
+          { path: target, action: opts?.action, forceChooser: opts?.forceChooser },
           undefined,
           opts,
-        ),
+        );
+      },
       launchTarget: () => sessionMeta.launchTarget,
     },
     portal: {
@@ -3106,6 +3110,12 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           (opts ?? {}) as Record<string, unknown>,
         );
         return call("members.listGrants", rest, undefined, callOpts);
+      },
+      showInviteCode: (grantIdHex, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call("members.showInviteCode", { grantIdHex, ...rest }, undefined, callOpts);
       },
       revokeGrant: (grantIdHex, opts) => {
         const { rest, callOpts } = stripCallOptions(

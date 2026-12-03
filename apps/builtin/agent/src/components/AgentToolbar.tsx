@@ -507,7 +507,7 @@ export function AgentToolbar(props: { state: AgentStateContext }) {
             >
               <SearchIcon size={12} />
               <kbd class="hidden font-mono text-[0.625rem] leading-none text-ui-muted @[460px]:inline">
-                {`${MOD_KEY}K`}
+                {`${MOD_KEY}⇧K`}
               </kbd>
             </button>
           </NsTooltip>

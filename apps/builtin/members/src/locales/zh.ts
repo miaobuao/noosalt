@@ -29,6 +29,7 @@ export const membersZh: MembersDict = {
   createInvite: "生成邀请",
   grantsTitle: "已签发邀请",
   noGrants: "暂无已签发邀请。",
+  showInviteCode: "查看邀请码",
   revoke: "撤销",
   grantStatusActive: "有效",
   grantStatusRevoked: "已撤销",

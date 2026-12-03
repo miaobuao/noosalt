@@ -349,10 +349,18 @@ export function RecoveryExportModal(props: RecoveryExportModalProps) {
                     class="w-full h-10 px-3.5 rounded-xl border text-sm"
                     style={{
                       background: "var(--ui-surface-low)",
-                      "border-color": "var(--ui-border)",
+                      "border-color":
+                        confirmPassword().length > 0 && password() !== confirmPassword()
+                          ? "var(--ui-error)"
+                          : "var(--ui-border)",
                       color: "var(--ui-ink)",
                     }}
                   />
+                  <Show when={confirmPassword().length > 0 && password() !== confirmPassword()}>
+                    <p class="text-xs m-0" style={{ color: "var(--ui-error)" }}>
+                      {props.messages.passwordsMismatch}
+                    </p>
+                  </Show>
                 </label>
               </Show>
 
