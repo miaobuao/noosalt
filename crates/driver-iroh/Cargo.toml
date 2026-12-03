@@ -7,16 +7,23 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+ed25519-dalek.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 iroh.workspace = true
 iroh-gossip.workspace = true
 n0-future.workspace = true
 node-substrate.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "macros"] }
+url.workspace = true
+web-time.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["net"] }
+reqwest.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros"] }

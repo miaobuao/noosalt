@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use peer_fabric::{DeviceRef, FabricFacade};
 
 use crate::runtime_services::accounts::AccountBinding;
-use crate::runtime_services::driver::ShutdownHook;
+use crate::runtime_services::driver::{NetworkReconcileHook, ShutdownHook};
 use crate::runtime_services::error::ClientError;
+use crate::runtime_services::model::NetworkPreferences;
 use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
@@ -86,6 +87,7 @@ type NodeStreamingTuple = (
 struct NodeEntry {
     fabric: Arc<dyn FabricFacade>,
     shutdown: Mutex<Option<ShutdownHook>>,
+    reconcile_network: Option<NetworkReconcileHook>,
     vfs_apps: Arc<ProcessManager>,
     service_bus: Arc<ServiceBusState>,
     streaming: Arc<StreamingSessionRegistry>,
@@ -241,6 +243,37 @@ pub(crate) fn open_nodes_for_root(root_key: &str) -> Result<Vec<u64>, ClientErro
                 .then_some(*id)
         })
         .collect())
+}
+
+pub(crate) async fn reconcile_network_for_root(
+    root_key: &str,
+    prefs: &NetworkPreferences,
+) -> Result<(), ClientError> {
+    let hooks: Vec<NetworkReconcileHook> = {
+        let guard = nodes_map()
+            .lock()
+            .map_err(|_| ClientError::internal("node registry poisoned"))?;
+        guard
+            .values()
+            .filter_map(|entry| {
+                let matches = entry
+                    .account_binding
+                    .as_ref()
+                    .is_some_and(|b| b.root_key == root_key);
+                if matches {
+                    entry.reconcile_network.as_ref().map(Arc::clone)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    for hook in hooks {
+        if hook(prefs.clone()).await.is_err() {
+            // Live relay reconcile is best-effort (e.g. DirectOnly nodes ignore relay updates).
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn other_bound_fabrics(

@@ -10,11 +10,18 @@
 //! Thin Composition Root (`< 300 LoC`): wires peripheral drivers strictly
 //! upward through `L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`. Zero business logic.
 
-use driver_iroh::{IrohDriverConfig, IrohNetDriver};
+use driver_iroh::{IrohDriverConfig, IrohNetDriver, ManifestTrustRoot, RelayPolicy, RelayUrl};
+#[cfg(not(target_arch = "wasm32"))]
+use driver_iroh::{
+    ManifestError, default_manifest_url_from_env, fetch_and_verify_manifest, read_cached_manifest,
+    write_cached_manifest,
+};
 use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
 pub use driver_keyhost::NativeKeyMode;
 use driver_storage as st;
+#[cfg(not(target_arch = "wasm32"))]
+use n0_future::task::spawn;
 use n0_future::{task::AbortOnDropHandle, time::sleep};
 use node_substrate::{
     DeviceIdentity, LocalNode,
@@ -24,11 +31,13 @@ use peer_fabric::{
     FABRIC_ALPNS, FabricDataPlane, FabricFacade, FabricFuture, FabricNode, PeerCaps, ProtocolFlags,
     StorageClass,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use space_os::runtime_services::ClientErrorCode;
 use space_os::{
     SpaceOs,
     runtime_services::{
-        ClientError, OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, SysTree,
-        register_platform_driver,
+        ClientError, NetworkPreferences, NetworkReconcileHook, OpenNodeRequest, OpenedPlatformNode,
+        PlatformRuntimeDriver, SysTree, register_platform_driver,
     },
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -184,6 +193,24 @@ impl space_os::runtime_services::SysAssetFetcher for WebFetcher {
     }
 }
 
+fn resolve_relay_policy_for_network(
+    network: &NetworkPreferences,
+    manifest_relays: &[RelayUrl],
+) -> Result<RelayPolicy, ClientError> {
+    if network.use_official_relays
+        && network.custom_relay_urls.is_empty()
+        && manifest_relays.is_empty()
+    {
+        return RelayPolicy::from_runtime_env().map_err(herr("relay policy"));
+    }
+    RelayPolicy::from_user_settings(
+        network.use_official_relays,
+        &network.custom_relay_urls,
+        manifest_relays,
+    )
+    .map_err(herr("relay policy"))
+}
+
 static SHARED_SYS: OnceLock<Result<Arc<SysTree>, String>> = OnceLock::new();
 struct BootstrapPlatformDriver;
 impl PlatformRuntimeDriver for BootstrapPlatformDriver {
@@ -209,10 +236,49 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             )
             .await
             .map_err(herr("seed"))?;
-            let cfg = IrohDriverConfig::for_platform(
+
+            let trust_roots = ManifestTrustRoot::from_runtime_env()
+                .map_err(|e| ClientError::invalid_input(e.to_string()))?;
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let manifest_cache_path = req
+                .root_dir
+                .as_deref()
+                .map(|r| PathBuf::from(r).join("network-manifest-cache.json"));
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let cached_manifest = if let Some(ref path) = manifest_cache_path
+                && !trust_roots.is_empty()
+            {
+                match read_cached_manifest(path, &trust_roots) {
+                    Ok(m) => m,
+                    Err(ManifestError::VersionTooNew(v)) => {
+                        return Err(ClientError::new(
+                            ClientErrorCode::StorageVersionTooNew,
+                            format!("cached network manifest schema_version {v} is newer than v1"),
+                        ));
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            #[cfg(target_arch = "wasm32")]
+            let cached_manifest: Option<driver_iroh::NetworkManifest> = None;
+
+            let initial_manifest_relays = cached_manifest
+                .as_ref()
+                .map(|m| m.relays().to_vec())
+                .unwrap_or_default();
+            let relay_policy =
+                resolve_relay_policy_for_network(&req.network, &initial_manifest_relays)?;
+
+            let cfg = IrohDriverConfig::for_platform_with_policy(
                 &FABRIC_ALPNS,
                 req.bind_addr.as_deref(),
                 req.no_relay,
+                relay_policy,
+                req.network.enable_lan_discovery,
                 seed,
             )
             .map_err(|e| ClientError::invalid_input(e.to_string()))?;
@@ -221,12 +287,126 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             } else {
                 StorageClass::Durable
             };
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut node = boot_iroh(store, kp, cfg, None, cls).await?;
+            #[cfg(target_arch = "wasm32")]
             let node = boot_iroh(store, kp, cfg, None, cls).await?;
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(iroh_drv) = node.iroh.as_ref().map(Arc::clone)
+                && !req.no_relay
+                && !trust_roots.is_empty()
+                && let Some(manifest_url) = req
+                    .network
+                    .manifest_url
+                    .clone()
+                    .or_else(default_manifest_url_from_env)
+            {
+                let roots = trust_roots.clone();
+                let cache_path = manifest_cache_path.clone();
+                let net_snapshot = req.network.clone();
+                let initial_seq = cached_manifest.as_ref().map(|m| m.seq());
+                node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
+                    let mut min_seq = initial_seq;
+                    loop {
+                        if let Ok(fresh) =
+                            fetch_and_verify_manifest(&manifest_url, &roots, min_seq).await
+                        {
+                            min_seq = Some(fresh.seq());
+                            if let Some(ref p) = cache_path
+                                && write_cached_manifest(p, &fresh).is_err()
+                            {
+                                // Preserve in-memory update even if cache write fails transiently.
+                            }
+                            if let Ok(policy) =
+                                resolve_relay_policy_for_network(&net_snapshot, fresh.relays())
+                                && let Ok(urls) = policy.resolved_relay_urls()
+                                && !urls.is_empty()
+                                && iroh_drv.reconcile_relays(&urls).await.is_err()
+                            {
+                                // Keep existing active relays on transient reconcile error.
+                            }
+                        }
+                        sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                })));
+            }
+
+            let reconcile_network: Option<NetworkReconcileHook> = node.iroh.as_ref().map(|drv| {
+                let drv = Arc::clone(drv);
+                #[cfg(not(target_arch = "wasm32"))]
+                let cache_path = manifest_cache_path.clone();
+                let roots = trust_roots.clone();
+                Arc::new(move |next_net: NetworkPreferences| {
+                    let drv = Arc::clone(&drv);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let cache_path = cache_path.clone();
+                    let roots = roots.clone();
+                    Box::pin(async move {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let mut manifest_relays = Vec::new();
+                        #[cfg(target_arch = "wasm32")]
+                        let manifest_relays: Vec<RelayUrl> = Vec::new();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if !roots.is_empty() {
+                            let cached = cache_path
+                                .as_deref()
+                                .and_then(|p| read_cached_manifest(p, &roots).ok())
+                                .flatten();
+                            let url_opt = next_net
+                                .manifest_url
+                                .clone()
+                                .or_else(default_manifest_url_from_env);
+                            let chosen = if let Some(u) = url_opt {
+                                match fetch_and_verify_manifest(
+                                    &u,
+                                    &roots,
+                                    cached.as_ref().map(|m| m.seq()),
+                                )
+                                .await
+                                {
+                                    Ok(fresh) => {
+                                        if let Some(ref p) = cache_path
+                                            && write_cached_manifest(p, &fresh).is_err()
+                                        {
+                                            // Cache write failure is non-fatal when applying live relays.
+                                        }
+                                        Some(fresh)
+                                    }
+                                    Err(_) => cached,
+                                }
+                            } else {
+                                cached
+                            };
+                            if let Some(m) = chosen {
+                                manifest_relays = m.relays().to_vec();
+                            }
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        let _ = &roots;
+                        let policy = resolve_relay_policy_for_network(&next_net, &manifest_relays)?;
+                        let urls = policy
+                            .resolved_relay_urls()
+                            .map_err(herr("resolve relays"))?;
+                        if !urls.is_empty() {
+                            drv.reconcile_relays(&urls)
+                                .await
+                                .map_err(herr("reconcile relays"))?;
+                        }
+                        Ok(())
+                    }) as FabricFuture<'static, Result<(), ClientError>>
+                }) as NetworkReconcileHook
+            });
+
             let fabric: Arc<dyn FabricFacade> = Arc::clone(&node.fabric) as Arc<dyn FabricFacade>;
             let shutdown = Box::new(move || -> FabricFuture<'static, ()> {
                 Box::pin(async move { node.shutdown().await })
             });
-            Ok(OpenedPlatformNode { fabric, shutdown })
+            Ok(OpenedPlatformNode {
+                fabric,
+                shutdown,
+                reconcile_network,
+            })
         })
     }
     fn shared_sys_tree(&self) -> Result<Arc<SysTree>, ClientError> {

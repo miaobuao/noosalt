@@ -16,7 +16,7 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     BindingScopeKind, ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode,
-    HandleResourceKindInfo, HttpSchemeKind, LaunchOriginKind, OpenActionKind,
+    HandleResourceKindInfo, HttpSchemeKind, LaunchOriginKind, NetworkPreferences, OpenActionKind,
     PermissionDecisionKind, PermissionTargetInput, SaveBindingSpec, ServiceFrameInput,
     ServiceHandleAttachmentInput, ServiceTargetInput, SpaceBindingInfo, TargetKindInfo, UiScalePct,
     VfsLogMutationOpInfo, VfsLogReadDirectionKind, VfsWritePolicy,
@@ -138,6 +138,34 @@ struct RenameAccountParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NetworkPreferencesInput {
+    #[serde(default = "default_true")]
+    use_official_relays: bool,
+    #[serde(default)]
+    custom_relay_urls: Vec<String>,
+    #[serde(default)]
+    manifest_url: Option<String>,
+    #[serde(default = "default_true")]
+    enable_lan_discovery: bool,
+}
+
+impl Default for NetworkPreferencesInput {
+    fn default() -> Self {
+        Self {
+            use_official_relays: true,
+            custom_relay_urls: Vec::new(),
+            manifest_url: None,
+            enable_lan_discovery: true,
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClientPreferencesInput {
     #[serde(default)]
     theme_mode: ClientThemeMode,
@@ -149,6 +177,8 @@ struct ClientPreferencesInput {
     ui_scale_pct: u16,
     #[serde(default)]
     surface_prefs: BTreeMap<String, String>,
+    #[serde(default)]
+    network: NetworkPreferencesInput,
 }
 
 const fn default_ui_scale_pct() -> u16 {
@@ -948,6 +978,12 @@ async fn dispatch_accounts_and_node(
                 ui_scale_mode: p.preferences.ui_scale_mode,
                 ui_scale_pct: UiScalePct::try_new(p.preferences.ui_scale_pct, "ui_scale_pct")?,
                 surface_prefs: p.preferences.surface_prefs,
+                network: NetworkPreferences {
+                    use_official_relays: p.preferences.network.use_official_relays,
+                    custom_relay_urls: p.preferences.network.custom_relay_urls,
+                    manifest_url: p.preferences.network.manifest_url,
+                    enable_lan_discovery: p.preferences.network.enable_lan_discovery,
+                },
             };
             let out = accounts::update_client_preferences(p.root_dir, prefs).await?;
             Ok(Some(HostDispatchResponse::json(out)?))

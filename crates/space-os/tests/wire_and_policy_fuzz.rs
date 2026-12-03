@@ -176,6 +176,12 @@ fn projector_and_preferences_wire_malleability_fuzz() {
             ("dockOpacityPct".to_owned(), "80".to_owned()),
             ("wallpaperFit".to_owned(), "cover".to_owned()),
         ]),
+        network: space_os::runtime_services::NetworkPreferences {
+            use_official_relays: true,
+            custom_relay_urls: vec!["https://relay.example.com".to_owned()],
+            manifest_url: Some("https://manifest.example.com/net.json".to_owned()),
+            enable_lan_discovery: true,
+        },
     };
     mutate_and_check_canonical(&prefs, &mut rng);
 }

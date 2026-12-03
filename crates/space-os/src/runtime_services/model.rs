@@ -1110,6 +1110,29 @@ pub struct HostAssetInfo {
     pub size_bytes: u64,
 }
 
+pub const MAX_CUSTOM_RELAY_URLS: usize = 16;
+pub const MAX_NETWORK_URL_BYTES: usize = 512;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPreferences {
+    pub use_official_relays: bool,
+    pub custom_relay_urls: Vec<String>,
+    pub manifest_url: Option<String>,
+    pub enable_lan_discovery: bool,
+}
+
+impl Default for NetworkPreferences {
+    fn default() -> Self {
+        Self {
+            use_official_relays: true,
+            custom_relay_urls: Vec::new(),
+            manifest_url: None,
+            enable_lan_discovery: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientPreferences {
@@ -1118,6 +1141,7 @@ pub struct ClientPreferences {
     pub ui_scale_mode: ClientUiScaleMode,
     pub ui_scale_pct: UiScalePct,
     pub surface_prefs: BTreeMap<String, String>,
+    pub network: NetworkPreferences,
 }
 
 impl Default for ClientPreferences {
@@ -1128,6 +1152,7 @@ impl Default for ClientPreferences {
             ui_scale_mode: ClientUiScaleMode::Auto,
             ui_scale_pct: UiScalePct::new_const(DEFAULT_UI_SCALE_PCT),
             surface_prefs: BTreeMap::new(),
+            network: NetworkPreferences::default(),
         }
     }
 }

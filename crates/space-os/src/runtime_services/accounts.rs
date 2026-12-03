@@ -23,9 +23,9 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
-    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_SURFACE_PREF_ENTRIES,
-    MAX_SURFACE_PREF_KEY_BYTES, MAX_SURFACE_PREF_VALUE_BYTES, UiScalePct,
-    is_valid_surface_pref_key,
+    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_CUSTOM_RELAY_URLS,
+    MAX_NETWORK_URL_BYTES, MAX_SURFACE_PREF_ENTRIES, MAX_SURFACE_PREF_KEY_BYTES,
+    MAX_SURFACE_PREF_VALUE_BYTES, NetworkPreferences, UiScalePct, is_valid_surface_pref_key,
 };
 
 const ACCOUNT_ID_BYTES: usize = 16;
@@ -359,9 +359,153 @@ impl WireValue for ClientUiScaleMode {
     }
 }
 
+fn is_valid_relay_url_str(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > MAX_NETWORK_URL_BYTES
+        || raw.trim() != raw
+        || !raw.bytes().all(|b| b > 0x20 && b < 0x7f)
+    {
+        return false;
+    }
+    let rest = if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+    let host_port = rest.split('/').next().unwrap_or("");
+    !host_port.is_empty() && !host_port.starts_with(':')
+}
+
+fn is_valid_manifest_url_str(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > MAX_NETWORK_URL_BYTES
+        || raw.trim() != raw
+        || !raw.bytes().all(|b| b > 0x20 && b < 0x7f)
+        || raw.contains('@')
+    {
+        return false;
+    }
+    if let Some(rest) = raw.strip_prefix("https://") {
+        let host_port = rest.split('/').next().unwrap_or("");
+        return !host_port.is_empty() && !host_port.starts_with(':');
+    }
+    if let Some(rest) = raw.strip_prefix("http://") {
+        let host_port = rest.split('/').next().unwrap_or("");
+        return host_port == "127.0.0.1"
+            || host_port.starts_with("127.0.0.1:")
+            || host_port == "localhost"
+            || host_port.starts_with("localhost:")
+            || host_port == "[::1]"
+            || host_port.starts_with("[::1]:");
+    }
+    false
+}
+
+pub(crate) fn validate_network_preferences(
+    input: NetworkPreferences,
+) -> Result<NetworkPreferences, ClientError> {
+    let mut custom_relay_urls = Vec::with_capacity(input.custom_relay_urls.len());
+    let mut seen = BTreeSet::new();
+    for raw in input.custom_relay_urls {
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_valid_relay_url_str(&trimmed) {
+            return Err(ClientError::invalid_input(format!(
+                "invalid custom relay URL '{trimmed}'"
+            )));
+        }
+        if seen.insert(trimmed.clone()) {
+            custom_relay_urls.push(trimmed);
+        }
+        if custom_relay_urls.len() > MAX_CUSTOM_RELAY_URLS {
+            return Err(ClientError::invalid_input(format!(
+                "too many custom relay URLs (max {MAX_CUSTOM_RELAY_URLS})"
+            )));
+        }
+    }
+
+    let manifest_url = match input.manifest_url {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                None
+            } else if !is_valid_manifest_url_str(&trimmed) {
+                return Err(ClientError::invalid_input(format!(
+                    "invalid network manifest URL '{trimmed}'"
+                )));
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    if !input.use_official_relays && custom_relay_urls.is_empty() && manifest_url.is_none() {
+        return Err(ClientError::invalid_input(
+            "Web runtime requires official relays or at least one custom relay URL",
+        ));
+    }
+
+    Ok(NetworkPreferences {
+        use_official_relays: input.use_official_relays,
+        custom_relay_urls,
+        manifest_url,
+        enable_lan_discovery: input.enable_lan_discovery,
+    })
+}
+
+impl WireValue for NetworkPreferences {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        encoder.boolean(self.use_official_relays);
+        encoder.array(self.custom_relay_urls.len() as u64);
+        for url in &self.custom_relay_urls {
+            encoder.text(url);
+        }
+        encode_opt_text(encoder, self.manifest_url.as_deref());
+        encoder.boolean(self.enable_lan_discovery);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        let use_official_relays = decoder.boolean()?;
+        let url_len = decoder.bounded_array_len_max(MAX_CUSTOM_RELAY_URLS)?;
+        let mut custom_relay_urls = Vec::with_capacity(url_len);
+        let mut seen = BTreeSet::new();
+        for _ in 0..url_len {
+            let u = decoder.text(MAX_NETWORK_URL_BYTES)?;
+            if !is_valid_relay_url_str(&u) || !seen.insert(u.clone()) {
+                return Err(DecodeError::InvalidValue);
+            }
+            custom_relay_urls.push(u);
+        }
+        let manifest_url = decode_opt_text(decoder, MAX_NETWORK_URL_BYTES)?;
+        if let Some(ref m) = manifest_url
+            && !is_valid_manifest_url_str(m)
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        let enable_lan_discovery = decoder.boolean()?;
+        Ok(Self {
+            use_official_relays,
+            custom_relay_urls,
+            manifest_url,
+            enable_lan_discovery,
+        })
+    }
+}
+
 impl WireValue for ClientPreferences {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(5);
+        encoder.array(6);
         self.theme_mode.encode(encoder);
         self.locale.encode(encoder);
         self.ui_scale_mode.encode(encoder);
@@ -372,10 +516,11 @@ impl WireValue for ClientPreferences {
             encoder.text(k);
             encoder.text(v);
         }
+        self.network.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(5)?;
+        decoder.array(6)?;
         let theme_mode = ClientThemeMode::decode(decoder)?;
         let locale = ClientLocale::decode(decoder)?;
         let ui_scale_mode = ClientUiScaleMode::decode(decoder)?;
@@ -401,12 +546,14 @@ impl WireValue for ClientPreferences {
             prev_key = Some(k.clone());
             surface_prefs.insert(k, v);
         }
+        let network = NetworkPreferences::decode(decoder)?;
         Ok(Self {
             theme_mode,
             locale,
             ui_scale_mode,
             ui_scale_pct,
             surface_prefs,
+            network,
         })
     }
 }
@@ -925,6 +1072,7 @@ async fn open_or_reuse_account_node(
     key_file: Option<&str>,
     bind_addr: Option<&str>,
     no_relay: bool,
+    network: &NetworkPreferences,
 ) -> Result<u64, ClientError> {
     let binding = account_binding(root, record.account_id);
     let node_id = if let Some(existing_id) = host::find_open_node_for_binding(&binding)? {
@@ -934,9 +1082,11 @@ async fn open_or_reuse_account_node(
         let acct_key_file = resolve_account_key_file(key_file, record.account_id);
         host::open_node_with_binding(
             data_dir,
+            Some(root.dir_str.clone()),
             acct_key_file,
             bind_addr.map(str::to_owned),
             no_relay,
+            network.clone(),
             Some(binding),
         )
         .await?
@@ -1018,12 +1168,14 @@ pub async fn open_accounts_workspace(
                 to_open.push((record, base_prune_eligible));
             }
 
+            let network_prefs = reg.preferences().network;
             let open_futures = to_open
                 .into_iter()
                 .map(|(mut record, base_prune_eligible)| {
                     let root = &root;
                     let key_file = key_file.as_deref();
                     let bind_addr = bind_addr.as_deref();
+                    let network_prefs = &network_prefs;
                     async move {
                         let res = open_or_reuse_account_node(
                             root,
@@ -1031,6 +1183,7 @@ pub async fn open_accounts_workspace(
                             key_file,
                             bind_addr,
                             no_relay,
+                            network_prefs,
                         )
                         .await;
                         (record, base_prune_eligible, res)
@@ -1137,13 +1290,14 @@ pub async fn create_account_slot(
         let normalized_label = normalize_account_label(label)?;
         let root_key = root.key.clone();
         with_root_lock(&root_key, async move {
-            let mut record = update_registry(&root, move |current| {
+            let (mut record, network_prefs) = update_registry(&root, move |current| {
                 let mut reg = match current {
                     Some(existing) => existing,
                     None => initial_registry()?,
                 };
                 let candidate = reg.push_unique_blank(normalized_label.clone())?;
-                Ok((Some(reg), candidate))
+                let net = reg.preferences().network;
+                Ok((Some(reg), (candidate, net)))
             })
             .await?;
 
@@ -1153,6 +1307,7 @@ pub async fn create_account_slot(
                 key_file.as_deref(),
                 bind_addr.as_deref(),
                 no_relay,
+                &network_prefs,
             )
             .await
             {
@@ -1189,6 +1344,7 @@ pub async fn reopen_account(
             let mut record = reg.find(account_id).cloned().ok_or_else(|| {
                 ClientError::not_found(format!("unknown account_id '{account_id}'"))
             })?;
+            let network_prefs = reg.preferences().network;
             let prev = record.clone();
             match open_or_reuse_account_node(
                 &root,
@@ -1196,6 +1352,7 @@ pub async fn reopen_account(
                 key_file.as_deref(),
                 bind_addr.as_deref(),
                 no_relay,
+                &network_prefs,
             )
             .await
             {
@@ -1324,12 +1481,14 @@ pub async fn remove_account(
             for mut record in updated_reg.accounts().iter().cloned() {
                 let b = account_binding(&root, record.account_id);
                 if created_replacement_id == Some(record.account_id) {
+                    let net = updated_reg.preferences().network;
                     match open_or_reuse_account_node(
                         &root,
                         &mut record,
                         key_file.as_deref(),
                         bind_addr.as_deref(),
                         no_relay,
+                        &net,
                     )
                     .await
                     {
@@ -1373,23 +1532,29 @@ pub async fn remove_account(
 
 pub async fn update_client_preferences(
     root_dir: String,
-    preferences: ClientPreferences,
+    mut preferences: ClientPreferences,
 ) -> Result<ClientPreferences, ClientError> {
+    preferences.network = validate_network_preferences(preferences.network)?;
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
-        with_root_lock(&root_key, async move {
+        let (saved, network_changed) = with_root_lock(&root_key, async move {
             update_registry(&root, move |current| {
                 let mut reg =
                     current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
+                let net_changed = reg.preferences().network != preferences.network;
                 if !reg.set_preferences(preferences.clone()) {
-                    return Ok((None, preferences));
+                    return Ok((None, (preferences, false)));
                 }
-                Ok((Some(reg), preferences))
+                Ok((Some(reg), (preferences, net_changed)))
             })
             .await
         })
-        .await
+        .await?;
+        if network_changed {
+            host::reconcile_network_for_root(&root_key, &saved.network).await?;
+        }
+        Ok(saved)
     })
     .await
 }
@@ -1530,6 +1695,12 @@ mod tests {
                     ("dockOpacityPct".to_owned(), "72".to_owned()),
                     ("wallpaperFit".to_owned(), "contain".to_owned()),
                 ]),
+                network: NetworkPreferences {
+                    use_official_relays: true,
+                    custom_relay_urls: vec!["https://relay.example.com:8443".to_owned()],
+                    manifest_url: Some("https://manifest.example.com/net.json".to_owned()),
+                    enable_lan_discovery: false,
+                },
             },
         )
         .expect("valid registry");
