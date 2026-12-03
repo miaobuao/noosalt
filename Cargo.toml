@@ -16,6 +16,7 @@ members = [
   "crates/node-bootstrap",
   "crates/host-wasm",
   "apps/host/src-tauri",
+  "apps/cli",
 ]
 exclude = ["fuzz"]
 
