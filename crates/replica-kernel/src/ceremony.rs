@@ -7,10 +7,10 @@ use std::fmt;
 use std::num::NonZeroU32;
 
 use protocol_core::{
-    AccessDomainId, DecodeError, Decoder, DeviceId, DeviceRef, DomainControlId, Ed25519Signature,
-    Encoder, EndpointId, HpkeBox, HpkePublicKey, InvitationId, PairingCeremonyId, PhaseSecret,
-    SchemaVersion, SpaceId, SymmetricKey, UserId, WireValue, domain_separated_hash, hpke_seal,
-    verify_ed25519,
+    AccessDomainId, DecodeError, Decoder, DeviceId, DeviceRef, DomainControlId, Ed25519PublicKey,
+    Ed25519Signature, Encoder, EndpointId, HpkeBox, HpkePublicKey, InvitationId, PairingCeremonyId,
+    PhaseSecret, SchemaVersion, SpaceId, SymmetricKey, UserId, WireValue, domain_separated_hash,
+    hpke_seal, verify_ed25519,
 };
 use zeroize::Zeroizing;
 
@@ -486,6 +486,10 @@ pub struct DomainInvitationV1 {
     pub space: Option<SpaceId>,
     pub secret: CeremonySecret,
     pub issuer_endpoint: EndpointId,
+    /// Optional Ed25519 verifying key for the inviter-only BlindDrop claim mailbox
+    /// (`mailbox_id = BLAKE3("blind-mailbox/v1" || claim_write_vk || claim_read_vk)`),
+    /// authenticated by `signature` so intermediaries cannot hijack offline invite claims.
+    pub claim_read_vk: Option<Ed25519PublicKey>,
     pub signature: Ed25519Signature,
 }
 
@@ -496,15 +500,17 @@ impl DomainInvitationV1 {
         space: Option<SpaceId>,
         secret: &CeremonySecret,
         issuer_endpoint: EndpointId,
+        claim_read_vk: Option<Ed25519PublicKey>,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(6);
+        enc.array(7);
         SchemaVersion.encode(&mut enc);
         grant.encode(&mut enc);
         domain.encode(&mut enc);
         enc.option(space.as_ref());
         secret.encode(&mut enc);
         issuer_endpoint.encode(&mut enc);
+        enc.option(claim_read_vk.as_ref());
         enc.into_bytes()
     }
 
@@ -516,10 +522,29 @@ impl DomainInvitationV1 {
         issuer: &DeviceIdentity,
         issuer_endpoint: EndpointId,
     ) -> Result<Self, KernelError> {
+        Self::sign_with_claim_read_vk(grant, domain, space, secret, issuer, issuer_endpoint, None)
+    }
+
+    pub fn sign_with_claim_read_vk(
+        grant: JoinGrantSpec,
+        domain: AccessDomainId,
+        space: Option<SpaceId>,
+        secret: CeremonySecret,
+        issuer: &DeviceIdentity,
+        issuer_endpoint: EndpointId,
+        claim_read_vk: Option<Ed25519PublicKey>,
+    ) -> Result<Self, KernelError> {
         if grant.issuer != issuer.device_ref() {
             return Err(KernelError::Unauthorized);
         }
-        let msg = Self::signable_bytes(&grant, domain, space, &secret, issuer_endpoint);
+        let msg = Self::signable_bytes(
+            &grant,
+            domain,
+            space,
+            &secret,
+            issuer_endpoint,
+            claim_read_vk,
+        );
         let signature = issuer.signing_key().sign(PURPOSE_DOMAIN_INVITATION, &msg);
         Ok(Self {
             grant,
@@ -527,6 +552,7 @@ impl DomainInvitationV1 {
             space,
             secret,
             issuer_endpoint,
+            claim_read_vk,
             signature,
         })
     }
@@ -538,6 +564,7 @@ impl DomainInvitationV1 {
             self.space,
             &self.secret,
             self.issuer_endpoint,
+            self.claim_read_vk,
         );
         verify_ed25519(
             &self.grant.issuer.device,
@@ -551,18 +578,19 @@ impl DomainInvitationV1 {
 
 impl WireValue for DomainInvitationV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(7);
+        encoder.array(8);
         SchemaVersion.encode(encoder);
         self.grant.encode(encoder);
         self.domain.encode(encoder);
         encoder.option(self.space.as_ref());
         self.secret.encode(encoder);
         self.issuer_endpoint.encode(encoder);
+        encoder.option(self.claim_read_vk.as_ref());
         self.signature.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(7)?;
+        decoder.array(8)?;
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             grant: JoinGrantSpec::decode(decoder)?,
@@ -570,6 +598,7 @@ impl WireValue for DomainInvitationV1 {
             space: decoder.option()?,
             secret: CeremonySecret::decode(decoder)?,
             issuer_endpoint: EndpointId::decode(decoder)?,
+            claim_read_vk: decoder.option()?,
             signature: Ed25519Signature::decode(decoder)?,
         })
     }
@@ -580,6 +609,8 @@ pub struct InvitationBundleV1 {
     pub invitation: DomainInvitationV1,
     pub entrypoints: Vec<InvitationEntrypoint>,
     pub hint_space_name: Option<String>,
+    /// BlindDrop custodian/anchor endpoints where the inviter listens for offline invite claims.
+    pub blind_anchors: Vec<InvitationEntrypoint>,
 }
 
 impl InvitationBundleV1 {
@@ -603,7 +634,7 @@ impl InvitationBundleV1 {
 
 impl WireValue for InvitationBundleV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(4);
+        encoder.array(5);
         SchemaVersion.encode(encoder);
         self.invitation.encode(encoder);
         encoder.array(self.entrypoints.len() as u64);
@@ -614,10 +645,14 @@ impl WireValue for InvitationBundleV1 {
             Some(name) => encoder.text(name),
             None => encoder.null(),
         }
+        encoder.array(self.blind_anchors.len() as u64);
+        for ep in &self.blind_anchors {
+            ep.encode(encoder);
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(4)?;
+        decoder.array(5)?;
         SchemaVersion::decode(decoder)?;
         let invitation = DomainInvitationV1::decode(decoder)?;
         let len = decoder.bounded_array_len_max(16)?;
@@ -626,10 +661,16 @@ impl WireValue for InvitationBundleV1 {
             entrypoints.push(InvitationEntrypoint::decode(decoder)?);
         }
         let hint_space_name = decoder.optional_text(256)?;
+        let blen = decoder.bounded_array_len_max(8)?;
+        let mut blind_anchors = Vec::new();
+        for _ in 0..blen {
+            blind_anchors.push(InvitationEntrypoint::decode(decoder)?);
+        }
         Ok(Self {
             invitation,
             entrypoints,
             hint_space_name,
+            blind_anchors,
         })
     }
 }
@@ -1454,5 +1495,64 @@ impl WireValue for RecoveryWireResp {
             }),
             _ => Err(DecodeError::InvalidValue),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol_core::SigningKeyPair;
+
+    use super::*;
+    use crate::identity::UserIdentity;
+
+    #[test]
+    fn domain_invitation_authenticates_claim_read_vk_and_bundle_blind_anchors() {
+        let user = UserIdentity::from_seed([0x11; 32]);
+        let dev = DeviceIdentity::from_seed(user.user_id(), [0x22; 32]);
+        let read_kp = SigningKeyPair::from_seed([0x33; 32]);
+        let grant = JoinGrantSpec {
+            grant_id: InvitationId::from_bytes([0x44; 32]),
+            issuer: dev.device_ref(),
+            role: GrantableRole::Editor,
+            audience: GrantAudience::Open {
+                max_uses: NonZeroU32::new(1),
+            },
+            expires_at_unix_secs: Some(1_900_000_000),
+        };
+        let inv = DomainInvitationV1::sign_with_claim_read_vk(
+            grant,
+            AccessDomainId::from_bytes([0x55; 32]),
+            None,
+            CeremonySecret::from_bytes([0x66; 32]),
+            &dev,
+            EndpointId::from_bytes([0x77; 32]),
+            Some(read_kp.verifying_key()),
+        )
+        .expect("sign invitation");
+        inv.verify().expect("verify valid invitation");
+
+        // Tampering with claim_read_vk MUST invalidate the issuer signature!
+        let mut tampered_vk = inv.clone();
+        tampered_vk.claim_read_vk = Some(Ed25519PublicKey::from_bytes([0x88; 32]));
+        assert!(tampered_vk.verify().is_err());
+        let mut stripped_vk = inv.clone();
+        stripped_vk.claim_read_vk = None;
+        assert!(stripped_vk.verify().is_err());
+
+        let bundle = InvitationBundleV1 {
+            invitation: inv,
+            entrypoints: vec![InvitationEntrypoint {
+                endpoint: EndpointId::from_bytes([0x77; 32]),
+                addrs: vec!["https://relay.example".to_owned()],
+            }],
+            hint_space_name: Some("Team Space".to_owned()),
+            blind_anchors: vec![InvitationEntrypoint {
+                endpoint: EndpointId::from_bytes([0x99; 32]),
+                addrs: vec!["https://anchor.example".to_owned()],
+            }],
+        };
+        let encoded = bundle.to_exchange_code();
+        let decoded = InvitationBundleV1::from_exchange_code(&encoded).expect("decode code");
+        assert_eq!(decoded, bundle);
     }
 }

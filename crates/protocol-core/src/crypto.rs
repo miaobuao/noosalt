@@ -19,8 +19,8 @@ use crate::blob_compression::ChunkLogicalLen;
 use crate::cbor::{Decoder, Encoder, WireValue};
 use crate::error::{CoreError, DecodeError};
 use crate::ids::{
-    AccessDomainId, ChunkFingerprint, ContentHash, Ed25519Signature, Ed25519VerifyingId,
-    HpkePublicKey, ObjectId, ObjectNonce, RecordId, SubkeyId, TopicId, UserId,
+    AccessDomainId, ChunkFingerprint, ContentHash, Ed25519PublicKey, Ed25519Signature,
+    Ed25519VerifyingId, HpkePublicKey, ObjectId, ObjectNonce, RecordId, SubkeyId, TopicId, UserId,
 };
 
 pub const AEAD_TAG_BYTES: usize = 16;
@@ -189,6 +189,10 @@ impl SigningKeyPair {
 
     pub const fn verifying_bytes(&self) -> [u8; 32] {
         self.verifying_bytes
+    }
+
+    pub const fn verifying_key(&self) -> Ed25519PublicKey {
+        Ed25519PublicKey::from_bytes(self.verifying_bytes)
     }
 
     pub fn sign(&self, purpose: &[u8], message: &[u8]) -> Ed25519Signature {

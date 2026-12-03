@@ -119,6 +119,7 @@ macro_rules! define_id32 {
 
 define_id32!(UserId);
 define_id32!(DeviceId);
+define_id32!(Ed25519PublicKey);
 
 impl sealed::Ed25519VerifyingId for UserId {}
 impl Ed25519VerifyingId for UserId {
@@ -129,6 +130,13 @@ impl Ed25519VerifyingId for UserId {
 
 impl sealed::Ed25519VerifyingId for DeviceId {}
 impl Ed25519VerifyingId for DeviceId {
+    fn verifying_bytes(&self) -> &[u8; 32] {
+        self.as_bytes()
+    }
+}
+
+impl sealed::Ed25519VerifyingId for Ed25519PublicKey {}
+impl Ed25519VerifyingId for Ed25519PublicKey {
     fn verifying_bytes(&self) -> &[u8; 32] {
         self.as_bytes()
     }

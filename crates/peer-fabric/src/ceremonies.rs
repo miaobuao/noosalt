@@ -7,22 +7,28 @@ use std::num::NonZeroU64;
 use bytes::Bytes;
 use node_substrate::{
     AccessDomainId, ByteStream, CeremonySecret, DeviceId, DeviceIdentity, DeviceRef,
-    DomainBootstrapBundle, DomainControlOp, DomainInvitationV1, DomainTopology, EndpointId,
-    GrantAudience, GrantableRole, HpkePublicKey, InvitationBundleV1, InvitationEntrypoint,
-    InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec, KernelError,
-    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp,
-    RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, SpaceId, UserControlOp,
+    DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainInvitationV1, DomainTopology, EndpointId, FabricKvOp, GrantAudience, GrantableRole,
+    HpkePublicKey, InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq,
+    InvitationWireResp, JoinGrantSpec, KernelError, PairingBundleV1, PairingCeremonyId,
+    PairingOfferV1, PairingWireReq, PairingWireResp, PhaseSecret, RecoveryAssistBundleV1,
+    RecoveryWireReq, RecoveryWireResp, SigningKeyPair, SpaceId, SymmetricKey, UserControlOp,
     UserControlRecordV1, UserControlState, UserId, UserIdentity, WireValue, open_pairing_bootstrap,
     seal_pairing_bootstrap,
 };
 use zeroize::Zeroizing;
 
-use crate::engine::{FabricError, FabricNode};
+use crate::drop::{
+    BlindMailboxKeys, BlindPayloadV1, DropBucketId, DropCursorState, DropPutDecision,
+    OfflineInviteAdmissionV1, OfflineInviteClaimV1, derive_invite_claim_mailbox_reader,
+    derive_invite_claim_mailbox_writer, drop_cursor_kv_key,
+};
+use crate::engine::{FabricBucket, FabricError, FabricNode};
 use crate::facade::{
     ApproverPairingSnapshot, ApproverPairingStateSnapshot, EnrolleePairingPhase,
     EnrolleePairingSnapshot, FabricEvent, InvitationClaimPhase, PendingInvitationSnapshot,
 };
-use crate::wire::CeremonyKindV1;
+use crate::wire::{CeremonyKindV1, DropTtlMs};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PairingCandidate {
@@ -197,6 +203,43 @@ impl PendingInvitationStatus {
     }
 }
 
+pub(crate) type OfflineInviteAdmissionPage = (
+    Vec<UserControlRecordV1>,
+    Vec<DomainControlRecordV1>,
+    BTreeMap<DomainControlId, PhaseSecret>,
+);
+
+#[derive(Clone)]
+pub(crate) struct OfflinePendingInviteState {
+    pub bundle: InvitationBundleV1,
+    pub reply_write_seed: Zeroizing<[u8; 32]>,
+    pub reply_read_seed: Zeroizing<[u8; 32]>,
+    pub reply_secret: SymmetricKey,
+    pub anchor_endpoints: Vec<EndpointId>,
+    pub deposited_claim: bool,
+    pub received_pages: BTreeMap<u16, OfflineInviteAdmissionPage>,
+}
+
+impl std::fmt::Debug for OfflinePendingInviteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflinePendingInviteState")
+            .field("grant_id", &self.bundle.invitation.grant.grant_id)
+            .field("anchors", &self.anchor_endpoints.len())
+            .field("deposited_claim", &self.deposited_claim)
+            .finish()
+    }
+}
+
+impl OfflinePendingInviteState {
+    pub(crate) fn reply_mailbox_keys(&self) -> BlindMailboxKeys {
+        BlindMailboxKeys::from_seeds(
+            *self.reply_write_seed,
+            *self.reply_read_seed,
+            *self.reply_secret.expose_secret(),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PendingInvitationEntry {
     pub invitation_id: InvitationId,
@@ -207,6 +250,7 @@ pub(crate) struct PendingInvitationEntry {
     pub status: PendingInvitationStatus,
     pub expires_at_unix_secs: Option<NonZeroU64>,
     pub inviter: UserId,
+    pub offline: Option<OfflinePendingInviteState>,
 }
 
 impl PendingInvitationEntry {
@@ -230,7 +274,9 @@ const MAX_ACTIVE_PAIRINGS: usize = 32;
 const PAIRING_OFFER_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_SEEN_POLL_NONCES: usize = 256;
 const MAX_PERSISTED_INVITATION_SECRETS: usize = 512;
+const MAX_PERSISTED_PENDING_INVITATIONS: usize = 128;
 const SEALED_INVITATION_SECRETS_KV_KEY: &[u8] = b"fabric/ceremonies/issued_invitation_secrets/v1";
+const SEALED_PENDING_INVITATIONS_KV_KEY: &[u8] = b"fabric/ceremonies/pending_invitations/v1";
 const MAX_INLINE_BOOTSTRAP_DOMAIN_CONTROLS: usize = 64;
 const MAX_INLINE_BOOTSTRAP_PHASE_SECRETS: usize = 32;
 const MAX_INLINE_BOOTSTRAP_TOTAL_CONTROLS: usize = 512;
@@ -311,10 +357,22 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct IssuedInvitationSecretEntry {
     pub secret: CeremonySecret,
+    pub claim_read_seed: Option<Zeroizing<[u8; 32]>>,
+    pub blind_anchors: Vec<EndpointId>,
     pub expires_at_unix_secs: Option<NonZeroU64>,
+}
+
+impl std::fmt::Debug for IssuedInvitationSecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedInvitationSecretEntry")
+            .field("has_claim_read_seed", &self.claim_read_seed.is_some())
+            .field("blind_anchors", &self.blind_anchors.len())
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -358,9 +416,17 @@ impl FabricNode {
         let now_secs = self.node.env().wall_clock_ms() / 1000;
         let mut restored = BTreeMap::new();
         for _ in 0..count {
-            decoder.array(3).map_err(KernelError::from)?;
+            decoder.array(5).map_err(KernelError::from)?;
             let grant_id = InvitationId::decode(&mut decoder).map_err(KernelError::from)?;
             let secret = CeremonySecret::decode(&mut decoder).map_err(KernelError::from)?;
+            let claim_read_seed: Option<Zeroizing<[u8; 32]>> =
+                if decoder.boolean().map_err(KernelError::from)? {
+                    Some(Zeroizing::new(
+                        decoder.fixed_bytes().map_err(KernelError::from)?,
+                    ))
+                } else {
+                    None
+                };
             let expires_at_unix_secs: Option<NonZeroU64> =
                 if decoder.boolean().map_err(KernelError::from)? {
                     let raw_exp = decoder.unsigned().map_err(KernelError::from)?;
@@ -370,6 +436,13 @@ impl FabricNode {
                 } else {
                     None
                 };
+            let na = decoder
+                .bounded_array_len_max(16)
+                .map_err(KernelError::from)?;
+            let mut blind_anchors = Vec::with_capacity(na);
+            for _ in 0..na {
+                blind_anchors.push(EndpointId::decode(&mut decoder).map_err(KernelError::from)?);
+            }
             if expires_at_unix_secs.is_some_and(|exp| exp.get() <= now_secs) {
                 continue;
             }
@@ -377,6 +450,8 @@ impl FabricNode {
                 grant_id,
                 IssuedInvitationSecretEntry {
                     secret,
+                    claim_read_seed,
+                    blind_anchors,
                     expires_at_unix_secs,
                 },
             );
@@ -421,20 +496,318 @@ impl FabricNode {
         node_substrate::SchemaVersion.encode(&mut enc);
         enc.array(entries.len() as u64);
         for (grant_id, entry) in entries {
-            enc.array(3);
+            enc.array(5);
             grant_id.encode(&mut enc);
             entry.secret.encode(&mut enc);
+            if let Some(seed) = &entry.claim_read_seed {
+                enc.boolean(true);
+                enc.bytes(seed.as_slice());
+            } else {
+                enc.boolean(false);
+            }
             if let Some(exp) = entry.expires_at_unix_secs {
                 enc.boolean(true);
                 enc.unsigned(exp.get());
             } else {
                 enc.boolean(false);
             }
+            enc.array(entry.blind_anchors.len() as u64);
+            for ep in &entry.blind_anchors {
+                ep.encode(&mut enc);
+            }
         }
         self.node
             .put_sealed_local_kv(SEALED_INVITATION_SECRETS_KV_KEY, &enc.into_bytes())
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn hydrate_pending_invitations(&self) -> Result<(), FabricError> {
+        let Some(raw) = self
+            .node
+            .get_sealed_local_kv(SEALED_PENDING_INVITATIONS_KV_KEY)
+            .await?
+        else {
+            return Ok(());
+        };
+        let mut decoder = node_substrate::Decoder::new(&raw);
+        decoder.array(2).map_err(KernelError::from)?;
+        node_substrate::SchemaVersion::decode(&mut decoder).map_err(KernelError::from)?;
+        let count = decoder
+            .bounded_array_len_max(MAX_PERSISTED_PENDING_INVITATIONS)
+            .map_err(KernelError::from)?;
+        let now_secs = self.node.env().wall_clock_ms() / 1000;
+        let mut restored = BTreeMap::new();
+        for _ in 0..count {
+            decoder.array(7).map_err(KernelError::from)?;
+            let status_tag = decoder.unsigned().map_err(KernelError::from)?;
+            let status = match status_tag {
+                0 => PendingInvitationStatus::PendingHost,
+                1 => PendingInvitationStatus::Rejected,
+                _ => {
+                    return Err(
+                        KernelError::Decode(node_substrate::DecodeError::InvalidValue).into(),
+                    );
+                }
+            };
+            let bundle = InvitationBundleV1::decode(&mut decoder).map_err(KernelError::from)?;
+            let reply_write_seed =
+                Zeroizing::new(decoder.fixed_bytes().map_err(KernelError::from)?);
+            let reply_read_seed = Zeroizing::new(decoder.fixed_bytes().map_err(KernelError::from)?);
+            let reply_secret =
+                SymmetricKey::from_bytes(decoder.fixed_bytes().map_err(KernelError::from)?);
+            let na = decoder
+                .bounded_array_len_max(16)
+                .map_err(KernelError::from)?;
+            let mut anchor_endpoints = Vec::with_capacity(na);
+            for _ in 0..na {
+                anchor_endpoints.push(EndpointId::decode(&mut decoder).map_err(KernelError::from)?);
+            }
+            let deposited_claim = decoder.boolean().map_err(KernelError::from)?;
+            let expires_at_unix_secs = bundle
+                .invitation
+                .grant
+                .expires_at_unix_secs
+                .and_then(NonZeroU64::new);
+            if expires_at_unix_secs.is_some_and(|exp| exp.get() <= now_secs) {
+                continue;
+            }
+            let invitation_id = bundle.invitation.grant.grant_id;
+            let entry = PendingInvitationEntry {
+                invitation_id,
+                domain: bundle.invitation.domain,
+                space: bundle.invitation.space,
+                hint_space_name: bundle.hint_space_name.clone(),
+                role: bundle.invitation.grant.role,
+                status,
+                expires_at_unix_secs,
+                inviter: bundle.invitation.grant.issuer.user,
+                offline: Some(OfflinePendingInviteState {
+                    bundle,
+                    reply_write_seed,
+                    reply_read_seed,
+                    reply_secret,
+                    anchor_endpoints,
+                    deposited_claim,
+                    received_pages: BTreeMap::new(),
+                }),
+            };
+            restored.insert(invitation_id, entry);
+        }
+        decoder.finish().map_err(KernelError::from)?;
+        let mut guard = self
+            .ceremonies
+            .lock()
+            .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+        for (k, v) in restored {
+            guard.pending_invitations.entry(k).or_insert(v);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn persist_pending_invitations(&self) -> Result<(), FabricError> {
+        let now_secs = self.node.env().wall_clock_ms() / 1000;
+        let entries: Vec<PendingInvitationEntry> = {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.pending_invitations.retain(|_, v| {
+                v.expires_at_unix_secs
+                    .is_none_or(|exp| exp.get() > now_secs)
+            });
+            while guard.pending_invitations.len() > MAX_PERSISTED_PENDING_INVITATIONS {
+                if let Some(first) = guard.pending_invitations.keys().next().copied() {
+                    guard.pending_invitations.remove(&first);
+                } else {
+                    break;
+                }
+            }
+            guard
+                .pending_invitations
+                .values()
+                .filter(|v| v.offline.is_some())
+                .cloned()
+                .collect()
+        };
+        let mut enc = node_substrate::Encoder::default();
+        enc.array(2);
+        node_substrate::SchemaVersion.encode(&mut enc);
+        enc.array(entries.len() as u64);
+        for entry in entries {
+            let Some(offline) = entry.offline else {
+                continue;
+            };
+            enc.array(7);
+            let status_tag = match entry.status {
+                PendingInvitationStatus::PendingHost => 0u64,
+                PendingInvitationStatus::Rejected => 1u64,
+            };
+            enc.unsigned(status_tag);
+            offline.bundle.encode(&mut enc);
+            enc.bytes(offline.reply_write_seed.as_slice());
+            enc.bytes(offline.reply_read_seed.as_slice());
+            enc.bytes(offline.reply_secret.expose_secret());
+            enc.array(offline.anchor_endpoints.len() as u64);
+            for ep in &offline.anchor_endpoints {
+                ep.encode(&mut enc);
+            }
+            enc.boolean(offline.deposited_claim);
+        }
+        self.node
+            .put_sealed_local_kv(SEALED_PENDING_INVITATIONS_KV_KEY, &enc.into_bytes())
+            .await?;
+        Ok(())
+    }
+
+    /// Returns all active issued invitation claim mailboxes (inviter side) with their target anchors.
+    pub(crate) fn active_issued_invitation_claim_mailboxes(
+        &self,
+    ) -> Vec<(BlindMailboxKeys, Vec<EndpointId>)> {
+        let now_secs = self.node.env().wall_clock_ms() / 1000;
+        let Ok(guard) = self.ceremonies.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (&grant_id, entry) in &guard.issued_invitation_secrets {
+            if entry
+                .expires_at_unix_secs
+                .is_some_and(|exp| exp.get() <= now_secs)
+            {
+                continue;
+            }
+            if let Some(seed) = &entry.claim_read_seed {
+                let keys = derive_invite_claim_mailbox_reader(grant_id, &entry.secret, **seed);
+                out.push((keys, entry.blind_anchors.clone()));
+            }
+        }
+        out
+    }
+
+    /// Returns all pending offline invitation reply mailboxes (invitee side) with their target anchors.
+    pub(crate) fn active_pending_invitation_reply_mailboxes(
+        &self,
+    ) -> Vec<(BlindMailboxKeys, Vec<EndpointId>)> {
+        let now_secs = self.node.env().wall_clock_ms() / 1000;
+        let Ok(guard) = self.ceremonies.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in guard.pending_invitations.values() {
+            if entry.status != PendingInvitationStatus::PendingHost {
+                continue;
+            }
+            if entry
+                .expires_at_unix_secs
+                .is_some_and(|exp| exp.get() <= now_secs)
+            {
+                continue;
+            }
+            if let Some(offline) = &entry.offline {
+                out.push((
+                    offline.reply_mailbox_keys(),
+                    offline.anchor_endpoints.clone(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Retries depositing offline invite claims that have not yet been acknowledged by any anchor.
+    pub(crate) async fn retry_pending_offline_invitation_claims(&self) {
+        let Ok(dev) = self.node.local_device() else {
+            return;
+        };
+        let local_ep = self.endpoint_id();
+        let to_retry: Vec<(InvitationId, OfflinePendingInviteState)> = {
+            let Ok(guard) = self.ceremonies.lock() else {
+                return;
+            };
+            guard
+                .pending_invitations
+                .iter()
+                .filter_map(|(&id, e)| {
+                    if e.status == PendingInvitationStatus::PendingHost
+                        && let Some(off) = &e.offline
+                        && !off.deposited_claim
+                    {
+                        Some((id, off.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut any_deposited = false;
+        for (grant_id, offline) in to_retry {
+            let Some(claim_read_vk) = offline.bundle.invitation.claim_read_vk else {
+                continue;
+            };
+            let Ok(claimer_user_controls) = self.node.user_control_records(dev.user_id()) else {
+                continue;
+            };
+            let claimer_sig =
+                InvitationWireReq::sign_claim(&dev, &offline.bundle.invitation, local_ep);
+            let req = InvitationWireReq {
+                invitation: offline.bundle.invitation.clone(),
+                claimer_user_controls,
+                claimer_device: dev.device_ref(),
+                claimer_endpoint: local_ep,
+                claimer_sig,
+            };
+            let reply_keys = offline.reply_mailbox_keys();
+            let offline_claim = OfflineInviteClaimV1 {
+                claim: req,
+                reply_write_seed: offline.reply_write_seed.clone(),
+                reply_read_vk: reply_keys.read_vk,
+                reply_secret: offline.reply_secret.clone(),
+            };
+            let claim_keys = derive_invite_claim_mailbox_writer(
+                grant_id,
+                &offline.bundle.invitation.secret,
+                claim_read_vk,
+            );
+            let mut targets = offline.anchor_endpoints.clone();
+            for ep in self.blind_anchors_snapshot() {
+                if !targets.contains(&ep) {
+                    targets.push(ep);
+                }
+            }
+            let mut deposited = false;
+            for ep in targets {
+                if ep == local_ep {
+                    continue;
+                }
+                if matches!(
+                    self.drop_put_blind(
+                        ep,
+                        &claim_keys,
+                        BlindPayloadV1::InviteClaim(Box::new(offline_claim.clone())),
+                        DropTtlMs::default_ttl(),
+                    )
+                    .await,
+                    Ok(DropPutDecision::Accepted { .. })
+                ) {
+                    deposited = true;
+                }
+            }
+            if deposited {
+                any_deposited = true;
+                if let Ok(mut guard) = self.ceremonies.lock()
+                    && let Some(entry) = guard.pending_invitations.get_mut(&grant_id)
+                    && let Some(off) = entry.offline.as_mut()
+                {
+                    off.deposited_claim = true;
+                }
+            }
+        }
+        if any_deposited {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort persistence of deposited offline invitation claim state"
+            )]
+            let _ = self.persist_pending_invitations().await;
+        }
     }
 
     /// Collects all domain bootstrap bundles for `for_user` in topological order (root domains
@@ -883,6 +1256,20 @@ impl FabricNode {
         if req.claimer_endpoint != transport_peer {
             return Err(FabricError::Unauthorized);
         }
+        self.admit_verified_invitation_claim(req).await
+    }
+
+    async fn admit_verified_invitation_claim(
+        &self,
+        req: InvitationWireReq,
+    ) -> Result<
+        (
+            Vec<UserControlRecordV1>,
+            Vec<node_substrate::DomainControlRecordV1>,
+            BTreeMap<node_substrate::DomainControlId, node_substrate::PhaseSecret>,
+        ),
+        FabricError,
+    > {
         req.invitation.verify()?;
         // Cryptographically authenticate the claimer device over the invitation & endpoint
         // BEFORE accepting any user controls or admitting the claimer.
@@ -1552,7 +1939,33 @@ impl FabricNode {
             .wait_local_addrs_ready(std::time::Duration::from_secs(5))
             .await;
         let addrs = sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
-        let invitation = DomainInvitationV1::sign(grant, domain, space, secret.clone(), &dev, ep)?;
+        let mut claim_read_seed = Zeroizing::new([0u8; 32]);
+        self.node.env().fill_random(&mut *claim_read_seed);
+        let claim_read_vk = SigningKeyPair::from_seed(*claim_read_seed).verifying_key();
+        let claim_mailbox_keys =
+            derive_invite_claim_mailbox_reader(grant_id, &secret, *claim_read_seed);
+        let anchor_eps: Vec<EndpointId> = self
+            .discover_blind_drop_custodians(claim_mailbox_keys.mailbox_id, 3)
+            .into_iter()
+            .map(|c| c.endpoint)
+            .collect();
+        let blind_anchors: Vec<InvitationEntrypoint> = anchor_eps
+            .iter()
+            .copied()
+            .map(|endpoint| InvitationEntrypoint {
+                endpoint,
+                addrs: Vec::new(),
+            })
+            .collect();
+        let invitation = DomainInvitationV1::sign_with_claim_read_vk(
+            grant,
+            domain,
+            space,
+            secret.clone(),
+            &dev,
+            ep,
+            Some(claim_read_vk),
+        )?;
         {
             let mut guard = self
                 .ceremonies
@@ -1562,11 +1975,18 @@ impl FabricNode {
                 grant_id,
                 IssuedInvitationSecretEntry {
                     secret,
+                    claim_read_seed: Some(claim_read_seed),
+                    blind_anchors: anchor_eps,
                     expires_at_unix_secs,
                 },
             );
         }
         self.persist_issued_invitation_secrets().await?;
+        if let Some(fabric) = self.weak_self().upgrade() {
+            drop(n0_future::task::spawn(async move {
+                fabric.reconcile_drop_subscriptions().await;
+            }));
+        }
         let bundle = InvitationBundleV1 {
             invitation,
             entrypoints: vec![InvitationEntrypoint {
@@ -1574,8 +1994,380 @@ impl FabricNode {
                 addrs,
             }],
             hint_space_name,
+            blind_anchors,
         };
         Ok((grant_id, bundle))
+    }
+
+    async fn apply_admitted_invitation_payload(
+        &self,
+        bundle: &InvitationBundleV1,
+        member_user_controls: Vec<UserControlRecordV1>,
+        domain_controls: Vec<DomainControlRecordV1>,
+        phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
+    ) -> Result<bool, FabricError> {
+        let dev = self.node.local_device()?;
+        if domain_controls.is_empty()
+            || domain_controls
+                .iter()
+                .any(|dc| dc.domain != bundle.invitation.domain)
+        {
+            return Ok(false);
+        }
+        let Ok(certified_prefix_ids) = self.node.preview_invitation_admission(
+            bundle.invitation.domain,
+            &bundle.invitation.grant,
+            dev.user_id(),
+            &member_user_controls,
+            &domain_controls,
+        ) else {
+            return Ok(false);
+        };
+        let mut retired_candidates = Vec::new();
+        for uc in member_user_controls {
+            if let UserControlOp::RetireDevice { device } = uc.op {
+                retired_candidates.push(DeviceRef {
+                    user: uc.user,
+                    device,
+                });
+            }
+            match self.node.apply_user_control(uc).await {
+                Ok(_) | Err(node_substrate::NodeError::Kernel(_)) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        for retired in retired_candidates {
+            if !self.node.is_device_active(retired)? {
+                self.enforce_retired_device_teardown(retired).await;
+            }
+        }
+        let mut last_head = None;
+        for dc in domain_controls {
+            let replay = certified_prefix_ids.contains(&dc.control_id());
+            let head = self
+                .node
+                .apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay)
+                .await?;
+            last_head = Some(head);
+        }
+        if self
+            .node
+            .effective_role(bundle.invitation.domain, dev.user_id())?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        for (cid, sec) in phase_secrets {
+            self.node
+                .register_phase_secret(bundle.invitation.domain, cid, sec)
+                .await?;
+        }
+        self.add_peer(bundle.invitation.issuer_endpoint);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort mesh topic join after space admission"
+        )]
+        let _ = self.join_domain_topic(bundle.invitation.domain).await;
+        if let Some(head) = last_head {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                domain: bundle.invitation.domain,
+                head,
+            });
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn handle_inbound_offline_invite_claim(
+        &self,
+        custodian: EndpointId,
+        custodian_boot_epoch: NonZeroU64,
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+        offline_claim: OfflineInviteClaimV1,
+    ) -> Result<(), FabricError> {
+        {
+            let _recv_gate = self.drop_recv_gate.lock().await;
+            let prev = self.drop_cursor(custodian, bucket).unwrap_or_default();
+            if prev.boot_epoch() == Some(custodian_boot_epoch) && seq.get() <= prev.last_seq() {
+                return Ok(());
+            }
+        }
+
+        let grant_id = offline_claim.claim.invitation.grant.grant_id;
+        let reply_keys = BlindMailboxKeys::write_only(
+            *offline_claim.reply_write_seed,
+            offline_claim.reply_read_vk,
+            *offline_claim.reply_secret.expose_secret(),
+        );
+        let reply_anchors: Vec<EndpointId> = {
+            let mut list = vec![custodian];
+            if let Ok(guard) = self.ceremonies.lock()
+                && let Some(entry) = guard.issued_invitation_secrets.get(&grant_id)
+            {
+                for &ep in &entry.blind_anchors {
+                    if !list.contains(&ep) {
+                        list.push(ep);
+                    }
+                }
+            }
+            list
+        };
+
+        let reply_pages: Vec<OfflineInviteAdmissionV1> = match self
+            .admit_verified_invitation_claim(offline_claim.claim)
+            .await
+        {
+            Ok((all_ucs, all_dcs, all_secrets)) => {
+                // Persist updated secret map in case single-use / max_uses grant was evicted.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort persistence after offline grant admission"
+                )]
+                let _ = self.persist_issued_invitation_secrets().await;
+                let secrets_vec: Vec<_> = all_secrets.into_iter().collect();
+                let mut chunks = Vec::new();
+                let mut u_off = 0usize;
+                let mut d_off = 0usize;
+                let mut s_off = 0usize;
+                loop {
+                    let u_end = u_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(all_ucs.len());
+                    let d_end = d_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(all_dcs.len());
+                    let s_end = s_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(secrets_vec.len());
+                    let page_secrets: BTreeMap<_, _> = secrets_vec[s_off..s_end]
+                        .iter()
+                        .map(|(cid, sec)| (*cid, sec.clone()))
+                        .collect();
+                    chunks.push((
+                        all_ucs[u_off..u_end].to_vec(),
+                        all_dcs[d_off..d_end].to_vec(),
+                        page_secrets,
+                    ));
+                    u_off = u_end;
+                    d_off = d_end;
+                    s_off = s_end;
+                    if u_off >= all_ucs.len()
+                        && d_off >= all_dcs.len()
+                        && s_off >= secrets_vec.len()
+                    {
+                        break;
+                    }
+                }
+                let total_pages =
+                    u16::try_from(chunks.len()).unwrap_or(crate::drop::MAX_OFFLINE_INVITE_PAGES);
+                chunks
+                    .into_iter()
+                    .enumerate()
+                    .take(usize::from(total_pages))
+                    .map(
+                        |(idx, (ucs, dcs, secs))| OfflineInviteAdmissionV1::AdmittedPage {
+                            invitation_id: grant_id,
+                            page_index: u16::try_from(idx).unwrap_or(u16::MAX),
+                            total_pages,
+                            member_user_controls: ucs,
+                            domain_controls: dcs,
+                            phase_secrets: secs,
+                        },
+                    )
+                    .collect()
+            }
+            Err(err) => vec![OfflineInviteAdmissionV1::Rejected {
+                invitation_id: grant_id,
+                reason: err.to_string(),
+            }],
+        };
+
+        for page in reply_pages {
+            for &anchor in &reply_anchors {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort deposit of offline invitation admission reply"
+                )]
+                let _ = self
+                    .drop_put_blind(
+                        anchor,
+                        &reply_keys,
+                        BlindPayloadV1::InviteAdmission(Box::new(page.clone())),
+                        DropTtlMs::default_ttl(),
+                    )
+                    .await;
+            }
+        }
+
+        let _recv_gate = self.drop_recv_gate.lock().await;
+        let next_cursor = DropCursorState::Anchored {
+            custodian_boot_epoch,
+            last_seq: seq.get(),
+        };
+        self.node
+            .fabric_kv()
+            .commit(vec![FabricKvOp::Put {
+                bucket: FabricBucket::DropCursors as u8,
+                key: drop_cursor_kv_key(custodian, bucket),
+                value: Bytes::from(next_cursor.to_canonical_bytes()),
+            }])
+            .await?;
+        if let Ok(mut st) = self.drop.lock() {
+            st.cursors.insert((custodian, bucket), next_cursor);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inbound_offline_invite_admission(
+        &self,
+        custodian: EndpointId,
+        custodian_boot_epoch: NonZeroU64,
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+        admission: OfflineInviteAdmissionV1,
+    ) -> Result<(), FabricError> {
+        let _recv_gate = self.drop_recv_gate.lock().await;
+        let prev = self.drop_cursor(custodian, bucket).unwrap_or_default();
+        if prev.boot_epoch() == Some(custodian_boot_epoch) && seq.get() <= prev.last_seq() {
+            return Ok(());
+        }
+
+        let mut should_reconcile_subs = false;
+        let mut persist_pending = false;
+        let mut emit_updated = false;
+        let mut advance_cursor = true;
+
+        match admission {
+            OfflineInviteAdmissionV1::Rejected { invitation_id, .. } => {
+                if let Ok(mut guard) = self.ceremonies.lock()
+                    && let Some(entry) = guard.pending_invitations.get_mut(&invitation_id)
+                    && entry
+                        .offline
+                        .as_ref()
+                        .is_some_and(|off| off.reply_mailbox_keys().mailbox_id == bucket)
+                {
+                    entry.status = PendingInvitationStatus::Rejected;
+                    persist_pending = true;
+                    emit_updated = true;
+                }
+            }
+            OfflineInviteAdmissionV1::AdmittedPage {
+                invitation_id,
+                page_index,
+                total_pages,
+                member_user_controls,
+                domain_controls,
+                phase_secrets,
+            } => {
+                if total_pages == 0
+                    || total_pages > crate::drop::MAX_OFFLINE_INVITE_PAGES
+                    || page_index >= total_pages
+                {
+                    // Invalid pagination envelope: advance cursor (anti-poison-pill) and ignore.
+                } else {
+                    let (maybe_complete, pending_more_pages) = {
+                        let mut guard = self
+                            .ceremonies
+                            .lock()
+                            .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                        if let Some(entry) = guard.pending_invitations.get_mut(&invitation_id)
+                            && let Some(off) = entry.offline.as_mut()
+                            && off.reply_mailbox_keys().mailbox_id == bucket
+                        {
+                            off.received_pages.insert(
+                                page_index,
+                                (member_user_controls, domain_controls, phase_secrets),
+                            );
+                            if off.received_pages.len() == usize::from(total_pages)
+                                && (0..total_pages).all(|idx| off.received_pages.contains_key(&idx))
+                            {
+                                let bundle = off.bundle.clone();
+                                let mut all_ucs = Vec::new();
+                                let mut all_dcs = Vec::new();
+                                let mut all_secs = BTreeMap::new();
+                                for idx in 0..total_pages {
+                                    if let Some((ucs, dcs, secs)) = off.received_pages.remove(&idx)
+                                    {
+                                        all_ucs.extend(ucs);
+                                        all_dcs.extend(dcs);
+                                        all_secs.extend(secs);
+                                    }
+                                }
+                                (Some((bundle, all_ucs, all_dcs, all_secs)), false)
+                            } else {
+                                (None, true)
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    };
+                    if pending_more_pages {
+                        // Do NOT advance durable cursor before all pages arrive so a mid-transfer
+                        // crash replays all pages cleanly on reboot.
+                        advance_cursor = false;
+                    }
+                    if let Some((bundle, all_ucs, all_dcs, all_secs)) = maybe_complete {
+                        let admitted = self
+                            .apply_admitted_invitation_payload(&bundle, all_ucs, all_dcs, all_secs)
+                            .await?;
+                        if let Ok(mut guard) = self.ceremonies.lock() {
+                            if admitted {
+                                guard.pending_invitations.remove(&invitation_id);
+                            } else if let Some(entry) =
+                                guard.pending_invitations.get_mut(&invitation_id)
+                            {
+                                entry.status = PendingInvitationStatus::Rejected;
+                            }
+                        }
+                        persist_pending = true;
+                        emit_updated = true;
+                        if admitted {
+                            should_reconcile_subs = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if advance_cursor {
+            let next_cursor = DropCursorState::Anchored {
+                custodian_boot_epoch,
+                last_seq: seq.get(),
+            };
+            self.node
+                .fabric_kv()
+                .commit(vec![FabricKvOp::Put {
+                    bucket: FabricBucket::DropCursors as u8,
+                    key: drop_cursor_kv_key(custodian, bucket),
+                    value: Bytes::from(next_cursor.to_canonical_bytes()),
+                }])
+                .await?;
+            if let Ok(mut st) = self.drop.lock() {
+                st.cursors.insert((custodian, bucket), next_cursor);
+            }
+        }
+        drop(_recv_gate);
+
+        if persist_pending {
+            self.persist_pending_invitations().await?;
+        }
+        if emit_updated {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::InvitationUpdated);
+        }
+        if should_reconcile_subs && let Some(fabric) = self.weak_self().upgrade() {
+            drop(n0_future::task::spawn(async move {
+                fabric.reconcile_drop_subscriptions().await;
+            }));
+        }
+        Ok(())
     }
 
     pub(crate) async fn claim_invitation_impl(
@@ -1666,71 +2458,18 @@ impl FabricNode {
                         break;
                     }
                     if got_admitted {
-                        // Fail-closed: reject empty or foreign-domain control payloads and
-                        // verify on a pure snapshot that the admitted chain actually contains
-                        // `bundle.invitation.grant` and admits our user BEFORE mutating state!
-                        if domain_controls.is_empty()
-                            || domain_controls
-                                .iter()
-                                .any(|dc| dc.domain != bundle.invitation.domain)
-                        {
+                        let admitted = self
+                            .apply_admitted_invitation_payload(
+                                &bundle,
+                                member_user_controls,
+                                domain_controls,
+                                phase_secrets,
+                            )
+                            .await?;
+                        if !admitted {
                             phase = InvitationClaimPhase::Rejected;
                             break;
                         }
-                        let Ok(certified_prefix_ids) = self.node.preview_invitation_admission(
-                            bundle.invitation.domain,
-                            &bundle.invitation.grant,
-                            dev.user_id(),
-                            &member_user_controls,
-                            &domain_controls,
-                        ) else {
-                            phase = InvitationClaimPhase::Rejected;
-                            break;
-                        };
-                        let mut retired_candidates = Vec::new();
-                        for uc in member_user_controls {
-                            if let UserControlOp::RetireDevice { device } = uc.op {
-                                retired_candidates.push(DeviceRef {
-                                    user: uc.user,
-                                    device,
-                                });
-                            }
-                            match self.node.apply_user_control(uc).await {
-                                Ok(_) | Err(node_substrate::NodeError::Kernel(_)) => {}
-                                Err(err) => return Err(err.into()),
-                            }
-                        }
-                        for retired in retired_candidates {
-                            if !self.node.is_device_active(retired)? {
-                                self.enforce_retired_device_teardown(retired).await;
-                            }
-                        }
-                        for dc in domain_controls {
-                            let replay = certified_prefix_ids.contains(&dc.control_id());
-                            let _ = self
-                                .node
-                                .apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay)
-                                .await?;
-                        }
-                        if self
-                            .node
-                            .effective_role(bundle.invitation.domain, dev.user_id())?
-                            .is_none()
-                        {
-                            phase = InvitationClaimPhase::Rejected;
-                            break;
-                        }
-                        for (cid, sec) in phase_secrets {
-                            self.node
-                                .register_phase_secret(bundle.invitation.domain, cid, sec)
-                                .await?;
-                        }
-                        self.add_peer(target);
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort mesh topic join after space admission"
-                        )]
-                        let _ = self.join_domain_topic(bundle.invitation.domain).await;
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort initial sync after space admission"
@@ -1744,6 +2483,84 @@ impl FabricNode {
                     conn.close().await;
                 }
             }
+        }
+
+        // Offline BlindDrop fallback: when the inviter is unreachable, deposit the signed claim
+        // into the inviter's self-certifying claim mailbox and persist one-shot reply credentials
+        // so admission completes asynchronously even across app restarts.
+        let mut offline_state: Option<OfflinePendingInviteState> = None;
+        if phase == InvitationClaimPhase::PendingHost
+            && let Some(claim_read_vk) = bundle.invitation.claim_read_vk
+        {
+            let mut anchor_endpoints = Vec::new();
+            for ep in &bundle.blind_anchors {
+                if !ep.addrs.is_empty() {
+                    net.add_peer_addrs(ep.endpoint, ep.addrs.clone());
+                }
+                if ep.endpoint != local_ep && !anchor_endpoints.contains(&ep.endpoint) {
+                    anchor_endpoints.push(ep.endpoint);
+                }
+            }
+            for ep in self.blind_anchors_snapshot() {
+                if ep != local_ep && !anchor_endpoints.contains(&ep) {
+                    anchor_endpoints.push(ep);
+                }
+            }
+
+            let mut reply_write_seed = Zeroizing::new([0u8; 32]);
+            let mut reply_read_seed = Zeroizing::new([0u8; 32]);
+            let mut reply_secret_bytes = Zeroizing::new([0u8; 32]);
+            self.node.env().fill_random(&mut *reply_write_seed);
+            self.node.env().fill_random(&mut *reply_read_seed);
+            self.node.env().fill_random(&mut *reply_secret_bytes);
+            let reply_secret = SymmetricKey::from_bytes(*reply_secret_bytes);
+            let reply_keys = BlindMailboxKeys::from_seeds(
+                *reply_write_seed,
+                *reply_read_seed,
+                *reply_secret.expose_secret(),
+            );
+            let claim_keys = derive_invite_claim_mailbox_writer(
+                bundle.invitation.grant.grant_id,
+                &bundle.invitation.secret,
+                claim_read_vk,
+            );
+            if anchor_endpoints.is_empty() {
+                for cand in self.discover_blind_drop_custodians(claim_keys.mailbox_id, 2) {
+                    if cand.endpoint != local_ep && !anchor_endpoints.contains(&cand.endpoint) {
+                        anchor_endpoints.push(cand.endpoint);
+                    }
+                }
+            }
+            let offline_claim = OfflineInviteClaimV1 {
+                claim: req,
+                reply_write_seed: reply_write_seed.clone(),
+                reply_read_vk: reply_keys.read_vk,
+                reply_secret: reply_secret.clone(),
+            };
+            let mut deposited_claim = false;
+            for &anchor in &anchor_endpoints {
+                if matches!(
+                    self.drop_put_blind(
+                        anchor,
+                        &claim_keys,
+                        BlindPayloadV1::InviteClaim(Box::new(offline_claim.clone())),
+                        DropTtlMs::default_ttl(),
+                    )
+                    .await,
+                    Ok(DropPutDecision::Accepted { .. })
+                ) {
+                    deposited_claim = true;
+                }
+            }
+            offline_state = Some(OfflinePendingInviteState {
+                bundle: bundle.clone(),
+                reply_write_seed,
+                reply_read_seed,
+                reply_secret,
+                anchor_endpoints,
+                deposited_claim,
+                received_pages: BTreeMap::new(),
+            });
         }
 
         let expires_at_unix_secs = bundle
@@ -1767,6 +2584,7 @@ impl FabricNode {
             InvitationClaimPhase::Rejected => Some(PendingInvitationStatus::Rejected),
         };
         if let Some(status) = pending_status {
+            let has_offline = offline_state.is_some();
             let entry = PendingInvitationEntry {
                 invitation_id: snapshot.invitation_id,
                 domain: snapshot.domain,
@@ -1776,12 +2594,23 @@ impl FabricNode {
                 status,
                 expires_at_unix_secs,
                 inviter: snapshot.inviter,
+                offline: offline_state,
             };
-            let mut guard = self
-                .ceremonies
-                .lock()
-                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
-            guard.pending_invitations.insert(entry.invitation_id, entry);
+            {
+                let mut guard = self
+                    .ceremonies
+                    .lock()
+                    .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                guard.pending_invitations.insert(entry.invitation_id, entry);
+            }
+            if has_offline {
+                self.persist_pending_invitations().await?;
+                if let Some(fabric) = self.weak_self().upgrade() {
+                    drop(n0_future::task::spawn(async move {
+                        fabric.reconcile_drop_subscriptions().await;
+                    }));
+                }
+            }
         }
         #[expect(
             clippy::let_underscore_must_use,
@@ -2198,6 +3027,8 @@ mod ceremony_security_tests {
                 grant_id,
                 super::IssuedInvitationSecretEntry {
                     secret: secret.clone(),
+                    claim_read_seed: None,
+                    blind_anchors: Vec::new(),
                     expires_at_unix_secs: grant.expires_at_unix_secs.and_then(NonZeroU64::new),
                 },
             );

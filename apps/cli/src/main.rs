@@ -55,6 +55,8 @@ mod native {
         bind_addr: Option<String>,
         no_relay: bool,
         no_web: bool,
+        assist_offline_sync: Option<bool>,
+        offline_sync_cache_mb: Option<u32>,
         show_help: bool,
     }
 
@@ -107,6 +109,9 @@ OPTIONS:
   --bind <ADDR>            Explicit P2P UDP bind address (e.g. 0.0.0.0:0)
   --no-relay               Disable P2P relays (direct / LAN only)
   --no-web                 Run background sync workspace without starting HTTP server
+  --assist-offline-sync    Volunteer encrypted cache capacity to assist offline network sync
+  --offline-sync-cache-mb <MB>
+                           Maximum offline sync assist cache in MiB (64..=8192, default: 512)
   -h, --help               Show this help message"
         ));
     }
@@ -156,6 +161,8 @@ OPTIONS:
         let mut bind_addr: Option<String> = None;
         let mut no_relay = false;
         let mut no_web = false;
+        let mut assist_offline_sync: Option<bool> = None;
+        let mut offline_sync_cache_mb: Option<u32> = None;
         let mut show_help = false;
 
         while let Some(arg) = iter.next() {
@@ -218,6 +225,22 @@ OPTIONS:
                 }
                 "--no-relay" => no_relay = true,
                 "--no-web" => no_web = true,
+                "--assist-offline-sync" => assist_offline_sync = Some(true),
+                "--no-assist-offline-sync" => assist_offline_sync = Some(false),
+                "--offline-sync-cache-mb" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--offline-sync-cache-mb requires a MiB value".to_owned())?;
+                    let parsed = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid --offline-sync-cache-mb value '{val}'"))?;
+                    if !(64..=8192).contains(&parsed) {
+                        return Err(
+                            "--offline-sync-cache-mb must be between 64 and 8192".to_owned()
+                        );
+                    }
+                    offline_sync_cache_mb = Some(parsed);
+                }
                 other => return Err(format!("unknown argument '{other}'")),
             }
         }
@@ -242,6 +265,8 @@ OPTIONS:
             bind_addr,
             no_relay,
             no_web,
+            assist_offline_sync,
+            offline_sync_cache_mb,
             show_help,
         })
     }
@@ -364,7 +389,7 @@ OPTIONS:
         node_bootstrap::ensure_platform_driver_registered();
 
         // Boot the workspace immediately so syncing stays alive 24/7 even with zero browsers open.
-        let workspace = accounts::open_accounts_workspace(
+        let mut workspace = accounts::open_accounts_workspace(
             data_dir_str.clone(),
             key_file_str.clone(),
             args.bind_addr.clone(),
@@ -372,6 +397,22 @@ OPTIONS:
         )
         .await
         .map_err(|e| format!("open workspace ({:?}): {}", e.code, e.message))?;
+
+        if args.assist_offline_sync.is_some() || args.offline_sync_cache_mb.is_some() {
+            let mut next_prefs = workspace.preferences.clone();
+            if let Some(enabled) = args.assist_offline_sync {
+                next_prefs.network.assist_offline_sync = enabled;
+            }
+            if let Some(cache_mb) = args.offline_sync_cache_mb {
+                next_prefs.network.offline_sync_cache_mb = cache_mb;
+            }
+            let updated = accounts::update_client_preferences(data_dir_str.clone(), next_prefs)
+                .await
+                .map_err(|e| {
+                    format!("apply offline sync CLI flags ({:?}): {}", e.code, e.message)
+                })?;
+            workspace.preferences = updated;
+        }
 
         write_stdout(&format!(
             "Workspace ready: {} ({} account slot(s))",
@@ -507,6 +548,19 @@ OPTIONS:
             let (sec, generated) = resolve_secret(&good).expect("resolve");
             assert!(!generated);
             assert_eq!(sec, "a-very-strong-secret-token-1234");
+
+            let assist = parse_cli_args(vec![
+                "--assist-offline-sync".to_owned(),
+                "--offline-sync-cache-mb".to_owned(),
+                "1024".to_owned(),
+            ])
+            .expect("assist args");
+            assert_eq!(assist.assist_offline_sync, Some(true));
+            assert_eq!(assist.offline_sync_cache_mb, Some(1024));
+            assert!(
+                parse_cli_args(vec!["--offline-sync-cache-mb".to_owned(), "32".to_owned(),])
+                    .is_err()
+            );
         }
     }
 }

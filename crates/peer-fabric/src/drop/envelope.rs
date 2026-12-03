@@ -2,17 +2,19 @@ use std::collections::BTreeMap;
 
 use node_substrate::{
     AccessDomainId, AeadBox, CoreError, DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef,
-    DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HpkeBox, HpkePublicKey,
-    ObjectId, ObjectNonce, PhaseSecret, RecordId, SchemaVersion, SignedRecordV1, SymmetricKey,
-    UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash, domain_separated_hash,
-    hpke_seal, verify_ed25519,
+    DomainControlId, DomainControlRecordV1, Ed25519PublicKey, Ed25519Signature, Encoder, HpkeBox,
+    HpkePublicKey, InvitationId, InvitationWireReq, ObjectId, ObjectNonce, PhaseSecret, RecordId,
+    SchemaVersion, SignedRecordV1, SymmetricKey, UserControlRecordV1, UserId, WireValue,
+    aead_decrypt, aead_encrypt, derive_content_hash, domain_separated_hash, hpke_seal,
+    verify_ed25519,
 };
 use zeroize::Zeroizing;
 
 use super::{
-    MAX_DEK_SLOT_CIPHERTEXT_BYTES, MAX_DROP_ENVELOPE_BYTES, MAX_USER_DROP_DEVICE_SLOTS,
-    PURPOSE_DROP_USER_BODY_AAD, PURPOSE_DROP_USER_SIG, PURPOSE_DROP_USER_SLOT_AAD,
-    PURPOSE_DROP_USER_SLOT_INFO,
+    BlindMailboxKeys, DropBucketId, MAX_DEK_SLOT_CIPHERTEXT_BYTES, MAX_DROP_ENVELOPE_BYTES,
+    MAX_USER_DROP_DEVICE_SLOTS, PURPOSE_BLIND_ENVELOPE_AAD, PURPOSE_BLIND_ENVELOPE_NONCE,
+    PURPOSE_BLIND_ENVELOPE_SIG, PURPOSE_DROP_USER_BODY_AAD, PURPOSE_DROP_USER_SIG,
+    PURPOSE_DROP_USER_SLOT_AAD, PURPOSE_DROP_USER_SLOT_INFO, derive_blind_mailbox_id,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -407,7 +409,6 @@ impl WireValue for DropUserEnvelopeV1 {
             }
             prev_dev = Some(dev);
             let hpke_box = HpkeBox::decode(decoder)?;
-            // DEK slot holds 32B symmetric key + 16B Poly1305 tag (48B); reject oversized slot bombs!
             if hpke_box.ciphertext().len() > MAX_DEK_SLOT_CIPHERTEXT_BYTES {
                 return Err(DecodeError::LimitExceeded);
             }
@@ -434,23 +435,6 @@ pub enum DropEnvelopeV1 {
 }
 
 impl DropEnvelopeV1 {
-    /// Verifies `OuterAuthenticated` cryptographic integrity without decrypting any inner payload.
-    pub fn verify_blind_outer_auth(
-        &self,
-        peer: DeviceRef,
-        expected_parent_domain: AccessDomainId,
-    ) -> bool {
-        match self {
-            Self::DomainRecord(rec) => rec.verify_outer_signature().is_ok(),
-            Self::DomainControl(dc) => dc.verify_signature().is_ok(),
-            Self::UserPayload(env) => {
-                env.uploader == peer
-                    && env.parent_domain == expected_parent_domain
-                    && env.verify_outer_signature()
-            }
-        }
-    }
-
     pub fn inner_author(&self) -> DeviceRef {
         match self {
             Self::DomainRecord(rec) => rec.context.author,
@@ -503,5 +487,382 @@ impl WireValue for DropEnvelopeV1 {
             2 => Ok(Self::UserPayload(DropUserEnvelopeV1::decode(decoder)?)),
             _ => Err(DecodeError::InvalidValue),
         }
+    }
+}
+
+/// Offline invitation claim deposited by an invitee into the inviter's BlindDrop claim mailbox.
+/// Carries the signed `InvitationWireReq` plus one-shot reply mailbox credentials so the inviter
+/// can return the admission payload asynchronously even when the invitee goes offline.
+#[derive(Clone, Eq, PartialEq)]
+pub struct OfflineInviteClaimV1 {
+    pub claim: InvitationWireReq,
+    pub reply_write_seed: Zeroizing<[u8; 32]>,
+    pub reply_read_vk: Ed25519PublicKey,
+    pub reply_secret: SymmetricKey,
+}
+
+impl std::fmt::Debug for OfflineInviteClaimV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineInviteClaimV1")
+            .field("grant_id", &self.claim.invitation.grant.grant_id)
+            .field("claimer", &self.claim.claimer_device)
+            .field("reply_read_vk", &self.reply_read_vk)
+            .finish()
+    }
+}
+
+impl WireValue for OfflineInviteClaimV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        self.claim.encode(encoder);
+        encoder.bytes(self.reply_write_seed.as_slice());
+        self.reply_read_vk.encode(encoder);
+        encoder.bytes(self.reply_secret.expose_secret());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            claim: InvitationWireReq::decode(decoder)?,
+            reply_write_seed: Zeroizing::new(decoder.fixed_bytes()?),
+            reply_read_vk: Ed25519PublicKey::decode(decoder)?,
+            reply_secret: SymmetricKey::from_bytes(decoder.fixed_bytes()?),
+        })
+    }
+}
+
+/// Maximum number of paginated frames an offline invitation admission can span.
+pub const MAX_OFFLINE_INVITE_PAGES: u16 = 64;
+
+/// Asynchronous invitation admission or rejection deposited by the inviter into the invitee's
+/// one-shot BlindDrop reply mailbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OfflineInviteAdmissionV1 {
+    AdmittedPage {
+        invitation_id: InvitationId,
+        page_index: u16,
+        total_pages: u16,
+        member_user_controls: Vec<UserControlRecordV1>,
+        domain_controls: Vec<DomainControlRecordV1>,
+        phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
+    },
+    Rejected {
+        invitation_id: InvitationId,
+        reason: String,
+    },
+}
+
+impl WireValue for OfflineInviteAdmissionV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::AdmittedPage {
+                invitation_id,
+                page_index,
+                total_pages,
+                member_user_controls,
+                domain_controls,
+                phase_secrets,
+            } => {
+                encoder.array(8);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(0);
+                invitation_id.encode(encoder);
+                encoder.unsigned(u64::from(*page_index));
+                encoder.unsigned(u64::from(*total_pages));
+                encoder.array(member_user_controls.len() as u64);
+                for uc in member_user_controls {
+                    uc.encode(encoder);
+                }
+                encoder.array(domain_controls.len() as u64);
+                for dc in domain_controls {
+                    dc.encode(encoder);
+                }
+                encoder.array(phase_secrets.len() as u64);
+                for (cid, sec) in phase_secrets {
+                    encoder.array(2);
+                    cid.encode(encoder);
+                    encoder.bytes(sec.expose_secret());
+                }
+            }
+            Self::Rejected {
+                invitation_id,
+                reason,
+            } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+                invitation_id.encode(encoder);
+                encoder.text(reason);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(8)?;
+        SchemaVersion::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 8) => {
+                let invitation_id = InvitationId::decode(decoder)?;
+                let page_index =
+                    u16::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                let total_pages =
+                    u16::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                if total_pages == 0
+                    || total_pages > MAX_OFFLINE_INVITE_PAGES
+                    || page_index >= total_pages
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let nu = decoder.bounded_array_len_max(512)?;
+                let mut member_user_controls = Vec::with_capacity(nu);
+                for _ in 0..nu {
+                    member_user_controls.push(UserControlRecordV1::decode(decoder)?);
+                }
+                let nd = decoder.bounded_array_len_max(512)?;
+                let mut domain_controls = Vec::with_capacity(nd);
+                for _ in 0..nd {
+                    domain_controls.push(DomainControlRecordV1::decode(decoder)?);
+                }
+                let ns = decoder.bounded_array_len_max(512)?;
+                let mut phase_secrets = BTreeMap::new();
+                let mut prev_cid: Option<DomainControlId> = None;
+                for _ in 0..ns {
+                    decoder.array(2)?;
+                    let cid = DomainControlId::decode(decoder)?;
+                    if prev_cid.is_some_and(|prev| cid <= prev) {
+                        return Err(DecodeError::NonCanonical);
+                    }
+                    prev_cid = Some(cid);
+                    let sec = PhaseSecret::from_bytes(decoder.fixed_bytes()?);
+                    phase_secrets.insert(cid, sec);
+                }
+                Ok(Self::AdmittedPage {
+                    invitation_id,
+                    page_index,
+                    total_pages,
+                    member_user_controls,
+                    domain_controls,
+                    phase_secrets,
+                })
+            }
+            (1, 4) => Ok(Self::Rejected {
+                invitation_id: InvitationId::decode(decoder)?,
+                reason: decoder.text(512)?,
+            }),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Plaintext payload sealed inside [`BlindCipherEnvelopeV1`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlindPayloadV1 {
+    DropEnvelope(Box<DropEnvelopeV1>),
+    InviteClaim(Box<OfflineInviteClaimV1>),
+    InviteAdmission(Box<OfflineInviteAdmissionV1>),
+}
+
+impl WireValue for BlindPayloadV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        match self {
+            Self::DropEnvelope(env) => {
+                encoder.unsigned(0);
+                env.encode(encoder);
+            }
+            Self::InviteClaim(claim) => {
+                encoder.unsigned(1);
+                claim.encode(encoder);
+            }
+            Self::InviteAdmission(adm) => {
+                encoder.unsigned(2);
+                adm.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => Ok(Self::DropEnvelope(Box::new(DropEnvelopeV1::decode(
+                decoder,
+            )?))),
+            1 => Ok(Self::InviteClaim(Box::new(OfflineInviteClaimV1::decode(
+                decoder,
+            )?))),
+            2 => Ok(Self::InviteAdmission(Box::new(
+                OfflineInviteAdmissionV1::decode(decoder)?,
+            ))),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Self-certifying opaque outer envelope stored verbatim by blind custodians.
+///
+/// Custodians verify ONLY:
+/// 1. `derive_blind_mailbox_id(write_vk, read_vk) == mailbox_id`
+/// 2. `write_sig` under `write_vk` over `(mailbox_id, write_vk, read_vk, pow_nonce, ciphertext)`
+/// 3. Optional first-write BLAKE3 PoW on `pow_nonce` when the mailbox is empty.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlindCipherEnvelopeV1 {
+    pub mailbox_id: DropBucketId,
+    pub write_vk: Ed25519PublicKey,
+    pub read_vk: Ed25519PublicKey,
+    pub pow_nonce: u64,
+    pub ciphertext: AeadBox,
+    pub write_sig: Ed25519Signature,
+}
+
+impl BlindCipherEnvelopeV1 {
+    fn aead_aad(
+        mailbox_id: DropBucketId,
+        write_vk: Ed25519PublicKey,
+        read_vk: Ed25519PublicKey,
+    ) -> [u8; 32] {
+        domain_separated_hash(
+            PURPOSE_BLIND_ENVELOPE_AAD,
+            &[
+                mailbox_id.as_bytes(),
+                write_vk.as_bytes(),
+                read_vk.as_bytes(),
+            ],
+        )
+    }
+
+    fn signable_bytes(
+        mailbox_id: DropBucketId,
+        write_vk: Ed25519PublicKey,
+        read_vk: Ed25519PublicKey,
+        pow_nonce: u64,
+        ciphertext: &AeadBox,
+    ) -> Vec<u8> {
+        let mut enc = Encoder::default();
+        enc.array(6);
+        SchemaVersion.encode(&mut enc);
+        mailbox_id.encode(&mut enc);
+        write_vk.encode(&mut enc);
+        read_vk.encode(&mut enc);
+        encoder_u64(&mut enc, pow_nonce);
+        ciphertext.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    pub fn seal(
+        keys: &BlindMailboxKeys,
+        payload: &BlindPayloadV1,
+        pow_nonce: u64,
+    ) -> Result<Self, CoreError> {
+        let write_sk = keys
+            .write_sk
+            .as_ref()
+            .ok_or(CoreError::InvalidKeyMaterial)?;
+        let payload_bytes = payload.to_canonical_bytes();
+        // Keyed 192-bit synthetic IV: distinct plaintexts yield independent nonces, while
+        // retries / TTL renewals of the exact same payload stay idempotent for custodian dedup.
+        let nonce_hash = domain_separated_hash(
+            PURPOSE_BLIND_ENVELOPE_NONCE,
+            &[
+                keys.mailbox_secret.expose_secret(),
+                keys.mailbox_id.as_bytes(),
+                &payload_bytes,
+            ],
+        );
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&nonce_hash[..24]);
+        let aad = Self::aead_aad(keys.mailbox_id, keys.write_vk, keys.read_vk);
+        let ciphertext = aead_encrypt(
+            &keys.mailbox_secret,
+            ObjectNonce::from_bytes(nonce),
+            &aad,
+            &payload_bytes,
+        )?;
+        let signable = Self::signable_bytes(
+            keys.mailbox_id,
+            keys.write_vk,
+            keys.read_vk,
+            pow_nonce,
+            &ciphertext,
+        );
+        let write_sig = write_sk.sign(PURPOSE_BLIND_ENVELOPE_SIG, &signable);
+        Ok(Self {
+            mailbox_id: keys.mailbox_id,
+            write_vk: keys.write_vk,
+            read_vk: keys.read_vk,
+            pow_nonce,
+            ciphertext,
+            write_sig,
+        })
+    }
+
+    /// Custodian-side Space-agnostic authenticity check: enforces self-certifying mailbox binding
+    /// and valid Ed25519 `write_sig` without any decryption key or Space state.
+    pub fn verify_self_certifying(&self) -> bool {
+        if derive_blind_mailbox_id(self.write_vk, self.read_vk) != self.mailbox_id {
+            return false;
+        }
+        let signable = Self::signable_bytes(
+            self.mailbox_id,
+            self.write_vk,
+            self.read_vk,
+            self.pow_nonce,
+            &self.ciphertext,
+        );
+        verify_ed25519(
+            &self.write_vk,
+            PURPOSE_BLIND_ENVELOPE_SIG,
+            &signable,
+            &self.write_sig,
+        )
+        .is_ok()
+    }
+
+    /// Subscriber-side verification and outer AEAD decryption into [`BlindPayloadV1`].
+    pub fn open(&self, keys: &BlindMailboxKeys) -> Result<BlindPayloadV1, CoreError> {
+        if self.mailbox_id != keys.mailbox_id
+            || self.write_vk != keys.write_vk
+            || self.read_vk != keys.read_vk
+            || !self.verify_self_certifying()
+        {
+            return Err(CoreError::InvalidSignature);
+        }
+        let aad = Self::aead_aad(self.mailbox_id, self.write_vk, self.read_vk);
+        let plain = aead_decrypt(&keys.mailbox_secret, &self.ciphertext, &aad)?;
+        BlindPayloadV1::from_canonical_bytes(&plain).map_err(|_| CoreError::AeadDecryptFailed)
+    }
+}
+
+fn encoder_u64(enc: &mut Encoder, v: u64) {
+    enc.unsigned(v);
+}
+
+impl WireValue for BlindCipherEnvelopeV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(7);
+        SchemaVersion.encode(encoder);
+        self.mailbox_id.encode(encoder);
+        self.write_vk.encode(encoder);
+        self.read_vk.encode(encoder);
+        encoder.unsigned(self.pow_nonce);
+        self.ciphertext.encode(encoder);
+        self.write_sig.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(7)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            mailbox_id: DropBucketId::decode(decoder)?,
+            write_vk: Ed25519PublicKey::decode(decoder)?,
+            read_vk: Ed25519PublicKey::decode(decoder)?,
+            pow_nonce: decoder.unsigned()?,
+            ciphertext: AeadBox::decode(decoder)?,
+            write_sig: Ed25519Signature::decode(decoder)?,
+        })
     }
 }

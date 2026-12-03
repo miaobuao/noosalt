@@ -579,6 +579,40 @@ impl LocalNode {
         Ok(released_count)
     }
 
+    /// Atomically releases a batch of `RetentionPin`s alongside caller-supplied `FabricKvOp`s
+    /// (used for bounded BlindDrop FIFO ring and global LRU eviction without leaking pins).
+    pub async fn release_retention_pins_with_ops(
+        &self,
+        pin_ids: &[RecordId],
+        fabric_ops: Vec<FabricKvOp>,
+    ) -> Result<usize, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let mut kv_ops: Vec<KvWriteOp> =
+            fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
+        for &pin_id in pin_ids {
+            kv_ops.push(KvWriteOp::Delete {
+                ns: NS_RETENTION_PINS,
+                key: pin_id.as_bytes().to_vec(),
+            });
+        }
+        if !kv_ops.is_empty() {
+            self.persist_batch_durable(kv_ops).await?;
+        }
+
+        let mut guard = self.lock_inner()?;
+        let mut released_count: usize = 0;
+        for &pin_id in pin_ids {
+            if guard.gc.release_retention_pin(pin_id) {
+                released_count = released_count.saturating_add(1);
+            }
+        }
+        if released_count > 0 {
+            guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        }
+        Ok(released_count)
+    }
+
     pub async fn checkpoint_retention_pins(&self) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;

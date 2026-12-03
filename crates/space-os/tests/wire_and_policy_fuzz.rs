@@ -181,6 +181,8 @@ fn projector_and_preferences_wire_malleability_fuzz() {
             custom_relay_urls: vec!["https://relay.example.com".to_owned()],
             manifest_url: Some("https://manifest.example.com/net.json".to_owned()),
             enable_lan_discovery: true,
+            assist_offline_sync: false,
+            offline_sync_cache_mb: 512,
         },
     };
     mutate_and_check_canonical(&prefs, &mut rng);

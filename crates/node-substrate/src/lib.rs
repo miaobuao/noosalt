@@ -61,7 +61,7 @@ pub use replica_kernel::{
     DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef, DeviceStatus, DomainBootstrapBundle,
     DomainControlId, DomainControlOp, DomainControlRecordV1, DomainFeatureFlags, DomainGenesisV1,
     DomainIndexKey, DomainInvitationV1, DomainState, DomainTopology, ENCRYPTED_CARD_ARMOR_PREFIX,
-    Ed25519Signature, Ed25519VerifyingId, Encoder, EncryptedRecoveryCard,
+    Ed25519PublicKey, Ed25519Signature, Ed25519VerifyingId, Encoder, EncryptedRecoveryCard,
     EncryptedRecoveryCardPreview, EndpointId, FastCdcSplit, GrantAudience, GrantableRole, GroupId,
     HandshakeAuth, HandshakeHello, HistorySealV1, HpkeBox, HpkeKeyPair, HpkePublicKey,
     IdentityProfileId, InlinePayload, InvitationBundleV1, InvitationEntrypoint, InvitationId,

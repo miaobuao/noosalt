@@ -53,6 +53,8 @@ export interface NetworkPreferences {
   customRelayUrls: string[];
   manifestUrl: string | null;
   enableLanDiscovery: boolean;
+  assistOfflineSync: boolean;
+  offlineSyncCacheMb: number;
 }
 
 export interface ClientPreferences {
@@ -122,6 +124,7 @@ export interface NodeStatus {
   keySecurityTier?: KeySecurityTierKind;
   hasSealedRoot?: boolean;
   recoveryBackupExportedAtMs?: number | null;
+  canAssistOfflineSync?: boolean;
 }
 
 export type DomainSyncPhaseKind =

@@ -2,12 +2,284 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU8, NonZeroU64};
 
 use node_substrate::{
-    AccessDomainId, BlobChunkId, DecodeError, Decoder, DeviceRef, Encoder, EndpointId, ObjectId,
-    RecordId, SchemaVersion, UserId, WireValue,
+    AccessDomainId, BlobChunkId, DecodeError, Decoder, Ed25519PublicKey, Ed25519Signature, Encoder,
+    EndpointId, ObjectId, RecordId, SchemaVersion, UserId, WireValue, verify_ed25519,
 };
 
-use super::{DEFAULT_DROP_DISK_FLOOR_BYTES, DropBucketId, DropEnvelopeV1, MAX_DROP_ENVELOPE_BYTES};
-use crate::wire::{ObjectScope, VerifiedDurableAck};
+use super::{
+    BlindCipherEnvelopeV1, BlindMailboxKeys, DEFAULT_BLIND_CACHE_MAX_BYTES,
+    DEFAULT_BLIND_MAILBOX_MAX_BYTES, DEFAULT_BLIND_POW_DIFFICULTY_BITS,
+    DEFAULT_DROP_DISK_FLOOR_BYTES, DropBucketId, DropEnvelopeV1, MAX_DROP_ENVELOPE_BYTES,
+    PURPOSE_BLIND_SUB_AUTH, derive_blind_mailbox_id,
+};
+use crate::wire::{DropTtlMs, DurableAckV1, ObjectScope, VerifiedDurableAck};
+
+/// Custodian operating mode for unified `BlindDrop`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BlindDropCustodianMode {
+    /// Disabled: rejects both Put and Subscribe (Web, Mobile, or disabled node with empty cache).
+    #[default]
+    Off,
+    /// Active: accepts self-certifying Put (with PoW + quota/LRU) and serves Subscribe.
+    Active,
+    /// Draining: rejects NEW Put with `Draining`, keeps serving retained items via Subscribe.
+    Draining,
+}
+
+/// First sub-discriminator under `ConnectionPreambleV1::BlindDrop`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum BlindDropStreamKind {
+    Put = 0,
+    Subscribe = 1,
+}
+
+impl WireValue for BlindDropStreamKind {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Put),
+            1 => Ok(Self::Subscribe),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Request sent on Stream #0 immediately after `ConnectionPreambleV1::BlindDrop(Put)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlindDropPutReq {
+    pub envelope: Box<BlindCipherEnvelopeV1>,
+    pub ttl_ms: DropTtlMs,
+}
+
+impl WireValue for BlindDropPutReq {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.envelope.encode(encoder);
+        self.ttl_ms.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            envelope: Box::new(BlindCipherEnvelopeV1::decode(decoder)?),
+            ttl_ms: DropTtlMs::decode(decoder)?,
+        })
+    }
+}
+
+/// Custodian response on `ConnectionPreambleV1::BlindDrop(Put)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlindDropPutResp {
+    Ok {
+        ack: Box<DurableAckV1>,
+        seq: NonZeroU64,
+        custodian_boot_epoch: NonZeroU64,
+    },
+    Draining,
+    QuotaExceeded,
+    PowRequired {
+        min_difficulty_bits: u8,
+    },
+    Rejected,
+}
+
+impl WireValue for BlindDropPutResp {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Ok {
+                ack,
+                seq,
+                custodian_boot_epoch,
+            } => {
+                encoder.array(5);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(0);
+                ack.encode(encoder);
+                encoder.unsigned(seq.get());
+                encoder.unsigned(custodian_boot_epoch.get());
+            }
+            Self::Draining => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+            }
+            Self::QuotaExceeded => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(2);
+            }
+            Self::PowRequired {
+                min_difficulty_bits,
+            } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                encoder.unsigned(u64::from(*min_difficulty_bits));
+            }
+            Self::Rejected => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(5)?;
+        SchemaVersion::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 5) => Ok(Self::Ok {
+                ack: Box::new(DurableAckV1::decode(decoder)?),
+                seq: NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?,
+                custodian_boot_epoch: NonZeroU64::new(decoder.unsigned()?)
+                    .ok_or(DecodeError::InvalidValue)?,
+            }),
+            (1, 2) => Ok(Self::Draining),
+            (2, 2) => Ok(Self::QuotaExceeded),
+            (3, 3) => {
+                let bits =
+                    u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                Ok(Self::PowRequired {
+                    min_difficulty_bits: bits,
+                })
+            }
+            (4, 2) => Ok(Self::Rejected),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// First frame sent by custodian on `ConnectionPreambleV1::BlindDrop(Subscribe)`:
+/// 32-byte fresh anti-replay challenge nonce signed by each mailbox's `read_sk`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlindDropSubChallenge {
+    pub nonce: [u8; 32],
+}
+
+impl WireValue for BlindDropSubChallenge {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        SchemaVersion.encode(encoder);
+        encoder.bytes(&self.nonce);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            nonce: decoder.fixed_bytes()?,
+        })
+    }
+}
+
+/// Self-certifying read capability proof for one mailbox on `BlindDrop::Subscribe`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlindMailboxSubAuth {
+    pub mailbox_id: DropBucketId,
+    pub write_vk: Ed25519PublicKey,
+    pub read_vk: Ed25519PublicKey,
+    pub cursor: DropCursorState,
+    pub read_sig: Ed25519Signature,
+}
+
+impl BlindMailboxSubAuth {
+    fn signable_bytes(
+        nonce: [u8; 32],
+        mailbox_id: DropBucketId,
+        write_vk: Ed25519PublicKey,
+        read_vk: Ed25519PublicKey,
+    ) -> Vec<u8> {
+        let mut enc = Encoder::default();
+        enc.array(5);
+        SchemaVersion.encode(&mut enc);
+        enc.bytes(&nonce);
+        mailbox_id.encode(&mut enc);
+        write_vk.encode(&mut enc);
+        read_vk.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    pub fn sign(keys: &BlindMailboxKeys, nonce: [u8; 32], cursor: DropCursorState) -> Option<Self> {
+        let read_sk = keys.read_sk.as_ref()?;
+        let msg = Self::signable_bytes(nonce, keys.mailbox_id, keys.write_vk, keys.read_vk);
+        let read_sig = read_sk.sign(PURPOSE_BLIND_SUB_AUTH, &msg);
+        Some(Self {
+            mailbox_id: keys.mailbox_id,
+            write_vk: keys.write_vk,
+            read_vk: keys.read_vk,
+            cursor,
+            read_sig,
+        })
+    }
+
+    pub fn verify(&self, nonce: [u8; 32]) -> bool {
+        if derive_blind_mailbox_id(self.write_vk, self.read_vk) != self.mailbox_id {
+            return false;
+        }
+        let msg = Self::signable_bytes(nonce, self.mailbox_id, self.write_vk, self.read_vk);
+        verify_ed25519(&self.read_vk, PURPOSE_BLIND_SUB_AUTH, &msg, &self.read_sig).is_ok()
+    }
+}
+
+impl WireValue for BlindMailboxSubAuth {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        self.mailbox_id.encode(encoder);
+        self.write_vk.encode(encoder);
+        self.read_vk.encode(encoder);
+        self.cursor.encode(encoder);
+        self.read_sig.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        Ok(Self {
+            mailbox_id: DropBucketId::decode(decoder)?,
+            write_vk: Ed25519PublicKey::decode(decoder)?,
+            read_vk: Ed25519PublicKey::decode(decoder)?,
+            cursor: DropCursorState::decode(decoder)?,
+            read_sig: Ed25519Signature::decode(decoder)?,
+        })
+    }
+}
+
+/// Client subscription request sent in response to [`BlindDropSubChallenge`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlindDropSubReq {
+    pub subscriptions: Vec<BlindMailboxSubAuth>,
+}
+
+impl WireValue for BlindDropSubReq {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        SchemaVersion.encode(encoder);
+        encoder.array(self.subscriptions.len() as u64);
+        for sub in &self.subscriptions {
+            sub.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        SchemaVersion::decode(decoder)?;
+        let n = decoder.bounded_array_len_max(crate::wire::MAX_DROP_BUCKETS_PER_STREAM)?;
+        if n == 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let mut subscriptions = Vec::with_capacity(n);
+        for _ in 0..n {
+            subscriptions.push(BlindMailboxSubAuth::decode(decoder)?);
+        }
+        Ok(Self { subscriptions })
+    }
+}
 
 /// Receiver durable cursor state: eliminates `(custodian_boot_epoch == 0, last_seq > 0)`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -196,7 +468,7 @@ pub enum DropStreamFrame {
     Item {
         bucket: DropBucketId,
         seq: NonZeroU64,
-        envelope: Box<DropEnvelopeV1>,
+        envelope: Box<BlindCipherEnvelopeV1>,
     },
     Unauthorized,
 }
@@ -258,7 +530,7 @@ impl WireValue for DropStreamFrame {
             (1, 5) => Ok(Self::Item {
                 bucket: DropBucketId::decode(decoder)?,
                 seq: NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?,
-                envelope: Box::new(DropEnvelopeV1::decode(decoder)?),
+                envelope: Box::new(BlindCipherEnvelopeV1::decode(decoder)?),
             }),
             (2, 2) => Ok(Self::Unauthorized),
             _ => Err(DecodeError::InvalidValue),
@@ -268,98 +540,133 @@ impl WireValue for DropStreamFrame {
 
 // ==================== Durable Custodian, Cursor, PendingDep & OfflineObligation State ====================
 
-/// Explicit custodian quota policy (replaces fragile sentinel equality check on `DEFAULT_DROP_DISK_FLOOR_BYTES`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Explicit custodian quota & eviction policy for `BlindDrop`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DropQuotaPolicy {
-    /// Elastic default: 4 GiB disk floor, 1/4 headroom total, 1/4 of that per uploader.
-    #[default]
-    ElasticDefault,
-    /// Explicit upper bounds (still bounded by elastic headroom when real disk free space is observable).
-    Explicit {
+    /// Volunteer / public blind anchor policy:
+    /// - Global LRU cache bounded by `max_total_bytes` (and 1/4 disk headroom above 4 GiB floor).
+    /// - Per-mailbox FIFO ring cap (`max_per_mailbox_bytes`, default 16 MiB).
+    /// - First-write BLAKE3 PoW on empty mailboxes (`pow_difficulty_bits`, default 12).
+    BlindLru {
         max_total_bytes: u64,
-        max_per_uploader_bytes: u64,
+        max_per_mailbox_bytes: u64,
         max_envelope_bytes: usize,
+        pow_difficulty_bits: u8,
+    },
+    /// Strict non-evicting commitment-first quota: rejects with `QuotaExceeded` instead of LRU eviction.
+    StrictExplicit {
+        max_total_bytes: u64,
+        max_per_mailbox_bytes: u64,
+        max_envelope_bytes: usize,
+        pow_difficulty_bits: u8,
     },
 }
 
+impl Default for DropQuotaPolicy {
+    fn default() -> Self {
+        Self::BlindLru {
+            max_total_bytes: DEFAULT_BLIND_CACHE_MAX_BYTES,
+            max_per_mailbox_bytes: DEFAULT_BLIND_MAILBOX_MAX_BYTES,
+            max_envelope_bytes: MAX_DROP_ENVELOPE_BYTES,
+            pow_difficulty_bits: DEFAULT_BLIND_POW_DIFFICULTY_BITS,
+        }
+    }
+}
+
 impl DropQuotaPolicy {
+    pub const fn blind_lru_with_cache_mb(cache_mb: u32) -> Self {
+        let bytes = (cache_mb as u64).saturating_mul(1024 * 1024);
+        Self::BlindLru {
+            max_total_bytes: bytes,
+            max_per_mailbox_bytes: DEFAULT_BLIND_MAILBOX_MAX_BYTES,
+            max_envelope_bytes: MAX_DROP_ENVELOPE_BYTES,
+            pow_difficulty_bits: DEFAULT_BLIND_POW_DIFFICULTY_BITS,
+        }
+    }
+
     pub const fn max_envelope_bytes(&self) -> usize {
         match self {
-            Self::ElasticDefault => MAX_DROP_ENVELOPE_BYTES,
-            Self::Explicit {
+            Self::BlindLru {
+                max_envelope_bytes, ..
+            }
+            | Self::StrictExplicit {
                 max_envelope_bytes, ..
             } => *max_envelope_bytes,
         }
     }
 
-    /// Computes effective `(total_limit, per_uploader_limit)` under elastic quota policy:
-    /// when real free disk space is observable (`Some(avail)`), reserves `DEFAULT_DROP_DISK_FLOOR_BYTES`
-    /// (4 GiB) as a hard floor and allows elastic custody up to `1/4` of headroom above that floor.
-    pub fn effective_limits(&self, available_disk: Option<u64>) -> (u64, u64) {
-        match *self {
-            Self::ElasticDefault => match available_disk {
-                Some(avail) => {
-                    let elastic_total = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
-                    let elastic_uploader = (elastic_total / 4).min(elastic_total);
-                    (elastic_total, elastic_uploader)
-                }
-                None => (
-                    DEFAULT_DROP_DISK_FLOOR_BYTES,
-                    DEFAULT_DROP_DISK_FLOOR_BYTES / 4,
-                ),
-            },
-            Self::Explicit {
-                max_total_bytes,
-                max_per_uploader_bytes,
+    pub const fn pow_difficulty_bits(&self) -> u8 {
+        match self {
+            Self::BlindLru {
+                pow_difficulty_bits,
                 ..
-            } => match available_disk {
-                Some(avail) => {
-                    let elastic_total = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
-                    (
-                        max_total_bytes.min(elastic_total),
-                        max_per_uploader_bytes.min(elastic_total),
-                    )
-                }
-                None => (max_total_bytes, max_per_uploader_bytes),
-            },
+            }
+            | Self::StrictExplicit {
+                pow_difficulty_bits,
+                ..
+            } => *pow_difficulty_bits,
+        }
+    }
+
+    pub const fn evicts_lru(&self) -> bool {
+        matches!(self, Self::BlindLru { .. })
+    }
+
+    /// Computes effective `(total_limit, per_mailbox_limit)` bounded by elastic headroom above
+    /// `DEFAULT_DROP_DISK_FLOOR_BYTES` (4 GiB) whenever real disk free space is observable.
+    pub fn effective_limits(&self, available_disk: Option<u64>) -> (u64, u64) {
+        let (max_total_bytes, max_per_mailbox_bytes) = match *self {
+            Self::BlindLru {
+                max_total_bytes,
+                max_per_mailbox_bytes,
+                ..
+            }
+            | Self::StrictExplicit {
+                max_total_bytes,
+                max_per_mailbox_bytes,
+                ..
+            } => (max_total_bytes, max_per_mailbox_bytes),
+        };
+        match available_disk {
+            Some(avail) => {
+                let elastic_total = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
+                let eff_total = max_total_bytes.min(elastic_total);
+                (eff_total, max_per_mailbox_bytes.min(eff_total))
+            }
+            None => (max_total_bytes, max_per_mailbox_bytes.min(max_total_bytes)),
         }
     }
 }
 
+/// Space-agnostic custodian stored metadata for one opaque blind envelope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DropStoredMeta {
     pub bucket: DropBucketId,
     pub seq: NonZeroU64,
     pub pin_id: RecordId,
     pub chunk_id: BlobChunkId,
-    pub parent_domain: AccessDomainId,
-    pub uploader: DeviceRef,
     pub byte_len: u64,
 }
 
 impl WireValue for DropStoredMeta {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(8);
+        encoder.array(6);
         SchemaVersion.encode(encoder);
         self.bucket.encode(encoder);
         encoder.unsigned(self.seq.get());
         self.pin_id.encode(encoder);
         self.chunk_id.encode(encoder);
-        self.parent_domain.encode(encoder);
-        self.uploader.encode(encoder);
         encoder.unsigned(self.byte_len);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(8)?;
+        decoder.array(6)?;
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             bucket: DropBucketId::decode(decoder)?,
             seq: NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?,
             pin_id: RecordId::decode(decoder)?,
             chunk_id: BlobChunkId::decode(decoder)?,
-            parent_domain: AccessDomainId::decode(decoder)?,
-            uploader: DeviceRef::decode(decoder)?,
             byte_len: decoder.unsigned()?,
         })
     }
@@ -408,7 +715,6 @@ pub struct CustodianCoverage {
 impl CustodianCoverage {
     pub fn remaining_at_sender(&self, current_boot_epoch: NonZeroU64, current_mono_ms: u64) -> u64 {
         if current_boot_epoch != self.anchor_boot_epoch {
-            // Fail-closed across sender reboot: power-off duration is unknown, so require renewal!
             return 0;
         }
         if current_mono_ms <= self.anchor_mono_ms {
@@ -491,10 +797,6 @@ fn decode_coverage_map(
     Ok(map)
 }
 
-/// Phase-carrying offline delivery state:
-/// - Unique custodians keyed by `EndpointId` (eliminates duplicate-custodian quorum inflation).
-/// - Partial coverages are preserved in `Pending` and `DeliveryWindowExpired` for `k >= 2` quorum accumulation.
-/// - `RecipientDelivered` holds no duplicate recipient set (`OfflineDeliveryObligation::delivered_recipients` is the single source of truth).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OfflineDeliveryState {
     Pending {
@@ -577,7 +879,6 @@ impl OfflineDeliveryObligation {
         match (self.object, shared_objects) {
             (_, ObjectScope::All) => true,
             (Some(obj), ObjectScope::Subset(set)) => set.contains(&obj),
-            // Domain-wide obligation without a specific object cannot be discharged by a partial AOI!
             (None, ObjectScope::Subset(_)) => false,
         }
     }

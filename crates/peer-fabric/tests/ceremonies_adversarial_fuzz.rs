@@ -960,6 +960,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                     addrs: Vec::new(),
                 }],
                 hint_space_name: None,
+                blind_anchors: Vec::new(),
             };
 
             let claim_res = alice.fab.claim_invitation(bait_bundle).await;

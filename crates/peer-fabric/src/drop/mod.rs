@@ -1,20 +1,17 @@
-//! Isolated `Drop` Blind Store-and-Forward Subsystem.
+//! Isolated Self-Certifying `BlindDrop` Store-and-Forward Subsystem.
 //!
-//! Strictly isolated inside `peer-fabric`:
-//! - Dual blind buckets (`drop-domain` and HPKE-wrapped `drop-user` onboarding/grants/approvals).
-//! - `VerifiedBlindScope` admission (`OuterAuthenticated` only; custodian has zero decrypt keys,
-//!   enforces bucket/envelope type binding, active device/parent-domain membership, per-user private
-//!   `drop-user` subscribe isolation, and live post-revocation push cutoff).
-//! - Commitment-first quota and pinned opaque chunk storage (`RetentionPinReceipt`) before signing
-//!   `DurableAckV1` (bucket-scoped `pin_id`, monotonic non-truncating TTL extension, duplicate/renewal
-//!   deduplication, atomic expired `RetentionPin` release preventing leaks and reboot resurrection).
-//! - Deadlock-free HRW custodian selection `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)`
-//!   excluding `self` and `StorageClass::Ephemeral`.
-//! - Zero-polling bounded-channel long-lived `Drop(Subscribe)` push stream with RAII subscriber
-//!   cleanup and durable cursor `(custodian_boot_epoch, last_seq)` coupled with
-//!   `Admitted | PendingDependency | DeterministicallyRejected`.
-//! - Separated `OfflineDeliveryObligation` with custodian coverage re-anchoring and converged
-//!   recipient delivery tracking.
+//! Unified Space-agnostic blind store-and-forward inside `peer-fabric`:
+//! - Self-certifying mailboxes: `mailbox_id = BLAKE3("spacekernel/blind-mailbox/v1" || write_vk || read_vk)`
+//!   with outer XChaCha20-Poly1305 AEAD (`BlindCipherEnvelopeV1`) so custodians learn zero Space IDs,
+//!   domain topologies, member rosters, or payload types.
+//! - One primitive serves in-Space offline deltas (`drop-domain`), HPKE targeted user inboxes
+//!   (`drop-user`), and offline invitation claims/admissions over dedicated `ConnectionPreambleV1::BlindDrop`.
+//! - First-write BLAKE3 PoW on empty mailboxes, 16 MiB per-mailbox FIFO ring eviction, bounded
+//!   global LRU cache eviction (or strict non-evicting commitment quota), monotonic retention pins,
+//!   and `Off | Active | Draining` custodian lifecycle.
+//! - Deadlock-free HRW custodian selection guaranteeing at least one stable anchor when configured,
+//!   long-lived challenge-authenticated `BlindDrop::Subscribe` push streams with RAII cleanup, and
+//!   durable receiver cursors coupled with `Admitted | PendingDependency | DeterministicallyRejected`.
 
 mod bucket;
 mod client_runtime;
@@ -29,19 +26,27 @@ mod wire;
 use std::num::NonZeroU32;
 
 pub use bucket::{
-    DropBucketId, DropCandidate, derive_domain_drop_bucket, derive_user_drop_bucket,
-    select_drop_custodians,
+    BlindMailboxKeys, DropBucketId, DropCandidate, compute_blind_pow_hash, derive_blind_mailbox_id,
+    derive_domain_blind_mailbox, derive_domain_drop_bucket, derive_invite_claim_mailbox_reader,
+    derive_invite_claim_mailbox_writer, derive_user_blind_mailbox, derive_user_drop_bucket,
+    select_blind_drop_custodians, select_drop_custodians, solve_first_write_pow,
+    verify_first_write_pow,
 };
 pub use custodian::{DropPutDecision, verify_drop_put_ack};
 pub(crate) use custodian::{
     DropSubsystemState, decode_seq_u64, drop_cursor_kv_key, drop_item_kv_key, drop_seq_kv_key,
     encode_seq_u64, expired_item_delete_ops,
 };
-pub use envelope::{DropEnvelopeV1, DropUserEnvelopeV1, UserDropPayloadV1};
+pub use envelope::{
+    BlindCipherEnvelopeV1, BlindPayloadV1, DropEnvelopeV1, DropUserEnvelopeV1,
+    MAX_OFFLINE_INVITE_PAGES, OfflineInviteAdmissionV1, OfflineInviteClaimV1, UserDropPayloadV1,
+};
 pub use wire::{
-    CustodianCoverage, DropBucketRange, DropBucketWatermark, DropCursorState, DropPendingEntry,
-    DropQuotaPolicy, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
-    OfflineDeliveryObligation, OfflineDeliveryState,
+    BlindDropCustodianMode, BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind,
+    BlindDropSubChallenge, BlindDropSubReq, BlindMailboxSubAuth, CustodianCoverage,
+    DropBucketRange, DropBucketWatermark, DropCursorState, DropPendingEntry, DropQuotaPolicy,
+    DropStoredMeta, DropStreamFrame, DropSubscribeCursor, OfflineDeliveryObligation,
+    OfflineDeliveryState,
 };
 
 /// Hard cap for a single blind Drop envelope.
@@ -52,9 +57,17 @@ pub const DEFAULT_DROP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_DROP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Default custodian disk floor (4 GiB).
 pub const DEFAULT_DROP_DISK_FLOOR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Hard cap on active items retained in a single `(parent_domain, bucket)` on a custodian.
+/// Default per-mailbox FIFO ring cap (16 MiB).
+pub const DEFAULT_BLIND_MAILBOX_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Default global BlindDrop volunteer LRU cache cap (512 MiB).
+pub const DEFAULT_BLIND_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Default first-write BLAKE3 PoW difficulty on empty mailboxes (12 leading zero bits).
+pub const DEFAULT_BLIND_POW_DIFFICULTY_BITS: u8 = 12;
+/// Maximum first-write PoW difficulty a client will willingly solve for a remote custodian.
+pub const MAX_BLIND_POW_DIFFICULTY_BITS: u8 = 20;
+/// Hard cap on active items retained in a single mailbox on a custodian.
 pub const MAX_DROP_ITEMS_PER_BUCKET: usize = 4_096;
-/// Hard cap on total active items retained across all buckets on a custodian.
+/// Hard cap on total active items retained across all mailboxes on a custodian.
 pub const MAX_DROP_ITEMS_TOTAL: usize = 65_536;
 /// Periodic interval for background Drop expiry sweep, obligation refresh, and subscription reconcile.
 pub(crate) const DROP_MAINTENANCE_INTERVAL_MS: u64 = 30_000;
@@ -71,8 +84,20 @@ const SCAN_PAGE_LIMIT: NonZeroU32 = match NonZeroU32::new(256) {
     None => unreachable!(),
 };
 
-const PURPOSE_DROP_DOMAIN_BUCKET: &[u8] = b"spacekernel/drop-domain/v1";
-const PURPOSE_DROP_USER_BUCKET: &[u8] = b"spacekernel/drop-user/v1";
+const PURPOSE_BLIND_MAILBOX_ID: &[u8] = b"spacekernel/blind-mailbox/v1";
+const PURPOSE_BLIND_DOMAIN_WRITE: &[u8] = b"spacekernel/blind-domain-write/v1";
+const PURPOSE_BLIND_DOMAIN_READ: &[u8] = b"spacekernel/blind-domain-read/v1";
+const PURPOSE_BLIND_DOMAIN_AEAD: &[u8] = b"spacekernel/blind-domain-aead/v1";
+const PURPOSE_BLIND_USER_WRITE: &[u8] = b"spacekernel/blind-user-write/v1";
+const PURPOSE_BLIND_USER_READ: &[u8] = b"spacekernel/blind-user-read/v1";
+const PURPOSE_BLIND_USER_AEAD: &[u8] = b"spacekernel/blind-user-aead/v1";
+const PURPOSE_BLIND_INVITE_CLAIM_WRITE: &[u8] = b"spacekernel/blind-invite-claim-write/v1";
+const PURPOSE_BLIND_INVITE_CLAIM_AEAD: &[u8] = b"spacekernel/blind-invite-claim-aead/v1";
+const PURPOSE_BLIND_ENVELOPE_AAD: &[u8] = b"spacekernel/blind-envelope-aad/v1";
+const PURPOSE_BLIND_ENVELOPE_NONCE: &[u8] = b"spacekernel/blind-envelope-nonce/v1";
+const PURPOSE_BLIND_ENVELOPE_SIG: &[u8] = b"spacekernel/blind-envelope-sig/v1";
+const PURPOSE_BLIND_SUB_AUTH: &[u8] = b"spacekernel/blind-sub-auth/v1";
+const PURPOSE_BLIND_POW: &[u8] = b"spacekernel/blind-pow/v1";
 const PURPOSE_DROP_PIN_ID: &[u8] = b"spacekernel/drop-pin/v1";
 const PURPOSE_DROP_HRW: &[u8] = b"spacekernel/drop-hrw/v1";
 const PURPOSE_DROP_USER_SIG: &[u8] = b"spacekernel/drop-user-sig/v1";

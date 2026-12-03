@@ -1635,13 +1635,25 @@ async fn child_invite_and_fetch_phase_secrets_enforce_revocation_parent_barrier_
         .invite_child_members(parent_dom, child_dom, vec![carol_u.user_id()])
         .await
         .expect("invite call skips non-member carol");
-    let carol_bucket = peer_fabric::derive_user_drop_bucket(parent_dom, carol_u.user_id());
-    let mut carol_prefix = Vec::with_capacity(64);
-    carol_prefix.extend_from_slice(parent_dom.as_bytes());
-    carol_prefix.extend_from_slice(carol_bucket.as_bytes());
+    let parent_head_before_bob_revoke = alice_local
+        .domain_state(parent_dom)
+        .expect("p")
+        .expect("ex")
+        .head();
+    let parent_sec_before = alice_local
+        .domain_phase_secret(parent_dom, parent_head_before_bob_revoke)
+        .expect("sec")
+        .expect("some");
+    let carol_bucket =
+        peer_fabric::derive_user_drop_bucket(parent_dom, &parent_sec_before, carol_u.user_id());
     let carol_drop_page = dave_local
         .fabric_kv()
-        .scan_prefix(2, carol_prefix, None, NonZeroU32::new(16).expect("nz"))
+        .scan_prefix(
+            2,
+            carol_bucket.as_bytes().to_vec(),
+            None,
+            NonZeroU32::new(16).expect("nz"),
+        )
         .await
         .expect("scan carol drop");
     assert!(
@@ -1714,13 +1726,25 @@ async fn child_invite_and_fetch_phase_secrets_enforce_revocation_parent_barrier_
         .invite_child_members(parent_dom, child_dom, vec![eve_u.user_id()])
         .await
         .expect("invite active child member eve");
-    let eve_bucket = peer_fabric::derive_user_drop_bucket(parent_dom, eve_u.user_id());
-    let mut eve_prefix = Vec::with_capacity(64);
-    eve_prefix.extend_from_slice(parent_dom.as_bytes());
-    eve_prefix.extend_from_slice(eve_bucket.as_bytes());
+    let parent_head_after = alice_local
+        .domain_state(parent_dom)
+        .expect("p")
+        .expect("ex")
+        .head();
+    let parent_sec_after = alice_local
+        .domain_phase_secret(parent_dom, parent_head_after)
+        .expect("sec")
+        .expect("some");
+    let eve_bucket =
+        peer_fabric::derive_user_drop_bucket(parent_dom, &parent_sec_after, eve_u.user_id());
     let eve_drop_page = dave_local
         .fabric_kv()
-        .scan_prefix(2, eve_prefix, None, NonZeroU32::new(16).expect("nz"))
+        .scan_prefix(
+            2,
+            eve_bucket.as_bytes().to_vec(),
+            None,
+            NonZeroU32::new(16).expect("nz"),
+        )
         .await
         .expect("scan eve drop");
     assert!(

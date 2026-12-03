@@ -13,10 +13,12 @@ use node_substrate::{
     UserIdentity,
 };
 use peer_fabric::{
+    BlindCipherEnvelopeV1, BlindMailboxKeys, BlindPayloadV1, DEFAULT_BLIND_POW_DIFFICULTY_BITS,
     DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricDataPlane,
     FabricEvent, FabricNode, ObjectScope, OfflineDeliveryState, PeerCaps, ProtocolFlags,
-    StorageClass, UserDropPayloadV1, WireValue, derive_domain_drop_bucket, derive_user_drop_bucket,
-    select_drop_custodians,
+    StorageClass, UserDropPayloadV1, WireValue, derive_domain_blind_mailbox,
+    derive_user_blind_mailbox, derive_user_drop_bucket, select_drop_custodians,
+    solve_first_write_pow,
 };
 use space_os::{
     AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DomainControlOp, DomainGenesisSpec,
@@ -181,6 +183,40 @@ async fn share_root_domain(owner: &DropTestNode, peers: &[&DropTestNode], domain
         }
         peer.fabric.join_domain_topic(domain).await.expect("join");
     }
+}
+
+fn domain_mailbox(node: &DropTestNode, domain: AccessDomainId) -> BlindMailboxKeys {
+    let head = node
+        .local
+        .domain_state(domain)
+        .expect("dom")
+        .expect("exists")
+        .head();
+    let secret = node
+        .local
+        .domain_phase_secret(domain, head)
+        .expect("sec")
+        .expect("phase secret");
+    derive_domain_blind_mailbox(domain, &secret)
+}
+
+fn user_mailbox(
+    node: &DropTestNode,
+    domain: AccessDomainId,
+    recipient: node_substrate::UserId,
+) -> BlindMailboxKeys {
+    let head = node
+        .local
+        .domain_state(domain)
+        .expect("dom")
+        .expect("exists")
+        .head();
+    let secret = node
+        .local
+        .domain_phase_secret(domain, head)
+        .expect("sec")
+        .expect("phase secret");
+    derive_user_blind_mailbox(domain, &secret, recipient)
 }
 
 async fn yield_until(mut cond: impl FnMut() -> bool) {
@@ -349,8 +385,8 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         other => panic!("expected Accepted, got {other:?}"),
     }
 
-    // 5. Alice uploads private child records blindly to Custodian's `drop-domain` bucket!
-    let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head());
+    // 5. Alice uploads private child records blindly to Custodian's self-certifying domain mailbox!
+    let child_keys = domain_mailbox(&alice, child_domain);
     let child_records = alice
         .local
         .domain_records_async(child_domain)
@@ -362,8 +398,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             .fabric
             .drop_put(
                 custodian.endpoint,
-                parent_domain,
-                child_bucket,
+                &child_keys,
                 DropEnvelopeV1::DomainRecord(rec.clone()),
                 DropTtlMs::new(60_000).expect("ttl"),
             )
@@ -372,7 +407,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         assert!(matches!(dec, DropPutDecision::Accepted { .. }));
     }
 
-    // 6. Verify Custodian BLINDNESS & VerifiedBlindScope (`OuterAuthenticated` ONLY):
+    // 6. Verify Custodian BLINDNESS & self-certifying write authentication:
     //    - Custodian has ZERO child_domain state and ZERO child phase secrets.
     assert!(
         custodian
@@ -381,29 +416,47 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
             .expect("dom")
             .is_none()
     );
-    //    - Outsider (NOT a member of parent_domain) MUST be rejected with Unauthorized!
-    let outsider_put = outsider
+    //    - Outsider lacking `child_keys.write_sk` targeting `child_keys.mailbox_id` MUST be Rejected!
+    let outsider_fake_keys =
+        derive_domain_blind_mailbox(child_domain, &PhaseSecret::from_bytes([0xEE; 32]));
+    let mut forged_env = BlindCipherEnvelopeV1::seal(
+        &outsider_fake_keys,
+        &BlindPayloadV1::DropEnvelope(Box::new(DropEnvelopeV1::DomainRecord(
+            child_records[0].clone(),
+        ))),
+        0,
+    )
+    .expect("seal outsider");
+    forged_env.mailbox_id = child_keys.mailbox_id;
+    let (outsider_put, _) = outsider
         .fabric
-        .drop_put(
+        .drop_put_raw_blind(
             custodian.endpoint,
-            parent_domain,
-            child_bucket,
-            DropEnvelopeV1::DomainRecord(child_records[0].clone()),
+            forged_env,
             DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
         .expect("outsider put");
-    assert_eq!(outsider_put, DropPutDecision::Unauthorized);
-    //    - Tampered outer signature MUST be rejected with DropRejected!
-    let mut tampered = child_records[0].clone();
-    tampered.signature = peer_fabric::Ed25519Signature::from_bytes([0xEE; 64]);
-    let tampered_put = alice
+    assert_eq!(outsider_put, DropPutDecision::Rejected);
+    //    - Tampered outer `write_sig` MUST be rejected with Rejected!
+    let mut tampered_outer = BlindCipherEnvelopeV1::seal(
+        &child_keys,
+        &BlindPayloadV1::DropEnvelope(Box::new(DropEnvelopeV1::DomainRecord(
+            child_records[0].clone(),
+        ))),
+        solve_first_write_pow(
+            child_keys.mailbox_id,
+            child_keys.write_vk,
+            DEFAULT_BLIND_POW_DIFFICULTY_BITS,
+        ),
+    )
+    .expect("seal outer");
+    tampered_outer.write_sig = peer_fabric::Ed25519Signature::from_bytes([0xEE; 64]);
+    let (tampered_put, _) = alice
         .fabric
-        .drop_put(
+        .drop_put_raw_blind(
             custodian.endpoint,
-            parent_domain,
-            child_bucket,
-            DropEnvelopeV1::DomainRecord(tampered),
+            tampered_outer,
             DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
@@ -414,14 +467,33 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     hub.set_partition(alice.endpoint, custodian.endpoint, true);
     hub.set_partition(custodian.endpoint, carol.endpoint, false);
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
+    let carol_user_keys = user_mailbox(&carol, parent_domain, carol.user.user_id());
+    let carol_user_bucket = carol_user_keys.mailbox_id;
     let mut carol_events = carol.fabric.watch();
+    let sub_invite = carol
+        .fabric
+        .subscribe_drop(custodian.endpoint, vec![carol_user_keys.clone()])
+        .await
+        .expect("carol subscribe user inbox");
+    yield_until(|| {
+        carol
+            .local
+            .domain_state(child_domain)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    sub_invite.abort();
+
+    // Now Carol derives `child_keys` locally from the onboarded child phase secret and subscribes!
+    let carol_child_keys = domain_mailbox(&carol, child_domain);
+    assert_eq!(carol_child_keys.mailbox_id, child_keys.mailbox_id);
     let sub_handle = carol
         .fabric
         .subscribe_drop(
             custodian.endpoint,
-            parent_domain,
-            vec![carol_user_bucket, child_bucket],
+            vec![carol_user_keys.clone(), carol_child_keys],
         )
         .await
         .expect("carol subscribe drop");
@@ -490,8 +562,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            child_bucket,
+            &child_keys,
             DropEnvelopeV1::DomainRecord(new_rec),
             DropTtlMs::new(60_000).expect("ttl"),
         )
@@ -691,8 +762,11 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
 
     // 1. Verify deadlock-free HRW candidate ordering:
     //    excludes `self` and `Ephemeral`; orders `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)`.
-    let test_bucket =
-        derive_user_drop_bucket(AccessDomainId::from_bytes([0xC0; 32]), carol.user.user_id());
+    let test_bucket = derive_user_drop_bucket(
+        AccessDomainId::from_bytes([0xC0; 32]),
+        &PhaseSecret::from_bytes([0xC0; 32]),
+        carol.user.user_id(),
+    );
     let cands = vec![
         DropCandidate {
             endpoint: alice.endpoint, // self -> MUST exclude!
@@ -773,11 +847,6 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         )
         .await
         .expect("write");
-    let group_state = alice
-        .local
-        .domain_state(group_domain)
-        .expect("st")
-        .expect("exists");
     let rec = alice
         .local
         .domain_records_async(group_domain)
@@ -786,7 +855,8 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .last()
         .expect("last")
         .clone();
-    let bucket = derive_domain_drop_bucket(group_domain, group_state.head());
+    let group_keys = domain_mailbox(&alice, group_domain);
+    let bucket = group_keys.mailbox_id;
     let mut expected_recips = BTreeSet::new();
     expected_recips.insert(carol.user.user_id());
 
@@ -826,6 +896,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .fabric
         .fulfill_offline_obligation_via_drop(
             rec.record_id(),
+            &group_keys,
             DropEnvelopeV1::DomainRecord(rec.clone()),
             DropTtlMs::new(5_000).expect("ttl"),
             &[DropCandidate {
@@ -888,6 +959,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .fabric
         .fulfill_offline_obligation_via_drop(
             rec.record_id(),
+            &group_keys,
             DropEnvelopeV1::DomainRecord(rec.clone()),
             DropTtlMs::new(10_000).expect("ttl"),
             &[DropCandidate {
@@ -1016,23 +1088,28 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
         .expect("recs");
     let env1 = DropEnvelopeV1::DomainRecord(recs[0].clone());
     let env2 = DropEnvelopeV1::DomainRecord(recs[1].clone());
-    let env1_bytes = env1.to_canonical_bytes();
-    let env1_size = env1_bytes.len() as u64;
-    let bucket = derive_domain_drop_bucket(
-        parent_domain,
-        alice
-            .local
-            .domain_state(parent_domain)
-            .expect("st")
-            .expect("ex")
-            .head(),
+    let keys = domain_mailbox(&alice, parent_domain);
+    let bucket = keys.mailbox_id;
+    let pow = solve_first_write_pow(
+        keys.mailbox_id,
+        keys.write_vk,
+        DEFAULT_BLIND_POW_DIFFICULTY_BITS,
     );
+    let env1_size = BlindCipherEnvelopeV1::seal(
+        &keys,
+        &BlindPayloadV1::DropEnvelope(Box::new(env1.clone())),
+        pow,
+    )
+    .expect("seal env1")
+    .to_canonical_bytes()
+    .len() as u64;
 
     // Configure tight custodian quota: fits env1, NEVER fits env1 + env2!
-    let tight_quota = DropQuotaPolicy::Explicit {
+    let tight_quota = DropQuotaPolicy::StrictExplicit {
         max_total_bytes: env1_size + 128,
-        max_per_uploader_bytes: env1_size + 128,
+        max_per_mailbox_bytes: env1_size + 128,
         max_envelope_bytes: 4 * 1024 * 1024,
+        pow_difficulty_bits: DEFAULT_BLIND_POW_DIFFICULTY_BITS,
     };
     custodian.fabric.configure_drop_quota(tight_quota);
 
@@ -1041,8 +1118,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env1.clone(),
             DropTtlMs::new(5_000).expect("ttl"),
         )
@@ -1060,8 +1136,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env2.clone(),
             DropTtlMs::new(5_000).expect("ttl"),
         )
@@ -1091,8 +1166,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
         .fabric
         .drop_put(
             custodian_rebooted.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env2.clone(),
             DropTtlMs::new(5_000).expect("ttl"),
         )
@@ -1111,8 +1185,7 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
         .fabric
         .drop_put(
             custodian_rebooted.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env2,
             DropTtlMs::new(5_000).expect("ttl"),
         )
@@ -1255,23 +1328,15 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .expect("ex")
         .0;
 
-    let bucket = derive_domain_drop_bucket(
-        domain,
-        alice
-            .local
-            .domain_state(domain)
-            .expect("st")
-            .expect("ex")
-            .head(),
-    );
+    let keys = domain_mailbox(&alice, domain);
+    let bucket = keys.mailbox_id;
 
     // 1. Deliberately upload rec2 FIRST (seq = 1, depends on rec1 which has NOT arrived yet!).
     let p1 = alice
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             DropEnvelopeV1::DomainRecord(rec2),
             DropTtlMs::new(60_000).expect("ttl"),
         )
@@ -1283,7 +1348,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     //    MUST stage rec2 durably in PendingDependency AND advance durable cursor to seq = 1 (ZERO HOL block!).
     let sub1 = bob
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![bucket])
+        .subscribe_drop(custodian.endpoint, vec![keys.clone()])
         .await
         .expect("bob sub 1");
     yield_until(|| {
@@ -1335,8 +1400,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             DropEnvelopeV1::DomainRecord(rec1),
             DropTtlMs::new(60_000).expect("ttl"),
         )
@@ -1346,7 +1410,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
 
     let sub2 = bob_restarted
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![bucket])
+        .subscribe_drop(custodian.endpoint, vec![keys.clone()])
         .await
         .expect("bob sub 2");
     yield_until_async(|| async {
@@ -1424,7 +1488,7 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     let mut bob_events = bob_restarted.fabric.watch();
     let sub3 = bob_restarted
         .fabric
-        .subscribe_drop(custodian_rebooted.endpoint, parent_domain, vec![bucket])
+        .subscribe_drop(custodian_rebooted.endpoint, vec![keys])
         .await
         .expect("bob sub after custodian reboot");
     sub3.abort();
@@ -1584,10 +1648,11 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
         .expect("bob put");
     assert!(matches!(bob_put, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
+    let carol_user_keys = user_mailbox(&carol, parent_domain, carol.user.user_id());
+    let carol_user_bucket = carol_user_keys.mailbox_id;
     let sub = carol
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![carol_user_bucket])
+        .subscribe_drop(custodian.endpoint, vec![carol_user_keys])
         .await
         .expect("carol sub");
     yield_until(|| {
@@ -1796,24 +1861,28 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
         .expect("recs");
     let env1 = DropEnvelopeV1::DomainRecord(recs[0].clone());
     let env2 = DropEnvelopeV1::DomainRecord(recs[1].clone());
-    let env1_size = env1.to_canonical_bytes().len() as u64;
-    let bucket = derive_domain_drop_bucket(
-        parent_domain,
-        alice
-            .local
-            .domain_state(parent_domain)
-            .expect("st")
-            .expect("ex")
-            .head(),
+    let keys = domain_mailbox(&alice, parent_domain);
+    let bucket = keys.mailbox_id;
+    let pow = solve_first_write_pow(
+        keys.mailbox_id,
+        keys.write_vk,
+        DEFAULT_BLIND_POW_DIFFICULTY_BITS,
     );
+    let env1_size = BlindCipherEnvelopeV1::seal(
+        &keys,
+        &BlindPayloadV1::DropEnvelope(Box::new(env1.clone())),
+        pow,
+    )
+    .expect("seal env1")
+    .to_canonical_bytes()
+    .len() as u64;
 
     // Ephemeral peer MUST self-reject Drop(Put)!
     let eph_dec = alice
         .fabric
         .drop_put(
             ephemeral_peer.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env1.clone(),
             DropTtlMs::new(60_000).expect("ttl"),
         )
@@ -1824,10 +1893,11 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
     // Tight quota fits ONLY env1 (not 2x env1!).
     custodian
         .fabric
-        .configure_drop_quota(DropQuotaPolicy::Explicit {
+        .configure_drop_quota(DropQuotaPolicy::StrictExplicit {
             max_total_bytes: env1_size + 64,
-            max_per_uploader_bytes: env1_size + 64,
+            max_per_mailbox_bytes: env1_size + 64,
             max_envelope_bytes: 4 * 1024 * 1024,
+            pow_difficulty_bits: DEFAULT_BLIND_POW_DIFFICULTY_BITS,
         });
 
     // 1. Initial upload with 60s TTL -> seq 1.
@@ -1835,8 +1905,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env1.clone(),
             DropTtlMs::new(60_000).expect("ttl"),
         )
@@ -1849,8 +1918,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env1.clone(),
             DropTtlMs::new(1).expect("ttl"),
         )
@@ -1878,8 +1946,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
             .fabric
             .drop_put(
                 custodian.endpoint,
-                parent_domain,
-                bucket,
+                &keys,
                 env2.clone(),
                 DropTtlMs::new(5_000).expect("ttl")
             )
@@ -1895,8 +1962,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            bucket,
+            &keys,
             env1,
             DropTtlMs::new(60_000).expect("ttl"),
         )
@@ -1916,8 +1982,7 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
             .fabric
             .drop_put(
                 custodian.endpoint,
-                parent_domain,
-                bucket,
+                &keys,
                 env2,
                 DropTtlMs::new(5_000).expect("ttl")
             )
@@ -2050,10 +2115,11 @@ async fn adversarial_out_of_order_phase_secret_update_pending_recovery() {
         .expect("phase secret update put");
     assert!(matches!(update_put, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
+    let carol_user_keys = user_mailbox(&carol, parent_domain, carol.user.user_id());
+    let carol_user_bucket = carol_user_keys.mailbox_id;
     let sub1 = carol
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![carol_user_bucket])
+        .subscribe_drop(custodian.endpoint, vec![carol_user_keys.clone()])
         .await
         .expect("carol sub1");
     yield_until(|| {
@@ -2110,7 +2176,7 @@ async fn adversarial_out_of_order_phase_secret_update_pending_recovery() {
 
     let sub2 = carol_rebooted
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![carol_user_bucket])
+        .subscribe_drop(custodian.endpoint, vec![carol_user_keys])
         .await
         .expect("carol sub2");
     yield_until(|| {
@@ -2263,15 +2329,8 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .expect("ra")
         .expect("ex")
         .0;
-    let bucket = derive_domain_drop_bucket(
-        domain,
-        alice
-            .local
-            .domain_state(domain)
-            .expect("s")
-            .expect("e")
-            .head(),
-    );
+    let keys = domain_mailbox(&alice, domain);
+    let bucket = keys.mailbox_id;
     let mut recips = BTreeSet::new();
     recips.insert(carol.user.user_id());
     alice
@@ -2319,6 +2378,7 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .fabric
         .fulfill_offline_obligation_via_drop(
             rec_a_id,
+            &keys,
             DropEnvelopeV1::DomainRecord(rec_a),
             DropTtlMs::new(60_000).expect("ttl"),
             &[DropCandidate {
@@ -2435,28 +2495,27 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         .expect("parent");
     share_root_domain(&alice, &[&bob, &carol, &custodian], parent_domain).await;
 
-    let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
-    let dom_bucket = derive_domain_drop_bucket(
-        parent_domain,
-        alice
-            .local
-            .domain_state(parent_domain)
-            .expect("st")
-            .expect("ex")
-            .head(),
-    );
+    let carol_user_keys = user_mailbox(&carol, parent_domain, carol.user.user_id());
+    let dom_keys = domain_mailbox(&alice, parent_domain);
+    let dom_bucket = dom_keys.mailbox_id;
 
-    // 1. Bob (same parent_domain, NOT Carol) tries to subscribe to Carol's drop-user bucket!
+    // 1. Forged `read_sk` targeting Carol's mailbox MUST fail with Unauthorized!
+    let mut forged_carol_keys = derive_user_blind_mailbox(
+        parent_domain,
+        &PhaseSecret::from_bytes([0xEE; 32]),
+        carol.user.user_id(),
+    );
+    forged_carol_keys.mailbox_id = carol_user_keys.mailbox_id;
     let spy_res = bob
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![carol_user_bucket])
+        .subscribe_drop(custodian.endpoint, vec![forged_carol_keys])
         .await;
     assert!(
         matches!(spy_res, Err(peer_fabric::FabricError::Unauthorized)),
-        "Cross-user drop-user subscribe MUST fail with Unauthorized!"
+        "Forged read_sk subscribe targeting another mailbox MUST fail with Unauthorized!"
     );
 
-    // 2. Cross-bucket injection (DomainRecord into drop-user bucket) MUST be Rejected!
+    // 2. Forged envelope binding (mismatched mailbox_id vs write_vk/read_vk) MUST be Rejected!
     let p1 =
         RecordPayloadV1::Inline(InlinePayload::new(b"cross-bucket-probe".to_vec()).expect("in"));
     let (obj_id, rec1_id) = alice
@@ -2484,28 +2543,33 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         .expect("r1")
         .expect("ex")
         .0;
-    let cross_put = alice
+    let mut mismatched_put_env = BlindCipherEnvelopeV1::seal(
+        &dom_keys,
+        &BlindPayloadV1::DropEnvelope(Box::new(DropEnvelopeV1::DomainRecord(rec1.clone()))),
+        0,
+    )
+    .expect("seal");
+    mismatched_put_env.mailbox_id = carol_user_keys.mailbox_id;
+    let (cross_put, _) = alice
         .fabric
-        .drop_put(
+        .drop_put_raw_blind(
             custodian.endpoint,
-            parent_domain,
-            carol_user_bucket,
-            DropEnvelopeV1::DomainRecord(rec1.clone()),
+            mismatched_put_env,
             DropTtlMs::new(5_000).expect("ttl"),
         )
         .await
         .expect("cross put");
     assert_eq!(cross_put, DropPutDecision::Rejected);
 
-    // 3. Live post-revocation push cutoff!
-    // Carol holds an open Drop(Subscribe) stream on `dom_bucket`.
+    // 3. Cryptographic post-revocation cutoff via mandatory phase rotation!
+    // Carol holds an open Drop(Subscribe) stream on the pre-revocation `dom_keys`.
     hub.set_partition(alice.endpoint, carol.endpoint, true);
     let carol_sub = carol
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![dom_bucket])
+        .subscribe_drop(custodian.endpoint, vec![dom_keys.clone()])
         .await
         .expect("carol sub");
-    // Alice revokes Carol from parent_domain and pushes revocation to Custodian!
+    // Alice revokes Carol from parent_domain (mandatory phase rotation generates a brand-new PhaseSecret).
     let rev_head = alice
         .fabric
         .apply_domain_control(
@@ -2523,30 +2587,30 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         .last()
         .expect("last")
         .clone();
-    custodian
-        .local
+    // Bob (remaining member) receives the rotated control record & phase secret; Carol does NOT!
+    bob.local
         .apply_domain_control(rev_dc)
         .await
-        .expect("custodian apply revoke");
-    if let Some(sec) = alice
+        .expect("bob apply revoke");
+    let rev_sec = alice
         .local
         .domain_phase_secret(parent_domain, rev_head)
         .expect("sec")
-    {
-        custodian
-            .local
-            .register_phase_secret(parent_domain, rev_head, sec)
-            .await
-            .expect("reg sec");
-    }
+        .expect("rotated secret");
+    bob.local
+        .register_phase_secret(parent_domain, rev_head, rev_sec)
+        .await
+        .expect("bob reg sec");
+    let rotated_dom_keys = domain_mailbox(&alice, parent_domain);
+    assert_ne!(rotated_dom_keys.mailbox_id, dom_bucket);
 
-    // Alice now uploads rec1 to dom_bucket with short TTL (5_000ms) -> Carol MUST NOT receive it!
+    // Alice uploads rec1 to the post-revocation `rotated_dom_keys` with short TTL (5_000ms) ->
+    // Carol (still on old `dom_keys`) MUST NOT receive it, and cannot subscribe to `rotated_dom_keys`!
     let put_after_rev = alice
         .fabric
         .drop_put(
             custodian.endpoint,
-            parent_domain,
-            dom_bucket,
+            &rotated_dom_keys,
             DropEnvelopeV1::DomainRecord(rec1),
             DropTtlMs::new(5_000).expect("ttl"),
         )
@@ -2575,7 +2639,7 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
     let mut bob_events = bob.fabric.watch();
     let bob_sub = bob
         .fabric
-        .subscribe_drop(custodian.endpoint, parent_domain, vec![dom_bucket])
+        .subscribe_drop(custodian.endpoint, vec![rotated_dom_keys])
         .await
         .expect("bob sub after expiry");
     bob_sub.abort();
@@ -2691,19 +2755,11 @@ async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_of
         .sync_with_peer(custodian.endpoint, parent_domain)
         .await;
 
-    let child_head = alice
-        .local
-        .domain_state(child_domain)
-        .expect("st")
-        .expect("ex")
-        .head();
-    let child_bucket = derive_domain_drop_bucket(child_domain, child_head);
+    let child_keys = domain_mailbox(&alice, child_domain);
+    let child_bucket = child_keys.mailbox_id;
 
     // Custodian is NOT in child_domain audience, yet MUST be discovered as top blind custodian!
-    let discovered = alice
-        .fabric
-        .discover_drop_custodians_for_domain(parent_domain, child_domain, child_bucket, 2)
-        .expect("discover custodians");
+    let discovered = alice.fabric.discover_blind_drop_custodians(child_bucket, 2);
     assert_eq!(discovered.len(), 2);
     assert_eq!(discovered[0].endpoint, custodian.endpoint);
     assert!(!discovered[0].is_in_audience);
@@ -2731,8 +2787,7 @@ async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_of
             .fabric
             .drop_put(
                 discovered[0].endpoint,
-                parent_domain,
-                child_bucket,
+                &child_keys,
                 DropEnvelopeV1::DomainRecord(rec),
                 DropTtlMs::clamped(60_000).expect("ttl"),
             )

@@ -444,6 +444,10 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
             addrs: vec!["https://relay.example.com".to_owned()],
         }],
         hint_space_name: Some("Team Space".to_owned()),
+        blind_anchors: vec![InvitationEntrypoint {
+            endpoint: EndpointId::from_bytes([0x49; 32]),
+            addrs: Vec::new(),
+        }],
     };
     mutate_and_check_canonical(&inv_bundle, &mut rng);
 

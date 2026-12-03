@@ -28,8 +28,8 @@ use node_substrate::{
     hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
 };
 use peer_fabric::{
-    FABRIC_ALPNS, FabricDataPlane, FabricFacade, FabricFuture, FabricNode, PeerCaps, ProtocolFlags,
-    StorageClass,
+    BlindDropCustodianMode, FABRIC_ALPNS, FabricDataPlane, FabricFacade, FabricFuture, FabricNode,
+    PeerCaps, ProtocolFlags, StorageClass,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use space_os::runtime_services::ClientErrorCode;
@@ -282,7 +282,11 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 seed,
             )
             .map_err(|e| ClientError::invalid_input(e.to_string()))?;
-            let cls = if cfg!(target_arch = "wasm32") {
+            let cls = if cfg!(any(
+                target_arch = "wasm32",
+                target_os = "android",
+                target_os = "ios"
+            )) {
                 StorageClass::Intermittent
             } else {
                 StorageClass::Durable
@@ -291,6 +295,27 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             let mut node = boot_iroh(store, kp, cfg, None, cls).await?;
             #[cfg(target_arch = "wasm32")]
             let node = boot_iroh(store, kp, cfg, None, cls).await?;
+
+            // Enforce platform BlindDrop custodian policy and wire initial manifest blind anchors.
+            if cfg!(any(
+                target_arch = "wasm32",
+                target_os = "android",
+                target_os = "ios"
+            )) {
+                node.fabric
+                    .set_blind_drop_custodian_mode(BlindDropCustodianMode::Off);
+            } else {
+                node.fabric.apply_blind_drop_assist_policy(
+                    req.network.assist_offline_sync,
+                    req.network.offline_sync_cache_mb,
+                );
+            }
+            if let Some(ref m) = cached_manifest
+                && !m.blind_anchors().is_empty()
+            {
+                node.fabric
+                    .set_blind_anchors(m.blind_anchors().iter().copied());
+            }
 
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(iroh_drv) = node.iroh.as_ref().map(Arc::clone)
@@ -305,6 +330,7 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 let roots = trust_roots.clone();
                 let cache_path = manifest_cache_path.clone();
                 let net_snapshot = req.network.clone();
+                let fabric_for_manifest = Arc::clone(&node.fabric);
                 let initial_seq = cached_manifest.as_ref().map(|m| m.seq());
                 node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
                     let mut min_seq = initial_seq;
@@ -318,6 +344,8 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                             {
                                 // Preserve in-memory update even if cache write fails transiently.
                             }
+                            fabric_for_manifest
+                                .set_blind_anchors(fresh.blind_anchors().iter().copied());
                             if let Ok(policy) =
                                 resolve_relay_policy_for_network(&net_snapshot, fresh.relays())
                                 && let Ok(urls) = policy.resolved_relay_urls()
@@ -334,15 +362,30 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
 
             let reconcile_network: Option<NetworkReconcileHook> = node.iroh.as_ref().map(|drv| {
                 let drv = Arc::clone(drv);
+                let fabric_for_net = Arc::clone(&node.fabric);
                 #[cfg(not(target_arch = "wasm32"))]
                 let cache_path = manifest_cache_path.clone();
                 let roots = trust_roots.clone();
                 Arc::new(move |next_net: NetworkPreferences| {
                     let drv = Arc::clone(&drv);
+                    let fabric_for_net = Arc::clone(&fabric_for_net);
                     #[cfg(not(target_arch = "wasm32"))]
                     let cache_path = cache_path.clone();
                     let roots = roots.clone();
                     Box::pin(async move {
+                        if cfg!(any(
+                            target_arch = "wasm32",
+                            target_os = "android",
+                            target_os = "ios"
+                        )) {
+                            fabric_for_net
+                                .set_blind_drop_custodian_mode(BlindDropCustodianMode::Off);
+                        } else {
+                            fabric_for_net.apply_blind_drop_assist_policy(
+                                next_net.assist_offline_sync,
+                                next_net.offline_sync_cache_mb,
+                            );
+                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         let mut manifest_relays = Vec::new();
                         #[cfg(target_arch = "wasm32")]
@@ -380,6 +423,7 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                             };
                             if let Some(m) = chosen {
                                 manifest_relays = m.relays().to_vec();
+                                fabric_for_net.set_blind_anchors(m.blind_anchors().iter().copied());
                             }
                         }
                         #[cfg(target_arch = "wasm32")]

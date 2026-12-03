@@ -30,6 +30,31 @@ export interface NetworkSectionProps {
 }
 
 const MAX_CUSTOM_RELAYS = 16;
+const CACHE_PRESET_MB = [64, 128, 256, 512, 1024, 2048, 4096, 8192] as const;
+const DEFAULT_ASSIST_CACHE_MB = 512;
+
+function nearestCachePresetIndex(mb: number): number {
+  let bestIdx = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < CACHE_PRESET_MB.length; i++) {
+    const preset = CACHE_PRESET_MB[i];
+    if (preset === undefined) continue;
+    const dist = Math.abs(preset - mb);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function formatCacheCap(mb: number): string {
+  if (mb >= 1024) {
+    const gb = mb / 1024;
+    return Number.isInteger(gb) ? `${gb} GiB` : `${gb.toFixed(1)} GiB`;
+  }
+  return `${mb} MiB`;
+}
 
 function normalizeRelayUrlInput(raw: string): string | null {
   const trimmed = raw.trim();
@@ -54,6 +79,13 @@ function normalizeManifestUrlDraft(raw: string): string | null {
 function networkPrefsEqual(a: HostNetworkPreferences, b: HostNetworkPreferences): boolean {
   if (a.useOfficialRelays !== b.useOfficialRelays) return false;
   if (a.enableLanDiscovery !== b.enableLanDiscovery) return false;
+  if ((a.assistOfflineSync ?? false) !== (b.assistOfflineSync ?? false)) return false;
+  if (
+    (a.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB) !==
+    (b.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB)
+  ) {
+    return false;
+  }
   if ((a.manifestUrl ?? null) !== (b.manifestUrl ?? null)) return false;
   if (a.customRelayUrls.length !== b.customRelayUrls.length) return false;
   for (let i = 0; i < a.customRelayUrls.length; i++) {
@@ -66,6 +98,12 @@ export function NetworkSection(props: NetworkSectionProps) {
   const [useOfficialRelays, setUseOfficialRelays] = createSignal(props.network.useOfficialRelays);
   const [enableLanDiscovery, setEnableLanDiscovery] = createSignal(
     props.network.enableLanDiscovery,
+  );
+  const [assistOfflineSync, setAssistOfflineSync] = createSignal(
+    props.network.assistOfflineSync ?? false,
+  );
+  const [offlineSyncCacheMb, setOfflineSyncCacheMb] = createSignal(
+    props.network.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB,
   );
   const [customRelayUrls, setCustomRelayUrls] = createSignal<string[]>([
     ...props.network.customRelayUrls,
@@ -93,6 +131,8 @@ export function NetworkSection(props: NetworkSectionProps) {
     customRelayUrls: customRelayUrls(),
     manifestUrl: normalizeManifestUrlDraft(manifestUrlDraft()),
     enableLanDiscovery: enableLanDiscovery(),
+    assistOfflineSync: assistOfflineSync(),
+    offlineSyncCacheMb: offlineSyncCacheMb(),
   }));
 
   const isDirty = createMemo(() => !networkPrefsEqual(draft(), props.network));
@@ -107,6 +147,8 @@ export function NetworkSection(props: NetworkSectionProps) {
     if (wasClean) {
       setUseOfficialRelays(net.useOfficialRelays);
       setEnableLanDiscovery(net.enableLanDiscovery);
+      setAssistOfflineSync(net.assistOfflineSync ?? false);
+      setOfflineSyncCacheMb(net.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB);
       setCustomRelayUrls([...net.customRelayUrls]);
       setManifestUrlDraft(net.manifestUrl ?? "");
       if (net.manifestUrl) setAdvancedOpen(true);
@@ -166,6 +208,8 @@ export function NetworkSection(props: NetworkSectionProps) {
     const net = props.network;
     setUseOfficialRelays(net.useOfficialRelays);
     setEnableLanDiscovery(net.enableLanDiscovery);
+    setAssistOfflineSync(net.assistOfflineSync ?? false);
+    setOfflineSyncCacheMb(net.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB);
     setCustomRelayUrls([...net.customRelayUrls]);
     setManifestUrlDraft(net.manifestUrl ?? "");
     setNewRelayInput("");
@@ -187,6 +231,8 @@ export function NetworkSection(props: NetworkSectionProps) {
       };
       setUseOfficialRelays(saved.useOfficialRelays);
       setEnableLanDiscovery(saved.enableLanDiscovery);
+      setAssistOfflineSync(saved.assistOfflineSync ?? false);
+      setOfflineSyncCacheMb(saved.offlineSyncCacheMb ?? DEFAULT_ASSIST_CACHE_MB);
       setCustomRelayUrls([...saved.customRelayUrls]);
       setManifestUrlDraft(saved.manifestUrl ?? "");
       setSavedNotice(true);
@@ -304,7 +350,7 @@ export function NetworkSection(props: NetworkSectionProps) {
           <Show when={!useOfficialRelays()}>
             <div
               data-testid="network-private-mode-warning"
-              class="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[0.75rem] leading-relaxed text-amber-800 dark:text-amber-200"
+              class="flex items-start gap-2 rounded-xl border border-ui-warning/35 bg-ui-warning-container/65 px-3 py-2 text-[0.75rem] leading-relaxed text-ui-on-warning-container"
             >
               <AlertTriangleIcon size={15} class="mt-0.5 shrink-0" />
               <span>{props.dict.networkPrivateModeWarning}</span>
@@ -326,6 +372,70 @@ export function NetworkSection(props: NetworkSectionProps) {
             data-testid="network-lan-discovery-switch"
           />
         </div>
+
+        <Show when={props.nodeStatus?.canAssistOfflineSync === true}>
+          <div class="space-y-3 px-4 py-3.5" data-testid="network-assist-offline-sync-row">
+            <NsSwitch
+              class="flex w-full items-start justify-between gap-4"
+              checked={assistOfflineSync()}
+              onChange={(checked) => {
+                setAssistOfflineSync(checked);
+                setSaveError(null);
+                setSavedNotice(false);
+              }}
+              label={props.dict.networkAssistOfflineSyncLabel}
+              description={props.dict.networkAssistOfflineSyncHint}
+              data-testid="network-assist-offline-sync-switch"
+            />
+            <Show when={assistOfflineSync()}>
+              <div class="space-y-2 rounded-xl border border-ui-border/70 bg-ui-surface/55 px-3.5 py-3">
+                <div class="flex items-center justify-between gap-3">
+                  <label
+                    for="network-assist-cache-range"
+                    class="text-[0.7813rem] font-medium text-ui-ink"
+                  >
+                    {props.dict.networkAssistCacheLimitLabel}
+                  </label>
+                  <span
+                    data-testid="network-assist-cache-value"
+                    class="rounded-full bg-ui-surface-high px-2.5 py-0.5 font-mono text-[0.75rem] font-semibold text-ui-ink tabular-nums"
+                  >
+                    {formatCacheCap(offlineSyncCacheMb())}
+                  </span>
+                </div>
+                <input
+                  id="network-assist-cache-range"
+                  type="range"
+                  min={0}
+                  max={CACHE_PRESET_MB.length - 1}
+                  step={1}
+                  value={nearestCachePresetIndex(offlineSyncCacheMb())}
+                  aria-valuetext={formatCacheCap(offlineSyncCacheMb())}
+                  data-testid="network-assist-cache-slider"
+                  onInput={(e) => {
+                    const idx = Number(e.currentTarget.value);
+                    const nextMb = CACHE_PRESET_MB[idx];
+                    if (nextMb !== undefined) {
+                      setOfflineSyncCacheMb(nextMb);
+                      setSaveError(null);
+                      setSavedNotice(false);
+                    }
+                  }}
+                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
+                />
+                <div class="flex items-center justify-between text-[0.6875rem] text-ui-muted tabular-nums">
+                  <span>64 MiB</span>
+                  <span>256 MiB</span>
+                  <span>2 GiB</span>
+                  <span>8 GiB</span>
+                </div>
+                <p class="text-[0.72rem] leading-relaxed text-ui-muted">
+                  {props.dict.networkAssistCacheLimitHint}
+                </p>
+              </div>
+            </Show>
+          </div>
+        </Show>
       </div>
 
       {/* Custom Relays */}

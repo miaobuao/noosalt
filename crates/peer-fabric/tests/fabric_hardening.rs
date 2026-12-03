@@ -26,10 +26,11 @@ use node_substrate::{
     UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
 };
 use peer_fabric::{
-    CeremonyKindV1, ConnectionPreambleV1, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision,
-    DropTtlMs, EphemeralChannel, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget,
-    FabricCeremonies, FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags, SPACEKERNEL_ALPN,
-    StorageClass, UserDropPayloadV1, derive_domain_drop_bucket,
+    BlindMailboxKeys, CeremonyKindV1, ConnectionPreambleV1, DEFAULT_BLIND_CACHE_MAX_BYTES,
+    DEFAULT_BLIND_MAILBOX_MAX_BYTES, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropTtlMs,
+    EphemeralChannel, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies,
+    FabricDataPlane, FabricError, FabricNode, PeerCaps, ProtocolFlags, SPACEKERNEL_ALPN,
+    StorageClass, UserDropPayloadV1, derive_domain_blind_mailbox, derive_user_blind_mailbox,
 };
 
 async fn boot_node(
@@ -177,13 +178,17 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
         cust_local.apply_domain_control(dc).await.expect("cust y");
     }
 
-    // Alice drops an envelope into bucket B under Space X!
+    // Alice drops an envelope into Space X's self-certifying blind mailbox!
     let x_head = alice_local
         .domain_state(space_x)
         .expect("s")
         .expect("s")
         .head();
-    let bucket_x = derive_domain_drop_bucket(space_x, x_head);
+    let x_secret = alice_local
+        .domain_phase_secret(space_x, x_head)
+        .expect("sec")
+        .expect("some");
+    let keys_x = derive_domain_blind_mailbox(space_x, &x_secret);
     let x_ctrl = alice_local
         .domain_control_records(space_x)
         .expect("dcs")
@@ -192,70 +197,72 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
     let put_res = alice_fab
         .drop_put(
             cust_ep,
-            space_x,
-            bucket_x,
+            &keys_x,
             DropEnvelopeV1::DomainControl(x_ctrl),
             DropTtlMs::default_ttl(),
         )
         .await
         .expect("alice drop put");
     assert!(matches!(put_res, DropPutDecision::Accepted { .. }));
-    assert_eq!(
-        cust_fab.custodian_stored_count_in_parent(space_x, bucket_x),
-        1
-    );
-    assert_eq!(
-        cust_fab.custodian_stored_count_in_parent(space_y, bucket_x),
-        0,
-        "Space Y must have ZERO visibility into Space X's bucket"
+    assert_eq!(cust_fab.custodian_stored_count(keys_x.mailbox_id), 1);
+
+    // Mallory (in Space Y) does NOT hold Space X's phase secret:
+    // 1. Subscribing with Mallory's forged read key targeting Space X's mailbox_id MUST fail!
+    let mut forged_keys = BlindMailboxKeys::from_seeds([0x41; 32], [0x42; 32], [0x43; 32]);
+    forged_keys.mailbox_id = keys_x.mailbox_id;
+    let forged_sub = mal_fab.subscribe_drop(cust_ep, vec![forged_keys]).await;
+    assert!(
+        matches!(forged_sub, Err(FabricError::Unauthorized)),
+        "forged read key targeting Space X mailbox_id MUST fail self-certifying challenge!"
     );
 
-    // Mallory attempts to subscribe to Space X's bucket_x while authenticating under Space Y!
+    // 2. Subscribing to Space Y's own mailbox has ZERO visibility into Space X's mailbox!
+    let y_head = mal_local
+        .domain_state(space_y)
+        .expect("s")
+        .expect("s")
+        .head();
+    let y_secret = mal_local
+        .domain_phase_secret(space_y, y_head)
+        .expect("sec")
+        .expect("some");
+    let keys_y = derive_domain_blind_mailbox(space_y, &y_secret);
+    assert_ne!(keys_x.mailbox_id, keys_y.mailbox_id);
     let sub_handle = mal_fab
-        .subscribe_drop(cust_ep, space_y, vec![bucket_x])
+        .subscribe_drop(cust_ep, vec![keys_y])
         .await
         .expect("subscribe under space_y");
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-    // Mallory's cursor for bucket_x MUST remain at 0 (no Space X items leaked)!
     assert_eq!(
         mal_fab
-            .drop_cursor(cust_ep, bucket_x)
+            .drop_cursor(cust_ep, keys_x.mailbox_id)
             .map_or(0, |c| c.last_seq()),
         0,
         "Mallory under Space Y MUST NEVER receive Space X's Drop items!"
     );
     sub_handle.abort();
 
-    // Also verify: Even if Alice knows Mallory from an unrelated Space (so PeerLink handshake
-    // succeeds), Alice's `drop_put` refuses to disclose Space X's Drop envelope to non-member Mallory!
-    for uc in mal_local
-        .user_control_records(mallory_u.user_id())
-        .expect("m uc")
-    {
-        alice_local.apply_user_control(uc).await.expect("a knows m");
-    }
-    for uc in alice_local
-        .user_control_records(alice_u.user_id())
-        .expect("a uc")
-    {
-        mal_local.apply_user_control(uc).await.expect("m knows a");
-    }
+    // 3. Even if Alice deposits to an untrusted blind custodian (Mallory), Mallory stores ONLY an
+    // opaque outer AEAD envelope and learns ZERO Space X metadata or plaintext!
     let x_ctrl2 = alice_local
         .domain_control_records(space_x)
         .expect("dcs")
         .pop()
         .expect("dc");
-    let cross_space_put = alice_fab
+    let blind_put = alice_fab
         .drop_put(
             mal_ep,
-            space_x,
-            bucket_x,
+            &keys_x,
             DropEnvelopeV1::DomainControl(x_ctrl2),
             DropTtlMs::default_ttl(),
         )
         .await
-        .expect("drop put check");
-    assert_eq!(cross_space_put, DropPutDecision::Unauthorized);
+        .expect("blind drop put");
+    assert!(matches!(blind_put, DropPutDecision::Accepted { .. }));
+    assert!(
+        mal_local.domain_state(space_x).expect("ds").is_none(),
+        "blind custodian Mallory MUST learn zero Space X metadata from opaque BlindDrop"
+    );
 
     for t in t_a.into_iter().chain(t_c).chain(t_m) {
         t.abort();
@@ -310,26 +317,45 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
         .expect("d")
         .expect("d")
         .head();
-    let controls = alice_local.domain_control_records(domain).expect("dcs");
-    // Give Bob and Carol the Genesis control (WITHOUT phase secret yet on Carol).
-    for dc in &controls {
+    let sec0 = alice_local
+        .domain_phase_secret(domain, head0)
+        .expect("sec0")
+        .expect("some");
+    let controls0 = alice_local.domain_control_records(domain).expect("dcs");
+    for dc in &controls0 {
         bob_local.apply_domain_control(dc.clone()).await.expect("b");
         carol_local
             .apply_domain_control(dc.clone())
             .await
             .expect("c");
     }
+    bob_local
+        .register_phase_secret(domain, head0, sec0.clone())
+        .await
+        .expect("bob sec0");
+    carol_local
+        .register_phase_secret(domain, head0, sec0.clone())
+        .await
+        .expect("carol sec0");
 
-    // Manager Bob tries to poison Carol's PhaseSecret for `head0` via Drop(PhaseSecretUpdate)!
+    // Alice rotates phase to `head1` (Carol does NOT have `head1`'s secret yet).
+    let head1 = alice_fab
+        .apply_domain_control(domain, DomainControlOp::RotatePhase)
+        .await
+        .expect("rotate phase");
+    let controls = alice_local.domain_control_records(domain).expect("dcs");
+
+    // Manager Bob tries to poison Carol's PhaseSecret for `head1` via Drop(PhaseSecretUpdate)!
     let poison_payload = UserDropPayloadV1::PhaseSecretUpdate {
         domain,
         domain_controls: controls.clone(),
-        phase_secrets: BTreeMap::from([(head0, PhaseSecret::from_bytes([0x99; 32]))]),
+        phase_secrets: BTreeMap::from([(head1, PhaseSecret::from_bytes([0x99; 32]))]),
     };
     let put = bob_fab
-        .send_user_drop_hpke(
+        .send_user_drop_hpke_with_secret(
             alice_ep,
             domain,
+            &sec0,
             carol_u.user_id(),
             &poison_payload,
             DropTtlMs::default_ttl(),
@@ -342,12 +368,13 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
     let wrong_owner_payload = UserDropPayloadV1::PhaseSecretUpdate {
         domain,
         domain_controls: controls,
-        phase_secrets: BTreeMap::from([(head0, PhaseSecret::from_bytes([0x88; 32]))]),
+        phase_secrets: BTreeMap::from([(head1, PhaseSecret::from_bytes([0x88; 32]))]),
     };
     let put2 = alice_fab
-        .send_user_drop_hpke(
+        .send_user_drop_hpke_with_secret(
             bob_ep,
             domain,
+            &sec0,
             carol_u.user_id(),
             &wrong_owner_payload,
             DropTtlMs::default_ttl(),
@@ -356,19 +383,19 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
         .expect("alice put");
     assert!(matches!(put2, DropPutDecision::Accepted { .. }));
 
-    let carol_bucket = peer_fabric::derive_user_drop_bucket(domain, carol_u.user_id());
+    let carol_keys = derive_user_blind_mailbox(domain, &sec0, carol_u.user_id());
     let h1 = carol_fab
-        .subscribe_drop(alice_ep, domain, vec![carol_bucket])
+        .subscribe_drop(alice_ep, vec![carol_keys.clone()])
         .await
         .expect("sub1");
     let h2 = carol_fab
-        .subscribe_drop(bob_ep, domain, vec![carol_bucket])
+        .subscribe_drop(bob_ep, vec![carol_keys])
         .await
         .expect("sub2");
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     assert!(
         carol_local
-            .domain_phase_secret(domain, head0)
+            .domain_phase_secret(domain, head1)
             .expect("get")
             .is_none(),
         "forged PhaseSecret from Manager OR mismatched commit MUST be rejected!"
@@ -382,7 +409,7 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
         .expect("carol syncs real secret");
     assert!(
         carol_local
-            .domain_phase_secret(domain, head0)
+            .domain_phase_secret(domain, head1)
             .expect("get")
             .is_some(),
         "authentic committed PhaseSecret must register cleanly"
@@ -795,25 +822,34 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         DEFAULT_DROP_DISK_FLOOR_BYTES, DropQuotaPolicy, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
     };
 
-    // --- Part 1: Elastic DropQuotaPolicy (1/4 headroom above 4 GiB floor) ---
-    let default_q = DropQuotaPolicy::ElasticDefault;
+    // --- Part 1: Elastic DropQuotaPolicy (1/4 headroom above 4 GiB floor, capped by BlindLru) ---
+    let default_q = DropQuotaPolicy::default();
     assert_eq!(
         default_q.effective_limits(Some(3 * 1024 * 1024 * 1024)),
         (0, 0),
         "available disk below 4 GiB floor MUST reject all new Drops"
     );
+    let avail_5g = 5 * 1024 * 1024 * 1024u64;
+    let expected_5g = (avail_5g - DEFAULT_DROP_DISK_FLOOR_BYTES) / 4; // 256 MiB
+    assert_eq!(
+        default_q.effective_limits(Some(avail_5g)),
+        (expected_5g, DEFAULT_BLIND_MAILBOX_MAX_BYTES),
+        "elastic quota must scale to 1/4 of headroom above 4 GiB floor"
+    );
     let avail_104g = 104 * 1024 * 1024 * 1024u64;
-    let expected_total = (avail_104g - DEFAULT_DROP_DISK_FLOOR_BYTES) / 4; // 25 GiB
     assert_eq!(
         default_q.effective_limits(Some(avail_104g)),
-        (expected_total, expected_total / 4),
-        "elastic quota must scale to 1/4 of headroom above 4 GiB floor"
+        (
+            DEFAULT_BLIND_CACHE_MAX_BYTES,
+            DEFAULT_BLIND_MAILBOX_MAX_BYTES
+        ),
+        "default BlindLru policy caps global cache at 512 MiB and per-mailbox ring at 16 MiB"
     );
     assert_eq!(
         default_q.effective_limits(None),
         (
-            DEFAULT_DROP_DISK_FLOOR_BYTES,
-            DEFAULT_DROP_DISK_FLOOR_BYTES / 4
+            DEFAULT_BLIND_CACHE_MAX_BYTES,
+            DEFAULT_BLIND_MAILBOX_MAX_BYTES
         ),
         "fallback static quota applies when disk space is unobservable"
     );
