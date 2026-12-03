@@ -17,6 +17,7 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde_json::{Value, json};
 use space_os::runtime_services::error::{ClientError, ClientErrorCode};
+use space_os::runtime_services::host::{self, parse_http_byte_range};
 use space_os::runtime_services::host_dispatch::dispatch_host_command;
 use space_os::runtime_services::model::{
     AppBundleFileInfo, LaunchedProcessInfo, OpenTargetInfo, VfsMountInfo,
@@ -36,9 +37,10 @@ pub const SPACEKERNEL_FRAME_MIME: &str = "application/x-spacekernel-frame";
 pub const NATIVE_WORKER_SCRIPT_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; child-src 'none'; connect-src 'none';";
 const BOOT_ENTRY_PREFIX: &str = "/_spacekernel_boot_";
 const HOST_ASSET_ROUTE_PREFIX: &str = "/_spacekernel/host-asset/";
+const VFS_MEDIA_ROUTE_PREFIX: &str = "/_spacekernel/vfs-media/";
 const MAX_RPC_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
-const HOST_ASSET_CHUNK_BYTES: usize = 1024 * 1024;
+const RANGE_STREAM_CHUNK_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
 struct StreamBodyError(String);
@@ -223,6 +225,7 @@ struct ServerInner {
     boot_secret: String,
     sdk_boot_secret: String,
     rpc_token: String,
+    media_token: String,
     csp_header: HeaderValue,
     boot_phase: Mutex<BootPhase>,
     design: RwLock<OriginDesignState>,
@@ -526,6 +529,7 @@ pub async fn start_local_origin_server(
     let boot_secret = mint_random_256bit_hex()?;
     let sdk_boot_secret = mint_random_256bit_hex()?;
     let rpc_token = mint_random_256bit_hex()?;
+    let media_token = mint_random_256bit_hex()?;
     let summary = LaunchedProcessSummary::from(&config.process);
 
     let mut files_by_rel_path = HashMap::new();
@@ -598,6 +602,7 @@ pub async fn start_local_origin_server(
         boot_secret: boot_secret.clone(),
         sdk_boot_secret,
         rpc_token,
+        media_token,
         csp_header,
         boot_phase: Mutex::new(BootPhase::AwaitingEntry),
         design: RwLock::new(config.design),
@@ -817,6 +822,10 @@ async fn handle_request(inner: Arc<ServerInner>, req: Request<Incoming>) -> Resp
 
     if let Some(rest) = path.strip_prefix(HOST_ASSET_ROUTE_PREFIX) {
         return handle_host_asset_media(inner, req, rest).await;
+    }
+
+    if let Some(rest) = path.strip_prefix(VFS_MEDIA_ROUTE_PREFIX) {
+        return handle_vfs_media(inner, req, rest).await;
     }
 
     handle_static_asset(&inner, &req, &path)
@@ -1041,38 +1050,212 @@ fn handle_static_asset(
     res
 }
 
-fn parse_byte_range(header_val: &str, total_size: u64) -> Result<Option<(u64, u64)>, ()> {
-    let trimmed = header_val.trim();
-    let Some(spec) = trimmed.strip_prefix("bytes=") else {
-        return Ok(None);
-    };
-    let first = spec.split(',').next().unwrap_or("").trim();
-    let Some((raw_start, raw_end)) = first.split_once('-') else {
-        return Err(());
-    };
-    let raw_start = raw_start.trim();
-    let raw_end = raw_end.trim();
-    if total_size == 0 {
-        return Err(());
+fn is_forbidden_media_fetch_dest(headers: &HeaderMap) -> bool {
+    let sec_dest = headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        sec_dest.as_str(),
+        "document"
+            | "iframe"
+            | "frame"
+            | "object"
+            | "embed"
+            | "script"
+            | "worker"
+            | "sharedworker"
+            | "serviceworker"
+    )
+}
+
+fn infer_safe_media_mime(path: &str) -> &'static str {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    let ext = leaf
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ogv" => "video/ogg",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
     }
-    if raw_start.is_empty() && !raw_end.is_empty() {
-        let suffix: u64 = raw_end.parse().map_err(|_| ())?;
-        if suffix == 0 {
-            return Err(());
+}
+
+fn serve_http_range_stream<F, Fut>(
+    inner: &Arc<ServerInner>,
+    req: &Request<Incoming>,
+    total_size: u64,
+    mime: &str,
+    etag: Option<&str>,
+    read_chunk: F,
+) -> Response<BoxBody>
+where
+    F: Fn(u64, u64) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(Vec<u8>, bool), ClientError>> + Send + 'static,
+{
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return status_response(inner, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let is_head = req.method() == Method::HEAD;
+
+    let (start, end, is_partial) = if total_size == 0 {
+        if req.headers().contains_key(header::RANGE) {
+            let mut res = status_response(
+                inner,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "range not satisfiable",
+            );
+            res.headers_mut()
+                .insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes */0"));
+            return res;
         }
-        let start = total_size.saturating_sub(suffix);
-        return Ok(Some((start, total_size - 1)));
-    }
-    let start: u64 = raw_start.parse().map_err(|_| ())?;
-    let end: u64 = if raw_end.is_empty() {
-        total_size - 1
+        let mut res = Response::new(full_body(Vec::new()));
+        if let Ok(ct) = HeaderValue::from_str(mime) {
+            res.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
+        res.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        res.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        apply_security_headers(inner, res.headers_mut());
+        return res;
     } else {
-        raw_end.parse().map_err(|_| ())?
+        match req
+            .headers()
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(range_hdr) => match parse_http_byte_range(range_hdr, total_size) {
+                Ok(Some((s, e))) => (s, e, true),
+                Ok(None) => (0, total_size - 1, false),
+                Err(_) => {
+                    let mut res = status_response(
+                        inner,
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "range not satisfiable",
+                    );
+                    if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                        res.headers_mut().insert(header::CONTENT_RANGE, v);
+                    }
+                    return res;
+                }
+            },
+            None => (0, total_size - 1, false),
+        }
     };
-    if start >= total_size || end < start {
-        return Err(());
+
+    let content_len = end - start + 1;
+    let body: BoxBody = if is_head {
+        full_body(Vec::new())
+    } else {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, StreamBodyError>>(2);
+        let mut shutdown_rx = inner.shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut cursor = start;
+            while cursor <= end {
+                let permit = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        break;
+                    }
+                    res = tx.reserve() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let remaining = end - cursor + 1;
+                let want = remaining.min(RANGE_STREAM_CHUNK_BYTES);
+                match read_chunk(cursor, want).await {
+                    Ok((bytes, eof)) => {
+                        if bytes.is_empty() {
+                            permit.send(Err(StreamBodyError(
+                                "unexpected empty range chunk".to_owned(),
+                            )));
+                            break;
+                        }
+                        let take = usize::try_from(remaining).unwrap_or(usize::MAX);
+                        let bytes = if bytes.len() > take {
+                            bytes[..take].to_vec()
+                        } else {
+                            bytes
+                        };
+                        let advance = bytes.len() as u64;
+                        permit.send(Ok(Frame::data(Bytes::from(bytes))));
+                        cursor = cursor.saturating_add(advance);
+                        if eof {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        permit.send(Err(StreamBodyError(format!(
+                            "range read error: {}",
+                            err.message
+                        ))));
+                        break;
+                    }
+                }
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        BodyExt::boxed(StreamBody::new(stream))
+    };
+
+    let mut res = Response::new(body);
+    *res.status_mut() = if is_partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    if let Ok(ct) = HeaderValue::from_str(mime) {
+        res.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
-    Ok(Some((start, end.min(total_size - 1))))
+    res.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
+        res.headers_mut().insert(header::CONTENT_LENGTH, cl);
+    }
+    if is_partial
+        && let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}"))
+    {
+        res.headers_mut().insert(header::CONTENT_RANGE, cr);
+    }
+    if let Some(tag) = etag
+        && let Ok(v) = HeaderValue::from_str(tag)
+    {
+        res.headers_mut().insert(header::ETAG, v);
+    }
+    apply_security_headers(inner, res.headers_mut());
+    if mime.to_ascii_lowercase().starts_with("image/svg+xml") {
+        res.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+        );
+    }
+    res
 }
 
 async fn handle_host_asset_media(
@@ -1080,17 +1263,7 @@ async fn handle_host_asset_media(
     req: Request<Incoming>,
     rest: &str,
 ) -> Response<BoxBody> {
-    let sec_dest = req
-        .headers()
-        .get("sec-fetch-dest")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if matches!(
-        sec_dest.as_str(),
-        "document" | "iframe" | "frame" | "object" | "embed"
-    ) {
+    if is_forbidden_media_fetch_dest(req.headers()) {
         return status_response(
             &inner,
             StatusCode::FORBIDDEN,
@@ -1119,161 +1292,91 @@ async fn handle_host_asset_media(
     }
     let slot = segments[0].to_owned();
 
-    let Ok(meta_val) = (inner.ui_rpc)(
-        inner.pid,
-        "host.getAssetMeta".to_owned(),
-        json!({ "slot": slot }),
-        None,
-    )
-    .await
+    let Ok(Some(meta)) = host::host_asset_get_meta(inner.node_id, inner.pid, slot.clone()).await
     else {
         return status_response(&inner, StatusCode::NOT_FOUND, "no host asset");
     };
-
-    let Some(asset_obj) = meta_val.get("asset").and_then(Value::as_object) else {
-        return status_response(&inner, StatusCode::NOT_FOUND, "no host asset");
-    };
-    let total_size = asset_obj
-        .get("sizeBytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mime = asset_obj
-        .get("mime")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream")
-        .to_owned();
-    if total_size == 0 {
+    if meta.size_bytes == 0 {
         return status_response(&inner, StatusCode::NOT_FOUND, "empty host asset");
     }
 
-    let (start, end, is_partial) = match req
-        .headers()
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(range_hdr) => match parse_byte_range(range_hdr, total_size) {
-            Ok(Some((s, e))) => (s, e, true),
-            Ok(None) => (0, total_size - 1, false),
-            Err(()) => {
-                let mut res = status_response(
-                    &inner,
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    "range not satisfiable",
-                );
-                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
-                    res.headers_mut().insert(header::CONTENT_RANGE, v);
-                }
-                return res;
+    let node_id = inner.node_id;
+    let pid = inner.pid;
+    let revision = meta.revision;
+    let etag = format!("\"asset-{revision}\"");
+    serve_http_range_stream(
+        &inner,
+        &req,
+        meta.size_bytes,
+        &meta.mime,
+        Some(&etag),
+        move |offset, len| {
+            let slot = slot.clone();
+            async move {
+                let chunk =
+                    host::host_asset_read_range(node_id, pid, slot, Some(revision), offset, len)
+                        .await?;
+                Ok((chunk.data, chunk.eof))
             }
         },
-        None => (0, total_size - 1, false),
-    };
+    )
+}
 
-    let content_len = end - start + 1;
-    let is_head = req.method() == Method::HEAD;
-
-    let body: BoxBody = if is_head {
-        full_body(Vec::new())
-    } else {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, StreamBodyError>>(4);
-        let stream_inner = Arc::clone(&inner);
-        let stream_slot = slot.clone();
-        tokio::spawn(async move {
-            let mut cursor = start;
-            while cursor <= end {
-                if *stream_inner.shutdown_rx.borrow() {
-                    drop(
-                        tx.send(Err(StreamBodyError("host asset stream aborted".to_owned())))
-                            .await,
-                    );
-                    break;
-                }
-                let remaining = end - cursor + 1;
-                let want = remaining.min(HOST_ASSET_CHUNK_BYTES as u64);
-                let chunk_val = match (stream_inner.ui_rpc)(
-                    stream_inner.pid,
-                    "host.readAssetRange".to_owned(),
-                    json!({ "slot": stream_slot, "offset": cursor, "len": want }),
-                    None,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(err) => {
-                        drop(
-                            tx.send(Err(StreamBodyError(format!(
-                                "host asset read error: {}",
-                                err.message
-                            ))))
-                            .await,
-                        );
-                        break;
-                    }
-                };
-                let bytes = chunk_val
-                    .get("dataBase64")
-                    .and_then(Value::as_str)
-                    .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-                    .or_else(|| {
-                        chunk_val.get("data").and_then(Value::as_array).map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
-                                .collect::<Vec<u8>>()
-                        })
-                    })
-                    .unwrap_or_default();
-                if bytes.is_empty() {
-                    drop(
-                        tx.send(Err(StreamBodyError(
-                            "unexpected empty host asset chunk".to_owned(),
-                        )))
-                        .await,
-                    );
-                    break;
-                }
-                let advance = bytes.len() as u64;
-                if tx.send(Ok(Frame::data(Bytes::from(bytes)))).await.is_err() {
-                    break;
-                }
-                cursor = cursor.saturating_add(advance);
-                if chunk_val.get("eof").and_then(Value::as_bool) == Some(true) {
-                    break;
-                }
-            }
-        });
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        BodyExt::boxed(StreamBody::new(stream))
-    };
-
-    let mut res = Response::new(body);
-    *res.status_mut() = if is_partial {
-        StatusCode::PARTIAL_CONTENT
-    } else {
-        StatusCode::OK
-    };
-    if let Ok(ct) = HeaderValue::from_str(&mime) {
-        res.headers_mut().insert(header::CONTENT_TYPE, ct);
-    }
-    res.headers_mut()
-        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
-        res.headers_mut().insert(header::CONTENT_LENGTH, cl);
-    }
-    if is_partial
-        && let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}"))
-    {
-        res.headers_mut().insert(header::CONTENT_RANGE, cr);
-    }
-    apply_security_headers(&inner, res.headers_mut());
-    if mime.to_ascii_lowercase().starts_with("image/svg+xml") {
-        res.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+async fn handle_vfs_media(
+    inner: Arc<ServerInner>,
+    req: Request<Incoming>,
+    rest: &str,
+) -> Response<BoxBody> {
+    if is_forbidden_media_fetch_dest(req.headers()) {
+        return status_response(
+            &inner,
+            StatusCode::FORBIDDEN,
+            "navigation to media stream is forbidden",
         );
     }
-    res
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() != 2 {
+        return status_response(&inner, StatusCode::NOT_FOUND, "invalid media route");
+    }
+    if !constant_time_eq(segments[0], &inner.media_token) {
+        return status_response(&inner, StatusCode::FORBIDDEN, "invalid media token");
+    }
+    let Ok(handle_id) = segments[1].parse::<u64>() else {
+        return status_response(&inner, StatusCode::NOT_FOUND, "invalid handle id");
+    };
+
+    let meta = match host::vfs_handle_meta(inner.node_id, inner.pid, handle_id) {
+        Ok(m) => m,
+        Err(err) if err.code == ClientErrorCode::PermissionDenied => {
+            return status_response(&inner, StatusCode::FORBIDDEN, "permission denied");
+        }
+        Err(_) => {
+            return status_response(&inner, StatusCode::NOT_FOUND, "handle not found");
+        }
+    };
+    if meta.writable {
+        return status_response(
+            &inner,
+            StatusCode::FORBIDDEN,
+            "media stream requires a read-only handle",
+        );
+    }
+
+    let mime = infer_safe_media_mime(meta.path.as_str());
+    let etag = meta.version_hex.as_deref().map(|v| format!("\"{v}\""));
+    let node_id = inner.node_id;
+    let pid = inner.pid;
+    serve_http_range_stream(
+        &inner,
+        &req,
+        meta.size,
+        mime,
+        etag.as_deref(),
+        move |offset, len| async move {
+            let chunk = host::vfs_read_range(node_id, pid, handle_id, offset, len).await?;
+            Ok((chunk.data, chunk.eof))
+        },
+    )
 }
 
 async fn handle_http_proxy(inner: Arc<ServerInner>, req: Request<Incoming>) -> Response<BoxBody> {
@@ -1915,6 +2018,24 @@ async fn dispatch_native_origin_rpc(
                 payload: resp.binary.unwrap_or_default(),
             });
         }
+        "vfs.getReadUrl" => {
+            let handle_id = params
+                .get("handleId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ClientError::invalid_input("handleId is required"))?;
+            let meta = host::vfs_handle_meta(node_id, pid, handle_id)?;
+            if meta.writable {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "vfs.getReadUrl requires a read-only handle",
+                ));
+            }
+            let url = format!(
+                "http://127.0.0.1:{}{VFS_MEDIA_ROUTE_PREFIX}{}/{handle_id}",
+                inner.port, inner.media_token
+            );
+            return Ok(NativeRpcOutput::Json(json!({ "url": url })));
+        }
         "vfs.close" => {
             let handle_id = params
                 .get("handleId")
@@ -2254,36 +2375,10 @@ mod tests {
     #[tokio::test]
     async fn local_origin_enforces_one_shot_boot_rpc_range_ws_and_live_http_abort() {
         let ports = Arc::new(AllowedLoopbackPorts::default());
-        let asset_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
-        let asset_clone = asset_bytes.clone();
-
         let ui_rpc: UiRpcCallback = Arc::new(move |_pid, method, params, _conn| {
-            let asset = asset_clone.clone();
             Box::pin(async move {
                 match method.as_str() {
                     "test.echo" => Ok(json!({ "echo": params })),
-                    "host.getAssetMeta" => Ok(json!({
-                        "asset": {
-                            "slot": "wallpaper",
-                            "revision": 1,
-                            "fileName": "wall.bin",
-                            "mime": "application/octet-stream",
-                            "kind": "video",
-                            "sizeBytes": asset.len(),
-                        }
-                    })),
-                    "host.readAssetRange" => {
-                        let offset = usize::try_from(params["offset"].as_u64().unwrap_or(0))
-                            .unwrap_or(usize::MAX);
-                        let len = usize::try_from(params["len"].as_u64().unwrap_or(0))
-                            .unwrap_or(usize::MAX);
-                        let end = offset.saturating_add(len).min(asset.len());
-                        let slice = &asset[offset.min(asset.len())..end];
-                        Ok(json!({
-                            "dataBase64": base64::engine::general_purpose::STANDARD.encode(slice),
-                            "eof": end >= asset.len(),
-                        }))
-                    }
                     other => Err(ClientError::new(
                         ClientErrorCode::Unsupported,
                         format!("unexpected {other}"),
@@ -2403,25 +2498,15 @@ mod tests {
         assert_eq!(rpc_json["ok"], true);
         assert_eq!(rpc_json["result"]["echo"]["a"], 7);
 
-        // 4. HTTP 206 Partial Content Range streaming
+        // 4. Host-asset navigation guard (direct Rust 206 streaming is tested on a live node below)
         let media_url = format!("{}/_spacekernel/host-asset/wallpaper/1", handle.origin);
-        let range_res = client
+        let nav_res = client
             .get(&media_url)
-            .header(header::RANGE, "bytes=10-15")
+            .header("Sec-Fetch-Dest", "document")
             .send()
             .await
             .unwrap();
-        assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            range_res
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            format!("bytes 10-15/{}", asset_bytes.len())
-        );
-        assert_eq!(range_res.bytes().await.unwrap().as_ref(), b"ABCDEF");
+        assert_eq!(nav_res.status(), StatusCode::FORBIDDEN);
 
         // 5. Authenticated WebSocket push events
         let ws_url = format!("ws://127.0.0.1:{}/_spacekernel/events", handle.port);
@@ -2830,5 +2915,177 @@ mod tests {
 
         h1.shutdown();
         h2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn vfs_media_handle_streams_pinned_http_206_and_revokes_on_close() {
+        node_bootstrap::ensure_platform_driver_registered();
+        let tmp = std::env::temp_dir().join(format!(
+            "sk-local-origin-media-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let data_dir = tmp.join("node");
+        let key_file = tmp.join("master.key");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+
+        let node_id = host::open_node(
+            data_dir.to_string_lossy().into_owned(),
+            Some(key_file.to_string_lossy().into_owned()),
+            None,
+            true,
+        )
+        .await
+        .expect("open node");
+        host::create_node_identity(node_id, Some("Media Test".to_owned()))
+            .await
+            .expect("create identity");
+        let space = host::create_space(node_id, "Media Space".to_owned())
+            .await
+            .expect("create space");
+        let wb = host::proc_spawn_workbench(
+            node_id,
+            space_os::runtime_services::model::TargetKindInfo::SessionGraphical,
+        )
+        .await
+        .expect("spawn workbench");
+        let files_spawn = host::proc_spawn_instance(
+            node_id,
+            wb.pid,
+            None,
+            "sys.files".to_owned(),
+            space_os::runtime_services::model::LaunchOriginKind::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn files");
+        let proc = files_spawn.launched.expect("files launched");
+        let pid = proc.pid;
+
+        let clip_path = format!("/spaces/{}/data/clip.mp4", space.space_hex);
+        let v1_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+        let v2_bytes = b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_vec();
+        host::vfs_write(node_id, pid, clip_path.clone(), v1_bytes.clone())
+            .await
+            .expect("write v1");
+
+        let ports = Arc::new(AllowedLoopbackPorts::default());
+        let noop_ui: UiRpcCallback = Arc::new(|_pid, m, _p, _c| {
+            Box::pin(async move {
+                Err(ClientError::new(
+                    ClientErrorCode::Unsupported,
+                    format!("unexpected {m}"),
+                ))
+            })
+        });
+        let deny_http = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| {
+            Err(ProxyError::Forbidden("denied".to_owned()))
+        }));
+        let handle = start_local_origin_server(
+            ports,
+            LocalOriginConfig {
+                node_id,
+                process: proc,
+                launch_target: None,
+                frame_ancestors: "tauri://localhost".to_owned(),
+                sdk_js_bytes: b"".to_vec(),
+                ui_kit_css_bytes: None,
+                design: OriginDesignState {
+                    tokens: BTreeMap::new(),
+                    is_dark: false,
+                    env: json!({}),
+                },
+                ui_rpc: noop_ui,
+                http_auth: deny_http,
+            },
+        )
+        .await
+        .expect("start origin");
+
+        let client = reqwest::Client::new();
+        // 1. Open read-only handle and resolve Native HTTP 206 URL via RPC
+        let handle_id = host::vfs_open(node_id, pid, clip_path.clone(), false)
+            .await
+            .expect("vfs open");
+        let rpc_body = serde_json::to_string(&json!({
+            "method": "vfs.getReadUrl",
+            "params": { "handleId": handle_id }
+        }))
+        .expect("serialize rpc");
+        let rpc_res = client
+            .post(format!("{}/_spacekernel/rpc", handle.origin))
+            .header("Origin", &handle.origin)
+            .header("X-SpaceKernel-Token", &handle.inner.rpc_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(rpc_body)
+            .send()
+            .await
+            .expect("rpc getReadUrl");
+        assert_eq!(rpc_res.status(), StatusCode::OK);
+        let rpc_json: Value =
+            serde_json::from_str(&rpc_res.text().await.expect("rpc text")).expect("rpc json");
+        let media_url = rpc_json["result"]["url"].as_str().expect("url").to_owned();
+
+        // 2. HTTP 206 Range read returns exact v1 slice
+        let r1 = client
+            .get(&media_url)
+            .header(header::RANGE, "bytes=10-15")
+            .send()
+            .await
+            .expect("range 1");
+        assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r1.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(
+            r1.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 10-15/{}", v1_bytes.len())
+        );
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), b"ABCDEF");
+
+        // 3. Overwriting file mid-playback stays pinned to v1 snapshot on open handle
+        host::vfs_write(node_id, pid, clip_path, v2_bytes)
+            .await
+            .expect("write v2");
+        let r2 = client
+            .get(&media_url)
+            .header(header::RANGE, "bytes=0-9")
+            .send()
+            .await
+            .expect("range 2");
+        assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r2.bytes().await.unwrap().as_ref(), b"0123456789");
+
+        // 4. Wrong media token & document navigation fail closed
+        let bad_token = client
+            .get(format!(
+                "{}{VFS_MEDIA_ROUTE_PREFIX}wrong/{handle_id}",
+                handle.origin
+            ))
+            .send()
+            .await
+            .expect("bad token");
+        assert_eq!(bad_token.status(), StatusCode::FORBIDDEN);
+
+        let nav_attempt = client
+            .get(&media_url)
+            .header("Sec-Fetch-Dest", "document")
+            .send()
+            .await
+            .expect("nav attempt");
+        assert_eq!(nav_attempt.status(), StatusCode::FORBIDDEN);
+
+        // 5. Closing handle immediately revokes media URL
+        host::vfs_close(node_id, pid, handle_id)
+            .await
+            .expect("close handle");
+        let after_close = client.get(&media_url).send().await.expect("after close");
+        assert_eq!(after_close.status(), StatusCode::NOT_FOUND);
+
+        handle.shutdown();
+        let _ = host::close_node(node_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

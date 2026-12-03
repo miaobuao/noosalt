@@ -2375,6 +2375,19 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           eof: !!res.eof,
         };
       },
+      getReadUrl: async (handleId, opts) => {
+        const res = await call<{ url?: unknown } | string | null>(
+          "vfs.getReadUrl",
+          { handleId },
+          undefined,
+          opts,
+        );
+        if (typeof res === "string" && res.length > 0) return res;
+        if (res && typeof res === "object" && typeof res.url === "string" && res.url.length > 0) {
+          return res.url;
+        }
+        return null;
+      },
       writeCas: (path, content, expectedVersionHex, opts) =>
         call(
           "vfs.writeCas",

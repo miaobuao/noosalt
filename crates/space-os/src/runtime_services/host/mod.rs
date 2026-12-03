@@ -62,6 +62,7 @@ pub use lifecycle::{
     close_node, latest_cursor, list_domain_sync_progress, node_status, open_node, subscribe_events,
     trigger_sync, unlock_node,
 };
+pub use space_vfs::{VfsHandleMeta, parse_http_byte_range};
 pub(in crate::runtime_services) use spaces::build_space_info;
 pub use spaces::{
     cancel_pending_invitation, claim_invitation, clear_space_icon, create_space,
@@ -69,11 +70,11 @@ pub use spaces::{
     set_space_icon,
 };
 pub use vfs_ops::{
-    vfs_abort_write, vfs_append_log, vfs_begin_write, vfs_close, vfs_commit_write, vfs_create_log,
-    vfs_file_history, vfs_list_mounts, vfs_merge_write, vfs_mkdir, vfs_mutate_log, vfs_open,
-    vfs_read, vfs_read_log, vfs_read_range, vfs_read_tips, vfs_read_version, vfs_readdir,
-    vfs_remove, vfs_rename, vfs_stat, vfs_unwatch, vfs_watch, vfs_write, vfs_write_cas,
-    vfs_write_chunk, vfs_write_with_policy,
+    host_asset_get_meta, host_asset_read_range, vfs_abort_write, vfs_append_log, vfs_begin_write,
+    vfs_close, vfs_commit_write, vfs_create_log, vfs_file_history, vfs_handle_meta,
+    vfs_list_mounts, vfs_merge_write, vfs_mkdir, vfs_mutate_log, vfs_open, vfs_read, vfs_read_log,
+    vfs_read_range, vfs_read_tips, vfs_read_version, vfs_readdir, vfs_remove, vfs_rename, vfs_stat,
+    vfs_unwatch, vfs_watch, vfs_write, vfs_write_cas, vfs_write_chunk, vfs_write_with_policy,
 };
 
 type BoundFabricPair = (AccountBinding, Arc<dyn FabricFacade>);

@@ -24,5 +24,5 @@ pub use backend::{
 };
 pub use backends::{DevBackend, MemoryBackend, StaticTreeBackend};
 pub use layers::{ReadOnlyBackend, SingleFileBackend, SubtreeBackend};
-pub use namespace::{HandleId, MountInfo, Namespace, verify_mount_generation_state};
+pub use namespace::{HandleId, MountInfo, Namespace, VfsHandleMeta, verify_mount_generation_state};
 pub use path::{VfsPath, VfsSegment};

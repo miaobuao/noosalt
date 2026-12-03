@@ -976,6 +976,17 @@ impl VfsBackend for LazyDataSubtreeBackend {
         self.subtree.read_version(path, version_hex)
     }
 
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        self.subtree
+            .read_version_range(path, version_hex, offset, len)
+    }
+
     fn merge_write<'a>(
         &'a self,
         path: &'a VfsPath,

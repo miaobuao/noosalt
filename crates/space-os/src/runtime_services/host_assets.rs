@@ -497,6 +497,20 @@ pub async fn read_host_asset_range(
     offset: u64,
     len: u64,
 ) -> Result<VfsReadChunkInfo, ClientError> {
+    read_host_asset_range_pinned(fabric, pm, caller_pid, raw_slot, None, offset, len).await
+}
+
+/// Revision-pinned variant of [`read_host_asset_range`] that fails with `Conflict` if the active
+/// host asset revision changed mid-stream, preventing cross-revision byte splicing.
+pub async fn read_host_asset_range_pinned(
+    fabric: &dyn FabricDataPlane,
+    pm: &ProcessManager,
+    caller_pid: u64,
+    raw_slot: &str,
+    expected_revision: Option<u64>,
+    offset: u64,
+    len: u64,
+) -> Result<VfsReadChunkInfo, ClientError> {
     let slot = HostAssetSlot::parse(raw_slot)?;
     ensure_can_read_asset(pm, caller_pid)?;
     let Some(meta) = load_meta(fabric, &slot).await? else {
@@ -505,6 +519,16 @@ pub async fn read_host_asset_range(
             slot.as_str()
         )));
     };
+    if expected_revision.is_some_and(|rev| meta.revision != rev) {
+        return Err(ClientError::new(
+            ClientErrorCode::Conflict,
+            format!(
+                "host asset revision changed for slot '{}' (active {})",
+                slot.as_str(),
+                meta.revision
+            ),
+        ));
+    }
     let total = meta.size_bytes.get();
     if offset >= total {
         return Ok(VfsReadChunkInfo {

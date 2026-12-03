@@ -132,6 +132,17 @@ impl VfsBackend for ReadOnlyBackend {
         self.inner.read_version(path, version_hex)
     }
 
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        self.inner
+            .read_version_range(path, version_hex, offset, len)
+    }
+
     fn merge_write<'a>(
         &'a self,
         _path: &'a VfsPath,
@@ -351,6 +362,21 @@ impl VfsBackend for SubtreeBackend {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read_version(&full, version_hex).await
+        })
+    }
+
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path);
+            self.inner
+                .read_version_range(&full, version_hex, offset, len)
+                .await
         })
     }
 
@@ -709,6 +735,26 @@ impl VfsBackend for SingleFileBackend {
             }
             self.inner
                 .read_version(&self.target_path, version_hex)
+                .await
+        })
+    }
+
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            self.inner
+                .read_version_range(&self.target_path, version_hex, offset, len)
                 .await
         })
     }

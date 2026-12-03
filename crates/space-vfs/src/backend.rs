@@ -561,6 +561,19 @@ pub trait VfsBackend: Send + Sync {
         Box::pin(async { Err(VfsError::Unsupported) })
     }
 
+    /// Bounded range read (`[offset .. offset + len)`) pinned to a specific immutable file
+    /// version (`version_hex`). Backends without versioned snapshots return `Unsupported`.
+    fn read_version_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _version_hex: &'a str,
+        _offset: u64,
+        _len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
     fn merge_write<'a>(
         &'a self,
         path: &'a VfsPath,

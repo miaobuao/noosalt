@@ -1627,6 +1627,12 @@ export interface SpaceKernelApi {
       len: number,
       opts?: CallOptions,
     ) => Promise<VfsReadChunk>;
+    /**
+     * Returns a host-local HTTP 206 streaming URL backed by an open read-only
+     * `handleId` on Native hosts, or `null` on Web hosts (where streaming uses
+     * `readRange`). Calling `vfs.close(handleId)` immediately revokes the URL.
+     */
+    getReadUrl: (handleId: number, opts?: CallOptions) => Promise<string | null>;
     writeCas: (
       path: string,
       content: Uint8Array | string,
