@@ -17,6 +17,7 @@
 pub mod lan_discovery;
 pub mod network_manifest;
 mod relay_config;
+pub mod volunteer_directory;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -55,6 +56,13 @@ pub use relay_config::{
     RelayPolicy, parse_single_relay_url,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+pub use volunteer_directory::{
+    ENV_VOLUNTEER_DIRECTORY_URL, MAX_VOLUNTEER_SNAPSHOT_BYTES, MAX_VOLUNTEER_SNAPSHOT_CARDS,
+    VOLUNTEER_SNAPSHOT_SCHEMA_VERSION, default_volunteer_directory_url_from_env,
+    parse_volunteer_snapshot_json, validate_volunteer_directory_url,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use volunteer_directory::{fetch_volunteer_cards_cbor, post_volunteer_heartbeat_cbor};
 use zeroize::Zeroizing;
 
 /// Explicit `iroh-gossip` configured max message size (64 KiB).

@@ -638,49 +638,54 @@ impl crate::engine::FabricNode {
         self.maybe_broadcast_local_volunteer_card(false).await;
     }
 
-    /// Broadcasts this node's signed [`BlindVolunteerCardV1`] on the equal-peer volunteer mesh
-    /// when `force` is true (policy toggle) or when the re-announce interval elapsed.
-    pub(crate) async fn maybe_broadcast_local_volunteer_card(&self, force: bool) {
+    /// Builds (or refreshes) this node's signed [`BlindVolunteerCardV1`] for gossip announcement or
+    /// optional volunteer directory heartbeat. Returns `None` on Ephemeral nodes or when volunteer
+    /// mode was never enabled.
+    pub async fn build_local_volunteer_card(&self, force: bool) -> Option<BlindVolunteerCardV1> {
         if !self.is_local_device_unlocked_and_active()
             || self.caps.storage_class == StorageClass::Ephemeral
         {
-            return;
+            return None;
         }
         let now_mono = self.node.env().monotonic_ms();
         let current_mode = self.blind_drop_custodian_mode();
-        let next_build = {
+        let (need_new, seed, next_seq, cached_card) = {
             let Ok(st) = self.drop.lock() else {
-                return;
+                return None;
             };
             if !st.volunteers.local_seed_initialized {
-                return;
+                return None;
             }
-            let should_announce = if st.volunteers.announce_enabled
+            let should_build = if st.volunteers.announce_enabled
                 && current_mode == BlindDropCustodianMode::Active
             {
                 force
+                    || st.volunteers.local_card.is_none()
                     || st.volunteers.last_announced_mode != Some(BlindDropCustodianMode::Active)
                     || st.volunteers.last_announced_mono_ms.is_none_or(|t| {
                         now_mono.saturating_sub(t) >= VOLUNTEER_REANNOUNCE_INTERVAL_MS
                     })
-            } else if st.volunteers.last_announced_mode == Some(BlindDropCustodianMode::Active) {
-                // Explicitly announce Draining/Off transition so peers stop writing to us.
-                true
             } else {
-                false
+                st.volunteers.last_announced_mode == Some(BlindDropCustodianMode::Active)
             };
-            if !should_announce {
-                None
-            } else {
-                Some((
+            if should_build {
+                (
+                    true,
                     st.volunteers.local_seed,
                     st.volunteers.local_seq.saturating_add(1),
-                ))
+                    None,
+                )
+            } else if st.volunteers.announce_enabled
+                && current_mode == BlindDropCustodianMode::Active
+            {
+                (false, [0u8; 32], 0, st.volunteers.local_card.clone())
+            } else {
+                (false, [0u8; 32], 0, None)
             }
         };
-        let Some((seed, next_seq)) = next_build else {
-            return;
-        };
+        if !need_new {
+            return cached_card;
+        }
 
         let signer = SigningKeyPair::from_seed(seed);
         let addrs = crate::ceremonies::sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
@@ -715,6 +720,42 @@ impl crate::engine::FabricNode {
             st.volunteers.last_announced_mode = Some(current_mode);
             st.volunteers.local_card = Some(card.clone());
         }
+        Some(card)
+    }
+
+    /// Broadcasts this node's signed [`BlindVolunteerCardV1`] on the equal-peer volunteer mesh
+    /// when `force` is true (policy toggle) or when the re-announce interval elapsed.
+    pub(crate) async fn maybe_broadcast_local_volunteer_card(&self, force: bool) {
+        if !self.is_local_device_unlocked_and_active()
+            || self.caps.storage_class == StorageClass::Ephemeral
+        {
+            return;
+        }
+        let now_mono = self.node.env().monotonic_ms();
+        let current_mode = self.blind_drop_custodian_mode();
+        let should_broadcast = {
+            let Ok(st) = self.drop.lock() else {
+                return;
+            };
+            if !st.volunteers.local_seed_initialized {
+                return;
+            }
+            if st.volunteers.announce_enabled && current_mode == BlindDropCustodianMode::Active {
+                force
+                    || st.volunteers.last_announced_mode != Some(BlindDropCustodianMode::Active)
+                    || st.volunteers.last_announced_mono_ms.is_none_or(|t| {
+                        now_mono.saturating_sub(t) >= VOLUNTEER_REANNOUNCE_INTERVAL_MS
+                    })
+            } else {
+                st.volunteers.last_announced_mode == Some(BlindDropCustodianMode::Active)
+            }
+        };
+        if !should_broadcast {
+            return;
+        }
+        let Some(card) = self.build_local_volunteer_card(true).await else {
+            return;
+        };
 
         let frame = BlindVolunteerGossipV1::Announce(Box::new(card));
         let topic = blind_volunteer_topic_id();
@@ -755,33 +796,28 @@ impl crate::engine::FabricNode {
             .await;
     }
 
-    /// Handles an inbound gossip message on [`blind_volunteer_topic_id`].
-    pub(crate) async fn handle_volunteer_gossip_message(&self, frame: &[u8]) {
-        if !self.is_local_device_unlocked_and_active() {
-            return;
+    /// Verifies and ingests a batch of externally fetched self-signed [`BlindVolunteerCardV1`]
+    /// records (e.g. from an optional cold-start volunteer directory snapshot) using the exact same
+    /// PoW, Ed25519, key-pinning, and persistence rules as Gossip/PEX.
+    pub async fn ingest_external_volunteer_cards(&self, cards: Vec<BlindVolunteerCardV1>) -> usize {
+        if !self.is_local_device_unlocked_and_active() || cards.is_empty() {
+            return 0;
         }
-        let Ok(msg) = BlindVolunteerGossipV1::from_canonical_bytes(frame) else {
-            return;
-        };
-        let cards = match msg {
-            BlindVolunteerGossipV1::Announce(card) => vec![*card],
-            BlindVolunteerGossipV1::PeerExchange(list) => list,
-        };
         let self_ep = self.endpoint_id();
         let now_mono = self.node.env().monotonic_ms();
         let mut kv_ops = Vec::new();
         let mut newly_active_peers = Vec::new();
-        let mut changed = false;
+        let mut changed = 0usize;
 
         {
             let Ok(mut st) = self.drop.lock() else {
-                return;
+                return 0;
             };
             for card in cards {
                 match st.volunteers.ingest_card(self_ep, card, now_mono) {
                     VolunteerIngestAction::Ignored => {}
                     VolunteerIngestAction::PersistActive { card, evicted } => {
-                        changed = true;
+                        changed += 1;
                         if let Some(ev) = evicted {
                             kv_ops.push(FabricKvOp::Delete {
                                 bucket: FabricBucket::DropVolunteers as u8,
@@ -804,7 +840,7 @@ impl crate::engine::FabricNode {
                         });
                     }
                     VolunteerIngestAction::RemoveInactive { endpoint } => {
-                        changed = true;
+                        changed += 1;
                         kv_ops.push(FabricKvOp::Delete {
                             bucket: FabricBucket::DropVolunteers as u8,
                             key: endpoint.as_bytes().to_vec(),
@@ -834,10 +870,51 @@ impl crate::engine::FabricNode {
                     .await;
             }
         }
-        if changed && let Some(fabric) = self.weak_self().upgrade() {
+        if changed > 0
+            && let Some(fabric) = self.weak_self().upgrade()
+        {
             drop(n0_future::task::spawn(async move {
                 fabric.reconcile_drop_subscriptions().await;
             }));
         }
+        changed
+    }
+
+    /// Handles an inbound gossip message on [`blind_volunteer_topic_id`].
+    pub(crate) async fn handle_volunteer_gossip_message(&self, frame: &[u8]) {
+        if !self.is_local_device_unlocked_and_active() {
+            return;
+        }
+        let Ok(msg) = BlindVolunteerGossipV1::from_canonical_bytes(frame) else {
+            return;
+        };
+        let cards = match msg {
+            BlindVolunteerGossipV1::Announce(card) => vec![*card],
+            BlindVolunteerGossipV1::PeerExchange(list) => list,
+        };
+        let _ = self.ingest_external_volunteer_cards(cards).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blind_volunteer_card_deterministic_cbor_vector_verifies() {
+        let ep = EndpointId::from_bytes([0x11; 32]);
+        let signer = SigningKeyPair::from_seed([0x22; 32]);
+        let card = BlindVolunteerCardV1::sign(
+            ep,
+            StorageClass::AlwaysOn,
+            BlindDropCustodianMode::Active,
+            7,
+            vec!["https://relay.example.com/".to_owned()],
+            &signer,
+        );
+        assert!(card.verify());
+        let raw = card.to_canonical_bytes();
+        let decoded = BlindVolunteerCardV1::from_canonical_bytes(&raw).expect("roundtrip");
+        assert_eq!(decoded, card);
     }
 }
