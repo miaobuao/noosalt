@@ -116,10 +116,14 @@ pub(crate) const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
 pub(crate) const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
 pub(crate) const META_KEY_KERNEL_STORE_VERSION: &[u8] = b"kernel_store_version";
 pub(crate) const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
+pub(crate) const META_KEY_SEALED_ROOT: &[u8] = b"sealed_root_v1";
+pub(crate) const META_KEY_HANDOVER_PENDING_SEQ: &[u8] = b"handover_pending_seq_v1";
+pub(crate) const META_KEY_RECOVERY_BACKUP_AT: &[u8] = b"recovery_backup_at_v1";
 pub(crate) const META_KEY_PHYSICAL_QUOTA_BYTES: &[u8] = b"physical_quota_bytes_v1";
 pub(crate) const META_KEY_PHYSICAL_BLOB_BYTES: &[u8] = b"physical_blob_bytes_v1";
 
 const AAD_SEALED_DEVICE: &[u8] = b"spacekernel/substrate/sealed-device/v1";
+const AAD_SEALED_ROOT: &[u8] = b"spacekernel/substrate/sealed-root/v1";
 const AAD_SEALED_LOCAL_KV: &[u8] = b"spacekernel/substrate/local-kv/v1";
 const AAD_PHASE_SECRET: &[u8] = b"spacekernel/substrate/phase-secret/v1";
 const AAD_OBJECT_HEAD: &[u8] = b"spacekernel/substrate/object-head/v1";
@@ -718,6 +722,72 @@ pub(crate) fn unseal_device_identity(
         UserId::from_bytes(user_bytes),
         *seed_bytes,
     ))
+}
+
+fn root_identity_aad(store_id: &[u8; 32], user_id: UserId) -> [u8; 32] {
+    domain_separated_hash(AAD_SEALED_ROOT, &[store_id, user_id.as_bytes()])
+}
+
+pub(crate) fn seal_root_entropy(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    nonce: [u8; 24],
+    user_id: UserId,
+    root_entropy: &[u8; 32],
+) -> Result<Vec<u8>, NodeError> {
+    let phrase = replica_kernel::RecoveryPhrase::from_entropy(*root_entropy)
+        .map_err(|_| KernelError::InvalidControlChain)?;
+    if phrase.user_id() != user_id {
+        return Err(KernelError::Unauthorized.into());
+    }
+    let mut pt = Zeroizing::new(Vec::with_capacity(64));
+    pt.extend_from_slice(user_id.as_bytes());
+    pt.extend_from_slice(root_entropy);
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = root_identity_aad(store_id, user_id);
+    let boxed =
+        aead_encrypt(&key, ObjectNonce::from_bytes(nonce), &aad, &pt).map_err(KernelError::from)?;
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    boxed.encode(&mut enc);
+    Ok(enc.into_bytes())
+}
+
+pub(crate) fn unseal_root_entropy(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    expected_user_id: UserId,
+    bytes: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let boxed = AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = root_identity_aad(store_id, expected_user_id);
+    let pt = Zeroizing::new(aead_decrypt(&key, &boxed, &aad).map_err(KernelError::from)?);
+    if pt.len() != 64 {
+        return Err(KernelError::Decode(replica_kernel::DecodeError::InvalidValue).into());
+    }
+    let mut user_bytes = [0u8; 32];
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    user_bytes.copy_from_slice(&pt[..32]);
+    entropy.copy_from_slice(&pt[32..64]);
+    if UserId::from_bytes(user_bytes) != expected_user_id {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "sealed root user binding mismatch".into(),
+        )));
+    }
+    let phrase = replica_kernel::RecoveryPhrase::from_entropy(*entropy)
+        .map_err(|_| NodeError::Hal(HalError::Corrupt("corrupt sealed root entropy".into())))?;
+    if phrase.user_id() != expected_user_id {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "sealed root derived user mismatch".into(),
+        )));
+    }
+    Ok(entropy)
 }
 
 fn phase_secret_aad(

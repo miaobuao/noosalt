@@ -224,13 +224,10 @@ mod tests {
         let val_card: Value = serde_json::from_str(&hdr_card).expect("json");
         assert_eq!(val_card["ok"], false);
 
-        let (hdr_discard, _) = invoke_json(
-            "discard_prepared_recovery_card",
-            r#"{"preparationId":"nonexistent"}"#,
-            None,
-        )
-        .await;
-        let val_discard: Value = serde_json::from_str(&hdr_discard).expect("json");
-        assert_eq!(val_discard["ok"], true);
+        let (hdr_export, _) =
+            invoke_json("export_recovery_card", r#"{"nodeId":999999}"#, None).await;
+        let val_export: Value = serde_json::from_str(&hdr_export).expect("json");
+        assert_eq!(val_export["ok"], false);
+        assert_eq!(val_export["code"], "NotFound");
     }
 }

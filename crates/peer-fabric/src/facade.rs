@@ -15,15 +15,16 @@ use node_substrate::{
     AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet,
     DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainRosterPage, EndpointId,
     GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, NodeStorageAccounting, ObjectGenesisV1,
-    ObjectHeadSummary, ObjectId, ObjectRecordCursor, ObjectRecordQuery, PairingBundleV1,
-    PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
-    RecoveryAssistBundleV1, RefScope, RetentionRef, Role, RosterPageLimit, RosterPageQuery,
-    SignedRecordV1, SpaceId, StorageReclaimReport, SubkeyClaimV1, SubkeyOriginPage,
-    SubkeyOriginQuery, TipsQuery, TopicScope, UserControlRecordV1, UserDeviceSummary, UserId,
-    UserIdentity,
+    KeyHostSecurityTier, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
+    NodeStorageAccounting, ObjectGenesisV1, ObjectHeadSummary, ObjectId, ObjectRecordCursor,
+    ObjectRecordQuery, PairingBundleV1, PairingCeremonyId, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, RecordSummaryPage, RecoveryAssistBundleV1, RefScope, RetentionRef, Role,
+    RosterPageLimit, RosterPageQuery, SignedRecordV1, SpaceId, StorageReclaimReport, SubkeyClaimV1,
+    SubkeyOriginPage, SubkeyOriginQuery, TipsQuery, TopicScope, UserControlRecordV1,
+    UserDeviceSummary, UserId, UserIdentity,
 };
 use tokio::sync::broadcast;
+use zeroize::Zeroizing;
 
 use crate::direct::{
     DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
@@ -50,6 +51,9 @@ pub struct FabricNodeStatus {
     pub addrs: Vec<String>,
     pub connected_peers: usize,
     pub known_peers: usize,
+    pub key_security_tier: KeyHostSecurityTier,
+    pub has_sealed_root: bool,
+    pub recovery_backup_exported_at_ms: Option<u64>,
 }
 
 impl FabricNodeStatus {
@@ -529,6 +533,18 @@ pub trait FabricCeremonies: Send + Sync {
         user: UserIdentity,
         device_seed: [u8; 32],
     ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn initialize_identity_with_root_entropy(
+        &self,
+        root_entropy: [u8; 32],
+        device_seed: [u8; 32],
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn unseal_root_entropy(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, FabricError>>;
+    fn mark_recovery_backup_exported(
+        &self,
+        timestamp_ms: u64,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
     fn list_devices(&self) -> FabricFuture<'_, Result<Vec<UserDeviceSummary>, FabricError>>;
     fn request_management_handover(
         &self,
@@ -571,6 +587,15 @@ pub trait FabricCeremonies: Send + Sync {
         &self,
         user: UserIdentity,
         assist: RecoveryAssistBundleV1,
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn recover_identity_from_peer_with_root(
+        &self,
+        root_entropy: [u8; 32],
+        assist: RecoveryAssistBundleV1,
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn recover_identity_standalone(
+        &self,
+        root_entropy: [u8; 32],
     ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
     fn create_invitation(
         &self,

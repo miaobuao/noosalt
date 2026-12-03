@@ -7,7 +7,7 @@ use peer_fabric::{
     ObjectId, SpaceId,
 };
 
-use super::mappers::map_sync_phase;
+use super::mappers::{map_key_security_tier, map_sync_phase};
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
 use super::{
@@ -178,6 +178,9 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             default_display_name,
             connected_peers: status.connected_peers,
             known_peers: status.known_peers,
+            key_security_tier: map_key_security_tier(status.key_security_tier),
+            has_sealed_root: status.has_sealed_root,
+            recovery_backup_exported_at_ms: status.recovery_backup_exported_at_ms,
         })
     })
     .await

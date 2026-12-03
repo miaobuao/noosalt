@@ -404,7 +404,7 @@ fn parse_hex_key(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, HalError> {
 
 impl KeyPort for FileKeyPort {
     fn security_tier(&self) -> KeyHostSecurityTier {
-        KeyHostSecurityTier::SoftwareMemory
+        KeyHostSecurityTier::FileProtected
     }
 
     fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {

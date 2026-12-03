@@ -12,9 +12,9 @@ use replica_kernel::{
     DeviceIdentity, DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1,
     DomainState, Ed25519Signature, EndpointId, HandshakeAuth, KernelError, LocalWorkEntry,
     ManifestBranchRef, ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator,
-    PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RefScope, RetentionRef,
-    UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity, VerifiedPeerLink,
-    WireValue, derive_phase_secret_commit, validate_phase_secret,
+    PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RecoveryPhrase, RefScope,
+    RetentionRef, UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity,
+    VerifiedPeerLink, WireValue, derive_phase_secret_commit, validate_phase_secret,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -23,23 +23,25 @@ use crate::admission::QueuedAdmitItem;
 use crate::blob_store::{ActiveBlobSession, BlobWriteSessionId, ChunkQuotaLedger};
 use crate::gc::{LocalGcState, decode_retention_pin_checked};
 use crate::hal::{
-    EnvPort, HalError, KeyPort, KeyRange, KvNamespace, KvWriteOp, RawNetPort, RawStorePort,
-    STORAGE_VERSION_V1, StorageGateAction, encode_storage_version, evaluate_storage_gate,
-    storage_gate_error_to_hal,
+    EnvPort, HalError, KeyHostSecurityTier, KeyPort, KeyRange, KvNamespace, KvWriteOp, RawNetPort,
+    RawStorePort, STORAGE_VERSION_V1, StorageGateAction, encode_storage_version,
+    evaluate_storage_gate, storage_gate_error_to_hal,
 };
 use crate::store_schema::{
     ALL_KERNEL_NAMESPACES, BoundedLruCache, CachePolicy, MAX_CACHED_DEDUP_ENTRIES,
-    META_KEY_BOOT_EPOCH, META_KEY_KERNEL_STORE_VERSION, META_KEY_PHYSICAL_BLOB_BYTES,
-    META_KEY_PHYSICAL_QUOTA_BYTES, META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS,
-    NS_DOMAINS, NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS,
+    META_KEY_BOOT_EPOCH, META_KEY_HANDOVER_PENDING_SEQ, META_KEY_KERNEL_STORE_VERSION,
+    META_KEY_PHYSICAL_BLOB_BYTES, META_KEY_PHYSICAL_QUOTA_BYTES, META_KEY_RECOVERY_BACKUP_AT,
+    META_KEY_SEALED_DEVICE, META_KEY_SEALED_ROOT, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS, NS_DOMAINS,
+    NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS,
     NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS,
     NS_PHASE_SECRETS, NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_RETENTION_PINS,
     NS_SCOPE_ORIGIN_INDEX, NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1,
     decode_local_work, decode_u64_meta, domain_control_key, encode_retention_pin, encode_u64_meta,
     object_head_key, parse_object_active_ref_key, phase_secret_key, record_object_prefix,
-    record_row_key, seal_device_identity, seal_phase_secret_row, unseal_active_refs_row,
-    unseal_device_identity, unseal_object_head_row, unseal_phase_secret_row, user_control_key,
-    verify_object_genesis_mac, verify_object_tip_mac,
+    record_row_key, seal_device_identity, seal_phase_secret_row, seal_root_entropy,
+    unseal_active_refs_row, unseal_device_identity, unseal_object_head_row,
+    unseal_phase_secret_row, unseal_root_entropy, user_control_key, verify_object_genesis_mac,
+    verify_object_tip_mac,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,6 +144,104 @@ pub(crate) enum NodeLifecycle {
     Unlocked(Box<UnlockedNodeState>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SealedRootReconcile {
+    pub(crate) delete_sealed_root: bool,
+    pub(crate) delete_pending_seq: bool,
+    pub(crate) new_has_sealed_root: bool,
+    pub(crate) new_pending_seq: Option<u64>,
+}
+
+impl SealedRootReconcile {
+    pub(crate) fn push_delete_ops(&self, ops: &mut Vec<KvWriteOp>) {
+        if self.delete_sealed_root {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_META,
+                key: META_KEY_SEALED_ROOT.to_vec(),
+            });
+        }
+        if self.delete_pending_seq {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_META,
+                key: META_KEY_HANDOVER_PENDING_SEQ.to_vec(),
+            });
+        }
+    }
+}
+
+/// Pure single-management-host sealed-root policy used uniformly across boot, unlock, recovery,
+/// and local/remote user-control updates.
+pub(crate) fn reconcile_sealed_root_policy(
+    local_device: Option<DeviceId>,
+    local_user_state: Option<&UserControlState>,
+    has_sealed_root: bool,
+    handover_pending_seq: Option<u64>,
+) -> SealedRootReconcile {
+    let Some(local_dev) = local_device else {
+        return SealedRootReconcile {
+            delete_sealed_root: false,
+            delete_pending_seq: false,
+            new_has_sealed_root: has_sealed_root,
+            new_pending_seq: handover_pending_seq,
+        };
+    };
+    let is_mgmt = local_user_state.is_some_and(|st| {
+        st.management_host() == Some(local_dev) && st.is_device_active(local_dev)
+    });
+    let next_seq = local_user_state.map_or(0, UserControlState::next_seq);
+
+    match handover_pending_seq {
+        Some(pending_seq) => {
+            if is_mgmt {
+                SealedRootReconcile {
+                    delete_sealed_root: false,
+                    delete_pending_seq: true,
+                    new_has_sealed_root: has_sealed_root,
+                    new_pending_seq: None,
+                }
+            } else if next_seq > pending_seq {
+                SealedRootReconcile {
+                    delete_sealed_root: has_sealed_root,
+                    delete_pending_seq: true,
+                    new_has_sealed_root: false,
+                    new_pending_seq: None,
+                }
+            } else if !has_sealed_root {
+                SealedRootReconcile {
+                    delete_sealed_root: false,
+                    delete_pending_seq: true,
+                    new_has_sealed_root: false,
+                    new_pending_seq: None,
+                }
+            } else {
+                SealedRootReconcile {
+                    delete_sealed_root: false,
+                    delete_pending_seq: false,
+                    new_has_sealed_root: true,
+                    new_pending_seq: Some(pending_seq),
+                }
+            }
+        }
+        None => {
+            if has_sealed_root && !is_mgmt {
+                SealedRootReconcile {
+                    delete_sealed_root: true,
+                    delete_pending_seq: false,
+                    new_has_sealed_root: false,
+                    new_pending_seq: None,
+                }
+            } else {
+                SealedRootReconcile {
+                    delete_sealed_root: false,
+                    delete_pending_seq: false,
+                    new_has_sealed_root: has_sealed_root,
+                    new_pending_seq: None,
+                }
+            }
+        }
+    }
+}
+
 /// Hot control-plane and GC runtime state held in memory.
 /// Object heads (`NS_OBJECTS`) and records (`NS_RECORDS`) live authoritatively in normalized KV
 /// rows on `RawStorePort`, with only bounded LRU caches inside `UnlockedNodeState`.
@@ -150,6 +250,9 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) store_id: [u8; 32],
     pub(crate) boot_epoch: u64,
     pub(crate) cache_policy: CachePolicy,
+    pub(crate) has_sealed_root: bool,
+    pub(crate) handover_pending_seq: Option<u64>,
+    pub(crate) recovery_backup_exported_at_ms: Option<u64>,
     pub(crate) users: BTreeMap<UserId, UserControlState>,
     pub(crate) domains: BTreeMap<AccessDomainId, DomainState>,
     pub(crate) phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
@@ -470,6 +573,26 @@ impl LocalNode {
                 value: encode_u64_meta(total_physical_blob_bytes),
             });
         }
+        let raw_has_sealed_root = store.get(NS_META, META_KEY_SEALED_ROOT).await?.is_some();
+        let raw_handover_pending_seq =
+            match store.get(NS_META, META_KEY_HANDOVER_PENDING_SEQ).await? {
+                Some(bytes) => Some(decode_u64_meta(&bytes)?),
+                None => None,
+            };
+        let recovery_backup_exported_at_ms =
+            match store.get(NS_META, META_KEY_RECOVERY_BACKUP_AT).await? {
+                Some(bytes) => Some(decode_u64_meta(&bytes)?),
+                None => None,
+            };
+        let root_reconcile = reconcile_sealed_root_policy(
+            local_device.as_ref().map(DeviceIdentity::device_id),
+            local_device
+                .as_ref()
+                .and_then(|d| hot.users.get(&d.user_id())),
+            raw_has_sealed_root,
+            raw_handover_pending_seq,
+        );
+        root_reconcile.push_delete_ops(&mut boot_ops);
         store.commit_batch(boot_ops).await?;
         store.flush_durable().await?;
 
@@ -511,6 +634,9 @@ impl LocalNode {
                 store_id,
                 boot_epoch,
                 cache_policy,
+                has_sealed_root: root_reconcile.new_has_sealed_root,
+                handover_pending_seq: root_reconcile.new_pending_seq,
+                recovery_backup_exported_at_ms,
                 users: hot.users,
                 domains: hot.domains,
                 phase_secrets: hot.phase_secrets,
@@ -774,13 +900,46 @@ impl LocalNode {
         }
 
         let total_physical_blob_bytes = Self::sum_all_blob_chunk_bytes(&self.store).await?;
-        self.store
-            .commit_batch(vec![KvWriteOp::Put {
-                ns: NS_META,
-                key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
-                value: encode_u64_meta(total_physical_blob_bytes),
-            }])
-            .await?;
+        let raw_has_sealed_root = self
+            .store
+            .get(NS_META, META_KEY_SEALED_ROOT)
+            .await?
+            .is_some();
+        let raw_handover_pending_seq = match self
+            .store
+            .get(NS_META, META_KEY_HANDOVER_PENDING_SEQ)
+            .await?
+        {
+            Some(bytes) => Some(decode_u64_meta(&bytes)?),
+            None => None,
+        };
+        let recovery_backup_exported_at_ms =
+            match self.store.get(NS_META, META_KEY_RECOVERY_BACKUP_AT).await? {
+                Some(bytes) => Some(decode_u64_meta(&bytes)?),
+                None => None,
+            };
+        let local_dev_ids = {
+            let guard = self.lock_inner()?;
+            match &guard.lifecycle {
+                NodeLifecycle::Unlocked(st) => {
+                    Some((st.local_device.user_id(), st.local_device.device_id()))
+                }
+                NodeLifecycle::Uninitialized | NodeLifecycle::Locked => None,
+            }
+        };
+        let root_reconcile = reconcile_sealed_root_policy(
+            local_dev_ids.map(|(_, d)| d),
+            local_dev_ids.and_then(|(u, _)| hot.users.get(&u)),
+            raw_has_sealed_root,
+            raw_handover_pending_seq,
+        );
+        let mut recover_ops = vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
+            value: encode_u64_meta(total_physical_blob_bytes),
+        }];
+        root_reconcile.push_delete_ops(&mut recover_ops);
+        self.store.commit_batch(recover_ops).await?;
         self.store.flush_durable().await?;
         let effective_quota = match self
             .store
@@ -802,6 +961,9 @@ impl LocalNode {
                 st.object_cache.clear();
                 st.record_meta_cache.clear();
             }
+            guard.has_sealed_root = root_reconcile.new_has_sealed_root;
+            guard.handover_pending_seq = root_reconcile.new_pending_seq;
+            guard.recovery_backup_exported_at_ms = recovery_backup_exported_at_ms;
             guard.users = hot.users;
             guard.domains = hot.domains;
             guard.replace_phase_secrets(hot.phase_secrets);
@@ -1305,10 +1467,244 @@ impl LocalNode {
         Ok(guard.unlocked()?.local_device.clone())
     }
 
+    pub fn key_security_tier(&self) -> KeyHostSecurityTier {
+        self.key_port.security_tier()
+    }
+
+    /// Returns `true` only when the node is unlocked, holds an active sealed root entropy,
+    /// has no in-flight unconfirmed handover, and is the active management host.
+    pub fn has_sealed_root(&self) -> bool {
+        let Ok(guard) = self.lock_inner() else {
+            return false;
+        };
+        if !guard.has_sealed_root || guard.handover_pending_seq.is_some() {
+            return false;
+        }
+        let Ok(unlocked) = guard.unlocked() else {
+            return false;
+        };
+        let dev = &unlocked.local_device;
+        guard.users.get(&dev.user_id()).is_some_and(|st| {
+            st.management_host() == Some(dev.device_id()) && st.is_device_active(dev.device_id())
+        })
+    }
+
+    pub fn recovery_backup_exported_at_ms(&self) -> Option<u64> {
+        self.lock_inner()
+            .ok()
+            .and_then(|guard| guard.recovery_backup_exported_at_ms)
+    }
+
+    pub async fn mark_recovery_backup_exported(&self, timestamp_ms: u64) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        self.persist_batch_durable(vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_RECOVERY_BACKUP_AT.to_vec(),
+            value: encode_u64_meta(timestamp_ms),
+        }])
+        .await?;
+        let mut guard = self.lock_inner()?;
+        guard.recovery_backup_exported_at_ms = Some(timestamp_ms);
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(())
+    }
+
+    /// Unseals the local sovereign root entropy if and only if this node is unlocked and is
+    /// currently the active management host with no unconfirmed handover in progress.
+    pub async fn unseal_root_entropy(&self) -> Result<Option<Zeroizing<[u8; 32]>>, NodeError> {
+        let (master_key, store_id, local_user) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            let dev = &unlocked.local_device;
+            let is_mgmt = guard.users.get(&dev.user_id()).is_some_and(|st| {
+                st.management_host() == Some(dev.device_id())
+                    && st.is_device_active(dev.device_id())
+            });
+            if !is_mgmt || guard.handover_pending_seq.is_some() {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }
+            (unlocked.master_key.clone(), guard.store_id, dev.user_id())
+        };
+        let Some(raw) = self.store.get(NS_META, META_KEY_SEALED_ROOT).await? else {
+            return Ok(None);
+        };
+        Ok(Some(unseal_root_entropy(
+            &master_key,
+            &store_id,
+            local_user,
+            &raw,
+        )?))
+    }
+
+    /// Unseals the local sovereign root entropy specifically for an authenticated management
+    /// host handover to another active device of the same user.
+    pub async fn unseal_root_entropy_for_handover(
+        &self,
+        requester_device: DeviceId,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, NodeError> {
+        let (master_key, store_id, local_user) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            let dev = &unlocked.local_device;
+            let Some(user_state) = guard.users.get(&dev.user_id()) else {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            };
+            let is_mgmt = user_state.management_host() == Some(dev.device_id())
+                && user_state.is_device_active(dev.device_id());
+            let requester_active = user_state.is_device_active(requester_device)
+                && requester_device != dev.device_id();
+            if !is_mgmt || !requester_active || guard.handover_pending_seq.is_some() {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }
+            (unlocked.master_key.clone(), guard.store_id, dev.user_id())
+        };
+        let Some(raw) = self.store.get(NS_META, META_KEY_SEALED_ROOT).await? else {
+            return Ok(None);
+        };
+        Ok(Some(unseal_root_entropy(
+            &master_key,
+            &store_id,
+            local_user,
+            &raw,
+        )?))
+    }
+
+    /// Persists an incoming management handover's sealed root entropy alongside a pending
+    /// sequence watermark BEFORE requesting the old host to commit `SetManagementHost`.
+    /// The staged root remains unusable for export until `SetManagementHost` for this device
+    /// is applied, and is automatically scrubbed if the chain advances without promoting us.
+    pub async fn stage_handover_sealed_root(
+        &self,
+        root_entropy: [u8; 32],
+    ) -> Result<u64, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let (master_key, store_id, local_user, pending_seq) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            let dev = &unlocked.local_device;
+            let Some(user_state) = guard.users.get(&dev.user_id()) else {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            };
+            if !user_state.is_device_active(dev.device_id()) {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }
+            if user_state.management_host() == Some(dev.device_id()) {
+                return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+            }
+            (
+                unlocked.master_key.clone(),
+                guard.store_id,
+                dev.user_id(),
+                user_state.next_seq(),
+            )
+        };
+        let mut nonce = [0u8; 24];
+        self.env.fill_random(&mut nonce);
+        let sealed_root =
+            seal_root_entropy(&master_key, &store_id, nonce, local_user, &root_entropy)?;
+        self.persist_batch_durable(vec![
+            KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_SEALED_ROOT.to_vec(),
+                value: Bytes::from(sealed_root),
+            },
+            KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_HANDOVER_PENDING_SEQ.to_vec(),
+                value: encode_u64_meta(pending_seq),
+            },
+        ])
+        .await?;
+        let mut guard = self.lock_inner()?;
+        guard.has_sealed_root = true;
+        guard.handover_pending_seq = Some(pending_seq);
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(pending_seq)
+    }
+
+    /// Cleans up a staged handover root after a definitive pre-commit rejection from the
+    /// current management host. If this device has already become management host via sync,
+    /// keeps the root and only clears the pending watermark.
+    pub async fn abort_handover_sealed_root(&self) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let (should_delete_root, should_delete_pending, new_has_root) = {
+            let guard = self.lock_inner()?;
+            let Ok(unlocked) = guard.unlocked() else {
+                return Ok(());
+            };
+            let dev = &unlocked.local_device;
+            let is_mgmt = guard.users.get(&dev.user_id()).is_some_and(|st| {
+                st.management_host() == Some(dev.device_id())
+                    && st.is_device_active(dev.device_id())
+            });
+            if guard.handover_pending_seq.is_none() {
+                return Ok(());
+            }
+            if is_mgmt {
+                (false, true, guard.has_sealed_root)
+            } else {
+                (guard.has_sealed_root, true, false)
+            }
+        };
+        let mut ops = Vec::new();
+        if should_delete_root {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_META,
+                key: META_KEY_SEALED_ROOT.to_vec(),
+            });
+        }
+        if should_delete_pending {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_META,
+                key: META_KEY_HANDOVER_PENDING_SEQ.to_vec(),
+            });
+        }
+        if !ops.is_empty() {
+            self.persist_batch_durable(ops).await?;
+        }
+        let mut guard = self.lock_inner()?;
+        guard.has_sealed_root = new_has_root;
+        guard.handover_pending_seq = None;
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(())
+    }
+
+    /// Initializes a brand-new user identity and first device on an uninitialized store,
+    /// atomically sealing the 32-byte sovereign root entropy into `META_KEY_SEALED_ROOT`
+    /// so this management host can export encrypted or plaintext recovery backups anytime.
+    pub async fn initialize_identity_with_root_entropy(
+        &self,
+        root_entropy: [u8; 32],
+        device_seed: [u8; 32],
+    ) -> Result<DeviceIdentity, NodeError> {
+        let phrase = RecoveryPhrase::from_entropy(root_entropy)
+            .map_err(|_| NodeError::Kernel(KernelError::InvalidControlChain))?;
+        let user = phrase.user_identity();
+        self.initialize_identity_internal(&user, Some(root_entropy), device_seed)
+            .await
+    }
+
     /// Initializes a brand-new user identity and first device on an uninitialized store.
     pub async fn initialize_identity(
         &self,
         user: &UserIdentity,
+        device_seed: [u8; 32],
+    ) -> Result<DeviceIdentity, NodeError> {
+        self.initialize_identity_internal(user, None, device_seed)
+            .await
+    }
+
+    async fn initialize_identity_internal(
+        &self,
+        user: &UserIdentity,
+        sealed_root_entropy: Option<[u8; 32]>,
         device_seed: [u8; 32],
     ) -> Result<DeviceIdentity, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
@@ -1375,6 +1771,24 @@ impl LocalNode {
             key: META_KEY_SEALED_DEVICE.to_vec(),
             value: Bytes::from(sealed),
         }];
+        let mut has_sealed_root = false;
+        if let Some(root_entropy) = sealed_root_entropy {
+            let mut root_nonce = [0u8; 24];
+            self.env.fill_random(&mut root_nonce);
+            let sealed_root = seal_root_entropy(
+                &master_key,
+                &store_id,
+                root_nonce,
+                user.user_id(),
+                &root_entropy,
+            )?;
+            ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_SEALED_ROOT.to_vec(),
+                value: Bytes::from(sealed_root),
+            });
+            has_sealed_root = true;
+        }
         for rec in [r0, r1, r2] {
             ops.push(KvWriteOp::Put {
                 ns: NS_USERS,
@@ -1390,6 +1804,8 @@ impl LocalNode {
             device.clone(),
             cache_policy,
         )));
+        guard.has_sealed_root = has_sealed_root;
+        guard.handover_pending_seq = None;
         guard.users.insert(user.user_id(), staged_user);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(device)
@@ -1401,6 +1817,20 @@ impl LocalNode {
         &self,
         user_id: UserId,
         device_seed: [u8; 32],
+        user_controls: Vec<UserControlRecordV1>,
+        domains: Vec<DomainBootstrapBundle>,
+    ) -> Result<DeviceIdentity, NodeError> {
+        self.adopt_device_identity_with_root(user_id, device_seed, None, user_controls, domains)
+            .await
+    }
+
+    /// Persists an enrolled/recovered `DeviceIdentity` alongside an optional sovereign root
+    /// entropy (strictly permitted ONLY when the adopted device is the active management host).
+    pub async fn adopt_device_identity_with_root(
+        &self,
+        user_id: UserId,
+        device_seed: [u8; 32],
+        sealed_root_entropy: Option<[u8; 32]>,
         user_controls: Vec<UserControlRecordV1>,
         domains: Vec<DomainBootstrapBundle>,
     ) -> Result<DeviceIdentity, NodeError> {
@@ -1473,6 +1903,25 @@ impl LocalNode {
             .is_some_and(|u| u.is_device_active(device.device_id()))
         {
             return Err(NodeError::Kernel(KernelError::Unauthorized));
+        }
+        let mut has_sealed_root = false;
+        if let Some(root_entropy) = sealed_root_entropy {
+            let is_mgmt = staged_users
+                .get(&user_id)
+                .is_some_and(|u| u.management_host() == Some(device.device_id()));
+            if !is_mgmt {
+                return Err(NodeError::Kernel(KernelError::Unauthorized));
+            }
+            let mut root_nonce = [0u8; 24];
+            self.env.fill_random(&mut root_nonce);
+            let sealed_root =
+                seal_root_entropy(&master_key, &store_id, root_nonce, user_id, &root_entropy)?;
+            ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_SEALED_ROOT.to_vec(),
+                value: Bytes::from(sealed_root),
+            });
+            has_sealed_root = true;
         }
 
         // Sort root domains BEFORE managed child domains so child Genesis never fails with MissingParentControlAnchor.
@@ -1564,6 +2013,8 @@ impl LocalNode {
             device.clone(),
             cache_policy,
         )));
+        guard.has_sealed_root = has_sealed_root;
+        guard.handover_pending_seq = None;
         guard.users = staged_users;
         guard.domains = staged_domains;
         guard.replace_phase_secrets(staged_secrets);
@@ -1622,8 +2073,40 @@ impl LocalNode {
             .ok_or(NodeError::Locked)?;
         let device = unseal_device_identity(&key, &store_id, &sealed)?;
         let hot = Self::load_hot_state_from_store(&self.store, &store_id, &key, true).await?;
+        let raw_has_sealed_root = self
+            .store
+            .get(NS_META, META_KEY_SEALED_ROOT)
+            .await?
+            .is_some();
+        let raw_handover_pending_seq = match self
+            .store
+            .get(NS_META, META_KEY_HANDOVER_PENDING_SEQ)
+            .await?
+        {
+            Some(bytes) => Some(decode_u64_meta(&bytes)?),
+            None => None,
+        };
+        let recovery_backup_exported_at_ms =
+            match self.store.get(NS_META, META_KEY_RECOVERY_BACKUP_AT).await? {
+                Some(bytes) => Some(decode_u64_meta(&bytes)?),
+                None => None,
+            };
+        let root_reconcile = reconcile_sealed_root_policy(
+            Some(device.device_id()),
+            hot.users.get(&device.user_id()),
+            raw_has_sealed_root,
+            raw_handover_pending_seq,
+        );
+        let mut unlock_ops = Vec::new();
+        root_reconcile.push_delete_ops(&mut unlock_ops);
+        if !unlock_ops.is_empty() {
+            self.persist_batch_durable(unlock_ops).await?;
+        }
 
         let mut guard = self.lock_inner()?;
+        guard.has_sealed_root = root_reconcile.new_has_sealed_root;
+        guard.handover_pending_seq = root_reconcile.new_pending_seq;
+        guard.recovery_backup_exported_at_ms = recovery_backup_exported_at_ms;
         guard.users = hot.users;
         guard.domains = hot.domains;
         guard.replace_phase_secrets(hot.phase_secrets);

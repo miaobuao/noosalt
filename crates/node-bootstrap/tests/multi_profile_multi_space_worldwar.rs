@@ -375,23 +375,6 @@ async fn run_always_online_multi_profile_churn(
     .expect("open accounts workspace");
     assert_eq!(ws.accounts.len(), 1);
 
-    let mut prep_handles = Vec::with_capacity(concurrent_profiles);
-    for idx in 0..concurrent_profiles {
-        prep_handles.push(tokio::spawn(async move {
-            host::prepare_encrypted_recovery_card(
-                format!("profile-pass-{idx:04}!"),
-                Some(format!("hint-{idx}")),
-                Some(format!("Profile {idx}")),
-            )
-            .await
-            .expect("prepare recovery card")
-        }));
-    }
-    let mut prepared = Vec::with_capacity(concurrent_profiles);
-    for h in prep_handles {
-        prepared.push(h.await.expect("prep task"));
-    }
-
     // Track (account_id, node_id, expected_space_name).
     let mut active_profiles: Vec<(String, u64, String)> = Vec::with_capacity(concurrent_profiles);
     let slot0_id = ws.accounts[0].account_id.clone();
@@ -422,16 +405,19 @@ async fn run_always_online_multi_profile_churn(
     let mut init_handles = Vec::with_capacity(concurrent_profiles);
     for (idx, (_, node_id, space_name)) in active_profiles.iter().enumerate() {
         let nid = *node_id;
-        let prep_id = prepared[idx].preparation_id.clone();
         let sname = space_name.clone();
         init_handles.push(tokio::spawn(async move {
-            let init = host::initialize_node_identity_from_prepared(nid, prep_id)
+            let init = host::create_node_identity(nid, Some(format!("Profile {idx}")))
                 .await
                 .expect("initialize profile identity");
             let space = host::create_space(nid, sname)
                 .await
                 .expect("create space on profile");
             let st = host::node_status(nid).await.expect("profile node_status");
+            assert!(
+                st.has_sealed_root,
+                "new management host must seal sovereign root"
+            );
             (init.user_hex, st.endpoint_hex, space.name)
         }));
     }
@@ -485,14 +471,7 @@ async fn run_always_online_multi_profile_churn(
                 AccountNodeState::Open { node_id } => node_id,
                 other => panic!("expected churn profile open, got {other:?}"),
             };
-            let new_prep = host::prepare_encrypted_recovery_card(
-                format!("churn-pass-{cycle:04}!"),
-                None,
-                Some(format!("Churn {cycle}")),
-            )
-            .await
-            .expect("prep churn card");
-            host::initialize_node_identity_from_prepared(new_nid, new_prep.preparation_id)
+            host::create_node_identity(new_nid, Some(format!("Churn {cycle}")))
                 .await
                 .expect("init churn profile");
             let sname = format!("ChurnSpace-{cycle}");

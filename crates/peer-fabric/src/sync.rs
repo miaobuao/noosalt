@@ -7,8 +7,9 @@ use std::num::NonZeroU64;
 use bytes::Bytes;
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, DeviceRef, DomainControlId, EndpointId,
-    FabricKvOp, KernelError, MAX_RETENTION_PIN_CHUNKS, ReconcileIndex, RecordId,
-    RetentionPinRequest, SignedRecordV1, WireValue, domain_separated_hash, reconcile_step,
+    FabricKvOp, KernelError, MAX_RETENTION_PIN_CHUNKS, NodeError, ReconcileIndex, RecordId,
+    RetentionPinRequest, SignedRecordV1, UserControlOp, WireValue, domain_separated_hash,
+    reconcile_step,
 };
 
 use crate::control_sync::domain_frontier_id;
@@ -19,8 +20,9 @@ use crate::engine::{
 };
 use crate::facade::FabricEvent;
 use crate::wire::{
-    AckCoverageKind, AckScope, DurableAckV1, FinalizeSyncResponsePayload, MAX_RECONCILE_RESP_IDS,
-    ObjectScope, PeerLinkReq, PeerLinkResp, StorageClass,
+    AckCoverageKind, AckScope, DurableAckV1, FinalizeSyncResponsePayload, HandoverRootSecret,
+    MAX_RECONCILE_RESP_IDS, MAX_SYNC_CONTROL_PAGE_ITEMS, ObjectScope, PeerLinkReq, PeerLinkResp,
+    StorageClass,
 };
 
 const PURPOSE_SYNC_PIN_SHARD_ID: &[u8] = b"spacekernel/sync-pin-shard-id/v1";
@@ -468,6 +470,64 @@ impl FabricNode {
                 Ok(PeerLinkResp::PhaseSecrets {
                     phase_secret_envelopes,
                 })
+            }
+            PeerLinkReq::RequestManagementHandover {
+                known_user_control_seq,
+            } => {
+                let local = self.node.local_device()?;
+                if peer.user != local.user_id() || peer.device == local.device_id() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
+                let root_entropy = match self
+                    .node
+                    .unseal_root_entropy_for_handover(peer.device)
+                    .await
+                {
+                    Ok(opt) => opt.map(|z| HandoverRootSecret::from_bytes(*z)),
+                    Err(NodeError::Kernel(KernelError::Unauthorized)) => {
+                        return Ok(PeerLinkResp::Unauthorized);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let user_controls_tail = self
+                    .node
+                    .user_control_records(local.user_id())?
+                    .into_iter()
+                    .filter(|r| r.seq >= known_user_control_seq)
+                    .take(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                    .collect();
+                Ok(PeerLinkResp::ManagementHandoverPayload {
+                    root_entropy,
+                    user_controls_tail,
+                })
+            }
+            PeerLinkReq::CommitManagementHandover => {
+                let local = self.node.local_device()?;
+                if peer.user != local.user_id() || peer.device == local.device_id() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
+                match self
+                    .node
+                    .apply_local_user_control(UserControlOp::SetManagementHost {
+                        device: peer.device,
+                    })
+                    .await
+                {
+                    Ok(control) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "watch channel may have no subscribers"
+                        )]
+                        let _ = self.events_tx.send(FabricEvent::HostChanged);
+                        Ok(PeerLinkResp::ManagementHandoverCommitted {
+                            control: Box::new(control),
+                        })
+                    }
+                    Err(NodeError::Kernel(
+                        KernelError::Unauthorized | KernelError::InvalidControlChain,
+                    )) => Ok(PeerLinkResp::Unauthorized),
+                    Err(err) => Err(err.into()),
+                }
             }
         }
     }

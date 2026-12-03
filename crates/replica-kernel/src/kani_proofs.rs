@@ -269,10 +269,11 @@ fn recovery_hint_and_scheme_safety() {
             assert_eq!(hint.as_str(), hint.as_str().trim());
         }
         if let Ok(scheme) = RecoveryCardScheme::from_wire(s) {
-            assert_eq!(
+            assert!(matches!(
                 scheme,
                 RecoveryCardScheme::PasswordArgon2idXChaCha20Poly1305
-            );
+                    | RecoveryCardScheme::UnencryptedPlaintext
+            ));
         }
     }
 }

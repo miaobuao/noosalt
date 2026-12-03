@@ -38,7 +38,10 @@ use crate::facade::{
     FabricNodeStatus, FabricStorageAdmin, NodeIdentityStatus, ObjectRecordPage, OpenedRecord,
     PendingInvitationSnapshot, ProgressCounter,
 };
-use crate::wire::{DropTtlMs, EphemeralTarget, GossipFrameV1};
+use crate::wire::{
+    DropTtlMs, EphemeralTarget, GossipFrameV1, MAX_SYNC_CONTROL_PAGE_ITEMS, PeerLinkReq,
+    PeerLinkResp,
+};
 
 impl FabricCeremonies for FabricNode {
     fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>> {
@@ -62,6 +65,9 @@ impl FabricCeremonies for FabricNode {
                 addrs: net.local_addrs(),
                 connected_peers,
                 known_peers,
+                key_security_tier: self.node.key_security_tier(),
+                has_sealed_root: self.node.has_sealed_root(),
+                recovery_backup_exported_at_ms: self.node.recovery_backup_exported_at_ms(),
             })
         })
     }
@@ -156,6 +162,48 @@ impl FabricCeremonies for FabricNode {
         })
     }
 
+    fn initialize_identity_with_root_entropy(
+        &self,
+        root_entropy: [u8; 32],
+        device_seed: [u8; 32],
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
+        Box::pin(async move {
+            let dev = self
+                .node
+                .initialize_identity_with_root_entropy(root_entropy, device_seed)
+                .await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(dev.device_ref())
+        })
+    }
+
+    fn unseal_root_entropy(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, FabricError>> {
+        Box::pin(async move { Ok(self.node.unseal_root_entropy().await?) })
+    }
+
+    fn mark_recovery_backup_exported(
+        &self,
+        timestamp_ms: u64,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            self.node
+                .mark_recovery_backup_exported(timestamp_ms)
+                .await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(())
+        })
+    }
+
     fn list_devices(&self) -> FabricFuture<'_, Result<Vec<UserDeviceSummary>, FabricError>> {
         Box::pin(async move {
             let user = self.node.local_device()?.user_id();
@@ -168,18 +216,127 @@ impl FabricCeremonies for FabricNode {
     ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>> {
         Box::pin(async move {
             let dev = self.node.local_device()?;
-            let rec = self
-                .node
-                .apply_local_user_control(UserControlOp::SetManagementHost {
-                    device: dev.device_id(),
-                })
-                .await?;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "watch channel may have no subscribers"
-            )]
-            let _ = self.events_tx.send(FabricEvent::HostChanged);
-            Ok(rec)
+            let devices = self.node.user_devices(dev.user_id())?;
+            let Some(mgmt) = devices
+                .iter()
+                .find(|d| d.status.is_management_host())
+                .copied()
+            else {
+                return Err(FabricError::Unauthorized);
+            };
+            if mgmt.device == dev.device_id() {
+                let rec = self
+                    .node
+                    .apply_local_user_control(UserControlOp::SetManagementHost {
+                        device: dev.device_id(),
+                    })
+                    .await?;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self.events_tx.send(FabricEvent::HostChanged);
+                return Ok(rec);
+            }
+            let mgmt_endpoint = mgmt.endpoint.ok_or_else(|| {
+                FabricError::Transport("management host endpoint is unavailable".into())
+            })?;
+            let (verified, stream) = self.open_authenticated_peer_stream(mgmt_endpoint).await?;
+            if verified.peer().user != dev.user_id() || verified.peer().device != mgmt.device {
+                stream.close().await;
+                return Err(FabricError::Unauthorized);
+            }
+            let local_ucs = self.node.user_control_records(dev.user_id())?;
+            let known_seq = if local_ucs.len() < MAX_SYNC_CONTROL_PAGE_ITEMS {
+                0
+            } else {
+                local_ucs.len() as u64
+            };
+
+            // Phase 1: Request sovereign root entropy and missing user-control tail from host.
+            let payload_resp = match self
+                .stream_rpc(
+                    stream.as_ref(),
+                    &PeerLinkReq::RequestManagementHandover {
+                        known_user_control_seq: known_seq,
+                    },
+                )
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    stream.close().await;
+                    return Err(err);
+                }
+            };
+            let PeerLinkResp::ManagementHandoverPayload {
+                root_entropy,
+                user_controls_tail,
+            } = payload_resp
+            else {
+                stream.close().await;
+                return Err(FabricError::Unauthorized);
+            };
+            if !user_controls_tail.is_empty()
+                && let Err(err) = self
+                    .node
+                    .apply_user_controls_batch(user_controls_tail)
+                    .await
+            {
+                stream.close().await;
+                return Err(err.into());
+            }
+
+            // Phase 2: Durably seal root entropy locally with pending_seq guard BEFORE host commits.
+            let mut staged_root = false;
+            if let Some(secret) = root_entropy {
+                if let Err(err) = self
+                    .node
+                    .stage_handover_sealed_root(*secret.expose_bytes())
+                    .await
+                {
+                    stream.close().await;
+                    return Err(err.into());
+                }
+                staged_root = true;
+            }
+
+            // Phase 3: Commit SetManagementHost on old host (atomically scrubbing its sealed root).
+            let commit_resp = self
+                .stream_rpc(stream.as_ref(), &PeerLinkReq::CommitManagementHandover)
+                .await;
+            stream.close().await;
+
+            match commit_resp {
+                Ok(PeerLinkResp::ManagementHandoverCommitted { control }) => {
+                    self.node.apply_user_control(*control.clone()).await?;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "watch channel may have no subscribers"
+                    )]
+                    let _ = self.events_tx.send(FabricEvent::HostChanged);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort sync propagation after management handover"
+                    )]
+                    let _ = self.trigger_sync().await;
+                    Ok(*control)
+                }
+                Ok(PeerLinkResp::Unauthorized) => {
+                    if staged_root {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort cleanup of staged handover root on pre-commit rejection"
+                        )]
+                        let _ = self.node.abort_handover_sealed_root().await;
+                    }
+                    Err(FabricError::Unauthorized)
+                }
+                Ok(_) => Err(FabricError::Transport(
+                    "unexpected response during management handover commit".into(),
+                )),
+                Err(err) => Err(err),
+            }
         })
     }
 
@@ -382,6 +539,24 @@ impl FabricCeremonies for FabricNode {
         assist: RecoveryAssistBundleV1,
     ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
         Box::pin(async move { self.recover_identity_from_peer_impl(&user, assist).await })
+    }
+
+    fn recover_identity_from_peer_with_root(
+        &self,
+        root_entropy: [u8; 32],
+        assist: RecoveryAssistBundleV1,
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
+        Box::pin(async move {
+            self.recover_identity_from_peer_with_root_impl(root_entropy, assist)
+                .await
+        })
+    }
+
+    fn recover_identity_standalone(
+        &self,
+        root_entropy: [u8; 32],
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
+        Box::pin(async move { self.recover_identity_standalone_impl(root_entropy).await })
     }
 
     fn create_invitation(

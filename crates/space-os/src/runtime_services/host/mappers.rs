@@ -1,6 +1,7 @@
 use peer_fabric::{
     ApproverPairingSnapshot, ApproverPairingStateSnapshot, DeviceRef, DomainSyncPhase,
-    EnrolleePairingPhase, GrantableRole, InvitationClaimPhase, Role, UserDeviceStatus,
+    EnrolleePairingPhase, GrantableRole, InvitationClaimPhase, KeyHostSecurityTier, Role,
+    UserDeviceStatus,
 };
 use space_vfs::{
     VfsLogEvent, VfsLogEventContent, VfsNodeKind as CoreVfsNodeKind,
@@ -16,6 +17,16 @@ use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::process::{
     LaunchedProcess, OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, TargetKind,
 };
+
+pub(super) fn map_key_security_tier(tier: KeyHostSecurityTier) -> KeySecurityTierKind {
+    match tier {
+        KeyHostSecurityTier::SoftwareMemory => KeySecurityTierKind::SoftwareMemory,
+        KeyHostSecurityTier::FileProtected => KeySecurityTierKind::FileProtected,
+        KeyHostSecurityTier::BrowserSubtleCrypto => KeySecurityTierKind::BrowserSubtleCrypto,
+        KeyHostSecurityTier::OsKeychain => KeySecurityTierKind::OsKeychain,
+        KeyHostSecurityTier::HardwareBacked => KeySecurityTierKind::HardwareBacked,
+    }
+}
 
 pub(super) fn map_role(role: Role) -> MemberRole {
     match role {

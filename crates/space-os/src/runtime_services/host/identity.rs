@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsString;
 #[cfg(not(target_arch = "wasm32"))]
@@ -7,14 +7,15 @@ use std::fs::OpenOptions;
 use std::io::Write;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use peer_fabric::{
     CLIENT_IDENTITY_PROFILE, DeviceId, DeviceRef, DomainGenesisSpec, EncryptedRecoveryCard,
     EnrolleePairingPhase, FabricDataPlane, ObjectId, OperationId, PairingBundleV1,
-    PairingCeremonyId, RecoveryAssistBundleV1, RecoveryCard, SpaceId, UserId, WireValue,
+    PairingCeremonyId, RecoveryAssistBundleV1, RecoveryCard, RecoveryPhrase, SpaceId, UserId,
+    WireValue,
 };
 use zeroize::Zeroizing;
 
@@ -35,12 +36,6 @@ use crate::runtime_services::error::ClientError;
 use crate::runtime_services::error::ClientErrorCode;
 use crate::runtime_services::member_profiles;
 use crate::runtime_services::model::*;
-
-fn prepared_identities_map() -> &'static Mutex<HashMap<String, Zeroizing<Vec<u8>>>> {
-    static PREPARED_IDENTITIES: OnceLock<Mutex<HashMap<String, Zeroizing<Vec<u8>>>>> =
-        OnceLock::new();
-    PREPARED_IDENTITIES.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_for_containment(path: &Path) -> Result<PathBuf, ClientError> {
@@ -120,49 +115,53 @@ fn ensure_path_outside_dir(target: &Path, dir: &Path) -> Result<(), ClientError>
     Ok(())
 }
 
-fn generate_prepared_encrypted_recovery_card(
-    password: Zeroizing<String>,
+fn build_exported_recovery_card(
+    root_entropy: Zeroizing<[u8; 32]>,
+    password: Option<Zeroizing<String>>,
     hint: Option<String>,
     display_name: Option<String>,
-) -> Result<(PreparedEncryptedRecoveryCard, Zeroizing<Vec<u8>>), ClientError> {
+    exported_at_ms: u64,
+) -> Result<ExportedRecoveryCard, ClientError> {
     let operation = OperationId::from_bytes(rand_32()?);
-    let entropy_32 = rand_32()?;
-    let prep_rand = rand_32()?;
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 24];
-    getrandom::fill(&mut salt).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
-    getrandom::fill(&mut nonce).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
     let card = RecoveryCard::generate_with_display_name(
         operation,
         CLIENT_IDENTITY_PROFILE,
-        entropy_32,
+        *root_entropy,
         display_name.as_deref(),
     )
     .map_err(|e| ClientError::from_recovery("generate recovery card", &e))?;
-    let encrypted = EncryptedRecoveryCard::seal(&card, &password, hint.as_deref(), salt, nonce)
-        .map_err(|e| ClientError::from_recovery("encrypt recovery card", &e))?;
-    let preparation_id = hex::encode(&prep_rand[..16]);
-    let raw = card.expose_bytes();
-    let raw_bytes = Zeroizing::new(raw.as_bytes().to_vec());
-    drop(raw);
-    let prepared = PreparedEncryptedRecoveryCard {
-        preparation_id,
+    let sealed = match password {
+        Some(pw) => {
+            let mut salt = [0u8; 16];
+            let mut nonce = [0u8; 24];
+            getrandom::fill(&mut salt)
+                .map_err(|_| ClientError::internal("OS entropy unavailable"))?;
+            getrandom::fill(&mut nonce)
+                .map_err(|_| ClientError::internal("OS entropy unavailable"))?;
+            EncryptedRecoveryCard::seal(&card, &pw, hint.as_deref(), salt, nonce)
+                .map_err(|e| ClientError::from_recovery("encrypt recovery card", &e))?
+        }
+        None => EncryptedRecoveryCard::seal_unencrypted(&card, hint.as_deref())
+            .map_err(|e| ClientError::from_recovery("encode recovery card", &e))?,
+    };
+    Ok(ExportedRecoveryCard {
         user_hex: hex::encode(card.binding().user.as_bytes()),
         card_id_hex: hex::encode(card.id().as_bytes()),
-        card_type: encrypted.card_type().to_owned(),
-        hint: encrypted.hint().map(str::to_owned),
-        card_bytes: encrypted.to_bytes(),
-        card_armor: encrypted.to_armor(),
-    };
-    Ok((prepared, raw_bytes))
+        card_type: sealed.card_type().to_owned(),
+        is_encrypted: sealed.is_encrypted(),
+        hint: sealed.hint().map(str::to_owned),
+        card_bytes: sealed.to_bytes(),
+        card_armor: sealed.to_armor(),
+        exported_at_ms,
+    })
 }
 
-pub async fn prepare_encrypted_recovery_card(
-    password: String,
+pub async fn export_recovery_card(
+    node_id: u64,
+    password: Option<String>,
     hint: Option<String>,
-    display_name: Option<String>,
-) -> Result<PreparedEncryptedRecoveryCard, ClientError> {
-    let password = Zeroizing::new(password);
+) -> Result<ExportedRecoveryCard, ClientError> {
+    let password = password.and_then(|s| (!s.is_empty()).then(|| Zeroizing::new(s)));
     let hint = hint.and_then(|s| {
         let trimmed = s.trim();
         if trimmed.is_empty() {
@@ -171,35 +170,54 @@ pub async fn prepare_encrypted_recovery_card(
             Some(trimmed.to_owned())
         }
     });
-    let display_name = member_profiles::normalize_member_name(display_name.as_deref())?;
-    let (prepared, raw_bytes) = {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            run_on_runtime(async move {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let root_entropy = fabric
+            .unseal_root_entropy()
+            .await
+            .map_err(|e| ClientError::from_fabric("unseal sovereign root", &e))?
+            .ok_or_else(|| {
+                ClientError::not_found("sovereign recovery root is not available on this device")
+            })?;
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let display_name = member_profiles::read_default_display_name(&data_plane)
+            .await
+            .ok()
+            .flatten();
+        let exported_at_ms = now_epoch_ms();
+        let exported = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
                 tokio::task::spawn_blocking(move || {
-                    generate_prepared_encrypted_recovery_card(password, hint, display_name)
+                    build_exported_recovery_card(
+                        root_entropy,
+                        password,
+                        hint,
+                        display_name,
+                        exported_at_ms,
+                    )
                 })
                 .await
-                .map_err(|e| ClientError::internal(format!("prepare recovery task failed: {e}")))?
-            })
-            .await?
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            generate_prepared_encrypted_recovery_card(password, hint, display_name)?
-        }
-    };
-    let mut guard = prepared_identities_map()
-        .lock()
-        .map_err(|_| ClientError::internal("prepared recovery registry poisoned"))?;
-    guard.insert(prepared.preparation_id.clone(), raw_bytes);
-    Ok(prepared)
-}
-
-pub fn discard_prepared_recovery_card(preparation_id: String) {
-    if let Ok(mut guard) = prepared_identities_map().lock() {
-        guard.remove(preparation_id.trim());
-    }
+                .map_err(|e| ClientError::internal(format!("export recovery task failed: {e}")))??
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                build_exported_recovery_card(
+                    root_entropy,
+                    password,
+                    hint,
+                    display_name,
+                    exported_at_ms,
+                )?
+            }
+        };
+        fabric
+            .mark_recovery_backup_exported(exported_at_ms)
+            .await
+            .map_err(|e| ClientError::from_fabric("record recovery backup export", &e))?;
+        Ok(exported)
+    })
+    .await
 }
 
 pub fn inspect_recovery_card(card_input: Vec<u8>) -> Result<RecoveryCardPreview, ClientError> {
@@ -214,6 +232,7 @@ pub fn inspect_recovery_card(card_input: Vec<u8>) -> Result<RecoveryCardPreview,
     }
     Ok(RecoveryCardPreview {
         card_type: preview.card_type,
+        is_encrypted: preview.is_encrypted,
         user_hex: hex::encode(preview.user.as_bytes()),
         hint: preview.hint,
     })
@@ -360,37 +379,22 @@ pub(super) async fn ensure_root_space_initialized(
     Ok(layout.domain_root)
 }
 
-pub async fn initialize_node_identity_from_prepared(
+pub async fn create_node_identity(
     node_id: u64,
-    preparation_id: String,
+    display_name: Option<String>,
 ) -> Result<NodeInit, ClientError> {
-    let trimmed_id = preparation_id.trim().to_owned();
-    let raw_bytes = {
-        let guard = prepared_identities_map()
-            .lock()
-            .map_err(|_| ClientError::internal("prepared recovery registry poisoned"))?;
-        guard
-            .get(&trimmed_id)
-            .cloned()
-            .ok_or_else(|| ClientError::not_found("prepared recovery card not found"))?
-    };
-    let card = RecoveryCard::import(&raw_bytes)
-        .map_err(|e| ClientError::from_recovery("import prepared recovery card", &e))?;
-    if card.binding().profile != CLIENT_IDENTITY_PROFILE {
-        return Err(ClientError::invalid_input(
-            "unexpected recovery card identity profile",
-        ));
-    }
-    let preview_user = card.binding().user;
-    let initial_display_name = card.display_name().map(str::to_owned);
-    let user_identity = card.user_identity();
-    let device_seed = rand_32()?;
-    let init = run_on_runtime(async move {
+    let initial_display_name = member_profiles::normalize_member_name(display_name.as_deref())?;
+    let root_entropy = Zeroizing::new(rand_32()?);
+    let device_seed = Zeroizing::new(rand_32()?);
+    let preview_user = RecoveryPhrase::from_entropy(*root_entropy)
+        .map_err(|e| ClientError::from_recovery("derive root identity", &e))?
+        .user_id();
+    run_on_runtime(async move {
         ensure_no_duplicate_user(node_id, preview_user).await?;
         stop_enrollee_pairing_poller(node_id)?;
         let fabric = get_node(node_id)?;
         let subject = fabric
-            .initialize_identity(user_identity, device_seed)
+            .initialize_identity_with_root_entropy(*root_entropy, *device_seed)
             .await
             .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
         let personal = SpaceId::personal(subject.user);
@@ -419,19 +423,25 @@ pub async fn initialize_node_identity_from_prepared(
             display_name: initial_display_name,
         })
     })
-    .await?;
-    discard_prepared_recovery_card(trimmed_id);
-    Ok(init)
+    .await
 }
 
 pub async fn recover_node_identity(
     node_id: u64,
     card_input: Vec<u8>,
     password: String,
-    assist_bundle_hex: String,
+    assist_bundle_hex: Option<String>,
 ) -> Result<NodeInit, ClientError> {
-    let assist = RecoveryAssistBundleV1::from_hex(&assist_bundle_hex)
-        .map_err(|e| ClientError::invalid_input(format!("decode recovery assist bundle: {e:?}")))?;
+    let assist = match assist_bundle_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hex) => Some(RecoveryAssistBundleV1::from_hex(hex).map_err(|e| {
+            ClientError::invalid_input(format!("decode recovery assist bundle: {e:?}"))
+        })?),
+        None => None,
+    };
     let card_input = Zeroizing::new(card_input);
     let password = Zeroizing::new(password);
     let encrypted = EncryptedRecoveryCard::from_bytes_or_armor(&card_input)
@@ -458,14 +468,34 @@ pub async fn recover_node_identity(
             .open(&password)
             .map_err(|e| ClientError::from_recovery("decrypt recovery card", &e))?;
 
+        let root_entropy = recovery_card
+            .root_entropy()
+            .map_err(|e| ClientError::from_recovery("extract root entropy", &e))?;
         let card_display_name = recovery_card.display_name().map(str::to_owned);
         let fabric = get_node(node_id)?;
         stop_enrollee_pairing_poller(node_id)?;
-        let subject = fabric
-            .recover_identity_from_peer(recovery_card.user_identity(), assist)
-            .await
-            .map_err(|e| ClientError::from_fabric("recover identity", &e))?;
+        let (subject, standalone) = match assist {
+            Some(assist_bundle) => (
+                fabric
+                    .recover_identity_from_peer_with_root(*root_entropy, assist_bundle)
+                    .await
+                    .map_err(|e| ClientError::from_fabric("recover identity", &e))?,
+                false,
+            ),
+            None => (
+                fabric
+                    .recover_identity_standalone(*root_entropy)
+                    .await
+                    .map_err(|e| ClientError::from_fabric("recover identity standalone", &e))?,
+                true,
+            ),
+        };
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        if standalone {
+            let personal = SpaceId::personal(subject.user);
+            let _ = ensure_root_space_initialized(&data_plane, personal, "Personal", subject.user)
+                .await?;
+        }
         let existing_profile_name = member_profiles::read_default_display_name(&data_plane)
             .await
             .ok()

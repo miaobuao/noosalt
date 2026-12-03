@@ -721,7 +721,7 @@ async fn load_or_create_kek(
 
 impl KeyPort for WebSubtleKeyPort {
     fn security_tier(&self) -> KeyHostSecurityTier {
-        KeyHostSecurityTier::OsKeychain
+        KeyHostSecurityTier::BrowserSubtleCrypto
     }
 
     fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
