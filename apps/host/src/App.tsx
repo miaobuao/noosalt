@@ -39,6 +39,7 @@ import {
   SaveAsDialog,
   triggerBrowserDeviceFilePick,
 } from "./modals/PickerModals.tsx";
+import { RecoveryExportModal } from "./modals/RecoveryExportModal.tsx";
 import { RemoteAuthScreen } from "./modals/RemoteAuthScreen.tsx";
 import { SafeModeView } from "./modals/SafeModeView.tsx";
 import {
@@ -205,6 +206,8 @@ export function App() {
   const [directRenameOpen, setDirectRenameOpen] = createSignal(false);
   const [directRemoveOpen, setDirectRemoveOpen] = createSignal(false);
   const [devicesPairingOpen, setDevicesPairingOpen] = createSignal(false);
+  const [exportRecoveryOpen, setExportRecoveryOpen] = createSignal(false);
+  let exportRecoveryWaiter: (() => void) | null = null;
 
   const isDark = createMemo(() => {
     const mode = preferences().themeMode;
@@ -577,6 +580,15 @@ export function App() {
       }
       if (action === "devices_pairing") {
         setDevicesPairingOpen(true);
+        return;
+      }
+      if (action === "export_recovery") {
+        setExportRecoveryOpen(true);
+        await new Promise<void>((resolve) => {
+          const prev = exportRecoveryWaiter;
+          exportRecoveryWaiter = resolve;
+          prev?.();
+        });
         return;
       }
       if (action === "rename_account") {
@@ -1202,6 +1214,27 @@ export function App() {
         nodeId={nodeId()}
         messages={messages()}
         onClose={() => setDevicesPairingOpen(false)}
+      />
+
+      <RecoveryExportModal
+        open={exportRecoveryOpen()}
+        bridge={bridge}
+        nodeId={nodeId()}
+        hasSealedRoot={Boolean(nodeStatus()?.hasSealedRoot)}
+        messages={messages()}
+        onClose={() => {
+          setExportRecoveryOpen(false);
+          const done = exportRecoveryWaiter;
+          exportRecoveryWaiter = null;
+          done?.();
+        }}
+        onOpenDevices={() => setDevicesPairingOpen(true)}
+        onExported={async () => {
+          const nid = nodeId();
+          if (nid !== null) {
+            await refreshNodeState(nid);
+          }
+        }}
       />
     </div>
   );

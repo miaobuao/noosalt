@@ -2231,6 +2231,19 @@ export async function dispatchKernelRpc(
         : hasReachableAddr || knownPeers > 0
           ? "known"
           : "unknown";
+    let storagePersistence: "granted" | "denied" | "unsupported" = "granted";
+    if (bridge.kind === "web") {
+      try {
+        if (typeof navigator !== "undefined" && navigator.storage?.persisted) {
+          const persisted = await navigator.storage.persisted();
+          storagePersistence = persisted ? "granted" : "denied";
+        } else {
+          storagePersistence = "unsupported";
+        }
+      } catch {
+        storagePersistence = "unsupported";
+      }
+    }
     return {
       accountLabel: activeAcct?.label ?? status?.defaultDisplayName ?? null,
       userHex: status?.identity.kind === "unlocked" ? status.identity.userHex : null,
@@ -2256,6 +2269,10 @@ export async function dispatchKernelRpc(
               : "active",
       })),
       pendingPairingsCount,
+      keySecurityTier: status?.keySecurityTier,
+      hasSealedRoot: status?.hasSealedRoot ?? false,
+      recoveryBackupExportedAtMs: status?.recoveryBackupExportedAtMs ?? null,
+      storagePersistence,
     };
   }
   if (method === "host.getStorageOverview") {
@@ -2371,6 +2388,7 @@ export async function dispatchKernelRpc(
     const accountActions = new Set([
       "accounts",
       "devices_pairing",
+      "export_recovery",
       "rename_account",
       "remove_account",
     ]);

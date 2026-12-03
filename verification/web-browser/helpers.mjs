@@ -115,38 +115,51 @@ export async function waitForClipboardHex(page, timeoutMs = 10000) {
 
 export async function createIdentity(
   page,
-  { password = "pw-recovery-pass-1234", hint = "" } = {},
+  { displayName = "" } = {},
 ) {
-  await page.getByRole("button", { name: "Create Identity", exact: true }).click();
-  await fillHostFieldByName(page, /^Recovery Password/, password);
-  await fillHostFieldByName(page, /^Confirm Recovery Password/, password);
-  if (hint) {
-    await fillHostFieldByName(page, /^Password Hint/, hint);
+  if (displayName) {
+    const nameInput = page.locator('[data-testid="onboarding-display-name"]');
+    await nameInput.waitFor({ state: "visible", timeout: 15000 });
+    await nameInput.fill(displayName);
   }
-  const genBtn = page.getByRole("button", {
-    name: "Generate Encrypted Card",
-    exact: true,
-  });
-  await waitForButtonEnabled(page, "Generate Encrypted Card", 15000);
-  await genBtn.click();
-
-  const copyBtn = page.getByRole("button", {
-    name: "Copy Recovery Text",
-    exact: true,
-  });
-  await copyBtn.waitFor({ timeout: 25000 });
-  await copyBtn.click();
-  const armor = await waitForClipboardMatch(
-    page,
-    /^space-recovery-v1:/,
-    "encrypted recovery armor",
-    15000,
-  );
-  const confirmBtn = page.getByRole("button", { name: "I Have Saved It", exact: true });
-  await waitForButtonEnabled(page, "I Have Saved It", 10000);
-  await confirmBtn.click();
+  const createBtn = page.locator('[data-testid="onboarding-create-identity"]');
+  await createBtn.waitFor({ state: "visible", timeout: 15000 });
+  await createBtn.click();
   await waitForWorkbenchReady(page, 25000);
-  return { armor, password };
+}
+
+export async function exportRecoveryBackupFromSettings(
+  page,
+  { password = "", hint = "" } = {},
+) {
+  const { workbenchFrame } = await getWorkbenchFrame(page);
+  const { appFrame: settingsFrame } = await launchApp(page, workbenchFrame, "sys.settings");
+  await settingsFrame.locator('[data-testid="settings-nav-account"]').click();
+  const exportBtn = settingsFrame.locator('[data-testid="settings-export-recovery-btn"]');
+  await exportBtn.waitFor({ state: "visible", timeout: 15000 });
+  await exportBtn.click();
+
+  const dialog = page.locator('[data-testid="recovery-export-dialog"]');
+  await dialog.waitFor({ state: "visible", timeout: 15000 });
+  if (password) {
+    await dialog.locator('[data-testid="recovery-export-password"]').fill(password);
+    await dialog.locator('[data-testid="recovery-export-confirm-password"]').fill(password);
+  } else {
+    await dialog.locator('[data-testid="recovery-export-plaintext-confirm"]').check();
+  }
+  if (hint) {
+    await dialog.locator('[data-testid="recovery-export-hint"]').fill(hint);
+  }
+  await dialog.locator('[data-testid="recovery-export-submit"]').click();
+  const armorEl = dialog.locator('[data-testid="recovery-export-armor"]');
+  await armorEl.waitFor({ state: "visible", timeout: 25000 });
+  const armor = (await armorEl.textContent())?.trim() ?? "";
+  assert(
+    armor.startsWith("space-recovery-v1:"),
+    `Expected recovery armor prefix, got: ${JSON.stringify(armor.slice(0, 40))}`,
+  );
+  await dialog.locator('[data-testid="recovery-export-done-btn"]').click();
+  return { armor, password, settingsFrame };
 }
 
 export async function getWorkbenchFrame(page, timeout = 25000) {

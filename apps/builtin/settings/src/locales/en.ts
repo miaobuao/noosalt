@@ -87,6 +87,33 @@ export const settingsEn = {
     n === 1 ? "1 local account" : `${n} local accounts`,
   switchAccount: "Switch account",
   removeAccount: "Remove local account",
+  recoverySecuritySectionLabel: "Recovery & Security",
+  recoveryBackupTitle: "Recovery backup",
+  recoveryBackupExportedAt: (date: string) => `Backed up · ${date}`,
+  recoveryBackupNotYet: "Not backed up yet",
+  recoveryBackupPrimaryOnly: "Managed on primary device",
+  recoveryBackupHintPrimary:
+    "Export an encrypted or plaintext recovery backup so you can restore your identity if this device is lost.",
+  recoveryBackupHintSecondary:
+    "Only your management host holds the recovery root. Export from that device or transfer management host authority in Devices.",
+  exportRecoveryBackupAction: "Export Recovery Backup",
+  keyProtectionTitle: "Local key protection",
+  keyTierHardwareBacked: "Hardware-backed keystore",
+  keyTierOsKeychain: "System keychain",
+  keyTierBrowserSubtleCrypto: "Browser non-extractable key",
+  keyTierFileProtected: "Protected local key file",
+  keyTierSoftwareMemory: "Temporary memory key",
+  keyTierHardwareBackedHint: "Device master key is sealed by platform hardware security.",
+  keyTierOsKeychainHint: "Device master key is stored in the operating system keychain.",
+  keyTierBrowserSubtleCryptoHint:
+    "Protected by a non-extractable browser key. Clearing site data removes local keys — keep a recovery backup.",
+  keyTierFileProtectedHint:
+    "Stored in a restricted local key file on disk. Protect disk access and keep a recovery backup.",
+  keyTierSoftwareMemoryHint:
+    "Ephemeral session key stored only in memory.",
+  storagePersistenceWarningTitle: "Browser storage is not persistent",
+  storagePersistenceWarningBody:
+    "This browser has not granted persistent storage and may evict local data under storage pressure. Export a recovery backup to avoid losing access.",
   devicesTitle: "Linked Devices",
   devicesHint:
     "Device pairing, approval, recovery codes, and retirement are handled in a trusted host sheet.",

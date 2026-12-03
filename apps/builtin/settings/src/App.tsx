@@ -1622,6 +1622,149 @@ export function App() {
                       </div>
                     </div>
 
+                    {/* Recovery Backup & Local Security Tier */}
+                    {(() => {
+                      const exportedAt = () => s().recoveryBackupExportedAtMs ?? null;
+                      const formattedBackupDate = () => {
+                        const ts = exportedAt();
+                        if (!ts) return null;
+                        try {
+                          return new Date(ts).toLocaleDateString(
+                            locale() === "zh" ? "zh-CN" : "en-US",
+                            { year: "numeric", month: "short", day: "numeric" },
+                          );
+                        } catch {
+                          return new Date(ts).toISOString().slice(0, 10);
+                        }
+                      };
+                      const keyTierInfo = () => {
+                        switch (s().keySecurityTier) {
+                          case "hardwareBacked":
+                            return {
+                              label: dict().keyTierHardwareBacked,
+                              hint: dict().keyTierHardwareBackedHint,
+                            };
+                          case "osKeychain":
+                            return {
+                              label: dict().keyTierOsKeychain,
+                              hint: dict().keyTierOsKeychainHint,
+                            };
+                          case "browserSubtleCrypto":
+                            return {
+                              label: dict().keyTierBrowserSubtleCrypto,
+                              hint: dict().keyTierBrowserSubtleCryptoHint,
+                            };
+                          case "fileProtected":
+                            return {
+                              label: dict().keyTierFileProtected,
+                              hint: dict().keyTierFileProtectedHint,
+                            };
+                          default:
+                            return {
+                              label: dict().keyTierSoftwareMemory,
+                              hint: dict().keyTierSoftwareMemoryHint,
+                            };
+                        }
+                      };
+                      const nonPersistentWeb = () =>
+                        s().storagePersistence === "denied" ||
+                        s().storagePersistence === "unsupported";
+                      return (
+                        <div data-testid="settings-recovery-security-card" class="space-y-2.5">
+                          <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
+                            {dict().recoverySecuritySectionLabel}
+                          </h2>
+                          <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
+                            <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                              <div class="min-w-0 flex-1 space-y-1">
+                                <div class="flex flex-wrap items-center gap-2">
+                                  <span class="text-[0.8438rem] font-medium text-ui-ink">
+                                    {dict().recoveryBackupTitle}
+                                  </span>
+                                  <Show
+                                    when={formattedBackupDate()}
+                                    fallback={
+                                      <span
+                                        data-testid="settings-recovery-backup-status"
+                                        class={cn(
+                                          "rounded-full px-2 py-0.5 text-[0.6875rem] font-medium",
+                                          s().hasSealedRoot
+                                            ? "bg-ui-warning-container text-ui-on-warning-container"
+                                            : "bg-ui-surface-high text-ui-muted",
+                                        )}
+                                      >
+                                        {s().hasSealedRoot
+                                          ? dict().recoveryBackupNotYet
+                                          : dict().recoveryBackupPrimaryOnly}
+                                      </span>
+                                    }
+                                  >
+                                    {(dateStr) => (
+                                      <span
+                                        data-testid="settings-recovery-backup-status"
+                                        class="rounded-full bg-ui-primary-container/80 px-2 py-0.5 text-[0.6875rem] font-semibold text-ui-on-primary-container"
+                                      >
+                                        {dict().recoveryBackupExportedAt(dateStr())}
+                                      </span>
+                                    )}
+                                  </Show>
+                                </div>
+                                <p class="m-0 text-[0.7188rem] leading-relaxed text-ui-muted">
+                                  {s().hasSealedRoot
+                                    ? dict().recoveryBackupHintPrimary
+                                    : dict().recoveryBackupHintSecondary}
+                                </p>
+                              </div>
+                              <NsButton
+                                size="sm"
+                                variant={s().hasSealedRoot && !exportedAt() ? "primary" : "tonal"}
+                                data-testid="settings-export-recovery-btn"
+                                onClick={() => void invokeSecurityAction("export_recovery")}
+                              >
+                                <LockIcon size={14} />
+                                <span>{dict().exportRecoveryBackupAction}</span>
+                              </NsButton>
+                            </div>
+
+                            <Show when={s().keySecurityTier}>
+                              <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                                <div class="min-w-0 flex-1 space-y-0.5">
+                                  <div class="flex flex-wrap items-center gap-2">
+                                    <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                      {dict().keyProtectionTitle}
+                                    </span>
+                                    <span
+                                      data-testid="settings-key-tier-badge"
+                                      class="rounded-full bg-ui-surface-high px-2 py-0.5 text-[0.6875rem] font-medium text-ui-ink"
+                                    >
+                                      {keyTierInfo().label}
+                                    </span>
+                                  </div>
+                                  <p class="m-0 text-[0.7188rem] leading-relaxed text-ui-muted">
+                                    {keyTierInfo().hint}
+                                  </p>
+                                </div>
+                              </div>
+                            </Show>
+
+                            <Show when={nonPersistentWeb()}>
+                              <div
+                                data-testid="settings-storage-persistence-warning"
+                                class="px-4 py-3 bg-ui-warning-container/70 space-y-1 text-ui-on-warning-container"
+                              >
+                                <div class="text-[0.7813rem] font-semibold">
+                                  {dict().storagePersistenceWarningTitle}
+                                </div>
+                                <p class="m-0 text-[0.7188rem] leading-relaxed opacity-90">
+                                  {dict().storagePersistenceWarningBody}
+                                </p>
+                              </div>
+                            </Show>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     <div class="rounded-2xl border border-ui-border bg-ui-surface-low/50 p-3">
                       <NsButton
                         variant="text"
