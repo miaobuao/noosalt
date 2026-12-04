@@ -48,7 +48,8 @@ pub use relay_config::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 pub use volunteer_directory::{
-    DirectorySnapshot, ENV_VOLUNTEER_DIRECTORY_URL, MAX_DIRECTORY_SNAPSHOT_RELAYS,
+    DirectoryPushAgentEntry, DirectorySnapshot, ENV_VOLUNTEER_DIRECTORY_URL,
+    MAX_DIRECTORY_SNAPSHOT_PUSH_AGENTS, MAX_DIRECTORY_SNAPSHOT_RELAYS,
     MAX_VOLUNTEER_SNAPSHOT_BYTES, MAX_VOLUNTEER_SNAPSHOT_CARDS, VOLUNTEER_SNAPSHOT_SCHEMA_VERSION,
     default_volunteer_directory_url_from_env, fetch_directory_snapshot,
     parse_directory_snapshot_json, parse_volunteer_snapshot_json, validate_volunteer_directory_url,

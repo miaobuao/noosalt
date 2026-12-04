@@ -14,9 +14,14 @@ import {
   MODE_DRAINING,
   MODE_OFF,
   bytesToHex,
+  hexToBytes,
   type VerifiedDhtNodeCard,
 } from "./card.ts";
-import { requireSubnetHmacSalt } from "./subnet.ts";
+import {
+  hasDisallowedControlOrFormatChars,
+  requireSubnetHmacSalt,
+  validatePublicTransportAddress,
+} from "./subnet.ts";
 
 const textEncoder = new TextEncoder();
 const PURPOSE_SNAPSHOT_ROTATION = textEncoder.encode("spacekernel/directory-snapshot-rotation/v1");
@@ -255,6 +260,14 @@ export async function ingestHeartbeat(
 }
 
 export const MAX_SNAPSHOT_RELAYS = 32;
+export const MAX_SNAPSHOT_PUSH_AGENTS = 16;
+export const MAX_PUSH_AGENT_ADDRS = 8;
+export const MAX_PUSH_AGENT_ADDR_BYTES = 256;
+export const MAX_PUSH_AGENT_LABEL_BYTES = 128;
+
+const LOWERCASE_HEX_64_RE = /^[0-9a-f]{64}$/;
+const UNCOMPRESSED_P256_HEX_RE = /^04[0-9a-f]{128}$/;
+const ALL_ZERO_64_HEX = "0".repeat(64);
 
 export function normalizeRelayUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -280,6 +293,13 @@ export function normalizeRelayUrl(raw: string): string | null {
   return trimmed.replace(/\/+$/, "");
 }
 
+export interface PublicPushAgentSnapshotItem {
+  endpointHex: string;
+  addrs: string[];
+  vapidPublicKeyHex: string;
+  label?: string;
+}
+
 export interface DhtSeedSnapshotItem {
   dhtNodeIdHex: string;
   cardCborHex: string;
@@ -291,6 +311,7 @@ export interface DhtSeedSnapshotDocument {
   generatedAtMs: number;
   ttlSeconds: number;
   relays: string[];
+  pushAgents: PublicPushAgentSnapshotItem[];
   volunteers: DhtSeedSnapshotItem[];
 }
 
@@ -306,6 +327,13 @@ interface SnapshotCandidateRow {
 
 interface RelayRow {
   url: string;
+}
+
+interface PushAgentRow {
+  endpoint_hex: string;
+  addrs_json: string;
+  vapid_public_key_hex: string;
+  label: string;
 }
 
 function u64BeBytes(value: bigint): Uint8Array {
@@ -355,6 +383,137 @@ export async function listActiveRelays(db: D1DatabaseLike): Promise<string[]> {
   return relays;
 }
 
+async function isValidP256UncompressedPublicKey(raw65: Uint8Array): Promise<boolean> {
+  if (raw65.length !== 65 || raw65[0] !== 0x04) {
+    return false;
+  }
+  // `y == 0` is impossible on NIST P-256 (prime order curve has no points of order 2);
+  // `x == 0` IS a valid coordinate on P-256 and WebCrypto validates full on-curve membership.
+  let yNonZero = false;
+  for (let i = 33; i < 65; i += 1) {
+    if (raw65[i] !== 0) {
+      yNonZero = true;
+      break;
+    }
+  }
+  if (!yNonZero) {
+    return false;
+  }
+  try {
+    await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(raw65),
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function validatePushAgentRow(row: PushAgentRow): Promise<PublicPushAgentSnapshotItem | null> {
+  if (
+    typeof row.endpoint_hex !== "string" ||
+    !LOWERCASE_HEX_64_RE.test(row.endpoint_hex) ||
+    row.endpoint_hex === ALL_ZERO_64_HEX
+  ) {
+    return null;
+  }
+
+  if (
+    typeof row.vapid_public_key_hex !== "string" ||
+    !UNCOMPRESSED_P256_HEX_RE.test(row.vapid_public_key_hex)
+  ) {
+    return null;
+  }
+  const vapidBytes = hexToBytes(row.vapid_public_key_hex);
+  if (!vapidBytes || !(await isValidP256UncompressedPublicKey(vapidBytes))) {
+    return null;
+  }
+
+  if (typeof row.addrs_json !== "string") {
+    return null;
+  }
+  let parsedAddrs: unknown;
+  try {
+    parsedAddrs = JSON.parse(row.addrs_json);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsedAddrs) || parsedAddrs.length > MAX_PUSH_AGENT_ADDRS) {
+    return null;
+  }
+
+  const seenAddrs = new Set<string>();
+  const addrs: string[] = [];
+  for (const rawAddr of parsedAddrs) {
+    const validatedAddr = validatePublicTransportAddress(rawAddr, MAX_PUSH_AGENT_ADDR_BYTES);
+    if (!validatedAddr) {
+      return null;
+    }
+    if (!seenAddrs.has(validatedAddr)) {
+      seenAddrs.add(validatedAddr);
+      addrs.push(validatedAddr);
+    }
+  }
+
+  let label: string | undefined;
+  if (row.label !== null && row.label !== undefined) {
+    if (typeof row.label !== "string" || hasDisallowedControlOrFormatChars(row.label)) {
+      return null;
+    }
+    const trimmedLabel = row.label.trim();
+    if (trimmedLabel.length > 0) {
+      if (textEncoder.encode(trimmedLabel).length > MAX_PUSH_AGENT_LABEL_BYTES) {
+        return null;
+      }
+      label = trimmedLabel;
+    }
+  }
+
+  return label !== undefined
+    ? {
+        endpointHex: row.endpoint_hex,
+        addrs,
+        vapidPublicKeyHex: row.vapid_public_key_hex,
+        label,
+      }
+    : {
+        endpointHex: row.endpoint_hex,
+        addrs,
+        vapidPublicKeyHex: row.vapid_public_key_hex,
+      };
+}
+
+export async function listActivePushAgents(
+  db: D1DatabaseLike,
+): Promise<PublicPushAgentSnapshotItem[]> {
+  const res = await db
+    .prepare(
+      `SELECT endpoint_hex, addrs_json, vapid_public_key_hex, label
+       FROM push_agents
+       WHERE enabled = 1
+       ORDER BY priority ASC, endpoint_hex ASC
+       LIMIT ?1`,
+    )
+    .bind(MAX_SNAPSHOT_PUSH_AGENTS * 8)
+    .all<PushAgentRow>();
+
+  const seen = new Set<string>();
+  const pushAgents: PublicPushAgentSnapshotItem[] = [];
+  for (const row of res.results) {
+    if (pushAgents.length >= MAX_SNAPSHOT_PUSH_AGENTS) break;
+    const item = await validatePushAgentRow(row);
+    if (item && !seen.has(item.endpointHex)) {
+      seen.add(item.endpointHex);
+      pushAgents.push(item);
+    }
+  }
+  return pushAgents;
+}
+
 export async function buildDhtSeedSnapshot(
   db: D1DatabaseLike,
   nowMs: number,
@@ -376,7 +535,7 @@ export async function buildDhtSeedSnapshot(
   // 1. Established uptime pool (favors continuous uptime diversity without trusting self-asserted storage_class).
   // 2. Rotating ring pool scanned from a secret-keyed per-window pivot (prevents large Sybil pools from
   //    eclipsing honest newcomers even at the SQL query boundary).
-  const [uptimePool, rotatingPool, relays] = await Promise.all([
+  const [uptimePool, rotatingPool, relays, pushAgents] = await Promise.all([
     db
       .prepare(
         `WITH ranked AS (
@@ -430,6 +589,7 @@ export async function buildDhtSeedSnapshot(
       .bind(MODE_ACTIVE, cutoffMs, pivotHex, config.subnetMaxPerSnapshot, poolLimit)
       .all<SnapshotCandidateRow>(),
     listActiveRelays(db),
+    listActivePushAgents(db),
   ]);
 
   // Deduplicate candidates across both pools and score each with deterministic keyed rotation hash.
@@ -507,6 +667,7 @@ export async function buildDhtSeedSnapshot(
     generatedAtMs: nowMs,
     ttlSeconds: config.snapshotCacheSeconds,
     relays,
+    pushAgents,
     volunteers,
   };
 }

@@ -1274,18 +1274,20 @@ test("/v1/relays.json caches through caches.default and hashes stable content fo
     assert.equal(getQueryCount(), 1);
     assert.equal(res2.headers.get("etag"), etag1);
 
-    // Conditional GET against cached entry returns 304 with 0 D1 queries.
-    const res304Cached = await handleDirectoryRequest(
-      new Request("https://dir.example/v1/relays.json", {
-        method: "GET",
-        headers: { "If-None-Match": etag1 },
-      }),
-      env,
-      ctx,
-      t0 + 90_000,
-    );
-    assert.equal(res304Cached.status, 304);
-    assert.equal(getQueryCount(), 1);
+    // Conditional GET against cached entry returns 304 with 0 D1 queries (strong & weak ETag).
+    for (const inm of [etag1, `W/${etag1}`, `"other", W/${etag1}`]) {
+      const res304Cached = await handleDirectoryRequest(
+        new Request("https://dir.example/v1/relays.json", {
+          method: "GET",
+          headers: { "If-None-Match": inm },
+        }),
+        env,
+        ctx,
+        t0 + 90_000,
+      );
+      assert.equal(res304Cached.status, 304);
+      assert.equal(getQueryCount(), 1);
+    }
 
     // Clear edge cache & advance nowMs: ETag MUST STILL match because generatedAtMs is NOT hashed!
     store.clear();
@@ -1322,6 +1324,473 @@ test("/v1/relays.json caches through caches.default and hashes stable content fo
       "https://relay-1.example.com",
       "https://relay-2.example.com",
     ]);
+  } finally {
+    if (prevCaches === undefined) {
+      delete globalThis.caches;
+    } else {
+      globalThis.caches = prevCaches;
+    }
+  }
+});
+
+function generateValidP256PublicKeyHex() {
+  const ecdh = nodeCrypto.createECDH("prime256v1");
+  ecdh.generateKeys();
+  return ecdh.getPublicKey("hex", "uncompressed");
+}
+
+function flipLastHexNibble(hexStr) {
+  const last = Number.parseInt(hexStr.slice(-1), 16) ^ 0x01;
+  return `${hexStr.slice(0, -1)}${last.toString(16)}`;
+}
+
+test("push_agents schema is token-free; enforces ordering, enabled filter, 16-entry cap, and strict row validation", async () => {
+  const { sqlite, db } = createSqliteD1Adapter();
+  const env = { DB: db, SUBNET_HMAC_SALT: TEST_SALT };
+  const ctx = { waitUntil() {} };
+  const t0 = 1_760_500_000_000;
+
+  // Schema MUST physically exclude any `token` or `uri` columns.
+  const columns = sqlite
+    .prepare("PRAGMA table_info(push_agents)")
+    .all()
+    .map((c) => c.name);
+  assert.ok(!columns.includes("token"));
+  assert.ok(!columns.includes("uri"));
+
+  const insertAgent = sqlite.prepare(
+    `INSERT INTO push_agents (
+       endpoint_hex, addrs_json, vapid_public_key_hex, label, enabled, priority, updated_at_ms
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  );
+
+  const validVapid1 = generateValidP256PublicKeyHex();
+  const validVapid2 = generateValidP256PublicKeyHex();
+  const validVapid3 = generateValidP256PublicKeyHex();
+  // Genuine valid NIST P-256 point with x == 0 (y^2 == b mod p).
+  const validXZeroVapid =
+    "04" +
+    "00".repeat(32) +
+    "66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4";
+  const offCurveVapid = flipLastHexNibble(validVapid1);
+
+  const epA = "aa".repeat(32);
+  const epB = "bb".repeat(32);
+  const epC = "cc".repeat(32);
+  const epD = "dd".repeat(32);
+
+  // Disabled high-priority agent MUST be excluded.
+  insertAgent.run(
+    "01".repeat(32),
+    JSON.stringify(["93.184.216.34:4433"]),
+    validVapid1,
+    "Disabled",
+    0,
+    1,
+    t0,
+  );
+
+  // Valid enabled rows inserted out of priority/endpoint order (including https:// canonicalization,
+  // punycode TLD, and valid x == 0 P-256 VAPID key).
+  insertAgent.run(
+    epD,
+    JSON.stringify(["https://RELAY.EXAMPLE.COM:443/", "https://[2606:4700:4700:0::1111]:443/", "push.xn--p1ai:4433"]),
+    validXZeroVapid,
+    "X-Zero Point",
+    1,
+    30,
+    t0,
+  );
+  insertAgent.run(
+    epC,
+    JSON.stringify(["https://RELAY.EXAMPLE.COM:8443/", "push.example.com:4433"]),
+    validVapid3,
+    "   ",
+    1,
+    20,
+    t0,
+  );
+  insertAgent.run(
+    epB,
+    JSON.stringify(["[2606:4700:4700::1111]:4433", "[::ffff:93.184.216.34]:4433"]),
+    validVapid2,
+    "  Primary B  ",
+    1,
+    10,
+    t0,
+  );
+  insertAgent.run(
+    epA,
+    JSON.stringify(["93.184.216.34:4433", "93.184.216.34:4433"]),
+    validVapid1,
+    "Primary A",
+    1,
+    10,
+    t0,
+  );
+
+  // Malformed / invalid / private / token-smuggling rows MUST all be silently skipped without failing snapshot generation.
+  const invalidRows = [
+    // Bad endpoint_hex
+    ["00".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "zero-ep"],
+    ["ab".repeat(31), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "short-ep"],
+    ["AB".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "upper-ep"],
+    // Bad vapid_public_key_hex
+    ["10".repeat(32), JSON.stringify(["93.184.216.34:4433"]), `02${validVapid1.slice(2)}`, "compressed-prefix"],
+    ["11".repeat(32), JSON.stringify(["93.184.216.34:4433"]), `03${validVapid1.slice(2)}`, "compressed-03"],
+    ["12".repeat(32), JSON.stringify(["93.184.216.34:4433"]), `04${"00".repeat(64)}`, "zero-coords"],
+    ["13".repeat(32), JSON.stringify(["93.184.216.34:4433"]), offCurveVapid, "off-curve-p256"],
+    ["14".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1.toUpperCase(), "upper-vapid"],
+    // Bad addrs_json structure / private / loopback / localhost / IPv4-mapped-private / smuggling
+    ["20".repeat(32), "{not-json", validVapid1, "bad-json"],
+    ["21".repeat(32), "{}", validVapid1, "not-array"],
+    ["22".repeat(32), JSON.stringify(["127.0.0.1:4433"]), validVapid1, "loopback-v4"],
+    ["23".repeat(32), JSON.stringify(["10.0.0.1:4433"]), validVapid1, "rfc1918-10"],
+    ["24".repeat(32), JSON.stringify(["172.16.0.1:4433"]), validVapid1, "rfc1918-172"],
+    ["25".repeat(32), JSON.stringify(["192.168.1.5:4433"]), validVapid1, "rfc1918-192"],
+    ["26".repeat(32), JSON.stringify(["169.254.169.254:4433"]), validVapid1, "link-local-v4"],
+    ["27".repeat(32), JSON.stringify(["0.0.0.0:4433"]), validVapid1, "unspecified-v4"],
+    ["28".repeat(32), JSON.stringify(["[::1]:4433"]), validVapid1, "loopback-v6"],
+    ["29".repeat(32), JSON.stringify(["[fe80::1]:4433"]), validVapid1, "link-local-v6"],
+    ["2a".repeat(32), JSON.stringify(["[fc00::1]:4433"]), validVapid1, "ula-v6"],
+    ["2b".repeat(32), JSON.stringify(["[::ffff:127.0.0.1]:4433"]), validVapid1, "mapped-loopback"],
+    ["2c".repeat(32), JSON.stringify(["[::ffff:10.0.0.1]:4433"]), validVapid1, "mapped-rfc1918"],
+    ["2d".repeat(32), JSON.stringify(["https://[::ffff:192.168.1.1]:8443/"]), validVapid1, "url-mapped-private"],
+    ["2e".repeat(32), JSON.stringify(["localhost:4433"]), validVapid1, "localhost-host"],
+    ["2f".repeat(32), JSON.stringify(["https://localhost:8443/"]), validVapid1, "localhost-url"],
+    ["30".repeat(32), JSON.stringify(["0177.0.0.1:4433"]), validVapid1, "octal-loopback"],
+    ["31".repeat(32), JSON.stringify(["2130706433:4433"]), validVapid1, "decimal-loopback"],
+    ["32".repeat(32), JSON.stringify(["http://relay.example.com/"]), validVapid1, "insecure-http"],
+    ["33".repeat(32), JSON.stringify(["push-invite://v1/secret"]), validVapid1, "invite-scheme"],
+    ["34".repeat(32), JSON.stringify(["https://relay.example.com/?token=secret"]), validVapid1, "query-token"],
+    ["35".repeat(32), JSON.stringify(["https://user:pass@relay.example.com/"]), validVapid1, "url-creds"],
+    ["36".repeat(32), JSON.stringify(["93.184.216.34:4433", "10.0.0.1:4433"]), validVapid1, "mixed-private"],
+    [
+      "37".repeat(32),
+      JSON.stringify(Array.from({ length: 9 }, (_, i) => `93.184.216.${34 + i}:4433`)),
+      validVapid1,
+      "too-many-addrs",
+    ],
+    ["38".repeat(32), JSON.stringify([`https://${"a".repeat(250)}.example.com`]), validVapid1, "overlong-addr"],
+    ["39".repeat(32), JSON.stringify(["93.184.216.34:4433\r\n"]), validVapid1, "ctrl-addr"],
+    // HTTPS SSRF differentials, empty credentials, token-in-path, obfuscated IPv4, bad ports
+    ["3a".repeat(32), JSON.stringify(["https://93.184.216.34\\@127.0.0.1"]), validVapid1, "backslash-at"],
+    ["3b".repeat(32), JSON.stringify(["https://@93.184.216.34/"]), validVapid1, "empty-user"],
+    ["3c".repeat(32), JSON.stringify(["https://:@93.184.216.34/"]), validVapid1, "empty-user-pass"],
+    ["3d".repeat(32), JSON.stringify(["https://relay.example.com/%3Ftoken=secret"]), validVapid1, "percent-smuggle"],
+    ["3e".repeat(32), JSON.stringify(["https:///93.184.216.34"]), validVapid1, "triple-slash"],
+    ["3f".repeat(32), JSON.stringify(["https://relay.example.com/invite/secret"]), validVapid1, "path-token"],
+    ["43".repeat(32), JSON.stringify(["https://relay.example.com//"]), validVapid1, "double-slash-path"],
+    ["44".repeat(32), JSON.stringify(["https://relay.example.com/."]), validVapid1, "dot-path"],
+    ["45".repeat(32), JSON.stringify(["https://0x5db8d822/"]), validVapid1, "hex-public-v4"],
+    ["46".repeat(32), JSON.stringify(["https://1572395042/"]), validVapid1, "int-public-v4"],
+    ["47".repeat(32), JSON.stringify(["https://relay.example.com:00443/"]), validVapid1, "leading-zero-url-port"],
+    ["48".repeat(32), JSON.stringify(["https://relay.example.com:/"]), validVapid1, "empty-url-port"],
+    ["49".repeat(32), JSON.stringify(["HTTPS://relay.example.com/"]), validVapid1, "upper-scheme"],
+    // home.arpa apex, localdomain, trailing-dot IPv4, hex-overflow TLD, bracketed IPv4, leading-zero socket port
+    ["4a".repeat(32), JSON.stringify(["home.arpa"]), validVapid1, "home-arpa-apex"],
+    ["4b".repeat(32), JSON.stringify(["https://home.arpa/"]), validVapid1, "home-arpa-url"],
+    ["4c".repeat(32), JSON.stringify(["localdomain"]), validVapid1, "localdomain-apex"],
+    ["4d".repeat(32), JSON.stringify(["host.localdomain:4433"]), validVapid1, "localdomain-sub"],
+    ["4e".repeat(32), JSON.stringify(["93.184.216.34."]), validVapid1, "trailing-dot-v4"],
+    ["4f".repeat(32), JSON.stringify(["93.184.216.34.:4433"]), validVapid1, "trailing-dot-v4-port"],
+    ["50".repeat(32), JSON.stringify(["127.0.0.1."]), validVapid1, "trailing-dot-loopback"],
+    ["51".repeat(32), JSON.stringify(["0x7f.0.0.1."]), validVapid1, "trailing-dot-hex-v4"],
+    ["52".repeat(32), JSON.stringify(["127.0.0.0x100:4433"]), validVapid1, "hex-overflow-tld"],
+    ["53".repeat(32), JSON.stringify(["[93.184.216.34]:4433"]), validVapid1, "bracketed-v4"],
+    ["54".repeat(32), JSON.stringify(["93.184.216.34:04433"]), validVapid1, "leading-zero-sock-port"],
+    // Unicode control / format / whitespace in addrs
+    ["55".repeat(32), JSON.stringify(["93.184.216.34:4433\u0085"]), validVapid1, "unicode-c1-addr"],
+    ["56".repeat(32), JSON.stringify(["93.184.216.34:4433\u200b"]), validVapid1, "unicode-cf-addr"],
+    ["57".repeat(32), JSON.stringify(["\u00a093.184.216.34:4433"]), validVapid1, "unicode-ws-addr"],
+    ["5a".repeat(32), JSON.stringify(["example.\u212aom:4433"]), validVapid1, "unicode-kelvin-host"],
+    ["5b".repeat(32), JSON.stringify(["https://example.\u212aom/"]), validVapid1, "unicode-kelvin-url"],
+    // Bad label (ASCII/Unicode controls, format chars, overlong)
+    ["40".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "Bad\nLabel"],
+    ["41".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "\tTabLabel"],
+    ["42".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "x".repeat(129)],
+    ["58".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "Bad\u0085Label"],
+    ["59".repeat(32), JSON.stringify(["93.184.216.34:4433"]), validVapid1, "Bad\u202eBidi"],
+  ];
+  for (const [ep, addrsJson, vapid, label] of invalidRows) {
+    insertAgent.run(ep, addrsJson, vapid, label, 1, 2, t0);
+  }
+
+  const resp = await handleDirectoryRequest(
+    new Request("https://dir.example/v1/push-agents.json", { method: "GET" }),
+    env,
+    ctx,
+    t0,
+  );
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(body.version, 1);
+  assert.deepEqual(body.pushAgents, [
+    {
+      endpointHex: epA,
+      addrs: ["93.184.216.34:4433"],
+      vapidPublicKeyHex: validVapid1,
+      label: "Primary A",
+    },
+    {
+      endpointHex: epB,
+      addrs: ["[2606:4700:4700::1111]:4433", "[::ffff:93.184.216.34]:4433"],
+      vapidPublicKeyHex: validVapid2,
+      label: "Primary B",
+    },
+    {
+      endpointHex: epC,
+      addrs: ["https://relay.example.com:8443", "push.example.com:4433"],
+      vapidPublicKeyHex: validVapid3,
+    },
+    {
+      endpointHex: epD,
+      addrs: [
+        "https://relay.example.com",
+        "https://[2606:4700:4700::1111]",
+        "push.xn--p1ai:4433",
+      ],
+      vapidPublicKeyHex: validXZeroVapid,
+      label: "X-Zero Point",
+    },
+  ]);
+  assert.equal("label" in body.pushAgents[2], false);
+
+  // Verify 16-entry cap with 20 valid rows ordered by priority ASC, endpoint_hex ASC.
+  sqlite.exec("DELETE FROM push_agents");
+  const expectedTop16 = [];
+  for (let i = 0; i < 20; i += 1) {
+    const ep = bytesToHex(makeEndpointBytes(0x60, i));
+    const vapid = generateValidP256PublicKeyHex();
+    const priority = 100 + i;
+    insertAgent.run(ep, JSON.stringify([]), vapid, `Agent ${i}`, 1, priority, t0);
+    if (i < 16) {
+      expectedTop16.push({
+        endpointHex: ep,
+        addrs: [],
+        vapidPublicKeyHex: vapid,
+        label: `Agent ${i}`,
+      });
+    }
+  }
+  const capResp = await handleDirectoryRequest(
+    new Request("https://dir.example/v1/push-agents.json", { method: "GET" }),
+    env,
+    ctx,
+    t0,
+  );
+  assert.equal(capResp.status, 200);
+  const capBody = await capResp.json();
+  assert.equal(capBody.pushAgents.length, 16);
+  assert.deepEqual(capBody.pushAgents, expectedTop16);
+});
+
+test("/v1/push-agents.json & /v1/volunteers.json integrate pushAgents into CORS, Edge Cache, ETag/304, and R2 cron", async () => {
+  const { sqlite, db, getQueryCount, resetQueryCount } = createSqliteD1Adapter();
+  const r2Objects = new Map();
+  const env = {
+    DB: db,
+    SUBNET_HMAC_SALT: TEST_SALT,
+    SNAPSHOT_CACHE_SECONDS: "300",
+    SNAPSHOT_BUCKET: {
+      async put(key, value) {
+        r2Objects.set(key, String(value));
+      },
+      async get(key) {
+        const val = r2Objects.get(key);
+        return val === undefined ? null : { text: async () => val };
+      },
+    },
+  };
+  const t0 = 1_760_600_000_000;
+  const vapid1 = generateValidP256PublicKeyHex();
+  const vapid2 = generateValidP256PublicKeyHex();
+  const ep1 = "51".repeat(32);
+  const ep2 = "52".repeat(32);
+
+  sqlite
+    .prepare(
+      `INSERT INTO push_agents (
+         endpoint_hex, addrs_json, vapid_public_key_hex, label, enabled, priority, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(ep1, JSON.stringify(["93.184.216.34:4433"]), vapid1, "Edge 1", 1, 10, t0);
+
+  const store = new Map();
+  const pending = [];
+  const ctx = {
+    waitUntil(p) {
+      pending.push(p);
+    },
+  };
+  const prevCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const hit = store.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, resp) {
+        store.set(req.url, resp.clone());
+      },
+    },
+  };
+
+  try {
+    // 1. CORS OPTIONS on /v1/push-agents.json returns 204 with read-only CORS headers.
+    const optResp = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/push-agents.json", { method: "OPTIONS" }),
+      env,
+      ctx,
+      t0,
+    );
+    assert.equal(optResp.status, 204);
+    assert.equal(optResp.headers.get("access-control-allow-origin"), "*");
+    assert.equal(optResp.headers.get("access-control-allow-methods"), "GET, OPTIONS");
+
+    // 2. GET /v1/push-agents.json populates Edge Cache, returns ETag + 304 on hit/miss.
+    resetQueryCount();
+    const pa1 = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/push-agents.json", { method: "GET" }),
+      env,
+      ctx,
+      t0,
+    );
+    await Promise.all(pending.splice(0));
+    assert.equal(pa1.status, 200);
+    assert.equal(getQueryCount(), 1);
+    const paEtag1 = pa1.headers.get("etag");
+    assert.ok(paEtag1);
+    assert.deepEqual((await pa1.json()).pushAgents, [
+      {
+        endpointHex: ep1,
+        addrs: ["93.184.216.34:4433"],
+        vapidPublicKeyHex: vapid1,
+        label: "Edge 1",
+      },
+    ]);
+
+    // Edge cache hit -> 0 extra D1 queries (supports strong, weak `W/"..."`, comma-list, and `*`).
+    for (const inm of [paEtag1, `W/${paEtag1}`, `"other", W/${paEtag1}`, "*"]) {
+      const paCached = await handleDirectoryRequest(
+        new Request("https://dir.example/v1/push-agents.json", {
+          method: "GET",
+          headers: { "If-None-Match": inm },
+        }),
+        env,
+        ctx,
+        t0 + 30_000,
+      );
+      assert.equal(paCached.status, 304, `expected 304 for If-None-Match: ${inm}`);
+      assert.equal(getQueryCount(), 1);
+    }
+
+    // Lowercase `w/` is NOT a valid weak ETag prefix per RFC 9110 §8.8.3 -> 200.
+    const paLowerW = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/push-agents.json", {
+        method: "GET",
+        headers: { "If-None-Match": `w/${paEtag1}` },
+      }),
+      env,
+      ctx,
+      t0 + 35_000,
+    );
+    assert.equal(paLowerW.status, 200);
+
+    // Cache miss at later timestamp -> weak ETag still matches stable content -> 304.
+    store.clear();
+    const paMiss304 = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/push-agents.json", {
+        method: "GET",
+        headers: { "If-None-Match": `W/${paEtag1}` },
+      }),
+      env,
+      ctx,
+      t0 + 600_000,
+    );
+    await Promise.all(pending.splice(0));
+    assert.equal(paMiss304.status, 304);
+    assert.equal(getQueryCount(), 2);
+
+    // 3. GET /v1/volunteers.json includes pushAgents, produces stable ETag, and invalidates ETag
+    //    immediately when push_agents changes.
+    store.clear();
+    const vol1 = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/volunteers.json", { method: "GET" }),
+      env,
+      ctx,
+      t0,
+    );
+    await Promise.all(pending.splice(0));
+    assert.equal(vol1.status, 200);
+    const volEtag1 = vol1.headers.get("etag");
+    assert.ok(volEtag1);
+    const volBody1 = await vol1.json();
+    assert.deepEqual(volBody1.pushAgents, [
+      {
+        endpointHex: ep1,
+        addrs: ["93.184.216.34:4433"],
+        vapidPublicKeyHex: vapid1,
+        label: "Edge 1",
+      },
+    ]);
+
+    store.clear();
+    const vol304 = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/volunteers.json", {
+        method: "GET",
+        headers: { "If-None-Match": `W/${volEtag1}` },
+      }),
+      env,
+      ctx,
+      t0 + 10_000,
+    );
+    await Promise.all(pending.splice(0));
+    assert.equal(vol304.status, 304);
+
+    // Insert a second push agent -> BOTH /v1/push-agents.json and /v1/volunteers.json ETags MUST change!
+    store.clear();
+    sqlite
+      .prepare(
+        `INSERT INTO push_agents (
+           endpoint_hex, addrs_json, vapid_public_key_hex, label, enabled, priority, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(ep2, JSON.stringify(["https://relay-2.example.com"]), vapid2, "Edge 2", 1, 20, t0 + 20_000);
+
+    const pa2 = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/push-agents.json", {
+        method: "GET",
+        headers: { "If-None-Match": paEtag1 },
+      }),
+      env,
+      ctx,
+      t0 + 20_000,
+    );
+    assert.equal(pa2.status, 200);
+    assert.notEqual(pa2.headers.get("etag"), paEtag1);
+    assert.equal((await pa2.json()).pushAgents.length, 2);
+
+    const vol2 = await handleDirectoryRequest(
+      new Request("https://dir.example/v1/volunteers.json", {
+        method: "GET",
+        headers: { "If-None-Match": volEtag1 },
+      }),
+      env,
+      ctx,
+      t0 + 20_000,
+    );
+    assert.equal(vol2.status, 200);
+    assert.notEqual(vol2.headers.get("etag"), volEtag1);
+    const volBody2 = await vol2.json();
+    assert.equal(volBody2.pushAgents.length, 2);
+    assert.equal(volBody2.pushAgents[1].endpointHex, ep2);
+
+    // 4. R2 cron snapshot publication includes validated pushAgents.
+    const cronRes = await runDirectoryCron(env, t0 + 30_000);
+    assert.equal(cronRes.publishedToR2, true);
+    const r2Snapshot = JSON.parse(r2Objects.get("v1/volunteers.json"));
+    assert.deepEqual(r2Snapshot.pushAgents, volBody2.pushAgents);
   } finally {
     if (prevCaches === undefined) {
       delete globalThis.caches;
