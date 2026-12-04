@@ -322,6 +322,8 @@ export interface NativeCommittedOpenResult {
     | { kind: "reusedExisting"; value: { pid: number } }
     | { kind: "spawnedNew"; value: NativeSpawnedSurface };
   target: OpenTargetInfo;
+  instanceId: string;
+  surfaceId: string;
 }
 
 export interface WatchEvent {
@@ -505,6 +507,8 @@ export interface CommittedOpenInfo {
     | { kind: "reusedExisting"; value: { pid: number } }
     | { kind: "spawnedNew"; value: LaunchedProcessInfo };
   target: OpenTargetInfo;
+  instanceId: string;
+  surfaceId: string;
 }
 
 export interface SpacePickerEntryInfo {

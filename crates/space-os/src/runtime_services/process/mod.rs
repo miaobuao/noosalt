@@ -179,6 +179,8 @@ pub enum CommittedOpenOutcome {
 pub struct CommittedOpen {
     pub outcome: CommittedOpenOutcome,
     pub target: OpenTargetInfo,
+    pub instance_id: String,
+    pub surface_id: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

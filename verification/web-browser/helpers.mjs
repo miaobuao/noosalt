@@ -337,7 +337,7 @@ export async function createSpaceAndSaveFile(page, spaceName, fileName, content)
   const byteLen = Buffer.byteLength(content, "utf8");
   await editorFrame.locator("#tabHistoryBtn").click();
   await editorFrame
-    .locator("#historyView")
+    .locator('[data-testid="history-view"]')
     .getByText(new RegExp(`\\b${byteLen} B\\b`))
     .first()
     .waitFor({ timeout: 20000 });

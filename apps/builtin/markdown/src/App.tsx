@@ -221,7 +221,6 @@ export function App() {
   }
 
   const canWrite = createMemo(() => {
-    if (env().canWriteSpace === false) return false;
     const t = target();
     if (!t) return true;
     return !!t.writable;

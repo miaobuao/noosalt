@@ -403,6 +403,20 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     );
     const installBtn = page.getByRole("button", { name: "Install", exact: true }).first();
     await installBtn.waitFor({ state: "visible", timeout: 15000 });
+    if (pkgId === "org.e2e.caller") {
+      // High-risk wildcard `srv:connect:*` must start unchecked by default and require explicit opt-in.
+      const wildcardCapCheckbox = page
+        .locator('label', { hasText: "srv:connect:*" })
+        .locator('input[type="checkbox"]')
+        .first();
+      await wildcardCapCheckbox.waitFor({ state: "visible", timeout: 10000 });
+      assert.equal(
+        await wildcardCapCheckbox.isChecked(),
+        false,
+        "High-risk srv:connect:* capability must default to unchecked in PackageApprovalDialog",
+      );
+      await wildcardCapCheckbox.check();
+    }
     await installBtn.click();
     const res = await installPromise;
     assert.equal(res.status, "installed");

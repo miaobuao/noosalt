@@ -259,6 +259,8 @@ mod native_app {
     struct CommittedOpenNativeWire {
         outcome: CommittedOpenNativeOutcome,
         target: OpenTargetInfo,
+        instance_id: String,
+        surface_id: String,
     }
 
     fn main_window_frame_ancestors(app: &AppHandle) -> String {
@@ -1013,6 +1015,8 @@ mod native_app {
         Ok(CommittedOpenNativeWire {
             outcome,
             target: committed.target,
+            instance_id: committed.instance_id,
+            surface_id: committed.surface_id,
         })
     }
 

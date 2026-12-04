@@ -180,6 +180,7 @@ export function HostStage(props: HostStageProps) {
   let workbenchPid: number | null = null;
   let wmSeq = 0;
   let disposed = false;
+  let lastObservedActiveElement: Element | null = null;
   let sdkJsText = "";
   let uiKitCssText: string | null = null;
   let loaderJsText: string | null = null;
@@ -246,6 +247,7 @@ export function HostStage(props: HostStageProps) {
         return;
       }
     }
+    syncSeatFromActiveElement();
     const grant = compositor.issueWmInteractiveGrant();
     pushEventToPid(workbenchPid, "compositor-event", {
       payload: {
@@ -317,6 +319,8 @@ export function HostStage(props: HostStageProps) {
   function syncSeatFromActiveElement(): void {
     if (disposed || props.inert || typeof document === "undefined") return;
     const active = document.activeElement;
+    if (active === lastObservedActiveElement) return;
+    lastObservedActiveElement = active;
     if (!active || active.tagName !== "IFRAME") return;
     for (const surface of surfacesById.values()) {
       if (
@@ -417,10 +421,17 @@ export function HostStage(props: HostStageProps) {
     const surface = surfacesById.get(surfaceId);
     if (!surface || surface.iframe.inert) return;
     try {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      if (active && active !== surface.iframe && active instanceof HTMLElement) {
+        active.blur();
+      }
       // Focus contentWindow (not iframe element) so Chromium does not pin activeElement.
       surface.iframe.contentWindow?.focus();
     } catch {
       // Ignore cross-origin focus errors.
+    }
+    if (typeof document !== "undefined") {
+      lastObservedActiveElement = document.activeElement;
     }
   }
 
@@ -961,8 +972,8 @@ export function HostStage(props: HostStageProps) {
       if (args.kind === "native") {
         const nativeSurface = args.committed.outcome.value as NativeSpawnedSurface;
         procSummary = nativeSurface.process;
-        surfaceId = `surf-${procSummary.pid}`;
-        instanceId = `inst-${procSummary.pid}`;
+        surfaceId = committed.surfaceId || `surf-${procSummary.pid}`;
+        instanceId = committed.instanceId || `inst-${procSummary.pid}`;
         instanceIdBySurfaceId.set(surfaceId, instanceId);
         surfaceIdByInstanceId.set(instanceId, surfaceId);
         initialTargetBySurfaceId.set(surfaceId, committed.target);
@@ -977,8 +988,8 @@ export function HostStage(props: HostStageProps) {
       } else {
         const launched = args.committed.outcome.value as LaunchedProcessInfo;
         procSummary = summarizeProcess(launched);
-        surfaceId = `surf-${launched.pid}`;
-        instanceId = `inst-${launched.pid}`;
+        surfaceId = committed.surfaceId || `surf-${launched.pid}`;
+        instanceId = committed.instanceId || `inst-${launched.pid}`;
         instanceIdBySurfaceId.set(surfaceId, instanceId);
         surfaceIdByInstanceId.set(instanceId, surfaceId);
         initialTargetBySurfaceId.set(surfaceId, committed.target);
@@ -995,7 +1006,8 @@ export function HostStage(props: HostStageProps) {
       const existing = surfacesByPid.get(committed.outcome.value.pid);
       if (!existing) return;
       surfaceId = existing.surfaceId;
-      instanceId = instanceIdBySurfaceId.get(surfaceId) ?? `inst-${existing.pid}`;
+      instanceId =
+        committed.instanceId || instanceIdBySurfaceId.get(surfaceId) || `inst-${existing.pid}`;
       procSummary = existing.process;
       existing.launchTarget = committed.target;
       initialTargetBySurfaceId.set(surfaceId, committed.target);
@@ -1003,6 +1015,7 @@ export function HostStage(props: HostStageProps) {
     }
 
     if (workbenchPid === null || disposed) return;
+    syncSeatFromActiveElement();
     const grant = compositor.issueTargetedGrant(surfaceId);
     wmSeq += 1;
     const callerSurfaceId = surfacesByPid.get(callerPid)?.surfaceId;
@@ -1236,6 +1249,7 @@ export function HostStage(props: HostStageProps) {
       }
       instanceIdBySurfaceId.set(surfaceId, instanceId);
       surfaceIdByInstanceId.set(instanceId, surfaceId);
+      syncSeatFromActiveElement();
       const grant = compositor.issueTargetedGrant(surfaceId);
       wmSeq += 1;
       return {
@@ -1301,6 +1315,7 @@ export function HostStage(props: HostStageProps) {
 
     instanceIdBySurfaceId.set(surfaceId, instanceId);
     surfaceIdByInstanceId.set(instanceId, surfaceId);
+    syncSeatFromActiveElement();
     const grant = compositor.issueTargetedGrant(surfaceId);
     wmSeq += 1;
     return {
@@ -2027,6 +2042,9 @@ export function HostStage(props: HostStageProps) {
         },
       });
     }
+    if (!active) {
+      focusSurfaceDom(compositor.getSeatTarget());
+    }
   });
 
   createEffect(() => {
@@ -2100,6 +2118,7 @@ export function HostStage(props: HostStageProps) {
           sc.shift === ev.shiftKey
         ) {
           ev.preventDefault();
+          syncSeatFromActiveElement();
           const grant = compositor.issueWmInteractiveGrant();
           pushEventToPid(workbenchPid, "compositor-event", {
             payload: {

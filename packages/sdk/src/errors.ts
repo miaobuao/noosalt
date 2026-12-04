@@ -57,6 +57,9 @@ export class SpaceKernelError extends Error {
   }
 
   static override [Symbol.hasInstance](instance: unknown): boolean {
+    if (this !== SpaceKernelError) {
+      return Function.prototype[Symbol.hasInstance].call(this, instance);
+    }
     return (
       typeof instance === "object" &&
       instance !== null &&

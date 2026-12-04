@@ -548,6 +548,8 @@ pub async fn sys_commit_open(
         Ok(CommittedOpenInfo {
             outcome,
             target: map_open_target(committed.target),
+            instance_id: committed.instance_id,
+            surface_id: committed.surface_id,
         })
     })
     .await
