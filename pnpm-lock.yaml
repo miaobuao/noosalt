@@ -164,6 +164,9 @@ importers:
 
   apps/builtin/files:
     dependencies:
+      '@spacekernel/editor-core':
+        specifier: workspace:*
+        version: link:../../../packages/editor-core
       '@spacekernel/media-viewer':
         specifier: workspace:*
         version: link:../../../packages/media-viewer
@@ -428,6 +431,9 @@ importers:
       '@spacekernel/sdk':
         specifier: workspace:*
         version: link:../sdk
+      diff:
+        specifier: ^9.0.0
+        version: 9.0.0
       solid-js:
         specifier: 1.9.20
         version: 1.9.20

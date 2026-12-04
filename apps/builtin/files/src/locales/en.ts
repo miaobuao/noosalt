@@ -103,6 +103,8 @@ export const filesEn = {
   conflictSaveBoth: "Save Both",
   conflictEditMerge: "Edit & Merge",
   conflictSaveMerged: "Save Merged File",
+  conflictAutoMergeReady: "Changes do not overlap — ready to auto-merge cleanly.",
+  conflictAutoMergeAction: "Auto-Merge & Resolve",
   conflictBinaryPreview: (sizeText: string) => `Binary file (${sizeText}) — inline diff unavailable.`,
   conflictDiffTab: "Diff",
   conflictMergeTab: "Manual Merge",

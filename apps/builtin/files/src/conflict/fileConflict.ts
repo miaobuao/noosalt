@@ -1,4 +1,11 @@
 import type { CallOptions, FileVersion, FsFileTip, FsStat } from "@spacekernel/sdk";
+import {
+  computeLineDiff as computeSharedLineDiff,
+  findCommonAncestorVersionHex,
+  mergeThreeWay,
+  type DiffInlineSegment,
+  type ThreeWayMergeResult,
+} from "@spacekernel/editor-core/diff";
 
 export interface ConflictFsAdapter {
   versions: {
@@ -28,10 +35,15 @@ export interface ConflictTipDetail {
 export interface LineDiffRow {
   kind: "same" | "removed" | "added";
   text: string;
+  segments?: DiffInlineSegment[];
+}
+
+export interface ConflictBundle {
+  tips: ConflictTipDetail[];
+  history: FileVersion[];
 }
 
 export const MAX_INLINE_PREVIEW_BYTES = 512 * 1024;
-const MAX_DIFF_LINES = 400;
 
 export function decodeUtf8OrNull(bytes: Uint8Array): string | null {
   if (bytes.byteLength > MAX_INLINE_PREVIEW_BYTES) return null;
@@ -93,71 +105,27 @@ async function allocateUniqueConflictCopyPath(
 }
 
 export function computeLineDiff(leftText: string, rightText: string): LineDiffRow[] {
-  const a = leftText.split(/\r?\n/);
-  const b = rightText.split(/\r?\n/);
-  if (a.length > MAX_DIFF_LINES || b.length > MAX_DIFF_LINES) {
-    return [
-      ...a.slice(0, MAX_DIFF_LINES).map((text): LineDiffRow => ({ kind: "removed", text })),
-      ...b.slice(0, MAX_DIFF_LINES).map((text): LineDiffRow => ({ kind: "added", text })),
-    ];
-  }
-
-  const m = a.length;
-  const n = b.length;
-  const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
-
-  for (let i = m - 1; i >= 0; i--) {
-    const row = dp[i]!;
-    const nextRow = dp[i + 1]!;
-    for (let j = n - 1; j >= 0; j--) {
-      if (a[i] === b[j]) {
-        row[j] = (nextRow[j + 1] ?? 0) + 1;
-      } else {
-        row[j] = Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
-      }
-    }
-  }
-
-  const rows: LineDiffRow[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      rows.push({ kind: "same", text: a[i]! });
-      i++;
-      j++;
-    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
-      rows.push({ kind: "removed", text: a[i]! });
-      i++;
-    } else {
-      rows.push({ kind: "added", text: b[j]! });
-      j++;
-    }
-  }
-  while (i < m) {
-    rows.push({ kind: "removed", text: a[i]! });
-    i++;
-  }
-  while (j < n) {
-    rows.push({ kind: "added", text: b[j]! });
-    j++;
-  }
-  return rows;
+  const result = computeSharedLineDiff(leftText, rightText);
+  return result.lines.map((line) => ({
+    kind: line.kind === "remove" ? "removed" : line.kind === "add" ? "added" : "same",
+    text: line.text,
+    ...(line.segments ? { segments: line.segments } : {}),
+  }));
 }
 
-export async function loadConflictTips(
+export async function loadConflictBundle(
   fs: ConflictFsAdapter,
   fullPath: string,
   opts?: CallOptions,
-): Promise<ConflictTipDetail[]> {
-  const [tips, hist] = await Promise.all([
+): Promise<ConflictBundle> {
+  const [tips, history] = await Promise.all([
     fs.versions.tips(fullPath, opts),
     fs.versions.list
       ? fs.versions.list(fullPath, opts).catch(() => [] as FileVersion[])
       : Promise.resolve([] as FileVersion[]),
   ]);
   const metaByHex = new Map<string, FileVersion>();
-  for (const v of hist) {
+  for (const v of history) {
     metaByHex.set(v.versionHex, v);
   }
   const details: ConflictTipDetail[] = [];
@@ -185,7 +153,48 @@ export async function loadConflictTips(
       text: decodeUtf8OrNull(bytes),
     });
   }
-  return details;
+  return { tips: details, history };
+}
+
+export async function loadConflictTips(
+  fs: ConflictFsAdapter,
+  fullPath: string,
+  opts?: CallOptions,
+): Promise<ConflictTipDetail[]> {
+  const bundle = await loadConflictBundle(fs, fullPath, opts);
+  return bundle.tips;
+}
+
+export async function computeConflictThreeWayMerge(
+  fs: ConflictFsAdapter,
+  fullPath: string,
+  left: ConflictTipDetail,
+  right: ConflictTipDetail,
+  history: readonly FileVersion[],
+  opts?: CallOptions,
+): Promise<{ baseVersionHex: string | null; result: ThreeWayMergeResult } | null> {
+  if (left.text === null || right.text === null) return null;
+  const baseVersionHex = findCommonAncestorVersionHex(
+    history,
+    left.versionHex,
+    right.versionHex,
+  );
+  let baseText = "";
+  if (baseVersionHex) {
+    try {
+      const baseBytes = await fs.versions.readBytes(fullPath, baseVersionHex, opts);
+      baseText = decodeUtf8OrNull(baseBytes) ?? "";
+    } catch {
+      baseText = "";
+    }
+  }
+  const result = mergeThreeWay(baseText, left.text, right.text, {
+    labels: {
+      ours: `Version (${left.versionHex.slice(0, 8)})`,
+      theirs: `Version (${right.versionHex.slice(0, 8)})`,
+    },
+  });
+  return { baseVersionHex, result };
 }
 
 export async function resolveKeepVersion(

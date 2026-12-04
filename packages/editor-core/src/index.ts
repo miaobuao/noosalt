@@ -1,3 +1,4 @@
+export * from "./conflictSession";
 export * from "./diff";
 export * from "./document";
 export * from "./editorState";
@@ -6,6 +7,7 @@ export * from "./languages";
 export * from "./pinchZoom";
 export * from "./search";
 export * from "./theme";
+export * from "./components/ConflictMergeView";
 export * from "./components/FindReplaceBar";
 export * from "./components/GoToLineBar";
 export * from "./components/HistoryList";

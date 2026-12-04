@@ -595,6 +595,7 @@ pub async fn fs_file_history(
                 author_device_hex: v.author_device_hex,
                 total_length: v.total_length,
                 parent_count: v.parent_count,
+                parent_version_hexes: v.parent_version_hexes,
             })
             .collect())
     })

@@ -384,6 +384,7 @@ pub struct FileVersionView {
     pub author_user: UserId,
     pub author_device: DeviceId,
     pub parent_count: u64,
+    pub parents: Vec<RecordId>,
     pub content: FileContentView,
 }
 
@@ -482,6 +483,7 @@ pub fn project_file_history(records: &[OpenedRecord]) -> Vec<FileVersionView> {
                     author_user: rec.signed.context.author.user,
                     author_device: rec.signed.context.author.device,
                     parent_count: rec.signed.context.parents.as_slice().len() as u64,
+                    parents: rec.signed.context.parents.as_slice().to_vec(),
                     content,
                 },
             )
@@ -1403,5 +1405,75 @@ mod tests {
                 .is_empty(),
             "corrupt LogPayloadV1 successor must still supersede same-scope parent"
         );
+    }
+
+    #[test]
+    fn project_file_history_exposes_exact_dag_parents_across_branches_and_merge() {
+        let user = UserIdentity::from_seed([0x91; 32]);
+        let dev = DeviceIdentity::from_seed(user.user_id(), [0x92; 32]);
+        let domain = AccessDomainId::from_bytes([0x93; 32]);
+        let file_obj = ObjectId::from_bytes([0x94; 32]);
+        let fix = TestFixture {
+            domain,
+            object: file_obj,
+            dev,
+            phase: DomainControlId::from_bytes([0x95; 32]),
+            secret: PhaseSecret::from_bytes([0x96; 32]),
+        };
+        let claim = SubkeyClaimV1 {
+            owner_user: user.user_id(),
+            nonce: [0x97; 32],
+        };
+
+        let base = fix.open_append(vec![], claim, b"line 1\nline 2\n".to_vec(), vec![], 1);
+        let branch_a = fix.open_append(
+            vec![base.record_id],
+            claim,
+            b"line 1 edited\nline 2\n".to_vec(),
+            vec![],
+            2,
+        );
+        let branch_b = fix.open_append(
+            vec![base.record_id],
+            claim,
+            b"line 1\nline 2 edited\n".to_vec(),
+            vec![],
+            3,
+        );
+        let merged = fix.open_append(
+            vec![branch_a.record_id, branch_b.record_id],
+            claim,
+            b"line 1 edited\nline 2 edited\n".to_vec(),
+            vec![],
+            4,
+        );
+
+        let history = project_file_history(&[
+            merged.clone(),
+            branch_b.clone(),
+            base.clone(),
+            branch_a.clone(),
+        ]);
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].record_id, base.record_id);
+        assert!(history[0].parents.is_empty());
+        assert_eq!(history[0].parent_count, 0);
+
+        let branch_views: Vec<&FileVersionView> = history
+            .iter()
+            .filter(|v| v.record_id == branch_a.record_id || v.record_id == branch_b.record_id)
+            .collect();
+        assert_eq!(branch_views.len(), 2);
+        for view in branch_views {
+            assert_eq!(view.parent_count, 1);
+            assert_eq!(view.parents, vec![base.record_id]);
+        }
+
+        let merge_view = history.last().expect("merge view");
+        assert_eq!(merge_view.record_id, merged.record_id);
+        assert_eq!(merge_view.parent_count, 2);
+        assert_eq!(merge_view.parents.len(), 2);
+        assert!(merge_view.parents.contains(&branch_a.record_id));
+        assert!(merge_view.parents.contains(&branch_b.record_id));
     }
 }

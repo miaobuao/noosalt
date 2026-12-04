@@ -1,8 +1,21 @@
+import test from "node:test";
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { collapseUnchangedDiff, computeLineDiff } from "../src/diff.ts";
+import {
+  collapseUnchangedDiff,
+  computeInlineLineHighlights,
+  computeLineDiff,
+  findCommonAncestorVersionHex,
+  formatConflictMarkedText,
+  mergeThreeWay,
+  resolveMergeRegions,
+} from "../src/diff.ts";
+import {
+  commitEditorMergeSession,
+  prepareLocalConflictMerge,
+  prepareMultiTipMerge,
+} from "../src/conflictSession.ts";
 
-test("computeLineDiff reports identical documents cleanly", () => {
+test("computeLineDiff reports identical documents without changes", () => {
   const res = computeLineDiff("alpha\nbeta\ngamma", "alpha\r\nbeta\r\ngamma");
   assert.equal(res.identical, true);
   assert.equal(res.added, 0);
@@ -10,52 +23,285 @@ test("computeLineDiff reports identical documents cleanly", () => {
   assert.equal(res.truncated, false);
   assert.equal(res.lines.length, 3);
   assert.deepEqual(
-    res.lines.map((l) => l.kind),
-    ["equal", "equal", "equal"],
-  );
-});
-
-test("computeLineDiff produces minimal LCS edits with line numbers", () => {
-  const oldText = ["one", "two", "three", "four"].join("\n");
-  const newText = ["one", "TWO", "three", "three-half", "four"].join("\n");
-  const res = computeLineDiff(oldText, newText);
-  assert.equal(res.identical, false);
-  assert.equal(res.removed, 1);
-  assert.equal(res.added, 2);
-  assert.deepEqual(
-    res.lines.map((l) => [l.kind, l.text, l.oldLine, l.newLine]),
+    res.lines.map((l) => [l.kind, l.oldLine, l.newLine, l.text]),
     [
-      ["equal", "one", 1, 1],
-      ["remove", "two", 2, null],
-      ["add", "TWO", null, 2],
-      ["equal", "three", 3, 3],
-      ["add", "three-half", null, 4],
-      ["equal", "four", 4, 5],
+      ["equal", 1, 1, "alpha"],
+      ["equal", 2, 2, "beta"],
+      ["equal", 3, 3, "gamma"],
     ],
   );
 });
 
-test("computeLineDiff falls back cleanly when middle slice exceeds cell budget", () => {
-  const a = Array.from({ length: 40 }, (_, i) => `old-${i}`).join("\n");
-  const b = Array.from({ length: 40 }, (_, i) => `new-${i}`).join("\n");
-  const res = computeLineDiff(a, b, 100);
+test("computeLineDiff computes additions, removals, and inline character highlights", () => {
+  const res = computeLineDiff(
+    "# Title\nconst count = 10;\nkeep\nremove-me",
+    "# Title\nconst total = 20;\nkeep\nadded-tail",
+  );
+  assert.equal(res.identical, false);
+  assert.equal(res.added, 2);
+  assert.equal(res.removed, 2);
+  assert.equal(res.truncated, false);
+
+  const remModified = res.lines.find((l) => l.kind === "remove" && l.text === "const count = 10;");
+  const addModified = res.lines.find((l) => l.kind === "add" && l.text === "const total = 20;");
+  assert.ok(remModified?.segments, "modified removed line should carry inline segments");
+  assert.ok(addModified?.segments, "modified added line should carry inline segments");
+  assert.equal(remModified.segments.map((s) => s.text).join(""), remModified.text);
+  assert.equal(addModified.segments.map((s) => s.text).join(""), addModified.text);
+  assert.ok(remModified.segments.some((s) => s.changed && s.text.includes("count")));
+  assert.ok(addModified.segments.some((s) => s.changed && s.text.includes("total")));
+
+  // Completely unrelated lines skip noisy confetti inline highlights
+  const remUnrelated = res.lines.find((l) => l.kind === "remove" && l.text === "remove-me");
+  const addUnrelated = res.lines.find((l) => l.kind === "add" && l.text === "added-tail");
+  assert.equal(remUnrelated?.segments, undefined);
+  assert.equal(addUnrelated?.segments, undefined);
+});
+
+test("computeInlineLineHighlights handles CJK single-character edits accurately", () => {
+  const res = computeInlineLineHighlights(
+    "我们实现 CRDT 了吗？",
+    "我们已经实现 CRDT 了吗？",
+  );
+  assert.ok(res);
+  assert.equal(res.oldSegments.map((s) => s.text).join(""), "我们实现 CRDT 了吗？");
+  assert.equal(res.newSegments.map((s) => s.text).join(""), "我们已经实现 CRDT 了吗？");
+  const changedNew = res.newSegments.filter((s) => s.changed).map((s) => s.text);
+  assert.deepEqual(changedNew, ["已经"]);
+});
+
+test("computeLineDiff truncates safely when edit distance exceeds bound", () => {
+  const oldText = Array.from({ length: 40 }, (_, i) => `old-${i}`).join("\n");
+  const newText = Array.from({ length: 40 }, (_, i) => `new-${i}`).join("\n");
+  const res = computeLineDiff(oldText, newText, 10);
   assert.equal(res.truncated, true);
   assert.equal(res.removed, 40);
   assert.equal(res.added, 40);
 });
 
-test("collapseUnchangedDiff folds long unchanged spans around changes", () => {
-  const base = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
-  const next = base.slice();
-  next[10] = "line 11 EDITED";
-  const diff = computeLineDiff(base.join("\n"), next.join("\n"));
+test("collapseUnchangedDiff folds large unchanged runs around context", () => {
+  const oldLines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
+  const newLines = oldLines.slice();
+  newLines[15] = "line 16 EDITED";
+  const diff = computeLineDiff(oldLines.join("\n"), newLines.join("\n"));
   const collapsed = collapseUnchangedDiff(diff.lines, 2);
-  assert.equal(collapsed[0].kind, "fold");
-  assert.equal(collapsed[0].skippedCount, 8);
-  assert.equal(collapsed.at(-1).kind, "fold");
-  assert.equal(collapsed.at(-1).skippedCount, 7);
+  const folds = collapsed.filter((e) => e.kind === "fold");
+  assert.equal(folds.length, 2);
+  assert.equal(folds[0].skippedCount, 13);
+  assert.equal(folds[1].skippedCount, 12);
+});
+
+test("findCommonAncestorVersionHex finds exact DAG LCA across diamond and merge graphs", () => {
+  const versions = [
+    { versionHex: "v0", parentVersionHexes: [] },
+    { versionHex: "v1", parentVersionHexes: ["v0"] },
+    { versionHex: "v2a", parentVersionHexes: ["v1"] },
+    { versionHex: "v2b", parentVersionHexes: ["v1"] },
+    { versionHex: "v3-merge", parentVersionHexes: ["v2a", "v2b"] },
+    { versionHex: "v4a", parentVersionHexes: ["v3-merge"] },
+    { versionHex: "v4b", parentVersionHexes: ["v3-merge"] },
+  ];
+  assert.equal(findCommonAncestorVersionHex(versions, "v2a", "v2b"), "v1");
+  assert.equal(findCommonAncestorVersionHex(versions, "v4a", "v4b"), "v3-merge");
+  assert.equal(findCommonAncestorVersionHex(versions, "v4a", "v2b"), "v2b");
+  assert.equal(findCommonAncestorVersionHex(versions, "v1", "v1"), "v1");
+  assert.equal(findCommonAncestorVersionHex(versions, "v4a", "unknown"), null);
+});
+
+test("findCommonAncestorVersionHex guards against malformed cycles and missing parents", () => {
+  const cyclic = [
+    { versionHex: "a", parentVersionHexes: ["b"] },
+    { versionHex: "b", parentVersionHexes: ["a"] },
+  ];
+  assert.equal(findCommonAncestorVersionHex(cyclic, "a", "b"), "b");
+
+  const disconnected = [
+    { versionHex: "a", parentVersionHexes: [] },
+    { versionHex: "b", parentVersionHexes: [] },
+  ];
+  assert.equal(findCommonAncestorVersionHex(disconnected, "a", "b"), null);
+});
+
+test("mergeThreeWay cleanly auto-merges non-overlapping edits including adjacent lines", () => {
+  const base = "line 1\nline 2\nline 3\nline 4\n";
+  const ours = "line 1 (mine)\nline 2\nline 3\nline 4\n";
+  const theirs = "line 1\nline 2 (remote)\nline 3\nline 4\nline 5 (appended)\n";
+  const res = mergeThreeWay(base, ours, theirs);
+  assert.equal(res.clean, true);
+  assert.equal(res.conflictCount, 0);
+  assert.equal(res.truncated, false);
   assert.equal(
-    collapsed.some((e) => e.kind === "add" && e.text === "line 11 EDITED"),
-    true,
+    res.mergedText,
+    "line 1 (mine)\nline 2 (remote)\nline 3\nline 4\nline 5 (appended)\n",
   );
+});
+
+test("mergeThreeWay converges cleanly when both sides make identical edits", () => {
+  const base = "alpha\nbeta\ngamma";
+  const ours = "alpha\nBETA\ngamma";
+  const theirs = "alpha\nBETA\ngamma\ndelta";
+  const res = mergeThreeWay(base, ours, theirs);
+  assert.equal(res.clean, true);
+  assert.equal(res.conflictCount, 0);
+  assert.equal(res.mergedText, "alpha\nBETA\ngamma\ndelta");
+});
+
+test("mergeThreeWay isolates overlapping conflicts while auto-merging clean hunks", () => {
+  const base = "# Doc\n\nSection A: v1\n\nSection B: v1\n\nSection C: v1\n";
+  const ours = "# Doc\n\nSection A: mine\n\nSection B: mine\n\nSection C: v1\n";
+  const theirs = "# Doc\n\nSection A: v1\n\nSection B: remote\n\nSection C: remote\n";
+
+  const res = mergeThreeWay(base, ours, theirs, {
+    labels: { ours: "Local", theirs: "Remote" },
+  });
+  assert.equal(res.clean, false);
+  assert.equal(res.conflictCount, 1);
+  assert.ok(res.mergedText.includes("Section A: mine"));
+  assert.ok(res.mergedText.includes("Section C: remote"));
+  assert.ok(res.mergedText.includes("<<<<<<< Local\nSection B: mine\n=======\nSection B: remote\n>>>>>>> Remote"));
+
+  const conflict = res.regions.find((r) => r.kind === "conflict");
+  assert.ok(conflict);
+  assert.deepEqual(conflict.baseLines, ["Section B: v1"]);
+  assert.deepEqual(conflict.oursLines, ["Section B: mine"]);
+  assert.deepEqual(conflict.theirsLines, ["Section B: remote"]);
+
+  assert.equal(
+    resolveMergeRegions(res.regions, { [conflict.id]: "ours" }, res.trailingNewline),
+    "# Doc\n\nSection A: mine\n\nSection B: mine\n\nSection C: remote\n",
+  );
+  assert.equal(
+    resolveMergeRegions(res.regions, { [conflict.id]: "theirs" }, res.trailingNewline),
+    "# Doc\n\nSection A: mine\n\nSection B: remote\n\nSection C: remote\n",
+  );
+  assert.equal(
+    resolveMergeRegions(res.regions, { [conflict.id]: "both" }, res.trailingNewline),
+    "# Doc\n\nSection A: mine\n\nSection B: mine\nSection B: remote\n\nSection C: remote\n",
+  );
+  assert.equal(
+    resolveMergeRegions(res.regions, { [conflict.id]: { custom: "Section B: combined" } }, res.trailingNewline),
+    "# Doc\n\nSection A: mine\n\nSection B: combined\n\nSection C: remote\n",
+  );
+});
+
+test("mergeThreeWay detects conflicting pure insertions at the exact same anchor", () => {
+  const base = "top\nbottom";
+  const ours = "top\nmine-mid\nbottom";
+  const theirs = "top\nremote-mid\nbottom";
+  const res = mergeThreeWay(base, ours, theirs);
+  assert.equal(res.clean, false);
+  assert.equal(res.conflictCount, 1);
+  const formatted = formatConflictMarkedText(res.regions, res.trailingNewline, {
+    ours: "Mine",
+    theirs: "Theirs",
+  });
+  assert.ok(formatted.includes("<<<<<<< Mine\nmine-mid\n=======\nremote-mid\n>>>>>>> Theirs"));
+});
+
+test("prepareLocalConflictMerge auto-merges clean edits and commits via writeCas", async () => {
+  const contents = new Map([
+    ["v1", "title\nbody\nfooter\n"],
+    ["v2", "title\nbody\nfooter (remote)\n"],
+  ]);
+  const calls = [];
+  const mockFs = {
+    readText: async () => contents.get("v2"),
+    versions: {
+      list: async () => [
+        { versionHex: "v1", authorUserHex: "aa", authorDeviceHex: "11", totalLength: 18, parentCount: 0, parentVersionHexes: [] },
+        { versionHex: "v2", authorUserHex: "bb", authorDeviceHex: "22", totalLength: 27, parentCount: 1, parentVersionHexes: ["v1"] },
+      ],
+      tips: async () => [{ versionHex: "v2", size: 27 }],
+      readText: async (_path, hex) => contents.get(hex),
+      writeCas: async (_path, content, expected) => {
+        calls.push({ kind: "writeCas", content, expected });
+        return "v3";
+      },
+      merge: async (_path, parents, content) => {
+        calls.push({ kind: "merge", parents, content });
+        return "v3-merge";
+      },
+    },
+  };
+
+  const session = await prepareLocalConflictMerge(mockFs, "/doc.md", {
+    baseText: "title\nbody\nfooter\n",
+    baseVersionHex: "v1",
+    oursText: "title (mine)\nbody\nfooter\n",
+  });
+  assert.equal(session.mode, "local-vs-remote");
+  assert.equal(session.mergeResult.clean, true);
+  assert.equal(
+    session.mergeResult.mergedText,
+    "title (mine)\nbody\nfooter (remote)\n",
+  );
+
+  const nextHex = await commitEditorMergeSession(
+    mockFs,
+    "/doc.md",
+    session,
+    session.mergeResult.mergedText,
+  );
+  assert.equal(nextHex, "v3");
+  assert.deepEqual(calls, [
+    {
+      kind: "writeCas",
+      content: "title (mine)\nbody\nfooter (remote)\n",
+      expected: "v2",
+    },
+  ]);
+});
+
+test("prepareMultiTipMerge uses DAG LCA to auto-merge offline forks and commits via versions.merge", async () => {
+  const contents = new Map([
+    ["v1", "A\nB\nC\n"],
+    ["v2a", "A-left\nB\nC\n"],
+    ["v2b", "A\nB\nC-right\n"],
+  ]);
+  const calls = [];
+  const mockFs = {
+    readText: async () => contents.get("v2a"),
+    versions: {
+      list: async () => [
+        { versionHex: "v1", authorUserHex: "aa", authorDeviceHex: "11", totalLength: 6, parentCount: 0, parentVersionHexes: [] },
+        { versionHex: "v2a", authorUserHex: "aa", authorDeviceHex: "11", totalLength: 11, parentCount: 1, parentVersionHexes: ["v1"] },
+        { versionHex: "v2b", authorUserHex: "bb", authorDeviceHex: "22", totalLength: 12, parentCount: 1, parentVersionHexes: ["v1"] },
+      ],
+      tips: async () => [
+        { versionHex: "v2a", size: 11 },
+        { versionHex: "v2b", size: 12 },
+      ],
+      readText: async (_path, hex) => contents.get(hex),
+      writeCas: async () => {
+        throw new Error("should use versions.merge for multi-tip collapse");
+      },
+      merge: async (_path, parents, content) => {
+        calls.push({ kind: "merge", parents, content });
+        return "v3-merged";
+      },
+    },
+  };
+
+  const session = await prepareMultiTipMerge(mockFs, "/notes.md");
+  assert.ok(session);
+  assert.equal(session.mode, "multi-tip");
+  assert.equal(session.baseVersionHex, "v1");
+  assert.deepEqual(session.parentVersionHexes, ["v2a", "v2b"]);
+  assert.equal(session.mergeResult.clean, true);
+  assert.equal(session.mergeResult.mergedText, "A-left\nB\nC-right\n");
+
+  const mergedHex = await commitEditorMergeSession(
+    mockFs,
+    "/notes.md",
+    session,
+    session.mergeResult.mergedText,
+  );
+  assert.equal(mergedHex, "v3-merged");
+  assert.deepEqual(calls, [
+    {
+      kind: "merge",
+      parents: ["v2a", "v2b"],
+      content: "A-left\nB\nC-right\n",
+    },
+  ]);
 });
