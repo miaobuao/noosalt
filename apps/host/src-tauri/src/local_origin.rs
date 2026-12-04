@@ -2093,15 +2093,6 @@ async fn dispatch_native_origin_rpc(
             .await?;
             return Ok(NativeRpcOutput::Json(Value::Null));
         }
-        "fs.mounts" => {
-            let resp = dispatch_host_command(
-                "fs_list_mounts",
-                json!({ "nodeId": node_id, "pid": pid }),
-                None,
-            )
-            .await?;
-            return Ok(NativeRpcOutput::Json(resp.result));
-        }
         "fs.watch" => {
             let path = params
                 .get("path")

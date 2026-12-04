@@ -10,8 +10,6 @@ import {
   type ClientLocale,
   type ClientPreferences,
   type CommittedOpenInfo,
-  type DeviceInfo,
-  type DomainSyncProgressInfo,
   type GrantableRoleKind,
   type HostAssetInfo,
   type HostBridge,
@@ -19,7 +17,6 @@ import {
   type LaunchedProcessSummary,
   type NativeCommittedOpenResult,
   type NetworkPreferences,
-  type NodeStatus,
   type OpenResolutionInfo,
   type PackageSummary,
   type PermissionCommitInfo,
@@ -53,12 +50,10 @@ export interface RpcHostContext {
   getEffectiveUiScale: () => number;
   updatePreferences: (next: ClientPreferences) => Promise<ClientPreferences>;
   getSpaces: () => SpaceInfo[];
-  getNodeStatus: () => NodeStatus | null;
   getProcessSummary: (pid: number) => LaunchedProcessSummary | null;
   buildSessionMetaForPid: (pid: number) => Record<string, unknown> | null;
   pushEventToPid: (pid: number, eventName: string, payload: Record<string, unknown>) => void;
-  broadcastSpacesChanged: () => Promise<void>;
-  broadcastPackagesChanged: () => void;
+  onSpacesDirty: () => Promise<SpaceInfo[]>;
   onProcessMountsUpdated: (
     pid: number,
     mounts: FsMountInfo[],
@@ -589,6 +584,40 @@ function applyPermissionUpdates(ctx: RpcHostContext, updates: PermissionCommitIn
   }
 }
 
+function mergeWebDevMounts(
+  ctx: RpcHostContext,
+  pid: number,
+  path: string,
+  bytes: Uint8Array,
+): Uint8Array {
+  if (
+    path.replace(/\/+$/, "") !== "/dev/mounts" ||
+    typeof ctx.webHostFiles.listMountsForPid !== "function"
+  ) {
+    return bytes;
+  }
+  const webMounts = ctx.webHostFiles.listMountsForPid(pid);
+  if (webMounts.length === 0) {
+    return bytes;
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)) as {
+      schemaVersion?: number;
+      mounts?: Array<Record<string, unknown>>;
+    };
+    const merged = {
+      schemaVersion: typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : 1,
+      mounts: [
+        ...(Array.isArray(parsed.mounts) ? parsed.mounts : []),
+        ...mountsToWire(webMounts),
+      ],
+    };
+    return new TextEncoder().encode(JSON.stringify(merged));
+  } catch {
+    return bytes;
+  }
+}
+
 function buildWebShellFsBridge(ctx: RpcHostContext, pid: number): WebShellFsBridge {
   const { bridge, nodeId } = ctx;
   return {
@@ -605,7 +634,7 @@ function buildWebShellFsBridge(ctx: RpcHostContext, pid: number): WebShellFsBrid
     },
     async read(path) {
       const res = await bridge.invoke("fs_read", { nodeId, pid, path });
-      return res.binary ?? new Uint8Array(0);
+      return mergeWebDevMounts(ctx, pid, path, res.binary ?? new Uint8Array(0));
     },
     async write(path, bytes) {
       await bridge.invoke("fs_write", { nodeId, pid, path }, bytes);
@@ -670,7 +699,6 @@ async function commitPackageApproval(args: {
     },
     { hostApprovalId: args.approvalId },
   )) as Record<string, unknown>;
-  args.ctx.broadcastPackagesChanged();
   const killedPids = Array.isArray(committed.killedPids) ? committed.killedPids.map(Number) : [];
   if (killedPids.length > 0) {
     await args.ctx.onProcessesKilled(killedPids);
@@ -778,15 +806,17 @@ export async function dispatchKernelRpc(
   }
   if (method === "fs.read") {
     const path = String(params.path ?? "/");
-    const bytes = ctx.webHostFiles.isWebPath(path)
-      ? await ctx.webHostFiles.read(pid, path)
-      : ((
-          await bridge.invoke("fs_read", {
-            nodeId,
-            pid,
-            path,
-          })
-        ).binary ?? new Uint8Array(0));
+    const rawBytes =
+      typeof ctx.webHostFiles.isWebPath === "function" && ctx.webHostFiles.isWebPath(path)
+        ? await ctx.webHostFiles.read(pid, path)
+        : ((
+            await bridge.invoke("fs_read", {
+              nodeId,
+              pid,
+              path,
+            })
+          ).binary ?? new Uint8Array(0));
+    const bytes = mergeWebDevMounts(ctx, pid, path, rawBytes);
     const enc = String(params.encoding ?? "utf8");
     if (enc === "bytes") return { bytes };
     if (enc === "base64") return { base64: bytesToBase64(bytes) };
@@ -998,10 +1028,6 @@ export async function dispatchKernelRpc(
       to: requireString(params, "to"),
     });
     return null;
-  }
-  if (method === "fs.mounts") {
-    const raw = (await bridge.invoke<FsMountInfo[]>("fs_list_mounts", { nodeId, pid })).result;
-    return mountsToWire([...raw, ...ctx.webHostFiles.listMountsForPid(pid)]);
   }
   if (method === "fs.watch") {
     return (
@@ -1279,25 +1305,7 @@ export async function dispatchKernelRpc(
     return null;
   }
 
-  // --- Spaces, Packages & Bindings ---
-  if (method === "spaces.list") {
-    return callKernelServiceJson(ctx, pid, "kernel.spaces.read@1", "list", {});
-  }
-  if (method === "pkg.listInstalled") {
-    requireAnyCapability(proc, [
-      "srv:connect:kernel.pkg.read@1",
-      "srv:connect:kernel.pkg.manage@1",
-      "srv:connect:kernel.wm@1",
-    ]);
-    const spaceHex = optionalTrimmedString(params.spaceHex);
-    return callKernelServiceJson(
-      ctx,
-      pid,
-      "kernel.pkg.read@1",
-      "listInstalled",
-      spaceHex ? { spaceHex } : {},
-    );
-  }
+  // --- Packages & Bindings ---
   if (method === "pkg.inspectSource") {
     requireAnyCapability(proc, [
       "srv:connect:kernel.pkg.read@1",
@@ -1353,7 +1361,6 @@ export async function dispatchKernelRpc(
     );
     const body = JSON.parse(resp.resultJson || "{}") as Record<string, unknown>;
     if (body.reapprovalRequired !== true) {
-      ctx.broadcastPackagesChanged();
       const killedPids = Array.isArray(body.killedPids) ? body.killedPids.map(Number) : [];
       if (killedPids.length > 0) await ctx.onProcessesKilled(killedPids);
       return { status: "updated", summary: body.summary, killedPids };
@@ -1383,7 +1390,6 @@ export async function dispatchKernelRpc(
       appId,
       ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
     })) as Record<string, unknown>;
-    ctx.broadcastPackagesChanged();
     const killedPids = Array.isArray(body.killedPids) ? body.killedPids.map(Number) : [];
     if (killedPids.length > 0) await ctx.onProcessesKilled(killedPids);
     return { removed: body.removed === true, killedPids };
@@ -1408,7 +1414,6 @@ export async function dispatchKernelRpc(
       ...(targetSourceSpaceHex ? { targetSourceSpaceHex } : {}),
       ...(targetUnitId ? { targetUnitId } : {}),
     });
-    ctx.broadcastPackagesChanged();
     return null;
   }
   if (method === "bindings.clear") {
@@ -1418,7 +1423,6 @@ export async function dispatchKernelRpc(
       matchKind: String(params.matchKind ?? ""),
       key: String(params.key ?? ""),
     });
-    ctx.broadcastPackagesChanged();
     return null;
   }
 
@@ -1629,7 +1633,7 @@ export async function dispatchKernelRpc(
       hostInviteBundleCache.delete(revokeCacheKey);
     }
     if (notifySpace) {
-      await ctx.broadcastSpacesChanged();
+      await ctx.onSpacesDirty();
     }
     return committed;
   }
@@ -2261,108 +2265,6 @@ export async function dispatchKernelRpc(
       surfacePrefs: saved.surfacePrefs,
       network: saved.network,
     };
-  }
-  if (method === "host.getNodeStatus") {
-    requireCapability(proc, "srv:connect:kernel.host.node@1");
-    let status = ctx.getNodeStatus();
-    try {
-      status = (await bridge.invoke<NodeStatus>("node_status", { nodeId })).result;
-    } catch {
-      // Fall back to cached node status snapshot if live query fails.
-    }
-    const ws = ctx.getWorkspace();
-    const activeAcct = ws?.accounts.find((a) => a.accountId === ws.activeAccountId) ?? null;
-    let devices: DeviceInfo[] = [];
-    let pendingPairingsCount = 0;
-    let progressList: DomainSyncProgressInfo[] = [];
-    try {
-      devices = (await bridge.invoke<DeviceInfo[]>("list_devices", { nodeId })).result;
-    } catch {
-      devices = [];
-    }
-    try {
-      const pairings = (
-        await bridge.invoke<Array<{ state: { kind: string } }>>("list_pairings", { nodeId })
-      ).result;
-      pendingPairingsCount = pairings.filter((p) => p.state.kind === "verified").length;
-    } catch {
-      pendingPairingsCount = 0;
-    }
-    try {
-      progressList = (
-        await bridge.invoke<DomainSyncProgressInfo[]>("list_domain_sync_progress", { nodeId })
-      ).result;
-    } catch {
-      progressList = [];
-    }
-    const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
-    const connectedPeers = status?.connectedPeers ?? 0;
-    const knownPeers = status?.knownPeers ?? 0;
-    const hasReachableAddr = (status?.addrs.length ?? 0) > 0;
-    const online = !browserOffline && (connectedPeers > 0 || hasReachableAddr);
-    const syncing =
-      !browserOffline &&
-      progressList.some(
-        (p) =>
-          p.phase === "syncingMetadata" ||
-          p.phase === "syncingBodies" ||
-          p.phase === "connecting",
-      );
-    const connectivityState = browserOffline
-      ? "offline"
-      : connectedPeers > 0
-        ? "reachable"
-        : hasReachableAddr || knownPeers > 0
-          ? "known"
-          : "unknown";
-    let storagePersistence: "granted" | "denied" | "unsupported" = "granted";
-    if (bridge.kind === "web") {
-      try {
-        if (typeof navigator !== "undefined" && navigator.storage?.persisted) {
-          const persisted = await navigator.storage.persisted();
-          storagePersistence = persisted ? "granted" : "denied";
-        } else {
-          storagePersistence = "unsupported";
-        }
-      } catch {
-        storagePersistence = "unsupported";
-      }
-    }
-    return {
-      accountLabel: activeAcct?.label ?? null,
-      userHex: status?.identity.kind === "unlocked" ? status.identity.userHex : null,
-      localAccountCount: ws?.accounts.length ?? 1,
-      online,
-      syncing,
-      connectivityState,
-      connectedPeers,
-      knownPeers,
-      syncProgress: progressList,
-      dataDir: ctx.rootDir,
-      deviceHex: status?.identity.kind === "unlocked" ? status.identity.deviceHex : null,
-      endpointHex: status?.endpointHex ?? null,
-      addrs: status?.addrs ?? [],
-      devices: devices.map((d) => ({
-        deviceHex: d.deviceHex,
-        isLocal: d.isLocal,
-        status:
-          d.status === "managementHost"
-            ? "management_host"
-            : d.status === "retired"
-              ? "retired"
-              : "active",
-      })),
-      pendingPairingsCount,
-      keySecurityTier: status?.keySecurityTier,
-      hasSealedRoot: status?.hasSealedRoot ?? false,
-      recoveryBackupExportedAtMs: status?.recoveryBackupExportedAtMs ?? null,
-      canAssistOfflineSync: status?.canAssistOfflineSync ?? false,
-      storagePersistence,
-    };
-  }
-  if (method === "host.getStorageOverview") {
-    requireCapability(proc, "srv:connect:kernel.host.node@1");
-    return (await bridge.invoke<StorageOverview>("storage_overview", { nodeId })).result;
   }
   if (method === "host.setStorageQuota") {
     requireCapability(proc, "srv:connect:kernel.host.storage@1");

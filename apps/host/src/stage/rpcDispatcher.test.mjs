@@ -92,7 +92,6 @@ test("cancelling members.revokeGrant preserves the cached invite bundle so showI
         memberCount: 2,
       },
     ],
-    getNodeStatus: () => null,
     getProcessSummary: (pid) => ({
       pid,
       appId: "sys.members",
@@ -105,8 +104,7 @@ test("cancelling members.revokeGrant preserves the cached invite bundle so showI
     }),
     buildSessionMetaForPid: () => null,
     pushEventToPid: () => {},
-    broadcastSpacesChanged: async () => {},
-    broadcastPackagesChanged: () => {},
+    onSpacesDirty: async () => [],
     onProcessMountsUpdated: () => {},
     onProcessesKilled: async () => {},
     onChildOpened: async () => {},
@@ -193,7 +191,6 @@ test("sys.open external URL confirmation resolves localized app display name for
     getEffectiveUiScale: () => 1,
     updatePreferences: async (p) => p,
     getSpaces: () => [],
-    getNodeStatus: () => null,
     getProcessSummary: (pid) => ({
       pid,
       appId: "sys.chat",
@@ -203,8 +200,7 @@ test("sys.open external URL confirmation resolves localized app display name for
     }),
     buildSessionMetaForPid: () => null,
     pushEventToPid: () => {},
-    broadcastSpacesChanged: async () => {},
-    broadcastPackagesChanged: () => {},
+    onSpacesDirty: async () => [],
     onProcessMountsUpdated: () => {},
     onProcessesKilled: async () => {},
     onChildOpened: async () => {},
@@ -223,4 +219,79 @@ test("sys.open external URL confirmation resolves localized app display name for
   const res = await dispatchKernelRpc(ctx, 7, "sys.open", { url: "https://example.com" });
   assert.deepEqual(res, { status: "cancelled" });
   assert.equal(capturedAppName, "聊天");
+});
+
+test("fs.read /dev/mounts appends webHostFiles mounts to the kernel mount table", async () => {
+  const kernelDoc = JSON.stringify({
+    schemaVersion: 1,
+    mounts: [{ mountPoint: "/dev", writable: false, readonly: true, source: "dev" }],
+  });
+  const ctx = {
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        assert.equal(cmd, "fs_read");
+        assert.equal(args.path, "/dev/mounts");
+        return { result: null, binary: new TextEncoder().encode(kernelDoc) };
+      },
+    },
+    nodeId: 1,
+    rootDir: "/tmp",
+    getWorkbenchPid: () => 1,
+    getWorkspace: () => null,
+    getPreferences: () => ({
+      locale: "enUs",
+      themeMode: "system",
+      uiScaleMode: "auto",
+      uiScalePct: 100,
+      surfacePrefs: {},
+      network: {
+        useOfficialRelays: true,
+        customRelayUrls: [],
+        enableLanDiscovery: true,
+        assistOfflineSync: false,
+        offlineSyncCacheMb: 128,
+      },
+    }),
+    getTokens: () => ({}),
+    getIsDark: () => false,
+    getAppEnv: () => ({}),
+    getEffectiveUiScale: () => 1,
+    updatePreferences: async (p) => p,
+    getSpaces: () => [],
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.files",
+      name: { en: "Files" },
+      capabilities: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+    buildSessionMetaForPid: () => null,
+    pushEventToPid: () => {},
+    onSpacesDirty: async () => [],
+    onProcessMountsUpdated: () => {},
+    onProcessesKilled: async () => {},
+    onChildOpened: async () => {},
+    uiModals: {},
+    webShell: {},
+    webHttpProxy: {},
+    webAudio: {},
+    webHostFiles: {
+      isWebPath: () => false,
+      listMountsForPid: (pid) =>
+        pid === 9
+          ? [{ mountPoint: "/open/web-h1", readonly: true, source: "web-file:report.pdf" }]
+          : [],
+    },
+  };
+
+  const res = await dispatchKernelRpc(ctx, 9, "fs.read", { path: "/dev/mounts", encoding: "utf8" });
+  const parsed = JSON.parse(res.text);
+  assert.equal(parsed.schemaVersion, 1);
+  assert.equal(parsed.mounts.length, 2);
+  assert.equal(parsed.mounts[0].mountPoint, "/dev");
+  assert.equal(parsed.mounts[1].mountPoint, "/open/web-h1");
+  assert.equal(parsed.mounts[1].writable, false);
+  assert.equal(parsed.mounts[1].readonly, true);
+  assert.equal(parsed.mounts[1].source, "web-file:report.pdf");
 });

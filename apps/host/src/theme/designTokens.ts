@@ -233,14 +233,14 @@ export interface HostAppEnvOptions {
   surfacePrefs: Record<string, string>;
   hostAssets: Record<string, HostAssetInfo>;
   userHex: string | null;
+  personalSpaceHex: string;
   activeSpace: SpaceInfo | null;
-  availableSpaces: SpaceInfo[];
+  storagePersistence: "granted" | "denied" | "unsupported";
 }
 
 export function buildHostAppEnv(options: HostAppEnvOptions): Record<string, unknown> {
   const coarse = detectCoarsePointer();
   const compactHost = options.viewportWidth < 640;
-  const personalSpace = options.availableSpaces.find((s) => s.isPersonal);
   const encodeSpace = (s: SpaceInfo) => ({
     spaceHex: s.spaceHex,
     name: s.name,
@@ -273,7 +273,7 @@ export function buildHostAppEnv(options: HostAppEnvOptions): Record<string, unkn
     hostAssets: encodedAssets,
     viewportWidth: Math.round(options.viewportWidth),
     viewportHeight: Math.round(options.viewportHeight),
-    personalSpaceHex: personalSpace?.spaceHex ?? "",
+    personalSpaceHex: options.personalSpaceHex,
     spaceHex: options.activeSpace?.spaceHex ?? "",
     spaceName: options.activeSpace?.name ?? "",
     spaceRole: options.activeSpace?.role ?? "Viewer",
@@ -281,8 +281,6 @@ export function buildHostAppEnv(options: HostAppEnvOptions): Record<string, unkn
     isPersonalSpace: options.activeSpace?.isPersonal ?? false,
     userHex: options.userHex,
     activeSpace: options.activeSpace ? encodeSpace(options.activeSpace) : null,
-    availableSpaces: options.availableSpaces
-      .filter((s) => !s.isPersonal)
-      .map(encodeSpace),
+    storagePersistence: options.storagePersistence,
   };
 }

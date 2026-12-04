@@ -787,7 +787,11 @@ export function buildIsolatedWorkerPreludeJs(): string {
         readSafeImage: (path, bounds) => call('media.readSafeImage', Object.assign({ path }, bounds ? { bounds } : {})),
       }),
       spaces: Object.freeze({
-        list: () => call('spaces.list', {}),
+        list: async () => {
+          const res = await call('fs.read', { path: '/sys/spaces', encoding: 'utf8' });
+          const parsed = JSON.parse(res && typeof res.text === 'string' ? res.text : '{}');
+          return Array.isArray(parsed.spaces) ? parsed.spaces : [];
+        },
       }),
       permissions: Object.freeze({
         query: (target) => call('permissions.query', { target }),

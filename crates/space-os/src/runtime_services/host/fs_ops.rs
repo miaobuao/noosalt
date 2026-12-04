@@ -5,9 +5,7 @@ use space_fs::{
     FsBackend, FsHandleMeta, FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsPath, HandleId,
 };
 
-use super::mappers::{
-    from_model_write_policy, map_fs_kind, map_fs_write_policy, map_log_event, map_mounts,
-};
+use super::mappers::{from_model_write_policy, map_fs_kind, map_fs_write_policy, map_log_event};
 use super::{
     get_node_fs, get_node_fs_watches, get_node_staged_spaces, get_node_streaming, parse_id_hex,
     run_on_runtime,
@@ -558,21 +556,6 @@ pub async fn fs_merge_write(
             .merge_write(&fs_path, &parent_version_hexes, &data)
             .await
             .map_err(|e| ClientError::from_fs("fs merge write", &e))
-    })
-    .await
-}
-
-pub async fn fs_list_mounts(node_id: u64, pid: u64) -> Result<Vec<FsMountInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_fs(node_id)?;
-        let proc_ref = pm
-            .process(pid)
-            .map_err(|e| ClientError::from_fs("fs mounts pid", &e))?;
-        let mounts = proc_ref
-            .namespace
-            .mounts()
-            .map_err(|e| ClientError::from_fs("fs mounts", &e))?;
-        Ok(map_mounts(mounts))
     })
     .await
 }

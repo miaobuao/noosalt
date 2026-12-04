@@ -54,13 +54,12 @@ pub use apps::{
 };
 pub use fs_ops::{
     fs_abort_write, fs_append_log, fs_begin_write, fs_close, fs_commit_write, fs_create_log,
-    fs_file_history, fs_handle_meta, fs_list_mounts, fs_merge_write, fs_mkdir, fs_mutate_log,
-    fs_open, fs_read, fs_read_log, fs_read_range, fs_read_tips, fs_read_version, fs_readdir,
-    fs_remove, fs_rename, fs_stat, fs_unwatch, fs_watch, fs_write, fs_write_cas, fs_write_chunk,
-    fs_write_with_policy, host_asset_get_meta, host_asset_read_range, host_space_fs_append_log,
-    host_space_fs_create_log, host_space_fs_mkdir, host_space_fs_mutate_log, host_space_fs_read,
-    host_space_fs_read_log, host_space_fs_readdir, host_space_fs_remove, host_space_fs_stat,
-    host_space_fs_write,
+    fs_file_history, fs_handle_meta, fs_merge_write, fs_mkdir, fs_mutate_log, fs_open, fs_read,
+    fs_read_log, fs_read_range, fs_read_tips, fs_read_version, fs_readdir, fs_remove, fs_rename,
+    fs_stat, fs_unwatch, fs_watch, fs_write, fs_write_cas, fs_write_chunk, fs_write_with_policy,
+    host_asset_get_meta, host_asset_read_range, host_space_fs_append_log, host_space_fs_create_log,
+    host_space_fs_mkdir, host_space_fs_mutate_log, host_space_fs_read, host_space_fs_read_log,
+    host_space_fs_readdir, host_space_fs_remove, host_space_fs_stat, host_space_fs_write,
 };
 pub use identity::{
     approve_pairing, create_node_identity, create_pairing_offer, create_recovery_assist_bundle,
@@ -341,6 +340,15 @@ pub(crate) async fn reconcile_network_for_root(
         pm.notify_sys_topic(SysWatchTopic::Spaces);
     }
     Ok(())
+}
+
+pub(crate) fn notify_node_sys_topic(node_id: u64, topic: SysWatchTopic) {
+    let Ok(guard) = nodes_map().lock() else {
+        return;
+    };
+    if let Some(entry) = guard.get(&node_id) {
+        entry.fs_apps.notify_sys_topic(topic);
+    }
 }
 
 pub(crate) fn notify_root_sys_topic(root_key: &str, topic: SysWatchTopic) {

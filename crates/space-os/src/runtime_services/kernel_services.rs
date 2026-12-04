@@ -24,14 +24,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::accounts::now_epoch_ms;
 use super::bindings::{BindingMatchKind, BindingScope};
 use super::error::{ClientError, ClientErrorCode};
+use super::host::get_node_service_bus;
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::get_node_shell_state;
-use super::host::{StagedSpaceRegistry, build_space_info, get_node_service_bus, is_space_visible};
 use super::host_assets;
 use super::manifest::KernelContract;
 use super::media::{self, SafeImageBounds};
 use super::model::{
-    BinaryAttachment, HostAssetInfo, MemberRole, PendingHostApprovalPrompt, ServiceCallResponse,
+    BinaryAttachment, HostAssetInfo, PendingHostApprovalPrompt, ServiceCallResponse,
     SpaceBindingInfo, SpaceMountBindingInput,
 };
 use super::package::{PackageSummary, UpdateIfNotExpandedOutcome};
@@ -949,14 +949,6 @@ pub(crate) async fn handle_pkg_call(
         .map_err(|e| ClientError::from_fs("pkg process", &e))?;
 
     match method {
-        "listInstalled" => {
-            let _: EmptyParams = decode_params(params_json)?;
-            let list = pm
-                .list_installed_packages_for_pid(conn.pid)
-                .await
-                .map_err(|e| ClientError::from_fs("pkg listInstalled", &e))?;
-            ok_typed(&list)
-        }
         "inspectSource" => {
             let p: SourcePackageParams = decode_params(params_json)?;
             let src_space = p.source_space_hex.map(|s| s.to_string());
@@ -1141,6 +1133,7 @@ pub(crate) async fn handle_pkg_call(
             )
             .await
             .map_err(|e| ClientError::from_fs("bindings set", &e))?;
+            pm.notify_sys_topic(crate::runtime_services::sys_views::SysWatchTopic::Packages);
             ok_typed(&())
         }
         "bindingsClear" => {
@@ -1148,6 +1141,7 @@ pub(crate) async fn handle_pkg_call(
             pm.clear_binding_for_pid(conn.pid, p.scope, p.match_kind, &p.key)
                 .await
                 .map_err(|e| ClientError::from_fs("bindings clear", &e))?;
+            pm.notify_sys_topic(crate::runtime_services::sys_views::SysWatchTopic::Packages);
             ok_typed(&())
         }
         other => Err(ClientError::not_found(format!(
@@ -1330,7 +1324,7 @@ pub(crate) async fn handle_host_assets_call(
 }
 
 // =============================================================================
-// `kernel.portal.security.{space,account}@1`, `kernel.spaces.read@1`, `kernel.wm@1`
+// `kernel.portal.security.{space,account}@1`, `kernel.wm@1`
 // =============================================================================
 
 #[derive(Deserialize)]
@@ -1390,87 +1384,6 @@ pub(crate) async fn handle_portal_security_call(
         binary: None,
         pending_approval: Some(prompt),
     })
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SpaceSummaryWire {
-    space_hex: String,
-    domain_hex: String,
-    root_resource_hex: String,
-    owner_hex: String,
-    role: Option<&'static str>,
-    can_write: bool,
-    is_personal: bool,
-    crypto_ready: bool,
-    member_count: u64,
-}
-
-/// Handles calls to `kernel.spaces.read@1`.
-pub(crate) async fn handle_spaces_read_call(
-    fabric: &Arc<dyn FabricDataPlane>,
-    staged_spaces: &StagedSpaceRegistry,
-    pm: &Arc<ProcessManager>,
-    conn: &ServiceConnectionRecord,
-    method: &str,
-    params_json: &str,
-) -> Result<ServiceCallResponse, ClientError> {
-    if method != "list" {
-        return Err(ClientError::not_found(format!(
-            "unknown kernel.spaces.read@1 method '{method}'"
-        )));
-    }
-    let _: EmptyParams = decode_params(params_json)?;
-    let proc_ref = pm
-        .process(conn.pid)
-        .map_err(|e| ClientError::from_fs("spaces.read process", &e))?;
-    if !proc_ref.has_kernel_contract(KernelContract::SpacesRead) {
-        return Err(ClientError::new(
-            ClientErrorCode::PermissionDenied,
-            "process lacks kernel.spaces.read@1 capability",
-        ));
-    }
-    let local_user = fabric
-        .local_user()
-        .await
-        .map_err(|e| ClientError::from_fabric("spaces.read user", &e))?;
-    let domains = fabric
-        .list_domains()
-        .await
-        .map_err(|e| ClientError::from_fabric("spaces.read list", &e))?;
-    let mut out = Vec::new();
-    for domain in domains {
-        let Ok(Some(info)) = fabric.domain_info(domain).await else {
-            continue;
-        };
-        if !is_space_visible(Some(local_user), staged_spaces, &info) {
-            continue;
-        }
-        let sp = build_space_info(Some(local_user), info);
-        let role = sp.role.map(|r| match r {
-            MemberRole::Owner => "Owner",
-            MemberRole::Manager => "Manager",
-            MemberRole::Editor => "Editor",
-            MemberRole::Viewer => "Viewer",
-        });
-        let can_write = matches!(
-            sp.role,
-            Some(MemberRole::Owner | MemberRole::Manager | MemberRole::Editor)
-        );
-        out.push(SpaceSummaryWire {
-            space_hex: sp.space_hex,
-            domain_hex: sp.domain_hex,
-            root_resource_hex: sp.root_resource_hex,
-            owner_hex: sp.owner_hex,
-            role,
-            can_write,
-            is_personal: sp.is_personal,
-            crypto_ready: sp.crypto_ready,
-            member_count: sp.member_count,
-        });
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.is_personal));
-    ok_typed(&out)
 }
 
 #[derive(Deserialize)]
@@ -1695,9 +1608,12 @@ mod tests {
                 .expect("manifest");
         }
 
-        let pm = Arc::new(ProcessManager::with_sys_tree(
-            Arc::clone(&facade) as Arc<dyn FabricDataPlane>,
+        let pm = Arc::new(ProcessManager::with_runtime(
+            Arc::clone(&facade),
             Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
+            Arc::new(crate::runtime_services::host::StagedSpaceRegistry::default()),
+            None,
+            "/tmp/kernel-services-test".to_owned(),
         ));
         let wm = pm
             .spawn_workbench(TargetKind::SessionGraphical)
@@ -2031,19 +1947,15 @@ mod tests {
         .await
         .expect("clear");
 
-        let staged_spaces = StagedSpaceRegistry::default();
-        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-        let spaces_conn = ServiceConnectionRecord {
-            connection_id: "srv-spaces".to_owned(),
-            pid: gov_pid,
-            endpoint: ServiceEndpoint::Kernel(ServiceKind::Spaces),
-        };
-        let spaces_resp =
-            handle_spaces_read_call(&data_plane, &staged_spaces, &pm, &spaces_conn, "list", "{}")
-                .await
-                .expect("spaces.read list");
-        let spaces_json: Value = serde_json::from_str(&spaces_resp.result_json).expect("json");
-        let arr = spaces_json.as_array().expect("spaces array");
+        let gov_proc = pm.process(gov_pid).expect("gov");
+        let spaces_bytes = gov_proc
+            .namespace
+            .read(&FsPath::parse("/sys/spaces").expect("path"))
+            .await
+            .expect("gov process reads /sys/spaces");
+        let spaces_doc: Value = serde_json::from_slice(&spaces_bytes).expect("json");
+        assert_eq!(spaces_doc["schemaVersion"], 1);
+        let arr = spaces_doc["spaces"].as_array().expect("spaces array");
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["isPersonal"], true);
         assert_eq!(arr[0]["role"], "Owner");
@@ -2054,21 +1966,11 @@ mod tests {
         assert!(arr[1].get("name").is_none());
         assert!(arr[1].get("iconDataUrl").is_none());
 
-        let wild_spaces_conn = ServiceConnectionRecord {
-            connection_id: "srv-spaces-wild".to_owned(),
-            pid: wild_pid,
-            endpoint: ServiceEndpoint::Kernel(ServiceKind::Spaces),
-        };
-        let wild_spaces_err = handle_spaces_read_call(
-            &data_plane,
-            &staged_spaces,
-            &pm,
-            &wild_spaces_conn,
-            "list",
-            "{}",
-        )
-        .await
-        .expect_err("wildcard caller must not read spaces");
-        assert_eq!(wild_spaces_err.code, ClientErrorCode::PermissionDenied);
+        let wild_spaces_err = wild_proc
+            .namespace
+            .read(&FsPath::parse("/sys/spaces").expect("path"))
+            .await
+            .expect_err("wildcard caller must not see /sys/spaces");
+        assert_eq!(wild_spaces_err, space_fs::FsError::NotFound);
     }
 }

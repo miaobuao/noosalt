@@ -261,9 +261,6 @@ impl ServiceBusState {
                                 || proc_ref.has_kernel_contract(KernelContract::PkgManage)
                                 || proc_ref.has_kernel_contract(KernelContract::Wm)
                         }
-                        ServiceKind::Spaces => {
-                            proc_ref.has_kernel_contract(KernelContract::SpacesRead)
-                        }
                         ServiceKind::HostAssets => {
                             proc_ref.has_kernel_contract(KernelContract::HostAssetsRead)
                                 || proc_ref.has_kernel_contract(KernelContract::HostAssetsWrite)

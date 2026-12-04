@@ -1259,12 +1259,28 @@ test("stageAttachNonce posts upward MessageChannel to window.parent and wires co
   });
   assert.deepEqual(await snapP, { wmSeq: 3, instances: [] });
 
-  const listP = stageApi.pkg.listInstalled({ spaceHex: "aa".repeat(32) });
+  const spaceA = "aa".repeat(32);
+  const spaceB = "bb".repeat(32);
+  const listP = stageApi.pkg.listInstalled({ spaceHex: spaceA });
   await Promise.resolve();
-  assert.equal(port1.sent[1].payload.method, "pkg.listInstalled");
-  assert.deepEqual(port1.sent[1].payload.params, { spaceHex: "aa".repeat(32) });
-  port1.respond({ id: port1.sent[1].payload.id, ok: true, result: [] });
-  assert.deepEqual(await listP, []);
+  assert.equal(port1.sent[1].payload.method, "fs.read");
+  assert.deepEqual(port1.sent[1].payload.params, { path: "/sys/packages", encoding: "utf8" });
+  port1.respond({
+    id: port1.sent[1].payload.id,
+    ok: true,
+    result: {
+      text: JSON.stringify({
+        schemaVersion: 1,
+        packages: [
+          { appId: "org.a.one", sourceSpaceHex: spaceA, name: { en: "A" }, requestedCapabilities: [] },
+          { appId: "org.b.two", sourceSpaceHex: spaceB, name: { en: "B" }, requestedCapabilities: [] },
+        ],
+      }),
+    },
+  });
+  const filteredPkgs = await listP;
+  assert.equal(filteredPkgs.length, 1);
+  assert.equal(filteredPkgs[0].appId, "org.a.one");
 
   // Nav back & host action
   let backed = false;
@@ -2038,35 +2054,71 @@ test("spaces.list refreshes fs.mounts so Spaces created after boot resolve userl
   });
   await harness.api.ready();
 
+  let currentSpaceName = "Design Studio";
+  const watchIdsByPath = new Map();
+  const unwatchedIds = [];
+  let nextWatchSeq = 1;
+
   const origPost = port.postMessage.bind(port);
   port.postMessage = (payload, transfers) => {
     origPost(payload, transfers);
     queueMicrotask(() => {
-      if (payload.method === "spaces.list") {
-        port.respond({
-          id: payload.id,
-          ok: true,
-          result: [
-            { spaceHex: personalHex, role: "Owner", canWrite: true, isPersonal: true, memberCount: 1, syncState: "synced" },
-            { spaceHex: newSpaceHex, role: "Owner", canWrite: true, isPersonal: false, memberCount: 1, syncState: "synced" },
-          ],
-        });
-      } else if (payload.method === "fs.mounts") {
-        port.respond({
-          id: payload.id,
-          ok: true,
-          result: [
-            { mountPoint: `/spaces/${personalHex}/.meta`, writable: true },
-            { mountPoint: `/spaces/${newSpaceHex}/.meta`, writable: true },
-          ],
-        });
-      } else if (payload.method === "fs.read") {
-        if (payload.params.path === `/spaces/${newSpaceHex}/.meta/space/info.json`) {
-          const text = JSON.stringify({ schema_version: 1, name: "Design Studio" });
+      if (payload.method === "fs.read") {
+        if (payload.params.path === "/sys/spaces") {
+          const text = JSON.stringify({
+            schemaVersion: 1,
+            spaces: [
+              {
+                spaceHex: personalHex,
+                domainHex: personalHex,
+                rootResourceHex: personalHex,
+                ownerHex: personalHex,
+                role: "Owner",
+                canWrite: true,
+                isPersonal: true,
+                cryptoReady: true,
+                memberCount: 1,
+                syncState: "synced",
+                syncProgress: null,
+              },
+              {
+                spaceHex: newSpaceHex,
+                domainHex: newSpaceHex,
+                rootResourceHex: newSpaceHex,
+                ownerHex: personalHex,
+                role: "Owner",
+                canWrite: true,
+                isPersonal: false,
+                cryptoReady: true,
+                memberCount: 1,
+                syncState: "synced",
+                syncProgress: null,
+              },
+            ],
+          });
+          port.respond({ id: payload.id, ok: true, result: { text } });
+        } else if (payload.params.path === "/dev/mounts") {
+          const text = JSON.stringify({
+            schemaVersion: 1,
+            mounts: [
+              { mountPoint: `/spaces/${personalHex}/.meta`, writable: true, readonly: false, source: "space" },
+              { mountPoint: `/spaces/${newSpaceHex}/.meta`, writable: true, readonly: false, source: "space" },
+            ],
+          });
+          port.respond({ id: payload.id, ok: true, result: { text } });
+        } else if (payload.params.path === `/spaces/${newSpaceHex}/.meta/space/info.json`) {
+          const text = JSON.stringify({ schema_version: 1, name: currentSpaceName });
           port.respond({ id: payload.id, ok: true, result: { text } });
         } else {
           port.respond({ id: payload.id, ok: false, error: { code: "NotFound", message: "missing" } });
         }
+      } else if (payload.method === "fs.watch") {
+        const watchId = `w-${nextWatchSeq++}`;
+        watchIdsByPath.set(payload.params.path, watchId);
+        port.respond({ id: payload.id, ok: true, result: { watchId, path: payload.params.path } });
+      } else if (payload.method === "fs.unwatch") {
+        unwatchedIds.push(payload.params.watchId);
+        port.respond({ id: payload.id, ok: true, result: true });
       }
     });
   };
@@ -2075,4 +2127,41 @@ test("spaces.list refreshes fs.mounts so Spaces created after boot resolve userl
   assert.equal(spaces.length, 2);
   assert.equal(spaces[0].name, "Personal");
   assert.equal(spaces[1].name, "Design Studio");
+
+  // Verify spaces.subscribe and onPackagesChange are driven purely via 9P fs.watch
+  const spaceUpdates = [];
+  const offSpaces = harness.api.spaces.subscribe((list) => spaceUpdates.push(list));
+  const pkgUpdates = [];
+  const offPkgs = harness.api.onPackagesChange((ev) => pkgUpdates.push(ev));
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.ok(watchIdsByPath.has("/sys/spaces"));
+  assert.ok(watchIdsByPath.has("/sys/packages"));
+
+  // Trigger a /sys/spaces update and verify refreshed userland name delivery
+  currentSpaceName = "Renamed Studio";
+  port.respond({
+    event: "fs-watch",
+    watchId: watchIdsByPath.get("/sys/spaces"),
+    path: "/sys/spaces",
+    lagged: false,
+  });
+  port.respond({
+    event: "fs-watch",
+    watchId: watchIdsByPath.get("/sys/packages"),
+    path: "/sys/packages",
+    lagged: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(spaceUpdates.length, 1);
+  assert.equal(spaceUpdates[0][1].name, "Renamed Studio");
+  assert.equal(pkgUpdates.length, 1);
+  assert.equal(pkgUpdates[0].event, "packages-changed");
+  assert.equal(pkgUpdates[0].seq, 1);
+
+  offSpaces();
+  offPkgs();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(unwatchedIds.includes(watchIdsByPath.get("/sys/spaces")));
+  assert.ok(unwatchedIds.includes(watchIdsByPath.get("/sys/packages")));
 });

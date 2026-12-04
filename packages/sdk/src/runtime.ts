@@ -6,6 +6,7 @@ import type {
   CompositorFrameAck,
   CompositorFrameCommit,
   CompositorViewportInfo,
+  DevMountsDoc,
   DomainsServiceConnection,
   GlobalShortcutSpec,
   HostSecurityAction,
@@ -24,6 +25,7 @@ import type {
   SpaceKernelErrorCode,
   SpaceKernelServiceConnection,
   OpenTarget,
+  PackageSummary,
   PackagesChangeEvent,
   PartialSessionMeta,
   PermissionResult,
@@ -56,6 +58,8 @@ import type {
   StreamEvent,
   StreamServiceConnection,
   SubjectPermissions,
+  SysPackagesDoc,
+  SysSpacesDoc,
   FsBeginWriteOptions,
   FsCopyStreamOptions,
   FsCopyStreamResult,
@@ -569,10 +573,20 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
   const fsWatchListeners = new Map<string, { path: string; fn: (ev: FsWatchEvent) => void }>();
   const openTargetListeners = new Set<(target: OpenTarget) => void>();
   const packagesChangeListeners = new Set<(ev: PackagesChangeEvent) => void>();
+  let packagesWatchStop: (() => Promise<void>) | null = null;
+  let packagesWatchStarting = false;
+  let packagesChangeSeq = 0;
   const wmEventListeners = new Set<(ev: WmEvent) => void>();
   const wmInstanceListeners = new Set<(ev: InstanceWmEvent) => void>();
   const compositorListeners = new Set<(ev: CompositorEvent) => void>();
   const spacesListeners = new Set<(spaces: SpaceStatusSummary[]) => void>();
+  let spacesSysWatchStop: (() => Promise<void>) | null = null;
+  let spacesWatchStarting = false;
+  let spacesRefreshInFlight = false;
+  let spacesRefreshQueued = false;
+  const spacesMetaWatchStops = new Map<string, () => Promise<void>>();
+  const spacesMetaWatchPending = new Set<string>();
+  let desiredSpacesMetaHexes = new Set<string>();
   const navBackListeners = new Set<() => void>();
   const mediaCaptureLevelListeners = new Set<(ev: MediaCaptureLevelEvent) => void>();
   let nextStreamSeq = 1;
@@ -1048,13 +1062,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       if (tgt) notifySet(openTargetListeners, tgt);
       return true;
     }
-    if (msg.event === "packages-changed") {
-      notifySet(packagesChangeListeners, {
-        event: "packages-changed",
-        seq: typeof msg.seq === "number" ? msg.seq : 0,
-      });
-      return true;
-    }
     if (msg.event === "wm-event") {
       const ev = parseWmEvent(msg.payload ?? msg);
       if (ev) {
@@ -1074,21 +1081,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       if (typeof payload.kind === "string") {
         notifySet(compositorListeners, payload as unknown as CompositorEvent);
       }
-      return true;
-    }
-    if (msg.event === "spaces-changed") {
-      const list = Array.isArray(msg.spaces)
-        ? (msg.spaces as Array<Omit<SpaceStatusSummary, "name"> & { name?: string }>).map(
-            (item) => ({
-              ...item,
-              name:
-                typeof item.name === "string" && item.name.trim().length > 0
-                  ? item.name.trim()
-                  : resolveSpaceDisplayName(item.spaceHex, Boolean(item.isPersonal), null),
-            }),
-          )
-        : [];
-      notifySet(spacesListeners, list);
       return true;
     }
     if (msg.event === "nav-back") {
@@ -1973,6 +1965,182 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     } as SpaceKernelServiceConnection;
   }
 
+  const MAX_AUTO_SPACE_META_WATCHES = 32;
+
+  function canReadPathWithMounts(mounts: readonly FsMountInfo[], targetPath: string): boolean {
+    return mounts.some((m) => {
+      const mp = m.mountPoint.replace(/\/+$/, "") || "/";
+      return mp === "/" || targetPath === mp || targetPath.startsWith(`${mp}/`);
+    });
+  }
+
+  function ensurePackagesWatch(): void {
+    if (packagesWatchStop || packagesWatchStarting || packagesChangeListeners.size === 0) {
+      return;
+    }
+    packagesWatchStarting = true;
+    void api.fs
+      .watch("/sys/packages", () => {
+        packagesChangeSeq += 1;
+        notifySet(packagesChangeListeners, {
+          event: "packages-changed",
+          seq: packagesChangeSeq,
+        });
+      })
+      .then((stop) => {
+        packagesWatchStarting = false;
+        if (packagesChangeListeners.size === 0) {
+          void stop().catch(() => {});
+          return;
+        }
+        packagesWatchStop = stop;
+      })
+      .catch(() => {
+        packagesWatchStarting = false;
+      });
+  }
+
+  function stopPackagesWatch(): void {
+    const stop = packagesWatchStop;
+    packagesWatchStop = null;
+    if (stop) {
+      void stop().catch(() => {});
+    }
+  }
+
+  function triggerSpacesRefresh(): void {
+    if (spacesListeners.size === 0) return;
+    if (spacesRefreshInFlight) {
+      spacesRefreshQueued = true;
+      return;
+    }
+    spacesRefreshInFlight = true;
+    void (async () => {
+      try {
+        do {
+          spacesRefreshQueued = false;
+          if (spacesListeners.size === 0) break;
+          const list = await api.spaces.list();
+          if (spacesListeners.size === 0) break;
+          notifySet(spacesListeners, list);
+        } while (spacesRefreshQueued && spacesListeners.size > 0);
+      } catch {
+        // Keep active watches running; transient read failures recover on next change.
+      } finally {
+        spacesRefreshInFlight = false;
+      }
+    })();
+  }
+
+  function syncSpacesMetaWatches(spaceHexes: readonly string[], mounts: readonly FsMountInfo[]): void {
+    if (spacesListeners.size === 0) return;
+    const desired = new Set<string>();
+    for (const rawHex of spaceHexes) {
+      if (desired.size >= MAX_AUTO_SPACE_META_WATCHES) break;
+      const hex = rawHex.trim().toLowerCase();
+      if (!hex) continue;
+      if (canReadPathWithMounts(mounts, spaceInfoPath(hex))) {
+        desired.add(hex);
+      }
+    }
+    desiredSpacesMetaHexes = desired;
+    for (const [hex, stop] of Array.from(spacesMetaWatchStops.entries())) {
+      if (!desired.has(hex)) {
+        spacesMetaWatchStops.delete(hex);
+        void stop().catch(() => {});
+      }
+    }
+    for (const hex of desired) {
+      if (spacesMetaWatchStops.has(hex) || spacesMetaWatchPending.has(hex)) continue;
+      spacesMetaWatchPending.add(hex);
+      const spaceMetaDir = `/spaces/${hex}/.meta/space`;
+      const rootMetaDir = `/spaces/${hex}/.meta`;
+      const watchTarget = async (): Promise<() => Promise<void>> => {
+        try {
+          return await api.fs.watch(spaceMetaDir, () => {
+            triggerSpacesRefresh();
+          });
+        } catch {
+          if (canReadPathWithMounts(mounts, rootMetaDir)) {
+            return await api.fs.watch(
+              rootMetaDir,
+              () => {
+                triggerSpacesRefresh();
+              },
+              { recursive: true },
+            );
+          }
+          throw new Error("space meta directory unavailable");
+        }
+      };
+      void watchTarget()
+        .then((stop) => {
+          spacesMetaWatchPending.delete(hex);
+          if (
+            spacesListeners.size === 0 ||
+            !desiredSpacesMetaHexes.has(hex) ||
+            spacesMetaWatchStops.has(hex)
+          ) {
+            void stop().catch(() => {});
+            return;
+          }
+          spacesMetaWatchStops.set(hex, stop);
+        })
+        .catch(() => {
+          spacesMetaWatchPending.delete(hex);
+        });
+    }
+  }
+
+  function extractMountedSpaceHexes(mounts: readonly FsMountInfo[]): string[] {
+    const out = new Set<string>();
+    for (const m of mounts) {
+      const match = /^\/spaces\/([0-9a-f]{64})(?:\/|$)/i.exec(m.mountPoint);
+      if (match?.[1]) {
+        out.add(match[1].toLowerCase());
+      }
+    }
+    return Array.from(out);
+  }
+
+  function ensureSpacesWatch(): void {
+    if (spacesSysWatchStop || spacesWatchStarting || spacesListeners.size === 0) {
+      return;
+    }
+    spacesWatchStarting = true;
+    void api.fs
+      .watch("/sys/spaces", () => {
+        triggerSpacesRefresh();
+      })
+      .then((stop) => {
+        spacesWatchStarting = false;
+        if (spacesListeners.size === 0) {
+          void stop().catch(() => {});
+          return;
+        }
+        spacesSysWatchStop = stop;
+        syncSpacesMetaWatches(extractMountedSpaceHexes(sessionMeta.mounts), sessionMeta.mounts);
+      })
+      .catch(() => {
+        spacesWatchStarting = false;
+      });
+  }
+
+  function stopSpacesWatch(): void {
+    spacesRefreshQueued = false;
+    const stop = spacesSysWatchStop;
+    spacesSysWatchStop = null;
+    if (stop) {
+      void stop().catch(() => {});
+    }
+    spacesMetaWatchPending.clear();
+    desiredSpacesMetaHexes = new Set();
+    for (const metaStop of spacesMetaWatchStops.values()) {
+      void metaStop().catch(() => {});
+    }
+    spacesMetaWatchStops.clear();
+  }
+
   const api: SpaceKernelApi = {
     abiVersion: 1,
     ready: () => readyPromise,
@@ -2009,7 +2177,13 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     onPackagesChange: (fn) => {
       if (typeof fn !== "function") return () => {};
       packagesChangeListeners.add(fn);
-      return () => packagesChangeListeners.delete(fn);
+      ensurePackagesWatch();
+      return () => {
+        packagesChangeListeners.delete(fn);
+        if (packagesChangeListeners.size === 0) {
+          stopPackagesWatch();
+        }
+      };
     },
     connect: connectImpl,
     srv: {
@@ -2531,10 +2705,17 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       remove: (path, opts) => call("fs.remove", { path }, undefined, opts),
       rename: (from, to, opts) => call("fs.rename", { from, to }, undefined, opts),
       mounts: async (opts) => {
-        const list = await call<FsMountInfo[]>("fs.mounts", {}, undefined, opts);
-        if (Array.isArray(list)) {
-          sessionMeta.mounts = list;
-        }
+        const text = await api.fs.readText("/dev/mounts", opts);
+        const parsed = JSON.parse(text) as Partial<DevMountsDoc>;
+        const list: FsMountInfo[] = Array.isArray(parsed.mounts)
+          ? parsed.mounts.map((m) => ({
+              mountPoint: String(m.mountPoint ?? ""),
+              writable:
+                typeof m.writable === "boolean" ? m.writable : !m.readonly,
+              source: String(m.source ?? ""),
+            }))
+          : [];
+        sessionMeta.mounts = list;
         return list;
       },
       versions: {
@@ -2748,11 +2929,21 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         ),
     },
     pkg: {
-      listInstalled: (opts?: ListInstalledOptions) => {
+      listInstalled: async (opts?: ListInstalledOptions): Promise<PackageSummary[]> => {
         const { rest, callOpts } = stripCallOptions(
           opts as Record<string, unknown> | undefined,
         );
-        return call("pkg.listInstalled", rest, undefined, callOpts);
+        const text = await api.fs.readText("/sys/packages", callOpts);
+        const parsed = JSON.parse(text) as Partial<SysPackagesDoc>;
+        const list = Array.isArray(parsed.packages) ? parsed.packages : [];
+        const filterSpace =
+          typeof rest.spaceHex === "string" && rest.spaceHex.trim().length > 0
+            ? rest.spaceHex.trim().toLowerCase()
+            : null;
+        if (!filterSpace) return list;
+        return list.filter(
+          (pkg) => (pkg.sourceSpaceHex ?? "").toLowerCase() === filterSpace,
+        );
       },
       inspectSource: (sourcePath, opts) => {
         const { rest, callOpts } = stripCallOptions(
@@ -2859,33 +3050,14 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     },
     spaces: {
       list: async (opts) => {
-        const raw = await call<Array<Omit<SpaceStatusSummary, "name"> & { name?: string }>>(
-          "spaces.list",
-          {},
-          undefined,
-          opts,
-        );
-        if (!Array.isArray(raw)) return [];
-        const needsMeta = raw.some(
-          (item) => typeof item.name !== "string" || item.name.trim().length === 0,
-        );
-        const mounts = needsMeta
-          ? await api.fs.mounts(opts).catch(() => sessionMeta.mounts)
-          : sessionMeta.mounts;
-        return Promise.all(
+        const text = await api.fs.readText("/sys/spaces", opts);
+        const parsed = JSON.parse(text) as Partial<SysSpacesDoc>;
+        const raw = Array.isArray(parsed.spaces) ? parsed.spaces : [];
+        const mounts = await api.fs.mounts(opts).catch(() => sessionMeta.mounts);
+        const result = await Promise.all(
           raw.map(async (item) => {
-            const existingName =
-              typeof item.name === "string" && item.name.trim().length > 0
-                ? item.name.trim()
-                : null;
-            if (existingName !== null) {
-              return { ...item, name: existingName } as SpaceStatusSummary;
-            }
             const targetInfoPath = spaceInfoPath(item.spaceHex);
-            const canReadMeta = mounts.some((m) => {
-              const mp = m.mountPoint.replace(/\/+$/, "") || "/";
-              return mp === "/" || targetInfoPath === mp || targetInfoPath.startsWith(`${mp}/`);
-            });
+            const canReadMeta = canReadPathWithMounts(mounts, targetInfoPath);
             let metaName: string | null = null;
             if (canReadMeta) {
               const meta = await readSpaceMetaFromFs(api.fs, item.spaceHex, opts).catch(
@@ -2894,16 +3066,39 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
               metaName = meta?.name ?? null;
             }
             return {
-              ...item,
-              name: resolveSpaceDisplayName(item.spaceHex, item.isPersonal, metaName),
+              spaceHex: item.spaceHex,
+              domainHex: item.domainHex,
+              rootResourceHex: item.rootResourceHex,
+              ownerHex: item.ownerHex,
+              role: item.role ?? "Viewer",
+              canWrite: Boolean(item.canWrite),
+              isPersonal: Boolean(item.isPersonal),
+              cryptoReady: item.cryptoReady,
+              memberCount: Number(item.memberCount ?? 0),
+              syncState: item.syncState ?? "idle",
+              syncProgress: item.syncProgress ?? null,
+              name: resolveSpaceDisplayName(item.spaceHex, Boolean(item.isPersonal), metaName),
             } as SpaceStatusSummary;
           }),
         );
+        if (spacesListeners.size > 0) {
+          syncSpacesMetaWatches(
+            result.map((s) => s.spaceHex),
+            mounts,
+          );
+        }
+        return result;
       },
       subscribe: (fn) => {
         if (typeof fn !== "function") return () => {};
         spacesListeners.add(fn);
-        return () => spacesListeners.delete(fn);
+        ensureSpacesWatch();
+        return () => {
+          spacesListeners.delete(fn);
+          if (spacesListeners.size === 0) {
+            stopSpacesWatch();
+          }
+        };
       },
     },
     nav: {
@@ -2933,15 +3128,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           opts,
         ),
       getPreferences: (opts) => call("host.getPreferences", {}, undefined, opts),
-      getNodeStatus: (opts) =>
-        call(
-          "host.getNodeStatus",
-          opts?.refreshDevices ? { refreshDevices: true } : {},
-          undefined,
-          opts,
-        ),
-      getStorageOverview: (opts) =>
-        call("host.getStorageOverview", {}, undefined, opts),
       setStorageQuota: (quotaBytes, opts) =>
         call("host.setStorageQuota", { quotaBytes }, undefined, opts),
       reclaimStorage: (opts) =>

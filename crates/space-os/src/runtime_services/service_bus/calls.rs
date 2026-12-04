@@ -17,8 +17,7 @@ use super::{
 };
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::host::{
-    get_node_fs, get_node_fs_watches, get_node_service_bus, get_node_staged_spaces,
-    get_node_streaming, run_on_runtime,
+    get_node_fs, get_node_fs_watches, get_node_service_bus, get_node_streaming, run_on_runtime,
 };
 use crate::runtime_services::kernel_services::{self, ok_typed};
 use crate::runtime_services::manifest::KernelContract;
@@ -810,20 +809,6 @@ pub async fn srv_call_with_handles(
                         &method,
                         &params_json,
                         approval_ref,
-                    )
-                    .await
-                }
-                ServiceKind::Spaces => {
-                    let (_, staged_spaces) = get_node_staged_spaces(node_id)?;
-                    let data_plane: Arc<dyn FabricDataPlane> =
-                        Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-                    kernel_services::handle_spaces_read_call(
-                        &data_plane,
-                        &staged_spaces,
-                        &pm,
-                        &conn,
-                        &method,
-                        &params_json,
                     )
                     .await
                 }
