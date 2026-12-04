@@ -250,6 +250,7 @@ export const settingsEn = {
   permCapDomainsChildrenManage: "Manage app sub-channels",
   permCapPubsub: "Live presence & collaboration on accessible paths",
   permCapStream: "Direct peer-to-peer streams on accessible paths",
+  permCapNotificationsHint: "Send encrypted push alerts for writable Spaces",
   permCapSecuritySpace: "Space security & lifecycle dialogs",
   permCapSecurityAccount: "Account & device security dialogs",
   permCapSrvAny: "Connect to approved app services",

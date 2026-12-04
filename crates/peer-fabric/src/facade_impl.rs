@@ -31,8 +31,8 @@ use crate::direct::{
     DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
 };
 use crate::drop::{
-    BlindAccessTokenInfo, BlindClientRoutingPolicy, BlindCustodianPolicy, BlindCustodianStats,
-    IssuedBlindAccessToken, UserDropPayloadV1,
+    BlindAccessTokenInfo, BlindAccessTokenScope, BlindClientRoutingPolicy, BlindCustodianPolicy,
+    BlindCustodianStats, DomainNotifyWatchEntry, IssuedBlindAccessToken, UserDropPayloadV1,
 };
 use crate::engine::{FabricBucket, FabricError, FabricNode};
 use crate::facade::{
@@ -1636,6 +1636,31 @@ impl FabricDataPlane for FabricNode {
     ) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move { FabricNode::touch_domain_hot(self, domain).await })
     }
+
+    fn deposit_notify_hint_blind(
+        &self,
+        domain: AccessDomainId,
+        recipient: UserId,
+        sealed_hint_bytes: Vec<u8>,
+        ttl_ms: DropTtlMs,
+    ) -> FabricFuture<'_, Result<usize, FabricError>> {
+        Box::pin(async move {
+            FabricNode::deposit_notify_hint_blind(
+                self,
+                domain,
+                recipient,
+                sealed_hint_bytes,
+                ttl_ms,
+            )
+            .await
+        })
+    }
+
+    fn list_active_domain_notify_watches(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<DomainNotifyWatchEntry>, FabricError>> {
+        Box::pin(async move { FabricNode::list_active_domain_notify_watches(self) })
+    }
 }
 
 impl FabricStorageAdmin for FabricNode {
@@ -1707,6 +1732,17 @@ impl FabricStorageAdmin for FabricNode {
         Box::pin(
             async move { FabricNode::create_blind_access_token(self, label, quota_bytes).await },
         )
+    }
+
+    fn create_scoped_blind_access_token(
+        &self,
+        label: String,
+        quota_bytes: Option<u64>,
+        scope: BlindAccessTokenScope,
+    ) -> FabricFuture<'_, Result<IssuedBlindAccessToken, FabricError>> {
+        Box::pin(async move {
+            FabricNode::create_scoped_blind_access_token(self, label, quota_bytes, scope).await
+        })
     }
 
     fn list_blind_access_tokens(

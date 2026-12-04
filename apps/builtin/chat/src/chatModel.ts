@@ -1273,7 +1273,19 @@ export function extractMentionedUserHexes(
   const hasLabel = (label: string | null | undefined): boolean => {
     const clean = label ? normalizeInlineExcerpt(label).replace(/^@+/, "").trim() : "";
     if (!clean) return false;
-    return lowerText.includes(`@${clean.toLowerCase()}`);
+    const needle = `@${clean.toLowerCase()}`;
+    let searchFrom = 0;
+    while (searchFrom < lowerText.length) {
+      const idx = lowerText.indexOf(needle, searchFrom);
+      if (idx < 0) return false;
+      const prevOk = idx === 0 || !isEmailPredecessorChar(lowerText[idx - 1]!);
+      const nextOk = isMentionTrailingBoundary(lowerText[idx + needle.length]);
+      if (prevOk && nextOk) {
+        return true;
+      }
+      searchFrom = idx + 1;
+    }
+    return false;
   };
   for (const m of members) {
     const hex = String(m.userHex || "").trim().toLowerCase();

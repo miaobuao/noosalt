@@ -125,6 +125,8 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
       return dict.permCapPubsub;
     case "srv:connect:kernel.stream@1":
       return dict.permCapStream;
+    case "srv:connect:kernel.notifications.hint@1":
+      return dict.permCapNotificationsHint;
     case "srv:connect:kernel.portal.security.space@1":
       return dict.permCapSecuritySpace;
     case "srv:connect:kernel.portal.security.account@1":

@@ -188,6 +188,74 @@ impl PushTargetRule {
         })
     }
 
+    /// Parses a human-readable target rule spec of the form `host[:port][/path[*]]`
+    /// (for example `"fcm.googleapis.com"`, `"*.push.apple.com"`, `"ntfy.example.com/up*"`,
+    /// or `"push.example.org:8443/up"`).
+    pub fn parse(raw: &str) -> Result<Self, PushRuleError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.is_ascii() {
+            return Err(PushRuleError::InvalidRule(
+                "push target rule must be non-empty ASCII".into(),
+            ));
+        }
+        if trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'\\' | b'@'))
+        {
+            return Err(PushRuleError::InvalidRule(
+                "push target rule contains disallowed characters".into(),
+            ));
+        }
+        if trimmed.contains("://") {
+            return Err(PushRuleError::InvalidRule(
+                "push target rule must omit URL scheme (use host[:port][/path])".into(),
+            ));
+        }
+        let (authority, path_prefix) = match trimmed.find('/') {
+            Some(idx) => (&trimmed[..idx], Some(&trimmed[idx..])),
+            None => (trimmed, None),
+        };
+        if authority.is_empty() {
+            return Err(PushRuleError::InvalidRule(
+                "push target rule missing host".into(),
+            ));
+        }
+        let (host_raw, port) = match authority.split_once(':') {
+            None => (authority, None),
+            Some((h, port_str)) => {
+                if port_str.is_empty()
+                    || port_str.contains(':')
+                    || !port_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(PushRuleError::InvalidPort);
+                }
+                let parsed_port = port_str
+                    .parse::<u16>()
+                    .map_err(|_| PushRuleError::InvalidPort)?;
+                if parsed_port == 0 {
+                    return Err(PushRuleError::InvalidPort);
+                }
+                (h, Some(parsed_port))
+            }
+        };
+        Self::new(host_raw, path_prefix, port)
+    }
+
+    /// Formats this rule into its canonical `host[:port][/path]` representation.
+    pub fn to_rule_string(&self) -> String {
+        let mut out = self.host.as_pattern_string();
+        if let Some(p) = self.port
+            && p.get() != 443
+        {
+            out.push(':');
+            out.push_str(&p.get().to_string());
+        }
+        if let Some(ref prefix) = self.path_prefix {
+            out.push_str(prefix);
+        }
+        out
+    }
+
     pub const fn host(&self) -> &PushHostPattern {
         &self.host
     }
@@ -221,9 +289,13 @@ impl PushTargetRule {
             None => true,
             Some(prefix) if prefix == "/" => url_path.starts_with('/'),
             Some(prefix) => {
-                url_path == prefix
-                    || (url_path.starts_with(prefix.as_str())
-                        && url_path.as_bytes().get(prefix.len()) == Some(&b'/'))
+                if let Some(stem) = prefix.strip_suffix('*') {
+                    url_path.starts_with(stem)
+                } else {
+                    url_path == prefix
+                        || (url_path.starts_with(prefix.as_str())
+                            && url_path.as_bytes().get(prefix.len()) == Some(&b'/'))
+                }
             }
         }
     }
@@ -330,6 +402,29 @@ fn normalize_rule_path_prefix(raw: &str) -> Result<String, PushRuleError> {
         return Err(PushRuleError::InvalidRule(
             "path prefix contains disallowed characters or traversal".into(),
         ));
+    }
+    let (body, trailing_star) = match raw.strip_suffix('*') {
+        Some(stem) => (stem, true),
+        None => (raw, false),
+    };
+    if body.contains('*') {
+        return Err(PushRuleError::InvalidRule(
+            "wildcard '*' is only allowed as a single trailing suffix in path prefix".into(),
+        ));
+    }
+    if trailing_star {
+        if body == "/" {
+            return Ok("/".to_owned());
+        }
+        if let Some(dir_prefix) = body.strip_suffix('/') {
+            let trimmed = dir_prefix.trim_end_matches('/');
+            return if trimmed.is_empty() {
+                Ok("/".to_owned())
+            } else {
+                Ok(trimmed.to_owned())
+            };
+        }
+        return Ok(format!("{body}*"));
     }
     let trimmed = if raw.len() > 1 {
         raw.trim_end_matches('/')

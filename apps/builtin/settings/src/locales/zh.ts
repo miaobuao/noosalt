@@ -240,6 +240,7 @@ export const settingsZh: SettingsDict = {
   permCapDomainsChildrenManage: "管理应用子频道",
   permCapPubsub: "在已授权路径上收发实时协作与在线状态",
   permCapStream: "在已授权路径上建立端到端实时数据流",
+  permCapNotificationsHint: "在可写空间内向成员发送加密推送提醒",
   permCapSecuritySpace: "空间安全与生命周期弹窗",
   permCapSecurityAccount: "账号与设备安全管理弹窗",
   permCapSrvAny: "按需连接已授权的应用服务",

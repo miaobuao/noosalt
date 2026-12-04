@@ -19,13 +19,14 @@ use zeroize::Zeroizing;
 
 use super::blind::hydrate_dedicated_blind_nodes_on_ready;
 use super::mappers::{map_approver_pairing, map_device_status, map_enrollee_phase};
+use super::push::hydrate_push_preferences_on_ready;
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
 use super::{
     ENROLLEE_PAIRING_FAST_ATTEMPTS, ENROLLEE_PAIRING_FAST_POLL_MS,
     ENROLLEE_PAIRING_MAX_POLL_ATTEMPTS, ENROLLEE_PAIRING_SLOW_POLL_MS, get_node,
-    has_recorded_subject, mark_recorded_subject, nodes_map, notify_node_sys_topic, parse_id_hex,
-    rand_32, run_on_runtime,
+    get_node_push_runtime, has_recorded_subject, mark_recorded_subject, nodes_map,
+    notify_node_sys_topic, parse_id_hex, rand_32, run_on_runtime,
 };
 use crate::runtime_services::accounts::{
     ensure_no_duplicate_user, now_epoch_ms, record_bound_identity,
@@ -379,6 +380,8 @@ pub async fn create_node_identity(node_id: u64) -> Result<NodeInit, ClientError>
             .await
             .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
         hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+        let push_runtime = get_node_push_runtime(node_id)?;
+        hydrate_push_preferences_on_ready(&fabric, push_runtime.as_ref()).await?;
         notify_node_sys_topic(node_id, SysWatchTopic::Node);
         let personal = SpaceId::personal(subject.user);
         record_bound_identity(node_id, subject).await?;
@@ -466,6 +469,8 @@ pub async fn recover_node_identity(
         };
         let personal = SpaceId::personal(subject.user);
         hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+        let push_runtime = get_node_push_runtime(node_id)?;
+        hydrate_push_preferences_on_ready(&fabric, push_runtime.as_ref()).await?;
         notify_node_sys_topic(node_id, SysWatchTopic::Node);
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
@@ -645,6 +650,13 @@ fn spawn_enrollee_pairing_poller(node_id: u64) -> Result<(), ClientError> {
                             reason = "best-effort dedicated blind nodes hydration after background enrollment"
                         )]
                         let _ = hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await;
+                        let push_runtime = get_node_push_runtime(node_id).ok().flatten();
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort push preferences hydration after background enrollment"
+                        )]
+                        let _ =
+                            hydrate_push_preferences_on_ready(&fabric, push_runtime.as_ref()).await;
                         notify_node_sys_topic(node_id, SysWatchTopic::Node);
                         break;
                     }
@@ -692,6 +704,8 @@ pub async fn enrollee_pairing_status(
                 record_bound_identity(node_id, subj).await?;
                 mark_recorded_subject(node_id, subj)?;
                 hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+                let push_runtime = get_node_push_runtime(node_id)?;
+                hydrate_push_preferences_on_ready(&fabric, push_runtime.as_ref()).await?;
                 notify_node_sys_topic(node_id, SysWatchTopic::Node);
             }
         }
@@ -740,6 +754,8 @@ pub async fn join_pairing(
                 record_bound_identity(node_id, subj).await?;
                 mark_recorded_subject(node_id, subj)?;
                 hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+                let push_runtime = get_node_push_runtime(node_id)?;
+                hydrate_push_preferences_on_ready(&fabric, push_runtime.as_ref()).await?;
                 notify_node_sys_topic(node_id, SysWatchTopic::Node);
             }
             EnrolleePairingPhase::ApproverVerified => {

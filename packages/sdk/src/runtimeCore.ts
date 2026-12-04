@@ -21,6 +21,7 @@ import type {
   ListInstalledOptions,
   MediaCaptureLevelEvent,
   MemberInfo,
+  NotificationsHintServiceConnection,
   SpaceKernelApi,
   SpaceKernelServiceConnection,
   OpenTarget,
@@ -1897,6 +1898,11 @@ export function createRuntimeCore(options?: RuntimeCoreOptions): RuntimeCoreHand
     opts?: CallOptions,
   ): Promise<StreamServiceConnection>;
   async function connectImpl(
+    serviceId: "kernel.notifications.hint@1",
+    versionRange?: string,
+    opts?: CallOptions,
+  ): Promise<NotificationsHintServiceConnection>;
+  async function connectImpl(
     serviceId: string,
     versionRange?: string,
     opts?: CallOptions,
@@ -1910,6 +1916,7 @@ export function createRuntimeCore(options?: RuntimeCoreOptions): RuntimeCoreHand
     | DomainsServiceConnection
     | PubsubServiceConnection
     | StreamServiceConnection
+    | NotificationsHintServiceConnection
   > {
     const res = await call<{ connectionId?: string; serviceId?: string }>(
       "sys.connect",

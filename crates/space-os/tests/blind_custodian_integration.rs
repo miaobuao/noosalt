@@ -365,6 +365,7 @@ impl PlatformRuntimeDriver for InMemoryPlatformDriver {
                 fabric: Arc::clone(&fabric) as Arc<dyn FabricFacade>,
                 shutdown,
                 reconcile_network: None,
+                push_runtime: None,
             })
         })
     }
@@ -527,6 +528,7 @@ fn network_preferences_validation_wire_roundtrip_and_policy_translation() {
         blind_custodian_whitelist_only: true,
         auto_blind_file_max_mb: 0,
         blind_dedicated_only: true,
+        ..NetworkPreferences::default()
     };
     let validated = validate_network_preferences(tib_prefs.clone()).expect("TiB prefs valid");
     assert_eq!(validated, tib_prefs);

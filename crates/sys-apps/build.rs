@@ -25,6 +25,7 @@ const KERNEL_CONTRACTS: &[&str] = &[
     "kernel.domains.governance@1",
     "kernel.pubsub@1",
     "kernel.stream@1",
+    "kernel.notifications.hint@1",
     "kernel.pkg.read@1",
     "kernel.pkg.manage@1",
     "kernel.spaces.read@1",

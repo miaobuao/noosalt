@@ -16,6 +16,7 @@ pub(crate) enum ServiceKind {
     DomainsGovernance,
     Pubsub,
     Stream,
+    NotificationsHint,
     Pkg,
     HostAssets,
     Media,
@@ -43,6 +44,10 @@ impl ServiceKind {
             )),
             "kernel.pubsub@1" => Some((Self::Pubsub, Some(KernelContract::Pubsub))),
             "kernel.stream@1" => Some((Self::Stream, Some(KernelContract::Stream))),
+            "kernel.notifications.hint@1" => Some((
+                Self::NotificationsHint,
+                Some(KernelContract::NotificationsHint),
+            )),
             "kernel.pkg.read@1" => Some((Self::Pkg, Some(KernelContract::PkgRead))),
             "kernel.pkg.manage@1" => Some((Self::Pkg, Some(KernelContract::PkgManage))),
             "kernel.host.assets.read@1" => {

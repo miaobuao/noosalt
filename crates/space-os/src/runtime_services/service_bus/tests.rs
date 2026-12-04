@@ -9,6 +9,7 @@ use peer_fabric::{
 use serde_json::{Map, Value};
 
 use super::domains_builtin::handle_domains_call;
+use super::notifications_builtin::handle_notifications_hint_call;
 use super::pubsub_builtin::handle_pubsub_call;
 use super::stream_builtin::handle_stream_call;
 use super::wire::*;
@@ -3203,4 +3204,576 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
         .await
         .expect_err("revoked connection MUST be torn down immediately");
     assert_eq!(post_revoke.code, ClientErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn notifications_hint_capability_enforces_grants_write_access_membership_and_deposits_encrypted_hint()
+ {
+    use blind_push::{HintKind, decrypt_stripped_notify_hint};
+    use peer_fabric::{
+        AccessDomainId, BlindCipherEnvelopeV1, BlindClientRoutingPolicy,
+        BlindCustodianAccessPolicy, BlindCustodianPolicy, BlindDropCustodianMode,
+        DedicatedBlindNodeConfig, DropCursorState, DropQuotaPolicy, DropSubDeliveryMode,
+    };
+    use std::collections::BTreeMap;
+
+    let hub = Arc::new(InMemoryNetHub::new());
+    let env = Arc::new(DeterministicEnv::new(42, 1_720_000_000_000));
+
+    async fn boot_fabric(
+        hub: &Arc<InMemoryNetHub>,
+        env: &Arc<DeterministicEnv>,
+        user_seed: [u8; 32],
+        ep_tag: u8,
+        enable_custodian: bool,
+    ) -> (
+        UserIdentity,
+        EndpointId,
+        Arc<FabricNode>,
+        UserControlRecordV1,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        let user = UserIdentity::from_seed(user_seed);
+        let device = DeviceIdentity::from_seed(user.user_id(), [ep_tag; 32]);
+        let ep = EndpointId::from_bytes([ep_tag; 32]);
+        let net = hub.register_endpoint(ep);
+        let store = Arc::new(InMemoryRawStore::new());
+        let key = Arc::new(InMemoryKey::from_seed([ep_tag.wrapping_add(0x40); 32]));
+        let local = LocalNode::boot_from_store(
+            device.clone(),
+            net,
+            store,
+            key,
+            Arc::clone(env) as Arc<dyn node_substrate::EnvPort>,
+        )
+        .await
+        .expect("boot local");
+        let genesis = UserControlRecordV1::sign_genesis(
+            &user,
+            UserControlOp::AuthorizeDevice {
+                device: device.device_id(),
+                hpke_pubkey: device.hpke_public_key(),
+            },
+        );
+        local
+            .apply_user_control(genesis.clone())
+            .await
+            .expect("apply own genesis");
+        let caps = PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(48 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        );
+        let mode = if enable_custodian {
+            BlindDropCustodianMode::Active
+        } else {
+            BlindDropCustodianMode::Off
+        };
+        let node = FabricNode::boot_with_drop_mode(Arc::clone(&local), caps, mode)
+            .await
+            .expect("boot fabric");
+        if enable_custodian {
+            node.apply_blind_custodian_policy(BlindCustodianPolicy {
+                enabled: true,
+                message_quota: DropQuotaPolicy::blind_lru_with_cache_mb(64),
+                file_chunk_quota: Default::default(),
+                access_policy: BlindCustodianAccessPolicy::Public,
+            });
+            assert_eq!(
+                node.blind_drop_custodian_mode(),
+                BlindDropCustodianMode::Active
+            );
+        }
+        let tasks = node.spawn_handlers();
+        (user, ep, node, genesis, tasks)
+    }
+
+    let (_, custodian_ep, custodian, _c_uc, c_tasks) =
+        boot_fabric(&hub, &env, [0xC0; 32], 0x10, true).await;
+    let (alice_user, alice_ep, alice, a_uc, a_tasks) =
+        boot_fabric(&hub, &env, [0xA1; 32], 0x20, false).await;
+    let (bob_user, _bob_ep, bob, b_uc, b_tasks) =
+        boot_fabric(&hub, &env, [0xB2; 32], 0x30, false).await;
+    let (carol_user, _carol_ep, carol, k_uc, k_tasks) =
+        boot_fabric(&hub, &env, [0xC3; 32], 0x40, false).await;
+
+    // Exchange user control genesis records between Alice, Bob, and Carol.
+    for dst in [&alice, &bob, &carol] {
+        for uc in [&a_uc, &b_uc, &k_uc] {
+            let _ = dst.local_node().apply_user_control(uc.clone()).await;
+        }
+    }
+
+    let space = SpaceId::from_bytes([0x77; 32]);
+    let domain = space.default_domain();
+    let domain_hex = hex::encode(domain.as_bytes());
+    let space_hex = hex::encode(space.as_bytes());
+
+    let mut initial_members = BTreeMap::new();
+    initial_members.insert(bob_user.user_id(), GrantableRole::Editor);
+    initial_members.insert(carol_user.user_id(), GrantableRole::Viewer);
+    let alice_facade: Arc<dyn FabricDataPlane> = Arc::clone(&alice) as Arc<dyn FabricDataPlane>;
+    let alice_os = crate::SpaceOs::new(Arc::clone(&alice_facade));
+    let _space_handle = alice_os
+        .create_space(domain, "/space", initial_members, [0x77; 32])
+        .await
+        .expect("create space");
+
+    // Replicate domain control records & phase secrets to Bob and Carol.
+    let dom = alice
+        .local_node()
+        .domain_state(domain)
+        .expect("dom state")
+        .expect("dom exists");
+    for peer in [&bob, &carol] {
+        for dc in dom.control_records_topo() {
+            peer.local_node()
+                .apply_domain_control(dc.clone())
+                .await
+                .expect("apply dc");
+            let cid = dc.control_id();
+            if let Some(sec) = alice
+                .local_node()
+                .domain_phase_secret(domain, cid)
+                .expect("sec")
+            {
+                peer.local_node()
+                    .register_phase_secret(domain, cid, sec)
+                    .await
+                    .expect("register sec");
+            }
+        }
+    }
+
+    // Route Alice's outbound blind deposits strictly to our in-memory custodian.
+    alice.apply_blind_client_routing_policy(BlindClientRoutingPolicy {
+        dedicated_nodes: vec![DedicatedBlindNodeConfig {
+            endpoint: custodian_ep,
+            addrs: Vec::new(),
+            token: None,
+            label: None,
+        }],
+        dedicated_only: true,
+        auto_blind_file_max_mb: 16,
+    });
+
+    // Subscribe local observer on custodian for Bob's notification watch so we can inspect
+    // the deposited AEAD envelope and decrypt it with Bob's notify_aead_key.
+    let bob_watches = bob
+        .list_active_domain_notify_watches()
+        .expect("bob watches");
+    let bob_watch_entry = bob_watches
+        .iter()
+        .find(|w| w.domain == domain)
+        .expect("bob domain watch");
+    let observer = custodian
+        .subscribe_local_custodian_observer(vec![(
+            bob_watch_entry.notify_watch.clone(),
+            DropCursorState::Fresh,
+            DropSubDeliveryMode::Full,
+            false,
+        )])
+        .await
+        .expect("subscribe custodian observer");
+    let (mut obs_rx, _obs_ctrl) = observer.into_parts();
+
+    // Prepare apps on Alice's space filesystem.
+    let alice_pm = make_workbench_pm(&alice_facade).await;
+    let space_backend = SpaceFsBackend::for_space(Arc::clone(&alice_facade), space);
+    space_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
+    space_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data/apps").expect("p"),
+            FsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("mkdir apps");
+    space_backend
+        .mkdir(&FsPath::parse("/data/chat").expect("p"))
+        .await
+        .expect("mkdir chat");
+
+    install_test_app(
+        &alice_pm,
+        &space_backend,
+        space,
+        "org.example.nonotify",
+        &[],
+        &[("/data/chat", "rw")],
+    )
+    .await;
+    install_test_app(
+        &alice_pm,
+        &space_backend,
+        space,
+        "org.example.ronotify",
+        &[KernelContract::NotificationsHint],
+        &[("/data/chat", "ro")],
+    )
+    .await;
+    install_test_app(
+        &alice_pm,
+        &space_backend,
+        space,
+        "org.example.notify",
+        &[KernelContract::NotificationsHint],
+        &[("/data/chat", "rw")],
+    )
+    .await;
+
+    let wb = alice_pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("wb");
+    let no_cap_proc = alice_pm
+        .spawn_instance(
+            wb.pid,
+            Some(&space_hex),
+            "org.example.nonotify",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn nonotify")
+        .0
+        .expect("launched");
+    let ro_proc = alice_pm
+        .spawn_instance(
+            wb.pid,
+            Some(&space_hex),
+            "org.example.ronotify",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn ronotify")
+        .0
+        .expect("launched");
+    let rw_proc = alice_pm
+        .spawn_instance(
+            wb.pid,
+            Some(&space_hex),
+            "org.example.notify",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn notify")
+        .0
+        .expect("launched");
+
+    let bus = Arc::new(ServiceBusState::new());
+    let no_cap_conn = bus
+        .insert(
+            alice_facade.as_ref(),
+            no_cap_proc.pid,
+            ServiceKind::NotificationsHint,
+        )
+        .expect("conn");
+    let ro_conn = bus
+        .insert(
+            alice_facade.as_ref(),
+            ro_proc.pid,
+            ServiceKind::NotificationsHint,
+        )
+        .expect("conn");
+    let rw_conn = bus
+        .insert(
+            alice_facade.as_ref(),
+            rw_proc.pid,
+            ServiceKind::NotificationsHint,
+        )
+        .expect("conn");
+
+    let alice_hex = hex::encode(alice_user.user_id().as_bytes());
+    let bob_hex = hex::encode(bob_user.user_id().as_bytes());
+
+    let valid_payload = serde_json::json!({
+        "domainId": domain_hex,
+        "recipients": [alice_hex, bob_hex, bob_hex],
+        "kind": "mention",
+        "spaceTitle": "Team Space",
+        "channelTitle": "general",
+        "senderLabel": "Alice",
+        "excerpt": "@bob please review",
+        "routeRef": format!("/space/{space_hex}/chat/general")
+    });
+
+    // 1. Process without `kernel.notifications.hint@1` capability is rejected.
+    let err = handle_notifications_hint_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &no_cap_conn,
+        "send_hint",
+        &valid_payload.to_string(),
+    )
+    .await
+    .expect_err("process without capability must be rejected");
+    assert_eq!(err.code, ClientErrorCode::PermissionDenied);
+
+    // 2. Process with only read-only mount on target domain is rejected.
+    let err = handle_notifications_hint_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &ro_conn,
+        "send_hint",
+        &valid_payload.to_string(),
+    )
+    .await
+    .expect_err("process without writable domain mount must be rejected");
+    assert!(matches!(
+        err.code,
+        ClientErrorCode::ReadOnly | ClientErrorCode::PermissionDenied
+    ));
+
+    // 3. Unsafe routeRef values (scheme, traversal, double slash, colon) are rejected.
+    for bad_route in [
+        "javascript:alert(1)",
+        "https://evil.test/chat",
+        "//evil.test/chat",
+        "/chat/../secret",
+        "/chat:colon",
+    ] {
+        let mut p = valid_payload.clone();
+        p["routeRef"] = Value::String(bad_route.to_owned());
+        let err = handle_notifications_hint_call(
+            alice_facade.as_ref(),
+            &alice_pm,
+            &rw_conn,
+            "send_hint",
+            &p.to_string(),
+        )
+        .await
+        .expect_err("unsafe routeRef must be rejected");
+        assert_eq!(err.code, ClientErrorCode::InvalidInput, "route={bad_route}");
+    }
+
+    // 4. Batch exceeding 64 recipients is rejected.
+    let too_many: Vec<String> = (1u8..=65).map(|i| hex::encode([i; 32])).collect();
+    let mut big_payload = valid_payload.clone();
+    big_payload["recipients"] = Value::Array(too_many.into_iter().map(Value::String).collect());
+    let err = handle_notifications_hint_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &rw_conn,
+        "send_hint",
+        &big_payload.to_string(),
+    )
+    .await
+    .expect_err("batch > 64 recipients must be rejected");
+    assert_eq!(err.code, ClientErrorCode::InvalidInput);
+
+    // 5. Non-member recipient is rejected.
+    let mut outsider_payload = valid_payload.clone();
+    outsider_payload["recipients"] = Value::Array(vec![Value::String(hex::encode([0xEE; 32]))]);
+    let err = handle_notifications_hint_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &rw_conn,
+        "send_hint",
+        &outsider_payload.to_string(),
+    )
+    .await
+    .expect_err("non-member recipient must be rejected");
+    assert!(matches!(
+        err.code,
+        ClientErrorCode::PermissionDenied | ClientErrorCode::InvalidInput
+    ));
+
+    // 6. Unknown domain is rejected.
+    let mut other_dom_payload = valid_payload.clone();
+    other_dom_payload["domainId"] = Value::String(hex::encode(
+        AccessDomainId::from_bytes([0x99; 32]).as_bytes(),
+    ));
+    let err = handle_notifications_hint_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &rw_conn,
+        "send_hint",
+        &other_dom_payload.to_string(),
+    )
+    .await
+    .expect_err("unmounted domain must be rejected");
+    assert!(matches!(
+        err.code,
+        ClientErrorCode::PermissionDenied | ClientErrorCode::ReadOnly | ClientErrorCode::NotFound
+    ));
+
+    // 7. Valid send_hint skips self, deduplicates Bob, deposits encrypted NotificationHintV1,
+    //    and Bob's notify_aead_key decrypts the exact stripped hint!
+    let resp = handle_notifications_hint_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &rw_conn,
+        "send_hint",
+        &valid_payload.to_string(),
+    )
+    .await
+    .expect("valid send_hint succeeds");
+    let resp_json: Value = serde_json::from_str(&resp.result_json).expect("resp json");
+    assert_eq!(resp_json["sentCount"], 1);
+    assert_eq!(resp_json["skippedSelf"], true);
+
+    let obs_event = tokio::time::timeout(std::time::Duration::from_secs(3), obs_rx.recv())
+        .await
+        .expect("observer timeout")
+        .expect("observer event");
+    let envelope = obs_event.envelope.expect("full ciphertext envelope");
+    let aad =
+        BlindCipherEnvelopeV1::aead_aad(envelope.mailbox_id, envelope.write_vk, envelope.read_vk);
+    let decrypted = decrypt_stripped_notify_hint(
+        bob_watch_entry.notify_aead_key.expose_secret(),
+        &aad,
+        envelope.ciphertext.nonce().as_bytes(),
+        envelope.ciphertext.ciphertext(),
+    )
+    .expect("Bob's notify_aead_key decrypts deposited NotificationHintV1");
+    assert_eq!(decrypted.kind(), HintKind::Mention);
+    assert_eq!(decrypted.space_title(), "Team Space");
+    assert_eq!(decrypted.channel_title(), Some("general"));
+    assert_eq!(decrypted.sender_label(), "Alice");
+    assert_eq!(decrypted.excerpt(), "@bob please review");
+    assert_eq!(
+        decrypted.route_ref(),
+        Some(format!("/space/{space_hex}/chat/general").as_str())
+    );
+    assert_ne!(*decrypted.hint_id(), [0u8; 16]);
+
+    // 8. Viewer user (Carol) lacks write permission in the domain.
+    let carol_facade: Arc<dyn FabricDataPlane> = Arc::clone(&carol) as Arc<dyn FabricDataPlane>;
+    let carol_members = carol_facade
+        .domain_members(domain)
+        .await
+        .expect("carol members");
+    let carol_entry = carol_members
+        .iter()
+        .find(|(uid, _)| *uid == carol_user.user_id())
+        .expect("carol member");
+    assert!(
+        !carol_entry.1.can_edit(),
+        "Carol must be a non-editor Viewer in the domain"
+    );
+
+    // 9. Cryptographic barrier (`!info.crypto_ready`): even an active Editor holding a live
+    //    writable mount MUST be rejected with PermissionDenied if the domain rotates to a newer
+    //    phase whose secret has not been received locally.
+    bob.sync_with_peer(alice_ep, domain)
+        .await
+        .expect("sync space files to bob");
+    let bob_facade: Arc<dyn FabricDataPlane> = Arc::clone(&bob) as Arc<dyn FabricDataPlane>;
+    let bob_pm = make_workbench_pm(&bob_facade).await;
+    bob_pm
+        .install_from_source(
+            Some(space),
+            "/data/apps/org.example.notify",
+            vec![
+                "fs:mount:rw:/data/chat".to_owned(),
+                GrantedCapability::kernel_srv(KernelContract::NotificationsHint).to_key(),
+            ],
+            vec![],
+            1_000,
+        )
+        .await
+        .expect("bob install notify app");
+    let bob_wb = bob_pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("bob wb");
+    let bob_rw_proc = bob_pm
+        .spawn_instance(
+            bob_wb.pid,
+            Some(&space_hex),
+            "org.example.notify",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn bob notify")
+        .0
+        .expect("bob launched");
+    let bob_rw_conn = bus
+        .insert(
+            bob_facade.as_ref(),
+            bob_rw_proc.pid,
+            ServiceKind::NotificationsHint,
+        )
+        .expect("bob conn");
+
+    // Stop background sync handlers so rotating phase on Alice does not push the new wrapped
+    // phase secret to Bob before we apply only the DomainControlRecord.
+    for t in a_tasks
+        .into_iter()
+        .chain(b_tasks)
+        .chain(k_tasks)
+        .chain(c_tasks)
+    {
+        t.abort();
+    }
+
+    let _ = alice
+        .apply_domain_control(domain, node_substrate::DomainControlOp::RotatePhase)
+        .await
+        .expect("alice rotate phase");
+    let rotated_dom = alice
+        .local_node()
+        .domain_state(domain)
+        .expect("rotated dom state")
+        .expect("rotated dom exists");
+    let latest_dc = (*rotated_dom
+        .control_records_topo()
+        .last()
+        .expect("latest domain control record"))
+    .clone();
+    bob.local_node()
+        .apply_domain_control(latest_dc)
+        .await
+        .expect("apply rotated domain control on bob without phase secret");
+
+    let bob_info = bob_facade
+        .domain_info(domain)
+        .await
+        .expect("bob domain_info")
+        .expect("bob domain exists");
+    assert!(
+        bob_info.local_role.is_some_and(peer_fabric::Role::can_edit),
+        "Bob must still be an Editor after phase rotation"
+    );
+    assert!(
+        !bob_info.crypto_ready,
+        "Bob must have crypto_ready=false before receiving rotated phase secret"
+    );
+    let barrier_payload = serde_json::json!({
+        "domainId": domain_hex,
+        "recipients": [alice_hex],
+        "kind": "mention",
+        "spaceTitle": "Team Space",
+        "channelTitle": "general",
+        "senderLabel": "Bob",
+        "excerpt": "blocked by crypto_ready barrier",
+        "routeRef": format!("/space/{space_hex}/chat/general")
+    });
+    let barrier_err = handle_notifications_hint_call(
+        bob_facade.as_ref(),
+        &bob_pm,
+        &bob_rw_conn,
+        "send_hint",
+        &barrier_payload.to_string(),
+    )
+    .await
+    .expect_err("send_hint MUST fail closed when !info.crypto_ready");
+    assert_eq!(barrier_err.code, ClientErrorCode::PermissionDenied);
 }

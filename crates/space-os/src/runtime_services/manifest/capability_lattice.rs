@@ -191,6 +191,7 @@ pub enum KernelContract {
     DomainsGovernance,
     Pubsub,
     Stream,
+    NotificationsHint,
     PkgRead,
     PkgManage,
     SpacesRead,
@@ -219,6 +220,7 @@ impl KernelContract {
         Self::DomainsGovernance,
         Self::Pubsub,
         Self::Stream,
+        Self::NotificationsHint,
         Self::PkgRead,
         Self::PkgManage,
         Self::SpacesRead,
@@ -247,6 +249,7 @@ impl KernelContract {
             "kernel.domains.governance@1" => Some(Self::DomainsGovernance),
             "kernel.pubsub@1" => Some(Self::Pubsub),
             "kernel.stream@1" => Some(Self::Stream),
+            "kernel.notifications.hint@1" => Some(Self::NotificationsHint),
             "kernel.pkg.read@1" => Some(Self::PkgRead),
             "kernel.pkg.manage@1" => Some(Self::PkgManage),
             "kernel.spaces.read@1" => Some(Self::SpacesRead),
@@ -277,6 +280,7 @@ impl KernelContract {
             Self::DomainsGovernance => "kernel.domains.governance@1",
             Self::Pubsub => "kernel.pubsub@1",
             Self::Stream => "kernel.stream@1",
+            Self::NotificationsHint => "kernel.notifications.hint@1",
             Self::PkgRead => "kernel.pkg.read@1",
             Self::PkgManage => "kernel.pkg.manage@1",
             Self::SpacesRead => "kernel.spaces.read@1",
@@ -305,6 +309,7 @@ impl KernelContract {
             | Self::DomainsRead
             | Self::Pubsub
             | Self::Stream
+            | Self::NotificationsHint
             | Self::PkgRead => CapabilityTier::Tier1,
             Self::DomainsAllRead
             | Self::DomainsGovernance

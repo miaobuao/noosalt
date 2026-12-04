@@ -72,6 +72,12 @@ import {
   streamUploadDraftAttachment,
 } from "../src/chatTransfer.ts";
 import { createOnDemandAvatarHydrator } from "../src/avatarHydrator.ts";
+import {
+  LARGE_GROUP_MEMBER_THRESHOLD,
+  buildChatRouteRef,
+  emitChatNotificationHints,
+  planChatNotificationHints,
+} from "../src/chatNotifications.ts";
 import { classifyChatFsWatchEvent } from "../src/chatWatch.ts";
 import {
   audioMimeTypeForName,
@@ -3121,4 +3127,403 @@ test("draftStore reuses persisted attachment chunks across typing, send intent, 
     Array.from(baseFs.files.keys()).some((k) => k.includes(".part.")),
     false,
   );
+});
+
+function makeHexId(n) {
+  return n.toString(16).padStart(64, "0");
+}
+
+function makeTextMessage(overrides = {}) {
+  return {
+    messageId: "msg_1",
+    recordHex: makeHexId(999),
+    authorUserHex: makeHexId(1),
+    sentAtMs: 1_700_000_000_000,
+    content: {
+      kind: "text",
+      body: "hello team",
+      attachments: [],
+    },
+    deliveryStatus: "Pending",
+    ...overrides,
+  };
+}
+
+function isSafeRouteRef(ref) {
+  if (typeof ref !== "string" || ref.length === 0 || ref.length > 128) {
+    return false;
+  }
+  if (!ref.startsWith("/") || ref.includes("//") || ref.includes("..")) {
+    return false;
+  }
+  return /^\/[A-Za-z0-9/._?=&-]+$/.test(ref);
+}
+
+test("chat notifications: DM emits direct_message hint strictly to peer and skips self", async () => {
+  const selfHex = makeHexId(1);
+  const peerHex = makeHexId(2);
+  const dmDomainHex = makeHexId(100);
+  const spaceHex = makeHexId(50);
+  const conv = {
+    kind: "Dm",
+    conversationId: `priv:${dmDomainHex}`,
+    parentSpaceHex: spaceHex,
+    domainHex: dmDomainHex,
+    rootPath: `/spaces/${dmDomainHex}/data/Chats/direct`,
+    title: "Peer",
+    participantUserHexes: [selfHex, peerHex, selfHex],
+    removedParticipantHexes: [],
+    parentAccessBlocked: false,
+    createdAtMs: 1,
+  };
+
+  const calls = [];
+  const client = {
+    async call(method, payload) {
+      calls.push({ method, payload });
+      return { sentCount: payload.recipients.length, skippedSelf: false };
+    },
+  };
+
+  await emitChatNotificationHints(client, {
+    conv,
+    message: makeTextMessage({ authorUserHex: selfHex, content: { kind: "text", body: "hi peer", attachments: [] } }),
+    selfUserHex: selfHex,
+    spaceMembers: [{ userHex: selfHex }, { userHex: peerHex }, { userHex: makeHexId(3) }],
+    spaceTitle: "Direct",
+    senderLabel: "Alice",
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "send_hint");
+  assert.equal(calls[0].payload.kind, "direct_message");
+  assert.equal(calls[0].payload.domainId, dmDomainHex);
+  assert.deepEqual(calls[0].payload.recipients, [peerHex]);
+  assert.equal(calls[0].payload.channelTitle, undefined);
+  assert.equal(calls[0].payload.senderLabel, "Alice");
+  assert.equal(calls[0].payload.excerpt, "hi peer");
+  assert.ok(isSafeRouteRef(calls[0].payload.routeRef));
+  assert.equal(calls[0].payload.routeRef, `/chat/${dmDomainHex}`);
+});
+
+test("chat notifications: small group (<= 64 members) emits group_message and mention hints without self or duplicates", () => {
+  const selfHex = makeHexId(1);
+  const spaceHex = makeHexId(51);
+  const members = Array.from({ length: LARGE_GROUP_MEMBER_THRESHOLD }, (_, idx) => ({
+    userHex: makeHexId(idx + 1),
+  }));
+  const mentionedHex = makeHexId(5);
+  const repliedHex = makeHexId(9);
+
+  const conv = {
+    kind: "SpaceChannel",
+    conversationId: "channel:general",
+    parentSpaceHex: spaceHex,
+    rootPath: `/spaces/${spaceHex}/data/Chats/general`,
+    title: "general",
+    participantUserHexes: [],
+    createdAtMs: 1,
+  };
+
+  const plans = planChatNotificationHints({
+    conv,
+    message: makeTextMessage({
+      authorUserHex: selfHex,
+      mentions: [mentionedHex, selfHex],
+      replyTo: {
+        messageId: "prev_1",
+        authorUserHex: repliedHex,
+        excerpt: "earlier",
+      },
+      content: { kind: "text", body: "@bob check this", attachments: [] },
+    }),
+    selfUserHex: selfHex,
+    spaceMembers: members,
+    spaceTitle: "Product",
+    senderLabel: "Alice",
+  });
+
+  assert.equal(plans.length, 2);
+  const mentionHint = plans.find((p) => p.kind === "mention");
+  const groupHint = plans.find((p) => p.kind === "group_message");
+  assert.ok(mentionHint);
+  assert.ok(groupHint);
+  assert.deepEqual(mentionHint.recipients, [mentionedHex, repliedHex]);
+  assert.equal(groupHint.recipients.length, LARGE_GROUP_MEMBER_THRESHOLD - 3);
+  assert.equal(groupHint.recipients.includes(selfHex), false);
+  assert.equal(groupHint.recipients.includes(mentionedHex), false);
+  assert.equal(groupHint.recipients.includes(repliedHex), false);
+  assert.equal(mentionHint.channelTitle, "general");
+  assert.ok(isSafeRouteRef(mentionHint.routeRef));
+  assert.equal(mentionHint.routeRef, `/space/${spaceHex}/chat/general`);
+});
+
+test("chat notifications: large group (> 64 members) emits zero hints for plain messages and mention-only for @mentions / replies", () => {
+  const selfHex = makeHexId(1);
+  const spaceHex = makeHexId(52);
+  const members = Array.from({ length: LARGE_GROUP_MEMBER_THRESHOLD + 1 }, (_, idx) => ({
+    userHex: makeHexId(idx + 1),
+  }));
+  const conv = {
+    kind: "SpaceChannel",
+    conversationId: "channel:announcements",
+    parentSpaceHex: spaceHex,
+    rootPath: `/spaces/${spaceHex}/data/Chats/announcements`,
+    title: "announcements",
+    participantUserHexes: [],
+    createdAtMs: 1,
+  };
+
+  // Plain message in large group emits ZERO hints.
+  const plainPlans = planChatNotificationHints({
+    conv,
+    message: makeTextMessage({ authorUserHex: selfHex }),
+    selfUserHex: selfHex,
+    spaceMembers: members,
+    spaceTitle: "Company",
+    senderLabel: "Alice",
+  });
+  assert.deepEqual(plainPlans, []);
+
+  // Self-mention / self-reply in large group emits ZERO hints.
+  const selfOnlyPlans = planChatNotificationHints({
+    conv,
+    message: makeTextMessage({
+      authorUserHex: selfHex,
+      mentions: [selfHex],
+      replyTo: { messageId: "m0", authorUserHex: selfHex, excerpt: "self" },
+    }),
+    selfUserHex: selfHex,
+    spaceMembers: members,
+    spaceTitle: "Company",
+    senderLabel: "Alice",
+  });
+  assert.deepEqual(selfOnlyPlans, []);
+
+  // @mention + reply to non-self members emits mention hint strictly to those members.
+  const mentionedHex = makeHexId(12);
+  const repliedHex = makeHexId(44);
+  const targetedPlans = planChatNotificationHints({
+    conv,
+    message: makeTextMessage({
+      authorUserHex: selfHex,
+      mentions: [mentionedHex, selfHex],
+      replyTo: { messageId: "m1", authorUserHex: repliedHex, excerpt: "question" },
+    }),
+    selfUserHex: selfHex,
+    spaceMembers: members,
+    spaceTitle: "Company",
+    senderLabel: "Alice",
+  });
+  assert.equal(targetedPlans.length, 1);
+  assert.equal(targetedPlans[0].kind, "mention");
+  assert.deepEqual(targetedPlans[0].recipients, [mentionedHex, repliedHex]);
+});
+
+test("chat notifications: reactions, read receipts, edits, and deletes emit zero notification hints", async () => {
+  const selfHex = makeHexId(1);
+  const peerHex = makeHexId(2);
+  const spaceHex = makeHexId(53);
+  const conv = {
+    kind: "SpaceChannel",
+    conversationId: "channel:general",
+    parentSpaceHex: spaceHex,
+    rootPath: `/spaces/${spaceHex}/data/Chats/general`,
+    title: "general",
+    participantUserHexes: [],
+    createdAtMs: 1,
+  };
+
+  // Redacted messages never plan notification hints.
+  assert.deepEqual(
+    planChatNotificationHints({
+      conv,
+      message: makeTextMessage({ authorUserHex: selfHex, redacted: true }),
+      selfUserHex: selfHex,
+      spaceMembers: [{ userHex: selfHex }, { userHex: peerHex }],
+      spaceTitle: "Team",
+      senderLabel: "Alice",
+    }),
+    [],
+  );
+
+  // Best-effort emission swallows service errors cleanly without rejecting.
+  let called = 0;
+  await emitChatNotificationHints(
+    {
+      async call() {
+        called += 1;
+        throw new Error("PermissionDenied");
+      },
+    },
+    {
+      conv,
+      message: makeTextMessage({ authorUserHex: selfHex }),
+      selfUserHex: selfHex,
+      spaceMembers: [{ userHex: selfHex }, { userHex: peerHex }],
+      spaceTitle: "Team",
+      senderLabel: "Alice",
+    },
+  );
+  assert.equal(called, 1);
+
+  // Verify route sanitization never contains ':' or '..' and respects 128-byte cap.
+  const longRoute = buildChatRouteRef({
+    kind: "SpaceChannel",
+    conversationId: `channel:../bad:name/${"x".repeat(120)}`,
+    parentSpaceHex: spaceHex,
+    rootPath: `/spaces/${spaceHex}/data/Chats/bad`,
+    title: "bad",
+    participantUserHexes: [],
+    createdAtMs: 1,
+  });
+  assert.ok(isSafeRouteRef(longRoute));
+
+  // Verify chatStore non-message mutations (edit, redact, reaction, read receipt)
+  // never touch notification services and succeed with pure FS only.
+  const baseFs = createMemoryChatFs(selfHex);
+  const dmConv = {
+    kind: "Dm",
+    conversationId: `priv:${makeHexId(105)}`,
+    parentSpaceHex: spaceHex,
+    domainHex: makeHexId(105),
+    rootPath: `/spaces/${makeHexId(105)}/data/Chats/direct`,
+    title: "Peer",
+    participantUserHexes: [selfHex, peerHex],
+    removedParticipantHexes: [],
+    parentAccessBlocked: false,
+    createdAtMs: 1,
+  };
+  const msg = await appendConversationMessage(baseFs, dmConv, {
+    clientMessageId: "m_notif_guard",
+    body: "original",
+  });
+  const edited = await editConversationMessage(baseFs, dmConv, {
+    targetMessage: msg,
+    body: "edited",
+    selfUserHex: selfHex,
+  });
+  await upsertConversationReaction(baseFs, dmConv, {
+    targetMessage: edited,
+    reaction: { kind: "unicode", value: "👍" },
+    op: "add",
+    selfUserHex: selfHex,
+  });
+  await writeConversationReadReceipt(
+    baseFs,
+    dmConv,
+    selfHex,
+    edited.messageId,
+    edited.sentAtMs,
+  );
+  await redactConversationMessage(baseFs, dmConv, {
+    targetMessage: edited,
+    selfUserHex: selfHex,
+  });
+
+  // Guardrail check on App.tsx: emitChatNotificationHints is wired only to send paths,
+  // never inside edit, redact, reaction, or read-receipt handlers.
+  const { readFileSync } = await import("node:fs");
+  const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const emitMatches = appSource.match(/emitChatNotificationHints\(/g) ?? [];
+  assert.equal(emitMatches.length, 2);
+  const storeSource = readFileSync(new URL("../src/chatStore.ts", import.meta.url), "utf8");
+  assert.equal(storeSource.includes("sendNotificationHint"), false);
+  assert.equal(storeSource.includes("emitChatNotificationHints"), false);
+});
+
+test("chat notifications: strict membership boundaries prevent stale or empty participant leakage", () => {
+  const selfHex = makeHexId(1);
+  const activePeerHex = makeHexId(2);
+  const removedPeerHex = makeHexId(3);
+  const spaceOnlyMemberHex = makeHexId(4);
+  const spaceHex = makeHexId(60);
+  const dmDomainHex = makeHexId(61);
+  const groupDomainHex = makeHexId(62);
+
+  // 1. Private DM with empty participantUserHexes MUST NOT fall back to parent spaceMembers.
+  const emptyDmPlans = planChatNotificationHints({
+    conv: {
+      kind: "Dm",
+      conversationId: `priv:${dmDomainHex}`,
+      parentSpaceHex: spaceHex,
+      domainHex: dmDomainHex,
+      rootPath: `/domains/${dmDomainHex}`,
+      title: "Private DM",
+      participantUserHexes: [],
+      removedParticipantHexes: [],
+      parentAccessBlocked: false,
+      createdAtMs: 1,
+    },
+    message: makeTextMessage({ authorUserHex: selfHex }),
+    selfUserHex: selfHex,
+    spaceMembers: [{ userHex: selfHex }, { userHex: spaceOnlyMemberHex }],
+    spaceTitle: "Team",
+    senderLabel: "Alice",
+  });
+  assert.deepEqual(emptyDmPlans, []);
+
+  // 2. PrivateGroup with empty participantUserHexes MUST NOT fall back to parent spaceMembers.
+  const emptyGroupPlans = planChatNotificationHints({
+    conv: {
+      kind: "PrivateGroup",
+      conversationId: `priv:${groupDomainHex}`,
+      parentSpaceHex: spaceHex,
+      domainHex: groupDomainHex,
+      rootPath: `/domains/${groupDomainHex}`,
+      title: "Secret Group",
+      participantUserHexes: [],
+      removedParticipantHexes: [],
+      parentAccessBlocked: false,
+      createdAtMs: 1,
+    },
+    message: makeTextMessage({ authorUserHex: selfHex }),
+    selfUserHex: selfHex,
+    spaceMembers: [{ userHex: selfHex }, { userHex: spaceOnlyMemberHex }],
+    spaceTitle: "Team",
+    senderLabel: "Alice",
+  });
+  assert.deepEqual(emptyGroupPlans, []);
+
+  // 3. SpaceChannel uses current spaceMembers only and excludes stale conv.participantUserHexes.
+  const channelPlans = planChatNotificationHints({
+    conv: {
+      kind: "SpaceChannel",
+      conversationId: "channel:general",
+      parentSpaceHex: spaceHex,
+      rootPath: `/spaces/${spaceHex}/data/Chats/general`,
+      title: "general",
+      participantUserHexes: [selfHex, activePeerHex, removedPeerHex],
+      createdAtMs: 1,
+    },
+    message: makeTextMessage({ authorUserHex: selfHex }),
+    selfUserHex: selfHex,
+    spaceMembers: [{ userHex: selfHex }, { userHex: activePeerHex }],
+    spaceTitle: "Team",
+    senderLabel: "Alice",
+  });
+  assert.equal(channelPlans.length, 1);
+  assert.deepEqual(channelPlans[0].recipients, [activePeerHex]);
+  assert.equal(channelPlans[0].recipients.includes(removedPeerHex), false);
+});
+
+test("extractMentionedUserHexes enforces leading and trailing token boundaries around @label", () => {
+  const alHex = makeHexId(70);
+  const alexHex = makeHexId(71);
+  const members = [
+    { userHex: alHex, role: "Editor", displayName: "al" },
+    { userHex: alexHex, role: "Editor", displayName: "alex" },
+  ];
+
+  // Email addresses and prefix substrings MUST NOT false-match `@al`.
+  assert.deepEqual(
+    extractMentionedUserHexes("contact alice@al.example.com for access", members),
+    [],
+  );
+  assert.deepEqual(extractMentionedUserHexes("ping @alex about the PR", members), [alexHex]);
+
+  // Exact bounded mentions match cleanly at start, punctuation, or whitespace.
+  assert.deepEqual(extractMentionedUserHexes("@al check this", members), [alHex]);
+  assert.deepEqual(extractMentionedUserHexes("hi @al, please review", members), [alHex]);
+  assert.deepEqual(extractMentionedUserHexes("(@al) and @alex!", members), [alHex, alexHex]);
 });

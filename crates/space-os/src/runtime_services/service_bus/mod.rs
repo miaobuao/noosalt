@@ -1,5 +1,6 @@
 mod calls;
 mod domains_builtin;
+mod notifications_builtin;
 mod pubsub_builtin;
 mod routing;
 mod state;

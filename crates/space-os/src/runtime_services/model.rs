@@ -1,10 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::num::{NonZeroU16, NonZeroU64};
 
 use peer_fabric::{
-    BlindChunkQuotaPolicy, BlindCustodianAccessPolicy, BlindCustodianPolicy, DropQuotaPolicy,
+    AccessDomainId, BlindChunkQuotaPolicy, BlindCustodianAccessPolicy, BlindCustodianPolicy,
+    DropQuotaPolicy,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 use super::error::ClientError;
 
@@ -1168,6 +1171,218 @@ pub const DEFAULT_BLIND_FILE_CACHE_MB: u64 = 2048;
 pub const MIN_PER_SOURCE_FILE_CACHE_MB: u32 = 8;
 pub const DEFAULT_PER_SOURCE_FILE_CACHE_MB: u32 = 64;
 pub const DEFAULT_AUTO_BLIND_FILE_MAX_MB: u32 = 64;
+pub const MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT: u16 = 1;
+pub const DEFAULT_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT: u16 = 128;
+pub const MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT: u16 = 512;
+pub const MAX_PUSH_AGENT_ALLOWED_RULES: usize = 64;
+pub const MAX_PUSH_AGENT_RULE_BYTES: usize = 512;
+pub const MAX_PUSH_VAPID_SUBJECT_BYTES: usize = 256;
+pub const DEFAULT_PUSH_AGENT_VAPID_SUBJECT: &str = "mailto:push@spacekernel.invalid";
+
+/// Operating mode of the local device's Blind Push Agent service.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PushAgentModeKind {
+    #[default]
+    Off,
+    Private,
+    Public,
+}
+
+impl PushAgentModeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "private" => Some(Self::Private),
+            "public" => Some(Self::Public),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of the local Push Client registration against its active Push Agent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PushRegistrationStateKind {
+    #[default]
+    Unconfigured,
+    Idle,
+    Registered,
+    Rejected,
+    Error,
+}
+
+/// Redacted summary of one token-free public Push Agent discovered from the directory snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPushAgentSummary {
+    pub endpoint_hex: String,
+    pub addrs: Vec<String>,
+    pub vapid_public_key_hex: String,
+    pub label: Option<String>,
+}
+
+/// Non-secret public status snapshot of the local device's Blind Push Agent service.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushAgentPublicStatusInfo {
+    pub mode: PushAgentModeKind,
+    pub endpoint_hex: String,
+    pub addrs: Vec<String>,
+    pub vapid_public_key_hex: Option<String>,
+    pub public_uri: Option<String>,
+    pub allowed_rules: Vec<String>,
+    pub max_mailboxes_per_client: u16,
+    pub allow_preview_forwarding: bool,
+    pub allow_private_lan_targets: bool,
+    pub active_registrations: usize,
+    pub active_watched_mailboxes: usize,
+    pub delivered_count: u64,
+    pub vapid_auth_rejected_count: u64,
+    pub platform_supported: bool,
+}
+
+/// Newly issued private Push Agent invite carrying a scoped `PushAgent` access token.
+/// Issued strictly through trusted local/modal administration (`RemoteCommandPolicy::Denied`).
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedPushInviteInfo {
+    pub token_id_hex: String,
+    pub label: String,
+    pub invite_uri: String,
+    pub vapid_public_key_hex: String,
+    pub created_at_ms: u64,
+}
+
+impl fmt::Debug for IssuedPushInviteInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedPushInviteInfo")
+            .field("token_id_hex", &self.token_id_hex)
+            .field("label", &self.label)
+            .field("invite_uri", &"[REDACTED]")
+            .field("vapid_public_key_hex", &self.vapid_public_key_hex)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish()
+    }
+}
+
+/// Sanitized UI summary of account-level push preferences (never exposes secret invite tokens).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushPreferencesSummary {
+    pub enabled: bool,
+    pub preview_enabled: bool,
+    pub custom_agent_endpoint_hex: Option<String>,
+    pub custom_agent_label: Option<String>,
+    pub custom_agent_has_token: bool,
+    pub muted_domain_ids: Vec<String>,
+    pub include_personal_on_third_party: bool,
+}
+
+/// Redacted live status snapshot of the local Push Client (zero secret tokens or key material).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushClientStatusInfo {
+    pub enabled: bool,
+    pub preview_enabled: bool,
+    pub active_agent_endpoint_hex: Option<String>,
+    pub active_agent_label: Option<String>,
+    pub active_agent_vapid_public_key_hex: Option<String>,
+    pub is_custom_agent: bool,
+    pub custom_agent_has_token: bool,
+    pub has_device_subscription: bool,
+    pub registration_state: PushRegistrationStateKind,
+    pub accepted_mailbox_count: usize,
+    pub truncated_count: u32,
+    pub lease_expires_at_wall_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub directory_agents_count: usize,
+    pub directory_agents: Vec<DirectoryPushAgentSummary>,
+    pub muted_domain_ids: Vec<String>,
+    pub include_personal_on_third_party: bool,
+}
+
+fn default_use_vapid() -> bool {
+    true
+}
+
+/// Device-local Web Push / UnifiedPush RFC 8291 delivery target input.
+#[derive(Clone, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PushDeviceTargetInput {
+    pub endpoint: String,
+    #[serde(alias = "p256dhHex")]
+    pub p256dh: String,
+    #[serde(alias = "authHex")]
+    pub auth: String,
+    #[serde(default = "default_use_vapid")]
+    pub use_vapid: bool,
+}
+
+impl fmt::Debug for PushDeviceTargetInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushDeviceTargetInput")
+            .field("endpoint_len", &self.endpoint.len())
+            .field("p256dh_len", &self.p256dh.len())
+            .field("auth", &"[REDACTED]")
+            .field("use_vapid", &self.use_vapid)
+            .finish()
+    }
+}
+
+/// Account-level runtime push configuration pushed from `space-os` into `PushRuntimePort`.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct PushClientRuntimeConfig {
+    pub enabled: bool,
+    pub preview_enabled: bool,
+    pub custom_agent_uri: Option<String>,
+    pub muted_domains: BTreeSet<AccessDomainId>,
+    pub include_personal_on_third_party: bool,
+}
+
+impl fmt::Debug for PushClientRuntimeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushClientRuntimeConfig")
+            .field("enabled", &self.enabled)
+            .field("preview_enabled", &self.preview_enabled)
+            .field("has_custom_agent_uri", &self.custom_agent_uri.is_some())
+            .field("muted_domains_len", &self.muted_domains.len())
+            .field(
+                "include_personal_on_third_party",
+                &self.include_personal_on_third_party,
+            )
+            .finish()
+    }
+}
+
+/// Rust-only preview decryption ring entry consumed directly by native/WASM Rust bridges
+/// (intentionally NO `Serialize` impl so key material can never be emitted via JSON RPC).
+#[derive(Clone, Eq, PartialEq)]
+pub struct PushPreviewRingEntry {
+    pub domain: AccessDomainId,
+    pub mailbox_id: [u8; 32],
+    pub notify_aead_key: Zeroizing<[u8; 32]>,
+    pub envelope_aad: [u8; 32],
+}
+
+impl fmt::Debug for PushPreviewRingEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushPreviewRingEntry")
+            .field("domain", &self.domain)
+            .field("mailbox_id", &hex::encode(self.mailbox_id))
+            .field("notify_aead_key", &"[REDACTED]")
+            .field("envelope_aad", &hex::encode(self.envelope_aad))
+            .finish()
+    }
+}
 
 /// Returns `true` on platforms permitted to volunteer as blind custodians (desktop & CLI).
 pub const fn platform_can_assist_offline_sync() -> bool {
@@ -1192,6 +1407,13 @@ pub struct NetworkPreferences {
     pub blind_custodian_whitelist_only: bool,
     pub auto_blind_file_max_mb: u32,
     pub blind_dedicated_only: bool,
+    pub push_agent_mode: PushAgentModeKind,
+    pub push_agent_allowed_rules: Vec<String>,
+    pub push_agent_max_mailboxes_per_client: u16,
+    pub push_agent_allow_preview_forwarding: bool,
+    pub push_agent_allow_private_lan_targets: bool,
+    pub push_agent_vapid_subject: String,
+    pub android_foreground_sync_enabled: bool,
 }
 
 impl Default for NetworkPreferences {
@@ -1208,19 +1430,40 @@ impl Default for NetworkPreferences {
             blind_custodian_whitelist_only: false,
             auto_blind_file_max_mb: DEFAULT_AUTO_BLIND_FILE_MAX_MB,
             blind_dedicated_only: false,
+            push_agent_mode: PushAgentModeKind::Off,
+            push_agent_allowed_rules: Vec::new(),
+            push_agent_max_mailboxes_per_client: DEFAULT_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT,
+            push_agent_allow_preview_forwarding: true,
+            push_agent_allow_private_lan_targets: false,
+            push_agent_vapid_subject: DEFAULT_PUSH_AGENT_VAPID_SUBJECT.to_owned(),
+            android_foreground_sync_enabled: false,
         }
     }
 }
 
 impl NetworkPreferences {
-    /// Returns a copy normalized for the current platform, coercing custodian volunteering flags
-    /// off on client-only runtimes (`wasm32`, `android`, `ios`).
-    pub fn normalized_for_current_platform(mut self) -> Self {
+    /// Returns a copy sanitized for the current platform, coercing server/custodian hosting flags
+    /// off on client-only runtimes (`wasm32`, `android`, `ios`) and enforcing mode invariants.
+    pub fn sanitize_for_platform(mut self) -> Self {
         if !platform_can_assist_offline_sync() {
             self.assist_offline_sync = false;
             self.blind_custodian_whitelist_only = false;
+            self.push_agent_mode = PushAgentModeKind::Off;
+            self.push_agent_allow_private_lan_targets = false;
         }
+        if self.push_agent_mode != PushAgentModeKind::Private {
+            self.push_agent_allow_private_lan_targets = false;
+        }
+        self.push_agent_max_mailboxes_per_client = self.push_agent_max_mailboxes_per_client.clamp(
+            MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT,
+            MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT,
+        );
         self
+    }
+
+    /// Alias preserving existing callers of `normalized_for_current_platform`.
+    pub fn normalized_for_current_platform(self) -> Self {
+        self.sanitize_for_platform()
     }
 }
 
@@ -1239,6 +1482,13 @@ pub struct NetworkPreferencesPatch {
     pub blind_custodian_whitelist_only: Option<bool>,
     pub auto_blind_file_max_mb: Option<u32>,
     pub blind_dedicated_only: Option<bool>,
+    pub push_agent_mode: Option<PushAgentModeKind>,
+    pub push_agent_allowed_rules: Option<Vec<String>>,
+    pub push_agent_max_mailboxes_per_client: Option<u16>,
+    pub push_agent_allow_preview_forwarding: Option<bool>,
+    pub push_agent_allow_private_lan_targets: Option<bool>,
+    pub push_agent_vapid_subject: Option<String>,
+    pub android_foreground_sync_enabled: Option<bool>,
 }
 
 impl NetworkPreferencesPatch {
@@ -1254,6 +1504,13 @@ impl NetworkPreferencesPatch {
             && self.blind_custodian_whitelist_only.is_none()
             && self.auto_blind_file_max_mb.is_none()
             && self.blind_dedicated_only.is_none()
+            && self.push_agent_mode.is_none()
+            && self.push_agent_allowed_rules.is_none()
+            && self.push_agent_max_mailboxes_per_client.is_none()
+            && self.push_agent_allow_preview_forwarding.is_none()
+            && self.push_agent_allow_private_lan_targets.is_none()
+            && self.push_agent_vapid_subject.is_none()
+            && self.android_foreground_sync_enabled.is_none()
     }
 
     pub fn apply_to(self, mut base: NetworkPreferences) -> NetworkPreferences {
@@ -1289,6 +1546,27 @@ impl NetworkPreferencesPatch {
         }
         if let Some(v) = self.blind_dedicated_only {
             base.blind_dedicated_only = v;
+        }
+        if let Some(v) = self.push_agent_mode {
+            base.push_agent_mode = v;
+        }
+        if let Some(v) = self.push_agent_allowed_rules {
+            base.push_agent_allowed_rules = v;
+        }
+        if let Some(v) = self.push_agent_max_mailboxes_per_client {
+            base.push_agent_max_mailboxes_per_client = v;
+        }
+        if let Some(v) = self.push_agent_allow_preview_forwarding {
+            base.push_agent_allow_preview_forwarding = v;
+        }
+        if let Some(v) = self.push_agent_allow_private_lan_targets {
+            base.push_agent_allow_private_lan_targets = v;
+        }
+        if let Some(v) = self.push_agent_vapid_subject {
+            base.push_agent_vapid_subject = v;
+        }
+        if let Some(v) = self.android_foreground_sync_enabled {
+            base.android_foreground_sync_enabled = v;
         }
         base
     }

@@ -370,6 +370,7 @@ impl ServiceBusState {
             ServiceKind::Domains => Some(KernelContract::DomainsChildrenManage),
             ServiceKind::DomainsGovernance => Some(KernelContract::DomainsGovernance),
             ServiceKind::Pubsub => Some(KernelContract::Pubsub),
+            ServiceKind::NotificationsHint => Some(KernelContract::NotificationsHint),
             ServiceKind::Stream => Some(KernelContract::Stream),
             ServiceKind::Pkg => Some(KernelContract::PkgRead),
             ServiceKind::HostAssets => Some(KernelContract::HostAssetsRead),

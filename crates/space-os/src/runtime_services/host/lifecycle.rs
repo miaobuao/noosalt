@@ -8,15 +8,16 @@ use super::blind::{
     hydrate_dedicated_blind_nodes_on_ready, sync_dedicated_blind_nodes_from_personal_space,
 };
 use super::mappers::{map_key_security_tier, map_sync_phase};
+use super::push::{hydrate_push_preferences_on_ready, sync_push_preferences_from_personal_space};
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
 use super::{
     NEXT_NODE_ID, NodeEntry, StagedSpaceRegistry, get_node, get_node_event_parts, get_node_fs,
-    get_node_fs_watches, get_node_service_bus, get_node_staged_spaces, get_node_streaming,
-    has_recorded_subject, mark_recorded_subject, nodes_map, run_on_runtime,
+    get_node_fs_watches, get_node_push_runtime, get_node_service_bus, get_node_staged_spaces,
+    get_node_streaming, has_recorded_subject, mark_recorded_subject, nodes_map, run_on_runtime,
 };
 use crate::runtime_services::accounts::{AccountBinding, record_bound_identity};
-use crate::runtime_services::driver::{OpenNodeRequest, platform_driver};
+use crate::runtime_services::driver::{OpenNodeRequest, PushRuntimePort, platform_driver};
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::fs_watch::FsWatchRegistry;
 use crate::runtime_services::manifest::{UnitActivation, UnitKind};
@@ -104,9 +105,14 @@ pub(crate) async fn open_node_with_binding(
             .await?;
         let sys = driver.shared_sys_tree()?;
         let fabric = opened.fabric;
+        let push_runtime = opened.push_runtime;
         if let Err(err) =
             hydrate_dedicated_blind_nodes_on_ready(&fabric, Some(routing_override)).await
         {
+            (opened.shutdown)().await;
+            return Err(err);
+        }
+        if let Err(err) = hydrate_push_preferences_on_ready(&fabric, push_runtime.as_ref()).await {
             (opened.shutdown)().await;
             return Err(err);
         }
@@ -158,12 +164,14 @@ pub(crate) async fn open_node_with_binding(
                     fabric: Arc::clone(&fabric),
                     shutdown: Mutex::new(Some(opened.shutdown)),
                     reconcile_network: opened.reconcile_network,
+                    push_runtime: push_runtime.as_ref().map(Arc::clone),
                 },
             );
         }
 
         spawn_node_event_pump(
             fabric,
+            push_runtime,
             pm,
             service_bus,
             fs_watches,
@@ -295,11 +303,13 @@ pub async fn list_domain_sync_progress(
 pub async fn unlock_node(node_id: u64) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
+        let push_runtime = get_node_push_runtime(node_id)?;
         fabric
             .unlock()
             .await
             .map_err(|e| ClientError::from_fabric("unlock node", &e))?;
         hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+        hydrate_push_preferences_on_ready(&fabric, push_runtime.as_ref()).await?;
         sweep_unmaterialized_spaces(&fabric, &staged_spaces).await;
         if let Ok((_, pm)) = get_node_fs(node_id) {
             #[expect(
@@ -493,12 +503,35 @@ fn drain_broadcast_batch<T: Clone>(
     (batch, lagged)
 }
 
+fn spawn_best_effort_push_resync(push_runtime: Option<&Arc<dyn PushRuntimePort>>) {
+    let Some(rt) = push_runtime else {
+        return;
+    };
+    let rt = Arc::clone(rt);
+    let fut = async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "background push registration resync on domain or preference update is best-effort"
+        )]
+        let _ = rt.trigger_client_sync().await;
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::spawn(fut);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        n0_future::task::spawn(fut);
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "node-owned event pump receives all node subsystem Arcs explicitly to avoid registry lock lookups"
 )]
 fn spawn_node_event_pump(
     fabric: Arc<dyn FabricFacade>,
+    push_runtime: Option<Arc<dyn PushRuntimePort>>,
     pm: Arc<ProcessManager>,
     service_bus: Arc<ServiceBusState>,
     fs_watches: Arc<FsWatchRegistry>,
@@ -646,12 +679,16 @@ fn spawn_node_event_pump(
                     let mut fs_watch_seen: BTreeSet<(u64, String, String)> = BTreeSet::new();
                     let mut fs_watch_events = Vec::new();
                     let mut fs_trigger_domains = BTreeSet::new();
+                    let mut saw_domain_control_update = false;
                     for fev in &raw_events {
                         let cur = cursor_counter
                             .fetch_add(1, Ordering::Relaxed)
                             .wrapping_add(1);
                         if let Some(we) = map_fabric_event_to_watch(cur, fev) {
                             watch_events.push(we);
+                        }
+                        if matches!(fev, FabricEvent::DomainControlUpdated { .. }) {
+                            saw_domain_control_update = true;
                         }
                         // Refresh mounts & prune revoked watches/pubsub/streams IMMEDIATELY
                         // mid-batch on DomainControlUpdated / InvitationUpdated / LocalRetired
@@ -705,15 +742,28 @@ fn spawn_node_event_pump(
                             Err(_) => break,
                         }
                     }
+                    let mut need_push_resync = saw_domain_control_update;
                     if let Ok(local_user) = fabric.local_user().await
                         && fs_trigger_domains
                             .contains(&SpaceId::personal(local_user).default_domain())
-                        && matches!(
+                    {
+                        if matches!(
                             sync_dedicated_blind_nodes_from_personal_space(&fabric).await,
                             Ok(true)
-                        )
-                    {
-                        pm.notify_sys_topic(SysWatchTopic::Node);
+                        ) {
+                            pm.notify_sys_topic(SysWatchTopic::Node);
+                        }
+                        if matches!(
+                            sync_push_preferences_from_personal_space(
+                                &fabric,
+                                push_runtime.as_ref()
+                            )
+                            .await,
+                            Ok(true)
+                        ) {
+                            pm.notify_sys_topic(SysWatchTopic::Node);
+                            need_push_resync = true;
+                        }
                     }
                     for domain in fs_trigger_domains {
                         if let Ok(Some(info)) = fabric.domain_info(domain).await
@@ -757,8 +807,22 @@ fn spawn_node_event_pump(
                         ) {
                             pm.notify_sys_topic(SysWatchTopic::Node);
                         }
+                        if matches!(
+                            sync_push_preferences_from_personal_space(
+                                &fabric,
+                                push_runtime.as_ref()
+                            )
+                            .await,
+                            Ok(true)
+                        ) {
+                            pm.notify_sys_topic(SysWatchTopic::Node);
+                            need_push_resync = true;
+                        }
                         pm.notify_space_watches_lagged();
                         fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
+                    }
+                    if need_push_resync {
+                        spawn_best_effort_push_resync(push_runtime.as_ref());
                     }
                     if !fabric_lagged
                         && watch_events.is_empty()
@@ -792,6 +856,14 @@ fn spawn_node_event_pump(
                     ) {
                         pm.notify_sys_topic(SysWatchTopic::Node);
                     }
+                    if matches!(
+                        sync_push_preferences_from_personal_space(&fabric, push_runtime.as_ref())
+                            .await,
+                        Ok(true)
+                    ) {
+                        pm.notify_sys_topic(SysWatchTopic::Node);
+                    }
+                    spawn_best_effort_push_resync(push_runtime.as_ref());
                     pm.notify_space_watches_lagged();
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     publish_batch(WatchBatch {

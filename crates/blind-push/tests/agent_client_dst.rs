@@ -3862,3 +3862,280 @@ async fn set_policy_preserves_coalesced_flush_live_clock_rollback_clamps_and_syn
     agent.sync_after_unlock().await.expect("sync after unlock");
     assert!(agent.vapid_public_key().is_some());
 }
+
+#[tokio::test]
+async fn push_client_unregisters_previous_agent_on_disable_custom_switch_and_dedicated_only() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(301, 1_760_000_000_000));
+
+    let agent_a_node = TestNode::boot(
+        &hub,
+        UserIdentity::from_seed([0xA1; 32]),
+        1,
+        151,
+        StorageClass::AlwaysOn,
+        Arc::clone(&env),
+        true,
+    )
+    .await;
+    let agent_b_node = TestNode::boot(
+        &hub,
+        UserIdentity::from_seed([0xA2; 32]),
+        2,
+        152,
+        StorageClass::AlwaysOn,
+        Arc::clone(&env),
+        true,
+    )
+    .await;
+    let client_node = TestNode::boot(
+        &hub,
+        UserIdentity::from_seed([0xA3; 32]),
+        3,
+        153,
+        StorageClass::Durable,
+        Arc::clone(&env),
+        false,
+    )
+    .await;
+
+    let mut policy = PushAgentPolicy::public_default("mailto:ops@example.org");
+    policy.public_base_pow_bits = 0;
+
+    let agent_a = BlindPushAgentComponent::start(
+        Arc::clone(&agent_a_node.fabric),
+        policy.clone(),
+        Arc::new(MemoryPushDelivery::new()),
+    )
+    .await
+    .expect("start agent A");
+    let agent_b = BlindPushAgentComponent::start(
+        Arc::clone(&agent_b_node.fabric),
+        policy,
+        Arc::new(MemoryPushDelivery::new()),
+    )
+    .await
+    .expect("start agent B");
+
+    let vapid_a = agent_a.vapid_public_key().expect("vapid A");
+    let vapid_b = agent_b.vapid_public_key().expect("vapid B");
+
+    let _group = client_node
+        .fabric
+        .create_domain(DomainGenesisSpec {
+            domain: AccessDomainId::from_bytes([0xD1; 32]),
+            parent_domain: None,
+            initial_members: BTreeMap::new(),
+        })
+        .await
+        .expect("create group domain");
+
+    let rec_a = PublicPushAgentRecord::new(
+        agent_a_node.endpoint,
+        Vec::new(),
+        vapid_a,
+        Some("Agent A".to_owned()),
+    )
+    .expect("rec A");
+    let rec_b = PublicPushAgentRecord::new(
+        agent_b_node.endpoint,
+        Vec::new(),
+        vapid_b,
+        Some("Agent B".to_owned()),
+    )
+    .expect("rec B");
+    let invite_a = PrivatePushAgentInvite {
+        agent: rec_a.clone(),
+        token: None,
+    };
+    let invite_b = PrivatePushAgentInvite {
+        agent: rec_b,
+        token: None,
+    };
+    let (_, _, target) = make_ua_target(154, "unregister-lifecycle");
+
+    let client = PushClientComponent::new(
+        Arc::clone(&client_node.fabric),
+        PushClientConfig {
+            enabled: true,
+            preview_enabled: false,
+            allow_personal_on_third_party: false,
+            muted_domains: BTreeSet::new(),
+            custom_agent: Some(invite_a),
+            public_directory_agents: vec![rec_a.clone()],
+            delivery_target: Some(target.clone()),
+            max_mailboxes: None,
+        },
+    );
+
+    // 1. Register on custom Agent A.
+    let status_a = client.sync_registration().await.expect("register agent A");
+    assert!(matches!(
+        status_a,
+        PushClientStatus::Registered { agent_endpoint, .. } if agent_endpoint == agent_a_node.endpoint
+    ));
+    assert_eq!(agent_a.active_registration_count(), 1);
+    assert_eq!(agent_b.active_registration_count(), 0);
+    assert_eq!(
+        client.active_registration().map(|r| r.endpoint),
+        Some(agent_a_node.endpoint)
+    );
+
+    // 2. Switch custom agent A -> B: previous Agent A MUST be unregistered automatically!
+    let mut cfg = client.config();
+    cfg.custom_agent = Some(invite_b);
+    client.set_config(cfg);
+    let status_b = client.sync_registration().await.expect("switch to agent B");
+    assert!(matches!(
+        status_b,
+        PushClientStatus::Registered { agent_endpoint, .. } if agent_endpoint == agent_b_node.endpoint
+    ));
+    assert_eq!(
+        agent_a.active_registration_count(),
+        0,
+        "switching custom agent MUST unregister previous Agent A"
+    );
+    assert_eq!(agent_b.active_registration_count(), 1);
+    assert_eq!(
+        client.active_registration().map(|r| r.endpoint),
+        Some(agent_b_node.endpoint)
+    );
+
+    // 3. Disable push (`enabled = false`): Agent B MUST be unregistered cleanly!
+    let mut cfg = client.config();
+    cfg.enabled = false;
+    client.set_config(cfg);
+    client
+        .unregister_active_if_registered()
+        .await
+        .expect("unregister active on disable");
+    assert_eq!(
+        agent_b.active_registration_count(),
+        0,
+        "disabling push MUST unregister active Agent B"
+    );
+    assert_eq!(client.status(), PushClientStatus::Disabled);
+    assert!(client.active_registration().is_none());
+
+    // 4. Re-enable with custom Agent B, then disable via `sync_registration()` directly.
+    let mut cfg = client.config();
+    cfg.enabled = true;
+    client.set_config(cfg);
+    let _ = client
+        .sync_registration()
+        .await
+        .expect("re-register agent B");
+    assert_eq!(agent_b.active_registration_count(), 1);
+
+    let mut cfg = client.config();
+    cfg.enabled = false;
+    client.set_config(cfg);
+    assert_eq!(
+        client.sync_registration().await,
+        Err(PushClientError::Disabled)
+    );
+    assert_eq!(client.status(), PushClientStatus::Disabled);
+    assert_eq!(
+        agent_b.active_registration_count(),
+        0,
+        "sync_registration with enabled=false MUST unregister previous Agent B"
+    );
+
+    // 5. Re-enable using public directory Agent A (`custom_agent = None`), then enable
+    //    `blind_dedicated_only`: MUST unregister public Agent A and fail closed!
+    let mut cfg = client.config();
+    cfg.enabled = true;
+    cfg.custom_agent = None;
+    cfg.public_directory_agents = vec![rec_a];
+    client.set_config(cfg);
+    let pub_status = client
+        .sync_registration()
+        .await
+        .expect("register public Agent A");
+    assert!(matches!(
+        pub_status,
+        PushClientStatus::Registered { agent_endpoint, .. } if agent_endpoint == agent_a_node.endpoint
+    ));
+    assert_eq!(agent_a.active_registration_count(), 1);
+
+    client_node
+        .fabric
+        .apply_blind_client_routing_policy(BlindClientRoutingPolicy {
+            dedicated_nodes: Vec::new(),
+            dedicated_only: true,
+            auto_blind_file_max_mb: 0,
+        });
+    assert_eq!(
+        client.sync_registration().await,
+        Err(PushClientError::DedicatedOnlyBlocked)
+    );
+    assert_eq!(client.status(), PushClientStatus::BlockedByDedicatedOnly);
+    assert_eq!(
+        agent_a.active_registration_count(),
+        0,
+        "enabling blind_dedicated_only MUST unregister previous public directory Agent A"
+    );
+    assert!(client.active_registration().is_none());
+
+    // 6. Re-enable public Agent A, then clear device subscription (`delivery_target = None`):
+    //    MUST unregister Agent A cleanly!
+    client_node
+        .fabric
+        .apply_blind_client_routing_policy(BlindClientRoutingPolicy::default());
+    let _ = client
+        .sync_registration()
+        .await
+        .expect("re-register public Agent A");
+    assert_eq!(agent_a.active_registration_count(), 1);
+
+    client.update_config(|cfg| {
+        cfg.delivery_target = None;
+    });
+    assert!(
+        !matches!(client.status(), PushClientStatus::Registered { .. }),
+        "clearing delivery_target must not leave status as Registered"
+    );
+    assert_eq!(
+        client.sync_registration().await,
+        Err(PushClientError::MissingDeliveryTarget)
+    );
+    assert_eq!(
+        agent_a.active_registration_count(),
+        0,
+        "clearing delivery_target MUST unregister active Agent A"
+    );
+    assert!(client.active_registration().is_none());
+
+    // 7. Disabling push when the legacy Push Agent is Off (returns `Rejected { Disabled }`) MUST
+    //    preserve `PushClientStatus::Disabled` AND clear persisted `last_agent_endpoint` so future
+    //    syncs do not repeatedly dial the disabled/dead legacy agent.
+    let (_, _, target_7) = make_ua_target(199, "disabled-agent-cleanup");
+    client.update_config(|cfg| {
+        cfg.delivery_target = Some(target_7);
+    });
+    let _ = client
+        .sync_registration()
+        .await
+        .expect("re-register public Agent A before turning it Off");
+    agent_a
+        .set_policy(PushAgentPolicy::off())
+        .await
+        .expect("turn Agent A Off");
+    client.update_config(|cfg| {
+        cfg.enabled = false;
+    });
+    assert!(client.unregister_active_if_registered().await.is_err());
+    assert_eq!(
+        client.status(),
+        PushClientStatus::Disabled,
+        "Rejected Unregister while disabled MUST preserve Disabled status"
+    );
+    assert!(
+        client
+            .unregister_active_if_registered()
+            .await
+            .expect("second unregister should see cleared persisted endpoint")
+            .is_none(),
+        "persisted last_agent_endpoint MUST be cleared after best-effort disable attempt"
+    );
+}

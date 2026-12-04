@@ -8,6 +8,10 @@ import {
   installSpaceKernelRuntime,
 } from "../src/runtime.ts";
 import { setHostBackdropViaService } from "../src/hostAssets.ts";
+import {
+  CONTRACT_NOTIFICATIONS_HINT,
+  sendNotificationHint,
+} from "../src/notifications.ts";
 import { formatMemberDisplayParts } from "../src/memberDisplay.ts";
 import { collectTransferables } from "../src/transferables.ts";
 import {
@@ -2528,4 +2532,62 @@ test("spaces.touchHot sends spaces.touchHot RPC with spaceHex", async () => {
   assert.deepEqual(port.sent[0].payload.params, { spaceHex });
   port.respond({ id: port.sent[0].payload.id, ok: true, result: null });
   await p;
+});
+
+test("sendNotificationHint supports direct service connections and ephemeral connect-and-close", async () => {
+  const sample = {
+    domainId: "a".repeat(64),
+    recipients: ["b".repeat(64)],
+    kind: "direct_message",
+    spaceTitle: "Direct",
+    senderLabel: "Alice",
+    excerpt: "Hello",
+    routeRef: `/chat/${"a".repeat(64)}`,
+  };
+
+  // 1) Direct connection path
+  const directCalls = [];
+  const directRes = await sendNotificationHint(
+    {
+      async call(method, params) {
+        directCalls.push({ method, params });
+        return { sentCount: 1, skippedSelf: false };
+      },
+    },
+    sample,
+  );
+  assert.deepEqual(directRes, { sentCount: 1, skippedSelf: false });
+  assert.equal(directCalls.length, 1);
+  assert.equal(directCalls[0].method, "send_hint");
+  assert.deepEqual(directCalls[0].params, sample);
+
+  // 2) Client connect-and-close path (always closes connection even on error)
+  let connectedContract = null;
+  let closedCount = 0;
+  await assert.rejects(
+    () =>
+      sendNotificationHint(
+        {
+          async connect(contract) {
+            connectedContract = contract;
+            return {
+              connectionId: "c1",
+              async call() {
+                throw new Error("boom");
+              },
+              onEvent() {
+                return () => {};
+              },
+              async close() {
+                closedCount += 1;
+              },
+            };
+          },
+        },
+        sample,
+      ),
+    /boom/,
+  );
+  assert.equal(connectedContract, CONTRACT_NOTIFICATIONS_HINT);
+  assert.equal(closedCount, 1);
 });
