@@ -5,9 +5,9 @@
 //   16-bit BLAKE3 PoW + Ed25519) at the edge BEFORE touching D1, hashes IPv4 /24 or IPv6 /48
 //   subnet with HMAC-SHA256 (zero raw IP persistence), and executes a single atomic conditional
 //   D1 UPSERT.
-// - GET /v1/volunteers.json & GET /v1/relays.json: serve CDN-cached JSON snapshots
-//   (Cache-Control + caches.default + content-hashed ETag) with time-windowed rotating stratified
-//   DHT seed sampling capped per subnet.
+// - GET /v1/volunteers.json, GET /v1/relays.json & GET /v1/push-agents.json: serve CDN-cached
+//   JSON snapshots (Cache-Control + caches.default + content-hashed ETag) with time-windowed
+//   rotating stratified DHT seed sampling capped per subnet.
 // - Cron (every 15 min): prunes stale rows (>24h) and optionally publishes static `volunteers.json`
 //   to R2 (`SNAPSHOT_BUCKET`) so public reads never touch Worker invocations.
 
@@ -23,6 +23,7 @@ import {
   type DirectoryConfig,
   buildDhtSeedSnapshot,
   ingestHeartbeat,
+  listActivePushAgents,
   listActiveRelays,
   pruneStaleNodes,
 } from "./store.ts";
@@ -164,6 +165,54 @@ function jsonResponse(
 async function sha256Etag(stableContent: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(stableContent));
   return `"${bytesToHex(new Uint8Array(digest)).slice(0, 32)}"`;
+}
+
+function stripWeakEtagPrefix(tag: string): string {
+  return tag.startsWith("W/") ? tag.slice(2) : tag;
+}
+
+export function ifNoneMatchMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+
+  const targetOpaque = stripWeakEtagPrefix(etag.trim());
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t" || trimmed[i] === ",")) {
+      i += 1;
+    }
+    if (i >= trimmed.length) break;
+
+    const tokenStart = i;
+    if (trimmed.startsWith("W/", i)) {
+      i += 2;
+    }
+    if (trimmed[i] === '"') {
+      i += 1;
+      while (i < trimmed.length && trimmed[i] !== '"') {
+        i += 1;
+      }
+      if (i >= trimmed.length) return false;
+      i += 1;
+      const token = trimmed.slice(tokenStart, i);
+      while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) {
+        i += 1;
+      }
+      if (i < trimmed.length && trimmed[i] !== ",") {
+        return false;
+      }
+      if (stripWeakEtagPrefix(token) === targetOpaque) {
+        return true;
+      }
+    } else {
+      while (i < trimmed.length && trimmed[i] !== ",") {
+        i += 1;
+      }
+    }
+  }
+  return false;
 }
 
 function getEdgeCache(): Cache | null {
@@ -340,7 +389,7 @@ async function handleGetVolunteers(
     const cached = await cache.match(cacheKey);
     if (cached) {
       const etag = cached.headers.get("etag");
-      if (etag && request.headers.get("if-none-match") === etag) {
+      if (etag && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
         return new Response(null, {
           status: 304,
           headers: publicReadHeaders({
@@ -359,6 +408,7 @@ async function handleGetVolunteers(
     version: snapshot.version,
     ttlSeconds: snapshot.ttlSeconds,
     relays: snapshot.relays,
+    pushAgents: snapshot.pushAgents,
     volunteerCards: snapshot.volunteers.map((v) => ({
       dhtNodeIdHex: v.dhtNodeIdHex,
       cardCborHex: v.cardCborHex,
@@ -380,7 +430,7 @@ async function handleGetVolunteers(
     ctx.waitUntil(cache.put(cacheKey, response.clone()));
   }
 
-  if (request.headers.get("if-none-match") === etag) {
+  if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
     return new Response(null, {
       status: 304,
       headers: publicReadHeaders({
@@ -408,7 +458,7 @@ async function handleGetRelays(
     const cached = await cache.match(cacheKey);
     if (cached) {
       const etag = cached.headers.get("etag");
-      if (etag && request.headers.get("if-none-match") === etag) {
+      if (etag && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
         return new Response(null, {
           status: 304,
           headers: publicReadHeaders({
@@ -449,7 +499,7 @@ async function handleGetRelays(
     ctx.waitUntil(cache.put(cacheKey, response.clone()));
   }
 
-  if (request.headers.get("if-none-match") === etag) {
+  if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
     return new Response(null, {
       status: 304,
       headers: publicReadHeaders({ ETag: etag, "Cache-Control": cacheControl }),
@@ -458,7 +508,79 @@ async function handleGetRelays(
   return response;
 }
 
-const PUBLIC_GET_PATHS = new Set(["/health", "/v1/health", "/v1/volunteers.json", "/v1/relays.json"]);
+async function handleGetPushAgents(
+  request: Request,
+  env: DirectoryEnv,
+  ctx: ExecutionContextLike,
+  nowMs: number,
+): Promise<Response> {
+  const config = resolveDirectoryConfig(env);
+  const cache = getEdgeCache();
+  const cacheKey = new Request(new URL("/v1/push-agents.json", request.url).toString(), {
+    method: "GET",
+  });
+
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const etag = cached.headers.get("etag");
+      if (etag && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: publicReadHeaders({
+            ETag: etag,
+            "Cache-Control": cached.headers.get("cache-control") ?? "",
+          }),
+        });
+      }
+      return cached;
+    }
+  }
+
+  const pushAgents = await listActivePushAgents(env.DB);
+  const stablePayload = {
+    version: 1 as const,
+    ttlSeconds: config.snapshotCacheSeconds,
+    pushAgents,
+  };
+  const body = JSON.stringify({
+    version: stablePayload.version,
+    generatedAtMs: nowMs,
+    ttlSeconds: stablePayload.ttlSeconds,
+    pushAgents: stablePayload.pushAgents,
+  });
+  const etag = await sha256Etag(JSON.stringify(stablePayload));
+  const cacheControl = `public, max-age=${config.snapshotCacheSeconds}, s-maxage=${config.snapshotCacheSeconds}, stale-while-revalidate=${config.snapshotCacheSeconds * 2}`;
+
+  const response = new Response(body, {
+    status: 200,
+    headers: publicReadHeaders({
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": cacheControl,
+      ETag: etag,
+    }),
+  });
+
+  if (cache) {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  }
+
+  if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: publicReadHeaders({ ETag: etag, "Cache-Control": cacheControl }),
+    });
+  }
+  return response;
+}
+
+const PUBLIC_GET_PATHS = new Set([
+  "/health",
+  "/v1/health",
+  "/v1/volunteers.json",
+  "/v1/relays.json",
+  "/v1/push-agents.json",
+]);
 
 export async function handleDirectoryRequest(
   request: Request,
@@ -493,6 +615,9 @@ export async function handleDirectoryRequest(
   }
   if (request.method === "GET" && pathname === "/v1/relays.json") {
     return handleGetRelays(request, env, ctx, nowMs);
+  }
+  if (request.method === "GET" && pathname === "/v1/push-agents.json") {
+    return handleGetPushAgents(request, env, ctx, nowMs);
   }
 
   return jsonResponse(404, { ok: false, error: "not_found" });

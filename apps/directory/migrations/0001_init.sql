@@ -41,3 +41,19 @@ CREATE TABLE IF NOT EXISTS relays (
 
 CREATE INDEX IF NOT EXISTS idx_relays_enabled_order
   ON relays (enabled, priority, url);
+
+-- Operator-managed Blind Push Agent endpoints served alongside active DHT seed nodes.
+-- Structurally token-free (no URI or bearer credential columns) and managed directly via
+-- `wrangler d1 execute` or the Cloudflare D1 console.
+CREATE TABLE IF NOT EXISTS push_agents (
+  endpoint_hex TEXT PRIMARY KEY NOT NULL,
+  addrs_json TEXT NOT NULL,
+  vapid_public_key_hex TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL DEFAULT 100,
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_agents_enabled_order
+  ON push_agents (enabled, priority, endpoint_hex);
