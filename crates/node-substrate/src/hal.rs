@@ -132,6 +132,11 @@ pub trait RawNetPort: Send + Sync {
         Vec::new()
     }
 
+    /// Returns currently connected/discovered relay URLs (empty when offline or relay disabled).
+    fn local_relay_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Best-effort bounded wait for dialable local addresses (e.g., an iroh home relay URL)
     /// before minting or dialing out-of-band ceremony bundles. Implementations with immediate
     /// addresses return right away.

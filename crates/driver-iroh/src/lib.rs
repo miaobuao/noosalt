@@ -34,7 +34,7 @@ use iroh::address_lookup::memory::MemoryLookup;
 #[cfg(target_os = "android")]
 pub use iroh::dns::install_android_jni_context;
 use iroh::endpoint::{Connection, ReadExactError, RecvStream, SendStream, VarInt, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, SecretKey};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, SecretKey, Watcher};
 use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions};
 use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::hal::{
@@ -343,6 +343,7 @@ pub struct IrohNetDriver {
     #[cfg(not(target_arch = "wasm32"))]
     _lan_discovery_task: Option<AbortOnDropHandle<()>>,
     _accept_task: AbortOnDropHandle<()>,
+    _addr_watch_task: AbortOnDropHandle<()>,
 }
 
 impl IrohNetDriver {
@@ -470,6 +471,12 @@ impl IrohNetDriver {
             run_accept_loop(accept_ep, accept_gossip, accept_state, inbound_tx).await;
         }));
 
+        let watch_ep = endpoint.clone();
+        let watch_state = Arc::clone(&state);
+        let addr_watch_task = AbortOnDropHandle::new(spawn(async move {
+            run_addr_watch_loop(watch_ep, watch_state).await;
+        }));
+
         #[cfg(not(target_arch = "wasm32"))]
         let lan_discovery_task = if config.enable_lan_discovery {
             config.secret_key_bytes.as_ref().map(|seed| {
@@ -501,6 +508,7 @@ impl IrohNetDriver {
             #[cfg(not(target_arch = "wasm32"))]
             _lan_discovery_task: lan_discovery_task,
             _accept_task: accept_task,
+            _addr_watch_task: addr_watch_task,
         }))
     }
 
@@ -575,6 +583,17 @@ impl IrohNetDriver {
             let _ = self.endpoint.remove_relay(&url).await;
             active.remove(&url);
             removed.push(url);
+        }
+
+        if (!added.is_empty() || !removed.is_empty())
+            && let Ok(guard) = self.state.lock()
+            && let DriverState::Running(ref running) = *guard
+        {
+            drop(
+                running
+                    .mesh_tx
+                    .try_send(QueuedMeshEvent::new_uncounted(MeshEvent::NetworkChanged)),
+            );
         }
 
         Ok(RelayReconcileReport {
@@ -715,6 +734,14 @@ impl RawNetPort for IrohNetDriver {
             out.push(relay.to_string());
         }
         out
+    }
+
+    fn local_relay_urls(&self) -> Vec<String> {
+        self.endpoint
+            .addr()
+            .relay_urls()
+            .map(ToString::to_string)
+            .collect()
     }
 
     fn wait_local_addrs_ready(&self, timeout: Duration) -> HalFuture<'_, ()> {
@@ -1153,6 +1180,36 @@ impl Drop for InboundConnGuard {
                     map.remove(&self.peer);
                 }
             }
+        }
+    }
+}
+
+async fn run_addr_watch_loop(endpoint: Endpoint, state: Arc<Mutex<DriverState>>) {
+    let mut watcher = endpoint.watch_addr();
+    let mut last_relays: BTreeSet<String> = watcher
+        .get()
+        .relay_urls()
+        .map(ToString::to_string)
+        .collect();
+    let mut stream = watcher.stream();
+    while let Some(addr) = stream.next().await {
+        let next_relays: BTreeSet<String> = addr.relay_urls().map(ToString::to_string).collect();
+        if next_relays == last_relays {
+            continue;
+        }
+        last_relays = next_relays;
+        let Ok(guard) = state.lock() else {
+            break;
+        };
+        match *guard {
+            DriverState::Running(ref running) => {
+                drop(
+                    running
+                        .mesh_tx
+                        .try_send(QueuedMeshEvent::new_uncounted(MeshEvent::NetworkChanged)),
+                );
+            }
+            DriverState::Closed => break,
         }
     }
 }

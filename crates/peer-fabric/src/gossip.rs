@@ -997,7 +997,7 @@ impl FabricNode {
     fn spawn_mesh_followup(self: &Arc<Self>, action: MeshFollowupAction) {
         match action {
             MeshFollowupAction::Sync { peer, domain } => {
-                let admitted = self
+                let (admitted, started_domain_sync) = self
                     .state
                     .lock()
                     .map(|mut st| {
@@ -1007,18 +1007,21 @@ impl FabricNode {
                             .copied()
                             .unwrap_or(0);
                         if dom_active >= MAX_CONCURRENT_MESH_SYNCS_PER_DOMAIN {
-                            return false;
+                            return (false, false);
                         }
                         if !st.in_flight_syncs.insert((peer, domain)) {
-                            return false;
+                            return (false, false);
                         }
                         st.in_flight_syncs_per_domain
                             .insert(domain, dom_active.saturating_add(1));
-                        true
+                        (true, dom_active == 0)
                     })
-                    .unwrap_or(false);
+                    .unwrap_or((false, false));
                 if !admitted {
                     return;
+                }
+                if started_domain_sync {
+                    self.emit_network_state_changed();
                 }
                 let guard = InFlightSyncGuard {
                     fabric: Arc::clone(self),
@@ -1586,6 +1589,7 @@ impl FabricNode {
                 if has_active_subtopics {
                     followups.push(MeshFollowupAction::RefreshActiveObjectSubtopics);
                 }
+                self.emit_network_state_changed();
             }
         }
         Ok(followups)
