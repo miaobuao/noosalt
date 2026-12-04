@@ -513,7 +513,7 @@ pub(super) async fn handle_domains_call(
             ok_typed(&DomainsListWire { domains })
         }
         other => Err(ClientError::not_found(format!(
-            "unknown sys.domains@1 method '{other}'"
+            "unknown kernel.domains method '{other}'"
         ))),
     }
 }

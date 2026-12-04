@@ -9,8 +9,6 @@ use tokio::sync::watch;
 
 use super::manifest::compute_app_tree_hash;
 
-static BUILTIN_TREE_HASH_CACHE: std::sync::OnceLock<StdMutex<BTreeMap<(u64, String), String>>> =
-    std::sync::OnceLock::new();
 static NEXT_SYS_TREE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Lightweight asset metadata entry for lazy-loaded `/sys` trees (injected by `node-bootstrap`).
@@ -35,6 +33,7 @@ pub struct SysTree {
     instance_id: u64,
     backend: Arc<dyn FsBackend>,
     precomputed_tree_hashes: BTreeMap<String, String>,
+    computed_tree_hashes: StdMutex<BTreeMap<String, String>>,
 }
 
 impl SysTree {
@@ -46,6 +45,7 @@ impl SysTree {
             instance_id: NEXT_SYS_TREE_ID.fetch_add(1, Ordering::Relaxed),
             backend,
             precomputed_tree_hashes,
+            computed_tree_hashes: StdMutex::new(BTreeMap::new()),
         }
     }
 
@@ -95,16 +95,14 @@ impl SysTree {
         if let Some(pre) = self.precomputed_tree_hashes.get(app_id) {
             return Ok(pre.clone());
         }
-        let key = (self.instance_id, app_id.to_owned());
-        let cache = BUILTIN_TREE_HASH_CACHE.get_or_init(|| StdMutex::new(BTreeMap::new()));
-        if let Ok(guard) = cache.lock()
-            && let Some(cached) = guard.get(&key)
+        if let Ok(guard) = self.computed_tree_hashes.lock()
+            && let Some(cached) = guard.get(app_id)
         {
             return Ok(cached.clone());
         }
         let hash_hex = hex::encode(compute_app_tree_hash(&*self.backend, app_root).await?);
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(key, hash_hex.clone());
+        if let Ok(mut guard) = self.computed_tree_hashes.lock() {
+            guard.insert(app_id.to_owned(), hash_hex.clone());
         }
         Ok(hash_hex)
     }

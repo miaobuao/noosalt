@@ -38,18 +38,20 @@ pub use crate::runtime_services::shell::{
     shell_pty_write, shell_reset,
 };
 pub use crate::runtime_services::storage::{
-    reclaim_storage, recover_node_storage, set_storage_quota, storage_overview,
+    reclaim_storage, reclaim_storage_for_pid, recover_node_storage, set_storage_quota,
+    set_storage_quota_for_pid, storage_overview,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use apps::portal_grant_picked_host_path;
 pub use apps::{
-    permissions_commit_approval, permissions_list_for_actor, permissions_prepare_request,
-    permissions_query, permissions_revoke_self, permissions_set_by_host,
+    permissions_commit_approval, permissions_list_for_actor, permissions_list_for_actor_by_pid,
+    permissions_prepare_host_mutation, permissions_prepare_request, permissions_query,
+    permissions_revoke_self, permissions_set_by_host, permissions_set_by_host_for_pid,
     portal_grant_picked_space_handle, portal_grant_picked_space_save_file,
     portal_list_space_picker_entries, portal_register_external_mount,
     portal_unregister_external_mount, proc_check_http_target, proc_close_instance, proc_kill,
-    proc_report_surface_crashed, proc_session_snapshot_json, proc_spawn_instance,
+    proc_kill_by_pid, proc_report_surface_crashed, proc_session_snapshot_json, proc_spawn_instance,
     proc_spawn_service_unit, proc_spawn_workbench, srv_set_contract_binding_by_host,
     sys_commit_open, sys_resolve_open,
 };

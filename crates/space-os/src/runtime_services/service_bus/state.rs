@@ -18,11 +18,24 @@ use super::{
 };
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::manifest::{
-    ContractId, ContractPattern, GrantedCapability, KernelContract, SRV_PUBSUB, SRV_STREAM,
-    SrvGrant, UnitKind,
+    ContractId, ContractPattern, GrantedCapability, KernelContract, SrvGrant, UnitKind,
 };
 use crate::runtime_services::model::{ServiceBusDirective, ServiceCallerIdentity, ServiceEvent};
 use crate::runtime_services::process::{AppProcess, ProcessManager};
+
+pub(super) fn process_has_service_contract(
+    proc_ref: &AppProcess,
+    required_contract: Option<KernelContract>,
+) -> bool {
+    match required_contract {
+        None => true,
+        Some(KernelContract::HostAssetsRead) => {
+            proc_ref.has_kernel_contract(KernelContract::HostAssetsRead)
+                || proc_ref.has_kernel_contract(KernelContract::HostAssetsWrite)
+        }
+        Some(contract) => proc_ref.has_kernel_contract(contract),
+    }
+}
 
 /// Fabric-side resources released when service bus connections, subscriptions, or streams are torn down.
 #[derive(Default)]
@@ -71,7 +84,7 @@ fn collect_connection_resources(state: &ServiceConnectionState, out: &mut Droppe
                 out.streams.push(Arc::clone(&active.handle));
             }
         }
-        ServiceConnectionState::Stateless(_) | ServiceConnectionState::Userland(_) => {}
+        ServiceConnectionState::Stateless { .. } | ServiceConnectionState::Userland(_) => {}
     }
 }
 
@@ -245,35 +258,9 @@ impl ServiceBusState {
                     return false;
                 };
                 match &entry.state {
-                    ServiceConnectionState::Stateless(kind) => match kind {
-                        ServiceKind::Domains => {
-                            proc_ref.has_any_domain_read()
-                                || proc_ref
-                                    .has_kernel_contract(KernelContract::DomainsChildrenManage)
-                        }
-                        ServiceKind::DomainsGovernance => {
-                            proc_ref.has_kernel_contract(KernelContract::DomainsGovernance)
-                        }
-                        ServiceKind::Pubsub => proc_ref.has_kernel_contract(KernelContract::Pubsub),
-                        ServiceKind::Stream => proc_ref.has_kernel_contract(KernelContract::Stream),
-                        ServiceKind::Pkg => {
-                            proc_ref.has_kernel_contract(KernelContract::PkgRead)
-                                || proc_ref.has_kernel_contract(KernelContract::PkgManage)
-                                || proc_ref.has_kernel_contract(KernelContract::Wm)
-                        }
-                        ServiceKind::HostAssets => {
-                            proc_ref.has_kernel_contract(KernelContract::HostAssetsRead)
-                                || proc_ref.has_kernel_contract(KernelContract::HostAssetsWrite)
-                        }
-                        ServiceKind::Media => true,
-                        ServiceKind::Wm => proc_ref.has_kernel_contract(KernelContract::Wm),
-                        ServiceKind::PortalSecuritySpace => {
-                            proc_ref.has_kernel_contract(KernelContract::PortalSecuritySpace)
-                        }
-                        ServiceKind::PortalSecurityAccount => {
-                            proc_ref.has_kernel_contract(KernelContract::PortalSecurityAccount)
-                        }
-                    },
+                    ServiceConnectionState::Stateless {
+                        required_contract, ..
+                    } => process_has_service_contract(&proc_ref, *required_contract),
                     ServiceConnectionState::Pubsub { .. } => {
                         let keep = proc_ref.has_kernel_contract(KernelContract::Pubsub);
                         if !keep {
@@ -333,11 +320,12 @@ impl ServiceBusState {
         let _ = self.local_events_tx.send(event);
     }
 
-    pub(crate) fn insert(
+    pub(crate) fn insert_with_contract(
         &self,
         fabric: &dyn FabricDataPlane,
         pid: u64,
         kind: ServiceKind,
+        required_contract: Option<KernelContract>,
     ) -> Result<ServiceConnectionRecord, ClientError> {
         let connection_id = self.alloc_ephemeral_id(fabric, "srv");
         let state = match kind {
@@ -345,7 +333,10 @@ impl ServiceBusState {
                 ephemeral: Vec::new(),
             },
             ServiceKind::Stream => ServiceConnectionState::Stream(StreamConnectionState::default()),
-            other => ServiceConnectionState::Stateless(other),
+            other => ServiceConnectionState::Stateless {
+                kind: other,
+                required_contract,
+            },
         };
         let entry = ServiceConnectionEntry {
             connection_id: connection_id.clone(),
@@ -366,6 +357,28 @@ impl ServiceBusState {
         }
         guard.insert(connection_id, entry);
         Ok(record)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn insert(
+        &self,
+        fabric: &dyn FabricDataPlane,
+        pid: u64,
+        kind: ServiceKind,
+    ) -> Result<ServiceConnectionRecord, ClientError> {
+        let default_contract = match kind {
+            ServiceKind::Domains => Some(KernelContract::DomainsChildrenManage),
+            ServiceKind::DomainsGovernance => Some(KernelContract::DomainsGovernance),
+            ServiceKind::Pubsub => Some(KernelContract::Pubsub),
+            ServiceKind::Stream => Some(KernelContract::Stream),
+            ServiceKind::Pkg => Some(KernelContract::PkgRead),
+            ServiceKind::HostAssets => Some(KernelContract::HostAssetsRead),
+            ServiceKind::Media => None,
+            ServiceKind::Wm => Some(KernelContract::Wm),
+            ServiceKind::PortalSecuritySpace => Some(KernelContract::PortalSecuritySpace),
+            ServiceKind::PortalSecurityAccount => Some(KernelContract::PortalSecurityAccount),
+        };
+        self.insert_with_contract(fabric, pid, kind, default_contract)
     }
 
     pub(crate) fn get_for_pid(
@@ -589,7 +602,7 @@ impl ServiceBusState {
                             closed_stream_events.push(ServiceEvent {
                                 pid,
                                 connection_id: entry.connection_id.clone(),
-                                service_id: SRV_STREAM.to_owned(),
+                                service_id: KernelContract::Stream.as_str().to_owned(),
                                 event_json: encode_event_wire(&ServiceBusEventWire::StreamClosed {
                                     stream_id: sid,
                                     reason: "revoked",
@@ -600,7 +613,7 @@ impl ServiceBusState {
                         keep
                     });
                 }
-                ServiceConnectionState::Stateless(_) | ServiceConnectionState::Userland(_) => {}
+                ServiceConnectionState::Stateless { .. } | ServiceConnectionState::Userland(_) => {}
             }
         }
         drop(guard);
@@ -652,7 +665,7 @@ impl ServiceBusState {
                         keep
                     });
                 }
-                ServiceConnectionState::Stateless(_) | ServiceConnectionState::Userland(_) => {}
+                ServiceConnectionState::Stateless { .. } | ServiceConnectionState::Userland(_) => {}
             }
         }
         dropped
@@ -711,7 +724,7 @@ impl ServiceBusState {
                 out.push(ServiceEvent {
                     pid: entry.pid,
                     connection_id: entry.connection_id.clone(),
-                    service_id: SRV_PUBSUB.to_owned(),
+                    service_id: KernelContract::Pubsub.as_str().to_owned(),
                     event_json,
                     binary_payload: Some(msg.payload.as_slice().to_vec()),
                 });

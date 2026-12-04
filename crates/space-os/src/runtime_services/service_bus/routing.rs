@@ -357,14 +357,21 @@ impl ServiceBusState {
             )));
         }
 
-        // Fast path: builtin closed-set `kernel.*` (or legacy `sys.domains@1` / `sys.pubsub@1`).
+        // Fast path: builtin closed-set `kernel.*` service endpoints.
         if let ServiceTargetInput::Contract {
             ref contract,
             space_hex: None,
         } = target
-            && let Some(kind) = ServiceKind::from_id(contract)
+            && let Some((kind, required_contract)) = ServiceKind::from_id(contract)
         {
-            return self.connect_builtin(fabric, pm, pid, contract.clone(), kind);
+            return self.connect_builtin(
+                fabric,
+                pm,
+                pid,
+                contract.clone(),
+                kind,
+                required_contract,
+            );
         }
 
         // Reject reserved `kernel.*` names when passed via `Instance` or with unknown suffix.
@@ -574,109 +581,19 @@ impl ServiceBusState {
         pid: u64,
         service_id: String,
         kind: ServiceKind,
+        required_contract: Option<KernelContract>,
     ) -> Result<ServiceConnectionInfo, ClientError> {
-        let _proc_ref = match kind {
-            ServiceKind::Domains => pm
-                .ensure_domains_any(pid)
-                .map_err(|e| ClientError::from_fs("srv.connect domains", &e))?,
-            ServiceKind::DomainsGovernance => {
-                let p = pm
-                    .process(pid)
-                    .map_err(|e| ClientError::from_fs("srv.connect governance", &e))?;
-                if !p.has_kernel_contract(KernelContract::DomainsGovernance) {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "process lacks kernel.domains.governance@1 capability",
-                    ));
-                }
-                p
-            }
-            ServiceKind::Pubsub => {
-                let p = pm
-                    .process(pid)
-                    .map_err(|e| ClientError::from_fs("srv.connect pubsub", &e))?;
-                if !p.has_kernel_contract(KernelContract::Pubsub) {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "process lacks kernel.pubsub@1 capability",
-                    ));
-                }
-                p
-            }
-            ServiceKind::Stream => {
-                let p = pm
-                    .process(pid)
-                    .map_err(|e| ClientError::from_fs("srv.connect stream", &e))?;
-                if !p.has_kernel_contract(KernelContract::Stream) {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "process lacks kernel.stream@1 capability",
-                    ));
-                }
-                p
-            }
-            ServiceKind::Pkg => {
-                let p = pm
-                    .process(pid)
-                    .map_err(|e| ClientError::from_fs("srv.connect pkg", &e))?;
-                let needs_manage = service_id == KernelContract::PkgManage.as_str();
-                let allowed = if needs_manage {
-                    p.has_kernel_contract(KernelContract::PkgManage)
-                } else {
-                    p.has_kernel_contract(KernelContract::PkgRead)
-                        || p.has_kernel_contract(KernelContract::PkgManage)
-                        || p.has_kernel_contract(KernelContract::Wm)
-                };
-                if !allowed {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        format!("process lacks {service_id} capability"),
-                    ));
-                }
-                p
-            }
-            ServiceKind::HostAssets => {
-                let p = pm
-                    .process(pid)
-                    .map_err(|e| ClientError::from_fs("srv.connect host.assets", &e))?;
-                let needs_write = service_id == KernelContract::HostAssetsWrite.as_str();
-                let allowed = if needs_write {
-                    p.has_kernel_contract(KernelContract::HostAssetsWrite)
-                } else {
-                    p.has_kernel_contract(KernelContract::HostAssetsRead)
-                        || p.has_kernel_contract(KernelContract::HostAssetsWrite)
-                };
-                if !allowed {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        format!("process lacks {service_id} capability"),
-                    ));
-                }
-                p
-            }
-            ServiceKind::Media => pm
-                .process(pid)
-                .map_err(|e| ClientError::from_fs("srv.connect media", &e))?,
-            ServiceKind::Wm => {
-                let p = pm
-                    .process(pid)
-                    .map_err(|e| ClientError::from_fs("srv.connect wm", &e))?;
-                if !p.has_kernel_contract(KernelContract::Wm) {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "process lacks kernel.wm@1 capability",
-                    ));
-                }
-                p
-            }
-            ServiceKind::PortalSecuritySpace => pm
-                .ensure_security_action(pid, KernelContract::PortalSecuritySpace)
-                .map_err(|e| ClientError::from_fs("srv.connect portal.security.space", &e))?,
-            ServiceKind::PortalSecurityAccount => pm
-                .ensure_security_action(pid, KernelContract::PortalSecurityAccount)
-                .map_err(|e| ClientError::from_fs("srv.connect portal.security.account", &e))?,
-        };
-        let rec = self.insert(fabric, pid, kind)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_fs("srv.connect builtin", &e))?;
+        let allowed = super::state::process_has_service_contract(&proc_ref, required_contract);
+        if !allowed {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                format!("process lacks {service_id} capability"),
+            ));
+        }
+        let rec = self.insert_with_contract(fabric, pid, kind, required_contract)?;
         Ok(ServiceConnectionInfo {
             connection_id: rec.connection_id,
             service_id,

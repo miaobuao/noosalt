@@ -17,7 +17,7 @@ use peer_fabric::{DirectStreamHandle, DirectStreamUnregister, EphemeralChannel};
 use tokio::sync::{Semaphore, broadcast, oneshot};
 
 use crate::runtime_services::error::ClientError;
-use crate::runtime_services::manifest::UnitKind;
+use crate::runtime_services::manifest::{KernelContract, UnitKind};
 use crate::runtime_services::model::{ServiceBusDirective, ServiceCallerIdentity, ServiceEvent};
 use crate::runtime_services::process::FsPathAnchor;
 
@@ -95,7 +95,10 @@ struct UserlandConnectionState {
 }
 
 enum ServiceConnectionState {
-    Stateless(ServiceKind),
+    Stateless {
+        kind: ServiceKind,
+        required_contract: Option<KernelContract>,
+    },
     Pubsub {
         ephemeral: Vec<EphemeralSubscription>,
     },
@@ -106,7 +109,7 @@ enum ServiceConnectionState {
 impl ServiceConnectionState {
     const fn endpoint(&self) -> ServiceEndpoint {
         match self {
-            Self::Stateless(k) => ServiceEndpoint::Kernel(*k),
+            Self::Stateless { kind, .. } => ServiceEndpoint::Kernel(*kind),
             Self::Pubsub { .. } => ServiceEndpoint::Kernel(ServiceKind::Pubsub),
             Self::Stream(_) => ServiceEndpoint::Kernel(ServiceKind::Stream),
             Self::Userland(_) => ServiceEndpoint::Userland,

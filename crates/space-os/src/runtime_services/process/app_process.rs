@@ -23,6 +23,15 @@ use crate::runtime_services::manifest::{
     SpaceMountGrant, UnitKind, UnitSubject,
 };
 
+#[derive(Default)]
+pub(super) struct ProcessMountState {
+    pub(super) space_mounts: Vec<BoundSpaceMount>,
+    pub(super) space_bindings: BTreeMap<SpaceMountGrant, SpaceBinding>,
+    pub(super) open_handles: Vec<BoundOpenFile>,
+    pub(super) durable_handles: BTreeMap<String, HandleGrant>,
+    pub(super) host_handle_revocations: BTreeMap<String, Arc<AtomicBool>>,
+}
+
 pub struct AppProcess {
     pub pid: u64,
     pub ppid: Option<u64>,
@@ -40,11 +49,7 @@ pub struct AppProcess {
     pub name: crate::runtime_services::manifest::LocalizedText,
     pub safe_mode: bool,
     pub namespace: Arc<Namespace>,
-    pub(super) space_mounts: RwLock<Vec<BoundSpaceMount>>,
-    pub(super) space_bindings: RwLock<BTreeMap<SpaceMountGrant, SpaceBinding>>,
-    pub(super) open_handles: RwLock<Vec<BoundOpenFile>>,
-    pub(super) durable_handles: RwLock<BTreeMap<String, HandleGrant>>,
-    pub(super) host_handle_revocations: RwLock<BTreeMap<String, Arc<AtomicBool>>>,
+    pub(super) mount_state: RwLock<ProcessMountState>,
     pub(super) declared_capabilities: BTreeSet<GrantedCapability>,
     pub(super) capabilities: Arc<RwLock<BTreeSet<GrantedCapability>>>,
     pub(super) next_handle_seq: AtomicU64,
@@ -124,9 +129,9 @@ impl AppProcess {
             return Vec::new();
         };
         let bindings = self
-            .space_bindings
+            .mount_state
             .read()
-            .map(|b| b.clone())
+            .map(|st| st.space_bindings.clone())
             .unwrap_or_default();
         space_mount_grants_in(&caps, &bindings)
     }
@@ -161,10 +166,10 @@ impl AppProcess {
         if self.namespace.is_invalidated() {
             return false;
         }
-        let Ok(mounts) = self.space_mounts.read() else {
+        let Ok(st) = self.mount_state.read() else {
             return false;
         };
-        mounts
+        st.space_mounts
             .iter()
             .any(|m| m.backend.domain() == domain && (!require_writable || m.writable))
     }
@@ -173,22 +178,14 @@ impl AppProcess {
         if self.namespace.is_invalidated() {
             return false;
         }
-        self.space_mounts
+        self.mount_state
             .read()
-            .is_ok_and(|mounts| !mounts.is_empty())
-    }
-
-    pub(super) fn revoke_host_handle(&self, handle_id: &str) {
-        if let Ok(mut revocations) = self.host_handle_revocations.write()
-            && let Some(flag) = revocations.remove(handle_id)
-        {
-            flag.store(true, Ordering::SeqCst);
-        }
+            .is_ok_and(|st| !st.space_mounts.is_empty())
     }
 
     pub(super) fn revoke_all_host_handles(&self) {
-        if let Ok(mut revocations) = self.host_handle_revocations.write() {
-            for (_, flag) in std::mem::take(&mut *revocations) {
+        if let Ok(mut st) = self.mount_state.write() {
+            for (_, flag) in std::mem::take(&mut st.host_handle_revocations) {
                 flag.store(true, Ordering::SeqCst);
             }
         }
@@ -202,36 +199,29 @@ impl AppProcess {
         if self.namespace.is_invalidated() {
             return Err(FsError::SessionInvalidated);
         }
-        {
-            let handles = self
-                .open_handles
-                .read()
-                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            let epoch = self.namespace.mount_revocation_epoch();
-            for h in handles.iter() {
-                if &h.file_fs_path == fs_path {
-                    if require_writable && !h.target_info.writable {
-                        return Err(FsError::ReadOnly);
-                    }
-                    return match &h.source {
-                        BoundOpenSource::Space {
-                            space_path,
-                            space_backend,
-                            ..
-                        } => Ok((Arc::clone(space_backend), space_path.clone(), epoch)),
-                        BoundOpenSource::NonSpace => Err(FsError::NotFound),
-                    };
-                }
-            }
-        }
-
-        let mounts = self
-            .space_mounts
+        let st = self
+            .mount_state
             .read()
             .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
         let epoch = self.namespace.mount_revocation_epoch();
+        for h in &st.open_handles {
+            if &h.file_fs_path == fs_path {
+                if require_writable && !h.target_info.writable {
+                    return Err(FsError::ReadOnly);
+                }
+                return match &h.source {
+                    BoundOpenSource::Space {
+                        space_path,
+                        space_backend,
+                        ..
+                    } => Ok((Arc::clone(space_backend), space_path.clone(), epoch)),
+                    BoundOpenSource::NonSpace => Err(FsError::NotFound),
+                };
+            }
+        }
+
         let mut best: Option<(usize, &BoundSpaceMount, FsPath)> = None;
-        for m in mounts.iter() {
+        for m in &st.space_mounts {
             let mp = FsPath::parse(&m.mount_point)?;
             if let Some(rel) = fs_path.strip_prefix(&mp) {
                 let depth = mp.as_str().len();
@@ -283,12 +273,12 @@ impl AppProcess {
 
         // 1. Check single-file open handles (`/open/<handle_id>/<name>`).
         let matched_open_source = {
-            let handles = self
-                .open_handles
+            let st = self
+                .mount_state
                 .read()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             let mut found = None;
-            for h in handles.iter() {
+            for h in &st.open_handles {
                 if &h.file_fs_path == fs_path {
                     if require_writable && !h.target_info.writable {
                         return Err(FsError::ReadOnly);
@@ -390,36 +380,30 @@ impl AppProcess {
         if self.namespace.is_invalidated() {
             return Err(FsError::SessionInvalidated);
         }
-        {
-            let handles = self
-                .open_handles
-                .read()
-                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            for h in handles.iter() {
-                if &h.file_fs_path == fs_path
-                    && let BoundOpenSource::Space {
-                        space_path,
-                        space_backend,
-                        resource,
-                    } = &h.source
-                {
-                    return Ok(ResolvedCallerSource::Space {
-                        space_path: space_path.clone(),
-                        space_backend: Arc::clone(space_backend),
-                        source_resource: resource.as_ref().map(Arc::clone),
-                        display_path: h.target_info.display_path.clone(),
-                        writable: h.target_info.writable,
-                    });
-                }
+        let st = self
+            .mount_state
+            .read()
+            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
+        for h in &st.open_handles {
+            if &h.file_fs_path == fs_path
+                && let BoundOpenSource::Space {
+                    space_path,
+                    space_backend,
+                    resource,
+                } = &h.source
+            {
+                return Ok(ResolvedCallerSource::Space {
+                    space_path: space_path.clone(),
+                    space_backend: Arc::clone(space_backend),
+                    source_resource: resource.as_ref().map(Arc::clone),
+                    display_path: h.target_info.display_path.clone(),
+                    writable: h.target_info.writable,
+                });
             }
         }
 
-        let mounts = self
-            .space_mounts
-            .read()
-            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
         let mut best: Option<(usize, &BoundSpaceMount, FsPath)> = None;
-        for m in mounts.iter() {
+        for m in &st.space_mounts {
             let mp = FsPath::parse(&m.mount_point)?;
             if let Some(rel) = fs_path.strip_prefix(&mp) {
                 let depth = mp.as_str().len();
@@ -665,11 +649,11 @@ impl AppProcess {
             action: params.action,
             writable: params.writable,
         };
-        let mut handles = self
-            .open_handles
+        let mut st = self
+            .mount_state
             .write()
             .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-        handles.push(BoundOpenFile {
+        st.open_handles.push(BoundOpenFile {
             file_fs_path,
             source: bound_source,
             target_info: target_info.clone(),

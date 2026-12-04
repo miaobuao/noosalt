@@ -77,7 +77,7 @@ pub fn is_valid_package_id(id: &str) -> bool {
         return false;
     }
     let segments: Vec<&str> = id.split('.').collect();
-    if segments.len() < 2 {
+    if segments.len() < 2 || segments[0] == "sys" {
         return false;
     }
     for (idx, seg) in segments.iter().enumerate() {
@@ -168,9 +168,8 @@ fn fs_to_bash_err(err: FsError) -> bashkit::Error {
     std::io::Error::new(kind, err.to_string()).into()
 }
 
-/// Resolves the `ManagersOnly` ancestor root when `dst` targets a space apps directory
-/// (either an existing ancestor carrying `FsWritePolicy::ManagersOnly`, a mount point
-/// ending in `/apps`, or an `apps` parent directory such as `/space/apps` / `/spaces/<hex>/apps`).
+/// Resolves the nearest existing ancestor carrying `FsWritePolicy::ManagersOnly`
+/// so `app-copy` preserves `ManagersOnly` write policy under protected directories.
 async fn resolve_managers_only_apps_root(
     ns: &Arc<Namespace>,
     dst: &Path,
@@ -179,8 +178,8 @@ async fn resolve_managers_only_apps_root(
     let dst_fs = FsPath::parse(raw).ok()?;
     let parent = dst_fs.parent()?;
 
-    // 1. Check nearest existing ancestor for `ManagersOnly` write policy.
-    let mut probe = Some(parent.clone());
+    // Check nearest existing ancestor for `ManagersOnly` write policy.
+    let mut probe = Some(parent);
     while let Some(cur) = probe {
         let ns_clone = Arc::clone(ns);
         let cur_clone = cur.clone();
@@ -193,15 +192,6 @@ async fn resolve_managers_only_apps_root(
             break;
         }
         probe = cur.parent();
-    }
-
-    // 2. Check if destination resides inside an `apps` directory or `/apps` mount.
-    let mut cursor = Some(parent);
-    while let Some(cur) = cursor {
-        if cur.file_name() == Some("apps") {
-            return Some((cur, dst_fs));
-        }
-        cursor = cur.parent();
     }
     None
 }

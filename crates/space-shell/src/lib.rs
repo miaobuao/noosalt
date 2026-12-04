@@ -48,6 +48,10 @@ mod tests {
             .unwrap(),
         );
         let space = Arc::new(MemoryBackend::new());
+        let tmp = Arc::new(MemoryBackend::with_limits(
+            16 * 1024 * 1024,
+            4 * 1024 * 1024,
+        ));
         ns.bind(FsPath::parse("/sys").unwrap(), sys, false, "sys")
             .unwrap();
         ns.bind(
@@ -58,6 +62,8 @@ mod tests {
         )
         .unwrap();
         ns.bind(FsPath::parse("/space").unwrap(), space, true, "space")
+            .unwrap();
+        ns.bind(FsPath::parse("/tmp").unwrap(), tmp, true, "tmp")
             .unwrap();
         ns
     }
@@ -87,7 +93,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         assert!(res.stdout.contains("item-1\nitem-2\nitem-3\n"));
         assert!(res.stdout.contains("v=42"));
 
-        // Private /tmp works even when /ro is read-only.
+        // Process-shared /tmp works even when /ro is read-only and matches `ns.read("/tmp/...")`.
         let tmp_res = sh
             .execute(
                 None,
@@ -96,12 +102,31 @@ cat /space/docs/list.txt /space/docs/out.txt
             .await;
         assert_eq!(tmp_res.exit_code, 0, "stderr: {}", tmp_res.stderr);
         assert!(tmp_res.stdout.contains("secret"));
+        assert_eq!(
+            ns.read(&FsPath::parse("/tmp/work.txt").unwrap())
+                .await
+                .unwrap(),
+            b"secret\n",
+            "/tmp written in shell must be directly readable via Namespace::read"
+        );
+        ns.write(&FsPath::parse("/tmp/from-ns.txt").unwrap(), b"from-ns")
+            .await
+            .unwrap();
+        let tmp_from_ns = sh.execute(None, "cat /tmp/from-ns.txt").await;
+        assert_eq!(tmp_from_ns.exit_code, 0, "stderr: {}", tmp_from_ns.stderr);
+        assert_eq!(tmp_from_ns.stdout, "from-ns");
 
         // Read-only /ro enforcement blocks writes cleanly.
         let ro_err = sh.execute(None, "echo evil > /ro/docs/hack.txt").await;
         assert_ne!(ro_err.exit_code, 0);
 
-        // `app-copy` allows reverse-DNS, stamps ManagersOnly on /space/apps, and rejects sys.* or short IDs.
+        // `app-copy` allows reverse-DNS, propagates ancestor ManagersOnly policy, and rejects sys.* or short IDs.
+        ns.mkdir_with_policy(
+            &FsPath::parse("/space/apps").unwrap(),
+            space_fs::FsWritePolicy::ManagersOnly,
+        )
+        .await
+        .unwrap();
         let cp_ok = sh
             .execute(
                 None,
@@ -130,6 +155,39 @@ cat /space/docs/list.txt /space/docs/out.txt
             .execute(None, "app-copy /sys/apps/sys.demo /space/apps/my-app")
             .await;
         assert_ne!(cp_short.exit_code, 0);
+
+        let cp_sys = sh
+            .execute(None, "app-copy /sys/apps/sys.demo /space/apps/sys.evil")
+            .await;
+        assert_ne!(
+            cp_sys.exit_code, 0,
+            "app-copy must reject reserved sys.* package IDs"
+        );
+        assert!(!is_valid_package_id("sys.evil"));
+        assert!(!is_valid_package_id("sys.foo.bar"));
+
+        // Plain directory named `apps` without ManagersOnly ancestor must NOT trigger magic heuristic.
+        ns.mkdir(&FsPath::parse("/space/plain").unwrap())
+            .await
+            .unwrap();
+        ns.mkdir(&FsPath::parse("/space/plain/apps").unwrap())
+            .await
+            .unwrap();
+        let cp_plain = sh
+            .execute(
+                None,
+                "app-copy /sys/apps/sys.demo /space/plain/apps/u.alice.plain",
+            )
+            .await;
+        assert_eq!(cp_plain.exit_code, 0, "stderr: {}", cp_plain.stderr);
+        assert_eq!(
+            ns.stat(&FsPath::parse("/space/plain/apps/u.alice.plain/index.html").unwrap())
+                .await
+                .unwrap()
+                .write_policy,
+            Some(space_fs::FsWritePolicy::DomainEditors),
+            "ordinary directory named 'apps' must not be coerced to ManagersOnly"
+        );
 
         // Namespace invalidation blocks shell immediately.
         ns.invalidate();
@@ -235,11 +293,20 @@ cat /space/docs/list.txt /space/docs/out.txt
     async fn app_copy_rejects_non_managers_only_space_apps_and_permission_denied() {
         use space_fs::{FsBackend, FsDirEntry, FsStat, FsWritePolicy, ScopedFuture};
 
-        // 1. Pre-existing /space/apps with DomainEditors must fail closed.
+        // 1. Pre-existing non-ManagersOnly directory inside a ManagersOnly root must fail closed.
         let ns = test_namespace();
-        ns.mkdir(&FsPath::parse("/space/apps").unwrap())
-            .await
-            .unwrap();
+        ns.mkdir_with_policy(
+            &FsPath::parse("/space/apps").unwrap(),
+            FsWritePolicy::ManagersOnly,
+        )
+        .await
+        .unwrap();
+        ns.mkdir_with_policy(
+            &FsPath::parse("/space/apps/u.alice.denied").unwrap(),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .unwrap();
         let mut sh = ShellSession::new(Arc::clone(&ns));
         let rejected = sh
             .execute(
@@ -647,5 +714,48 @@ cat /space/docs/list.txt /space/docs/out.txt
         let res = bash.exec("cd && pwd").await.unwrap();
         assert_eq!(res.exit_code, 0, "bare cd must succeed: {}", res.stderr);
         assert_eq!(res.stdout.trim(), "/spaces");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn execute_with_cwd_override_preserves_exit_status_and_oldpwd() {
+        let ns = test_namespace();
+        ns.mkdir(&FsPath::parse("/space/dir_a").unwrap())
+            .await
+            .unwrap();
+        ns.mkdir(&FsPath::parse("/space/dir_b").unwrap())
+            .await
+            .unwrap();
+        let mut sh = ShellSession::new(Arc::clone(&ns));
+
+        // Establish OLDPWD=/space/dir_a and a non-zero exit status ($? = 42).
+        let step1 = sh
+            .execute(None, "cd /space/dir_a && cd /space && (exit 42)")
+            .await;
+        assert_eq!(step1.exit_code, 42);
+        assert_eq!(sh.cwd().as_str(), "/space");
+
+        // Running with a cwd_override must NOT clobber `OLDPWD` or run a synthetic `cd`.
+        let step2 = sh
+            .execute(
+                Some(&FsPath::parse("/space/dir_b").unwrap()),
+                "printf 'pwd=%s old=%s' \"$PWD\" \"$OLDPWD\"",
+            )
+            .await;
+        assert_eq!(step2.exit_code, 0, "stderr: {}", step2.stderr);
+        assert_eq!(step2.stdout, "pwd=/space/dir_b old=/space/dir_a");
+        assert_eq!(sh.cwd().as_str(), "/space/dir_b");
+
+        // `cd -` must still jump back to the original OLDPWD (`/space/dir_a`), not `/space`.
+        let step3 = sh.execute(None, "cd - >/dev/null && pwd").await;
+        assert_eq!(step3.exit_code, 0, "stderr: {}", step3.stderr);
+        assert_eq!(step3.stdout.trim(), "/space/dir_a");
+
+        // Invalid cwd_override must fail cleanly without changing cwd or OLDPWD.
+        let bad = sh
+            .execute(Some(&FsPath::parse("/space/missing").unwrap()), "pwd")
+            .await;
+        assert_ne!(bad.exit_code, 0);
+        assert_eq!(sh.cwd().as_str(), "/space/dir_a");
     }
 }

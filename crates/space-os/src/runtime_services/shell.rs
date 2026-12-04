@@ -61,13 +61,9 @@ impl ShellRuntimeState {
         }
     }
 
-    pub(crate) fn try_clear(&self) {
-        if let Ok(mut shells) = self.shells.try_lock() {
-            shells.clear();
-        }
-        if let Ok(mut ptys) = self.ptys.try_lock() {
-            ptys.clear();
-        }
+    pub(crate) async fn clear(&self) {
+        self.shells.lock().await.clear();
+        self.ptys.lock().await.clear();
     }
 }
 

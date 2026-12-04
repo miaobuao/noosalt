@@ -30,6 +30,7 @@ const HIGH_RISK_EXACT_CAPS = new Set([
   "srv:connect:kernel.host.prefs.write@1",
   "srv:connect:kernel.host.storage@1",
   "srv:connect:kernel.host.assets.write@1",
+  "srv:connect:kernel.permissions.manage@1",
   "srv:connect:kernel.portal.security.account@1",
   "srv:connect:kernel.portal.security.space@1",
   "fs:mount:ro:/",
@@ -179,6 +180,11 @@ export function describeCapability(
     "srv:connect:kernel.host.assets.write@1": ["Change workspace wallpaper assets", "修改工作区壁纸资源"],
     "srv:connect:kernel.host.node@1": ["View device and sync status", "查看当前设备与同步状态"],
     "srv:connect:kernel.host.storage@1": ["Manage local storage quota and cache", "管理本地存储配额与缓存"],
+    "srv:connect:kernel.permissions.read@1": ["View application permissions", "查看应用权限列表"],
+    "srv:connect:kernel.permissions.manage@1": [
+      "Review and change application permissions",
+      "管理并修改应用权限",
+    ],
     "srv:connect:kernel.wm@1": ["Manage workspace windows", "管理工作区窗口布局"],
     "srv:connect:kernel.domains.governance@1": [
       "Manage Space members, roles, and invitations",

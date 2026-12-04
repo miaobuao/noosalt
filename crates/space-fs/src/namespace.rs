@@ -1083,8 +1083,49 @@ impl Namespace {
                 if stat.kind == FsNodeKind::Directory {
                     return Err(FsError::IsADirectory);
                 }
-                let bytes = src_backend.read(&src_rel).await?;
-                dst_backend.write(&dst_rel, &bytes).await?;
+                if stat.kind == FsNodeKind::AppendLog {
+                    return Err(FsError::Unsupported);
+                }
+                const CROSS_MOUNT_RENAME_CHUNK_BYTES: u64 = 1024 * 1024;
+                if let Some(mut writer) = dst_backend.begin_write_stream(&dst_rel, None).await? {
+                    let mut offset: u64 = 0;
+                    loop {
+                        let chunk = match src_backend
+                            .read_range(&src_rel, offset, CROSS_MOUNT_RENAME_CHUNK_BYTES)
+                            .await
+                        {
+                            Ok(c) => c,
+                            Err(err) => {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort abort of streaming rename target after read failure"
+                                )]
+                                let _ = writer.abort().await;
+                                return Err(err);
+                            }
+                        };
+                        let data = chunk.data();
+                        if !data.is_empty() {
+                            if let Err(err) = writer.write_chunk(offset, data).await {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort abort of streaming rename target after write failure"
+                                )]
+                                let _ = writer.abort().await;
+                                return Err(err);
+                            }
+                            let step = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                            offset = offset.saturating_add(step);
+                        }
+                        if chunk.eof() || data.is_empty() {
+                            break;
+                        }
+                    }
+                    let _ = writer.commit().await?;
+                } else {
+                    let bytes = src_backend.read(&src_rel).await?;
+                    dst_backend.write(&dst_rel, &bytes).await?;
+                }
                 src_backend.remove(&src_rel).await
             }
             _ => Err(FsError::ReadOnly),
@@ -1809,5 +1850,185 @@ mod tests {
                 "watch continues delivering after RO -> RW upgrade"
             );
         });
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn cross_mount_rename_streams_chunks_and_rejects_append_log() {
+        use crate::{FsLogFlags, FsReadChunk, FsWriteStream, ScopedFuture};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct StreamingSinkBackend {
+            inner: Arc<MemoryBackend>,
+            stream_writes: Arc<AtomicUsize>,
+            whole_read_called: Arc<AtomicBool>,
+        }
+
+        struct SinkStream {
+            inner: Arc<MemoryBackend>,
+            path: FsPath,
+            buf: Vec<u8>,
+            stream_writes: Arc<AtomicUsize>,
+        }
+
+        impl FsWriteStream for SinkStream {
+            fn write_chunk<'a>(
+                &'a mut self,
+                offset: u64,
+                data: &'a [u8],
+            ) -> ScopedFuture<'a, Result<(), FsError>> {
+                Box::pin(async move {
+                    let expected = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
+                    if offset != expected {
+                        return Err(FsError::InvalidInput("unexpected stream offset".into()));
+                    }
+                    self.buf.extend_from_slice(data);
+                    self.stream_writes.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+            }
+
+            fn commit(self: Box<Self>) -> ScopedFuture<'static, Result<Option<String>, FsError>> {
+                Box::pin(async move {
+                    self.inner.write(&self.path, &self.buf).await?;
+                    Ok(None)
+                })
+            }
+
+            fn abort(mut self: Box<Self>) -> ScopedFuture<'static, Result<(), FsError>> {
+                Box::pin(async move {
+                    self.buf.clear();
+                    Ok(())
+                })
+            }
+        }
+
+        impl FsBackend for StreamingSinkBackend {
+            fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
+                self.inner.stat(path)
+            }
+            fn readdir<'a>(
+                &'a self,
+                path: &'a FsPath,
+            ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
+                self.inner.readdir(path)
+            }
+            fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
+                self.whole_read_called.store(true, Ordering::Relaxed);
+                self.inner.read(path)
+            }
+            fn read_range<'a>(
+                &'a self,
+                path: &'a FsPath,
+                offset: u64,
+                len: u64,
+            ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
+                self.inner.read_range(path, offset, len)
+            }
+            fn write<'a>(
+                &'a self,
+                path: &'a FsPath,
+                data: &'a [u8],
+            ) -> ScopedFuture<'a, Result<(), FsError>> {
+                self.inner.write(path, data)
+            }
+            fn begin_write_stream<'a>(
+                &'a self,
+                path: &'a FsPath,
+                _expected_version_hex: Option<&'a str>,
+            ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
+                Box::pin(async move {
+                    Ok(Some(Box::new(SinkStream {
+                        inner: Arc::clone(&self.inner),
+                        path: path.clone(),
+                        buf: Vec::new(),
+                        stream_writes: Arc::clone(&self.stream_writes),
+                    }) as Box<dyn FsWriteStream>))
+                })
+            }
+            fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+                self.inner.mkdir(path)
+            }
+            fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+                self.inner.remove(path)
+            }
+            fn rename<'a>(
+                &'a self,
+                from: &'a FsPath,
+                to: &'a FsPath,
+            ) -> ScopedFuture<'a, Result<(), FsError>> {
+                self.inner.rename(from, to)
+            }
+        }
+
+        let src_mem = Arc::new(MemoryBackend::new());
+        let dst_mem = Arc::new(MemoryBackend::new());
+        let whole_read_called = Arc::new(AtomicBool::new(false));
+        let stream_writes = Arc::new(AtomicUsize::new(0));
+
+        let src_backend = Arc::new(StreamingSinkBackend {
+            inner: Arc::clone(&src_mem),
+            stream_writes: Arc::new(AtomicUsize::new(0)),
+            whole_read_called: Arc::clone(&whole_read_called),
+        });
+        let dst_backend = Arc::new(StreamingSinkBackend {
+            inner: Arc::clone(&dst_mem),
+            stream_writes: Arc::clone(&stream_writes),
+            whole_read_called: Arc::new(AtomicBool::new(false)),
+        });
+
+        // 2.5 MiB file forces 3 streamed 1 MiB read_range -> write_chunk iterations.
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 512 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        src_mem
+            .write(&FsPath::parse("/big.bin").unwrap(), &payload)
+            .await
+            .unwrap();
+        src_mem
+            .create_log(
+                &FsPath::parse("/events.log").unwrap(),
+                FsLogFlags::default(),
+            )
+            .await
+            .unwrap();
+
+        let ns = Namespace::new();
+        ns.bind(FsPath::parse("/src").unwrap(), src_backend, true, "src")
+            .unwrap();
+        ns.bind(FsPath::parse("/dst").unwrap(), dst_backend, true, "dst")
+            .unwrap();
+
+        ns.rename(
+            &FsPath::parse("/src/big.bin").unwrap(),
+            &FsPath::parse("/dst/moved.bin").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !whole_read_called.load(Ordering::Relaxed),
+            "cross-mount rename must stream via read_range instead of buffering whole file via read()"
+        );
+        assert_eq!(stream_writes.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            dst_mem
+                .read(&FsPath::parse("/moved.bin").unwrap())
+                .await
+                .unwrap(),
+            payload
+        );
+        assert_eq!(
+            src_mem.stat(&FsPath::parse("/big.bin").unwrap()).await,
+            Err(FsError::NotFound)
+        );
+
+        assert_eq!(
+            ns.rename(
+                &FsPath::parse("/src/events.log").unwrap(),
+                &FsPath::parse("/dst/events.log").unwrap(),
+            )
+            .await,
+            Err(FsError::Unsupported)
+        );
     }
 }

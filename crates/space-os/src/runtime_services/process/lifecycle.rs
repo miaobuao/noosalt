@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -14,8 +14,8 @@ use super::{
     LaunchedProcess, ProcessKind, ProcessManager, TargetKind, UnitTriggerMatch,
 };
 use crate::fs::{LocalFsBackend, map_fabric_err};
-use crate::runtime_services::bindings::{list_bindings, resolve_contract_binding};
-use crate::runtime_services::grants::{GrantState, HandleGrant, SpaceBinding, SubjectKey};
+use crate::runtime_services::bindings::resolve_contract_binding;
+use crate::runtime_services::grants::{HandleGrant, SpaceBinding, SubjectKey};
 use crate::runtime_services::instances::{
     CompleteResumeOutcome, HideDuringResumeOutcome, InstanceCloseReason, LaunchOrigin,
     MatchExistingOutcome, SessionSnapshot, VisibleResumeOutcome, WmEvent,
@@ -23,13 +23,10 @@ use crate::runtime_services::instances::{
 use crate::runtime_services::manifest::{
     CONTRACT_SURFACE_WM, FsGrant, GrantedCapability, KernelContract, PackageRef, UnitKind,
     UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime,
-    load_safe_icon_data_url, parse_capability_set, validate_capability_invariants,
-    validate_package_id,
+    load_safe_icon_data_url, validate_capability_invariants, validate_package_id,
 };
 use crate::runtime_services::package::{
-    ResolvedRunnablePackage, list_installed_unit_sources, ready_personal_space,
-    resolve_bundled_contract_provider, resolve_installed_contract_provider,
-    resolve_runnable_package,
+    ResolvedRunnablePackage, ready_personal_space, resolve_bundled_contract_provider,
 };
 
 pub(super) struct SpawnProcessOptions {
@@ -80,20 +77,14 @@ impl ProcessManager {
             Arc::downgrade(&ns),
         ));
 
-        let mut granted_caps =
-            parse_capability_set(pkg.approved_capabilities.iter().map(String::as_str))
-                .map_err(|_| FsError::PermissionDenied)?;
         let grant_snap = self.grants.snapshot_for_subject(&subject_key, None).await?;
-        for (cap, state) in &grant_snap.capabilities {
-            if !declared_caps.iter().any(|decl| cap.is_covered_by(decl)) {
-                continue;
-            }
-            match state {
-                GrantState::Granted { .. } => {
+        let mut granted_caps = BTreeSet::new();
+        if pkg.rescue_default_capabilities && grant_snap.capabilities.is_empty() {
+            granted_caps.extend(declared_caps.iter().cloned());
+        } else {
+            for (cap, state) in &grant_snap.capabilities {
+                if state.is_granted() && declared_caps.iter().any(|decl| cap.is_covered_by(decl)) {
                     granted_caps.insert(cap.clone());
-                }
-                GrantState::Denied | GrantState::Prompt => {
-                    granted_caps.remove(cap);
                 }
             }
         }
@@ -117,29 +108,45 @@ impl ProcessManager {
             format!("var:{}:{unit_id}", pkg.app_id),
         )?;
         ns.bind(FsPath::parse("/dev")?, dev_backend, true, "dev")?;
+        ns.bind(
+            FsPath::parse("/tmp")?,
+            Arc::new(MemoryBackend::with_limits(
+                16 * 1024 * 1024,
+                4 * 1024 * 1024,
+            )),
+            true,
+            "tmp",
+        )?;
 
         let app_backend = pkg.app_backend;
         let mut raw_files = Vec::new();
         collect_tree_entries(&*app_backend, &FsPath::root(), &mut raw_files).await?;
         let icon_data_url =
             load_safe_icon_data_url(&*app_backend, &FsPath::root(), &pkg.manifest.icon).await;
-        // Materialize an immutable in-memory `/app` snapshot tied to this exact PackageRevision
-        // so concurrent upgrades or superseded-dir pruning never mutate or break running processes.
-        let app_snapshot = Arc::new(MemoryBackend::new());
-        for (rel_path, bytes) in &raw_files {
-            let full = FsPath::parse(&format!("/{rel_path}"))?;
-            if let Some(parent) = full.parent() {
-                let mut cur = FsPath::root();
-                for seg in parent.segments() {
-                    cur = cur.join_segment(seg)?;
-                    match app_snapshot.mkdir(&cur).await {
-                        Ok(()) | Err(FsError::AlreadyExists) => {}
-                        Err(e) => return Err(e),
+        // Bundled apps live on the immutable `SysTree` backend and can be mounted read-only
+        // directly without copying every file into a per-process `MemoryBackend`. Space-origin
+        // packages still materialize an immutable in-memory snapshot tied to this exact
+        // `PackageRevision` so concurrent upgrades or pruning never mutate a running process.
+        let mounted_app_backend: Arc<dyn FsBackend> = if pkg.source_space.is_none() {
+            Arc::new(ReadOnlyBackend::new(app_backend))
+        } else {
+            let app_snapshot = Arc::new(MemoryBackend::new());
+            for (rel_path, bytes) in &raw_files {
+                let full = FsPath::parse(&format!("/{rel_path}"))?;
+                if let Some(parent) = full.parent() {
+                    let mut cur = FsPath::root();
+                    for seg in parent.segments() {
+                        cur = cur.join_segment(seg)?;
+                        match app_snapshot.mkdir(&cur).await {
+                            Ok(()) | Err(FsError::AlreadyExists) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
+                app_snapshot.write(&full, bytes).await?;
             }
-            app_snapshot.write(&full, bytes).await?;
-        }
+            Arc::new(ReadOnlyBackend::new(app_snapshot as Arc<dyn FsBackend>))
+        };
         let app_files: Vec<AppBundleFile> = raw_files
             .into_iter()
             .map(|(path, bytes)| {
@@ -150,7 +157,7 @@ impl ProcessManager {
 
         ns.bind(
             FsPath::parse("/app")?,
-            Arc::new(ReadOnlyBackend::new(app_snapshot as Arc<dyn FsBackend>)),
+            mounted_app_backend,
             false,
             format!("app:{}", pkg.app_id),
         )?;
@@ -225,11 +232,13 @@ impl ProcessManager {
             name: pkg.manifest.name.clone(),
             safe_mode,
             namespace: ns,
-            space_mounts: RwLock::new(effective_mounts),
-            space_bindings: RwLock::new(grant_snap.space_bindings),
-            open_handles: RwLock::new(initial_open_handles),
-            durable_handles: RwLock::new(initial_durable_handles),
-            host_handle_revocations: RwLock::new(BTreeMap::new()),
+            mount_state: RwLock::new(super::app_process::ProcessMountState {
+                space_mounts: effective_mounts,
+                space_bindings: grant_snap.space_bindings,
+                open_handles: initial_open_handles,
+                durable_handles: initial_durable_handles,
+                host_handle_revocations: BTreeMap::new(),
+            }),
             declared_capabilities: declared_caps,
             capabilities: caps_arc,
             next_handle_seq: AtomicU64::new(1),
@@ -274,7 +283,6 @@ impl ProcessManager {
         let rescue_mode = target == TargetKind::SessionRescue;
         let ready_home = ready_personal_space(&self.fabric).await?;
 
-        let _guard = self.registry_lock.lock().await;
         let (mut resolved, target_unit_id) = if rescue_mode {
             (
                 resolve_bundled_contract_provider(&self.sys, CONTRACT_SURFACE_WM).await?,
@@ -282,16 +290,16 @@ impl ProcessManager {
             )
         } else {
             let bound = if let Some(home) = ready_home {
-                let bindings = list_bindings(&self.local_fs, home).await?;
+                let bindings = self.bindings.list_bindings(home).await?;
                 if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_WM) {
-                    match resolve_runnable_package(
-                        &self.sys,
-                        &self.local_fs,
-                        binding.target_source_space_hex.as_deref(),
-                        &binding.target_package_id,
-                        false,
-                    )
-                    .await
+                    match self
+                        .packages
+                        .resolve_runnable_package(
+                            binding.target_source_space_hex.as_deref(),
+                            &binding.target_package_id,
+                            false,
+                        )
+                        .await
                     {
                         Ok(pkg)
                             if {
@@ -329,9 +337,10 @@ impl ProcessManager {
 
             if let Some(found) = bound {
                 found
-            } else if let Some(installed_wm) =
-                resolve_installed_contract_provider(&self.sys, &self.local_fs, CONTRACT_SURFACE_WM)
-                    .await?
+            } else if let Some(installed_wm) = self
+                .packages
+                .resolve_installed_contract_provider(CONTRACT_SURFACE_WM)
+                .await?
             {
                 (installed_wm, None)
             } else {
@@ -341,7 +350,6 @@ impl ProcessManager {
                 )
             }
         };
-        drop(_guard);
 
         let unit = narrow_package_to_surface_unit(&mut resolved, target_unit_id.as_deref())?;
         let (_, launched) = self
@@ -387,16 +395,10 @@ impl ProcessManager {
         validate_package_id(app_id)?;
         let wb = self.ensure_wm(workbench_pid)?;
 
-        let _guard = self.registry_lock.lock().await;
-        let mut resolved = resolve_runnable_package(
-            &self.sys,
-            &self.local_fs,
-            source_space_hex,
-            app_id,
-            wb.safe_mode,
-        )
-        .await?;
-        drop(_guard);
+        let mut resolved = self
+            .packages
+            .resolve_runnable_package(source_space_hex, app_id, wb.safe_mode)
+            .await?;
 
         if resolved.manifest.provides_contract(CONTRACT_SURFACE_WM) {
             return Err(FsError::PermissionDenied);
@@ -690,11 +692,10 @@ impl ProcessManager {
         unit_id: &str,
     ) -> Result<(Arc<AppProcess>, LaunchedProcess), FsError> {
         validate_package_id(app_id)?;
-        let _guard = self.registry_lock.lock().await;
-        let mut resolved =
-            resolve_runnable_package(&self.sys, &self.local_fs, source_space_hex, app_id, false)
-                .await?;
-        drop(_guard);
+        let mut resolved = self
+            .packages
+            .resolve_runnable_package(source_space_hex, app_id, false)
+            .await?;
 
         let unit = resolved
             .manifest
@@ -718,10 +719,7 @@ impl ProcessManager {
     }
 
     pub async fn list_unit_triggers(&self) -> Result<Vec<UnitTriggerMatch>, FsError> {
-        let sources = {
-            let _guard = self.registry_lock.lock().await;
-            list_installed_unit_sources(&self.sys, &self.local_fs).await?
-        };
+        let sources = self.packages.list_installed_unit_sources().await?;
         let mut out = Vec::new();
         for src in sources {
             for unit in src.manifest.units {
@@ -750,10 +748,7 @@ impl ProcessManager {
             Some(raw) => Some(FsPath::parse(raw)?),
             None => None,
         };
-        let sources = {
-            let _guard = self.registry_lock.lock().await;
-            list_installed_unit_sources(&self.sys, &self.local_fs).await?
-        };
+        let sources = self.packages.list_installed_unit_sources().await?;
         let mut out = Vec::new();
         for src in sources {
             let pkg_ref = match src.source_space_hex.as_deref() {
@@ -774,7 +769,15 @@ impl ProcessManager {
                     unit_id: unit.id.clone(),
                 });
                 let snap = self.grants.snapshot_for_subject(&subject, None).await?;
-                let grants = unit.granted_capabilities().unwrap_or_default();
+                let declared = unit.granted_capabilities().unwrap_or_default();
+                let granted: Vec<&GrantedCapability> = snap
+                    .capabilities
+                    .iter()
+                    .filter_map(|(cap, st)| {
+                        (st.is_granted() && declared.iter().any(|d| cap.is_covered_by(d)))
+                            .then_some(cap)
+                    })
+                    .collect();
                 for trig in &unit.triggers {
                     let UnitTrigger::FsChange { mount } = trig else {
                         continue;
@@ -782,13 +785,10 @@ impl ProcessManager {
                     let Ok(mount_norm) = FsPath::parse(mount) else {
                         continue;
                     };
-                    let approved_match = grants.iter().any(|g| {
+                    let approved_match = granted.iter().any(|g| {
                         let GrantedCapability::Fs(FsGrant::Space(sm)) = g else {
                             return false;
                         };
-                        if snap.capabilities.get(g).is_some_and(|st| !st.is_granted()) {
-                            return false;
-                        }
                         let binding = snap
                             .space_bindings
                             .get(sm)
@@ -850,9 +850,10 @@ impl ProcessManager {
         app_id: &str,
         unit_id_trimmed: &str,
     ) -> Result<(ResolvedRunnablePackage, UnitSpec), FsError> {
-        let mut resolved =
-            resolve_runnable_package(&self.sys, &self.local_fs, source_space_hex, app_id, false)
-                .await?;
+        let mut resolved = self
+            .packages
+            .resolve_runnable_package(source_space_hex, app_id, false)
+            .await?;
 
         let unit = resolved
             .manifest
@@ -879,7 +880,7 @@ impl ProcessManager {
         if unit_id_trimmed.is_empty() {
             return Err(FsError::InvalidInput("unit_id must not be empty".into()));
         }
-        let _guard = self.registry_lock.lock().await;
+        let _guard = self.service_spawn_lock.lock().await;
         let (resolved, unit) = self
             .prepare_service_unit_unlocked(source_space_hex, app_id, unit_id_trimmed)
             .await?;
@@ -922,14 +923,14 @@ impl ProcessManager {
             .read()
             .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
-            if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
+            if proc_ref.ppid == Some(desktop_pid)
                 && proc_ref.kind == ProcessKind::Gui
                 && proc_ref.app_id == app_id
                 && proc_ref.unit_id == unit_id
                 && proc_ref.source_space == source_space
                 && !proc_ref.namespace.is_invalidated()
-                && let Ok(handles) = proc_ref.open_handles.read()
-                && let Some(found) = handles.iter().find(|h| {
+                && let Ok(st) = proc_ref.mount_state.read()
+                && let Some(found) = st.open_handles.iter().find(|h| {
                     let ref_match = match &h.source {
                         BoundOpenSource::Space {
                             space_path: h_space_path,
@@ -962,7 +963,7 @@ impl ProcessManager {
             .read()
             .map_err(|_| FsError::Backend("process table lock poisoned".into()))?;
         for proc_ref in map.values() {
-            if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
+            if proc_ref.ppid == Some(desktop_pid)
                 && proc_ref.kind == ProcessKind::Gui
                 && proc_ref.app_id == app_id
                 && proc_ref.unit_id == unit_id

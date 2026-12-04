@@ -20,11 +20,13 @@ use crate::runtime_services::host::{
     get_node_fs, get_node_fs_watches, get_node_service_bus, get_node_streaming, run_on_runtime,
 };
 use crate::runtime_services::kernel_services::{self, ok_typed};
-use crate::runtime_services::manifest::KernelContract;
+use crate::runtime_services::manifest::{
+    ContractId, ContractPattern, GrantedCapability, KernelContract, SrvGrant,
+};
 use crate::runtime_services::model::{
-    InboundHandleScopeKind, ServiceCallResponse, ServiceConnectionInfo, ServiceEvent,
-    ServiceFrameInput, ServiceHandleAttachmentInput, ServiceInstanceInfo,
-    ServiceProviderCandidateInfo, ServiceTargetInput,
+    InboundHandleScopeKind, PermissionStateKind, PermissionTargetInput, ServiceCallResponse,
+    ServiceConnectionInfo, ServiceEvent, ServiceFrameInput, ServiceHandleAttachmentInput,
+    ServiceInstanceInfo, ServiceProviderCandidateInfo, ServiceTargetInput,
 };
 use crate::runtime_services::process::ProcessManager;
 
@@ -587,10 +589,30 @@ pub async fn srv_list_contract_providers(
 ) -> Result<Vec<ServiceProviderCandidateInfo>, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_fs(node_id)?;
+        let cid = ContractId::parse_userland(&contract)
+            .map_err(|e| ClientError::from_fs("srv.listContractProviders contract", &e))?;
         let caller = pm
             .process(pid)
             .map_err(|e| ClientError::from_fs("srv.listContractProviders process", &e))?;
-        pm.list_contract_provider_candidates(caller.personal_space, &contract)
+        if !caller.has_pkg_read() {
+            let cap_key =
+                GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid.clone())))
+                    .to_key();
+            let perm = pm
+                .permissions_query(pid, &PermissionTargetInput::Capability { key: cap_key })
+                .await
+                .map_err(|e| ClientError::from_fs("srv.listContractProviders permission", &e))?;
+            if perm.state == PermissionStateKind::Denied {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    format!(
+                        "process lacks permission to list providers for '{}'",
+                        cid.as_str()
+                    ),
+                ));
+            }
+        }
+        pm.list_contract_provider_candidates(caller.personal_space, cid.as_str())
             .await
             .map_err(|e| ClientError::from_fs("srv.listContractProviders", &e))
     })

@@ -55,6 +55,7 @@ mod native {
         bind_addr: Option<String>,
         no_relay: bool,
         no_web: bool,
+        trust_proxy: bool,
         assist_offline_sync: Option<bool>,
         offline_sync_cache_mb: Option<u32>,
         show_help: bool,
@@ -109,6 +110,7 @@ OPTIONS:
   --bind <ADDR>            Explicit P2P UDP bind address (e.g. 0.0.0.0:0)
   --no-relay               Disable P2P relays (direct / LAN only)
   --no-web                 Run background sync workspace without starting HTTP server
+  --trust-proxy            Trust X-Forwarded-Proto / Forwarded HTTPS headers from a reverse proxy
   --assist-offline-sync    Volunteer encrypted cache capacity to assist offline network sync
   --offline-sync-cache-mb <MB>
                            Maximum offline sync assist cache in MiB (64..=8192, default: 512)
@@ -161,6 +163,7 @@ OPTIONS:
         let mut bind_addr: Option<String> = None;
         let mut no_relay = false;
         let mut no_web = false;
+        let mut trust_proxy = false;
         let mut assist_offline_sync: Option<bool> = None;
         let mut offline_sync_cache_mb: Option<u32> = None;
         let mut show_help = false;
@@ -225,6 +228,7 @@ OPTIONS:
                 }
                 "--no-relay" => no_relay = true,
                 "--no-web" => no_web = true,
+                "--trust-proxy" => trust_proxy = true,
                 "--assist-offline-sync" => assist_offline_sync = Some(true),
                 "--no-assist-offline-sync" => assist_offline_sync = Some(false),
                 "--offline-sync-cache-mb" => {
@@ -265,6 +269,7 @@ OPTIONS:
             bind_addr,
             no_relay,
             no_web,
+            trust_proxy,
             assist_offline_sync,
             offline_sync_cache_mb,
             show_help,
@@ -433,6 +438,7 @@ OPTIONS:
                 key_file: key_file_str.clone(),
                 bind_addr: args.bind_addr.clone(),
                 no_relay: args.no_relay,
+                trust_proxy: args.trust_proxy,
                 web_dir: web_dir.clone(),
                 secret: secret.clone(),
             })

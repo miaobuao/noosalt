@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import { buildIsolatedWorkerPreludeJs } from "./workerSandbox.ts";
@@ -80,20 +81,27 @@ test("worker prelude blocks Blob and URL.createObjectURL/revokeObjectURL, preser
     JSON,
     AbortController,
     atob,
+    queueMicrotask,
+    DataView,
     console,
     postMessage() {},
   };
   sandbox.self = sandbox;
   sandbox.globalThis = sandbox;
 
+  const sdkRuntimeJs = readFileSync(
+    new URL("../../../../crates/sys-apps/dist/sdk/spacekernel.js", import.meta.url),
+    "utf8",
+  );
   const ctx = vm.createContext(sandbox);
-  vm.runInContext(buildIsolatedWorkerPreludeJs(), ctx);
+  vm.runInContext(buildIsolatedWorkerPreludeJs(sdkRuntimeJs), ctx);
 
-  // Blob and URL object URL helpers must be blocked after prelude runs.
+  // Blob and URL object URL helpers must be blocked after prelude runs, and SDK loader must not leak.
   assert.equal(sandbox.Blob, undefined);
   assert.equal(sandbox.Worker, undefined);
   assert.equal(sandbox.URL.createObjectURL, undefined);
   assert.equal(sandbox.URL.revokeObjectURL, undefined);
+  assert.equal(sandbox.SpaceKernelSdk, undefined);
 
   const { hostPort, workerPort } = createMockPortPair();
   const hostSeen = [];

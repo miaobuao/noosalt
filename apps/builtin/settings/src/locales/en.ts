@@ -240,6 +240,8 @@ export const settingsEn = {
   permCapHostAssetsWrite: "Change wallpaper & desktop media",
   permCapHostNode: "Local device & node status",
   permCapHostStorage: "Local storage management",
+  permCapPermissionsRead: "Inspect granted app permissions",
+  permCapPermissionsManage: "Modify or revoke app permissions",
   permCapWindowManager: "Manage windows & desktop",
   permCapGovernance: "Manage Space members & roles",
   permCapDomainsRead: "Read current Space members & channels",

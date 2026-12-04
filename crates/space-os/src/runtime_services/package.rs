@@ -1,21 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use peer_fabric::{FabricDataPlane, SpaceId};
+use peer_fabric::{FabricDataPlane, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
 use space_fs::{
     FsBackend, FsError, FsNodeKind, FsPath, FsSegment, FsWritePolicy, MemoryBackend,
     ReadOnlyBackend, SubtreeBackend,
 };
+use tokio::sync::Mutex;
 
+use super::grants::{GrantStore, SpaceBinding};
 use super::manifest::{
-    AppManifest, CONTRACT_SURFACE_WM, FileHandlerSpec, LaunchType, LocalizedText,
-    PACKAGE_MANIFEST_FILE, PackageRef, ServiceSpec, UnitActivation, UnitKind, build_app_sandboxed,
-    collect_tree_entries, load_safe_icon_data_url, require_valid_package_icon,
-    validate_capability_invariants, validate_package_id,
+    AppManifest, CONTRACT_SURFACE_WM, FileHandlerSpec, GrantedCapability, LaunchType,
+    LocalizedText, PACKAGE_MANIFEST_FILE, PackageRef, ServiceSpec, SpaceMountGrant, UnitActivation,
+    UnitKind, build_app_sandboxed, collect_tree_entries, load_safe_icon_data_url,
+    require_valid_package_icon, validate_capability_invariants, validate_package_id,
 };
 use super::sys_tree::SysTree;
-use crate::fs::{LocalFsBackend, SpaceFsBackend};
+use crate::fs::{LocalFsBackend, SpaceFsBackend, map_fabric_err};
 
 /// Deterministic cold-boot anchor: locates the account's default personal volume if crypto-ready.
 pub(crate) async fn ready_personal_space(
@@ -123,7 +126,9 @@ pub struct UnitSummary {
 
 /// Every locally installed package — whether sourced from a Space `/data/apps` directory or from
 /// the distribution's bundled read-only package tree — shares this single uniform registry record.
-/// Kept module-private inside `PackageRegistryDoc` so callers never bypass [`LocalFsBackend::read_versioned_json`].
+/// Capability grants live exclusively in [`GrantStore`] (`/grants/v1.json`) as the single source
+/// of truth. Kept module-private inside `PackageRegistryDoc` so callers never bypass
+/// [`LocalFsBackend::read_versioned_json`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct InstalledPackageRecord {
     app_id: String,
@@ -132,12 +137,8 @@ struct InstalledPackageRecord {
     source_space_hex: Option<String>,
     source_path: String,
     installed_hash_hex: String,
-    #[serde(default)]
-    permission_set_hash_hex: String,
     installed_at_ms: u64,
     manifest: AppManifest,
-    #[serde(default)]
-    approved_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     installed_source_meta_fingerprint: Option<String>,
     /// Local materialized directory for Space-origin packages; `None` when served directly from
@@ -146,6 +147,18 @@ struct InstalledPackageRecord {
     materialized_dir: Option<FsSegment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cached_icon_data_url: Option<String>,
+}
+
+impl InstalledPackageRecord {
+    fn package_ref(&self) -> Result<PackageRef, FsError> {
+        match self.source_space_hex.as_deref() {
+            Some(src_hex) => {
+                let sp = parse_space_id_hex(src_hex)?;
+                Ok(PackageRef::domain(sp.default_domain(), &self.app_id))
+            }
+            None => Ok(PackageRef::bundled(&self.app_id)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -201,7 +214,8 @@ pub(crate) struct ResolvedRunnablePackage {
     pub source_space: Option<SpaceId>,
     pub source_space_hex: Option<String>,
     pub manifest: AppManifest,
-    pub approved_capabilities: Vec<String>,
+    /// True solely for read-only rescue fallback providers resolved outside the installed registry.
+    pub rescue_default_capabilities: bool,
     pub tree_hash_hex: String,
     pub app_backend: Arc<dyn FsBackend>,
 }
@@ -305,7 +319,7 @@ pub(crate) async fn discover_bundled_app_ids(sys: &SysTree) -> Result<Vec<String
 async fn read_bundled_package_source(
     sys: &SysTree,
     app_id: &str,
-) -> Result<(AppManifest, String, Option<String>, FsPath), FsError> {
+) -> Result<(AppManifest, String, String, FsPath), FsError> {
     validate_package_id(app_id)?;
     let app_root = FsPath::parse("/apps")?.join_segment(app_id)?;
     let backend = sys.backend();
@@ -313,103 +327,9 @@ async fn read_bundled_package_source(
         .read(&app_root.join_segment(PACKAGE_MANIFEST_FILE)?)
         .await?;
     let manifest = AppManifest::parse_validated(&manifest_bytes, app_id)?;
-    let icon_data_url = load_safe_icon_data_url(&**backend, &app_root, &manifest.icon).await;
+    let icon_data_url = require_valid_package_icon(&**backend, &app_root, &manifest.icon).await?;
     let hash_hex = sys.tree_hash_hex(app_id, &app_root).await?;
     Ok((manifest, hash_hex, icon_data_url, app_root))
-}
-
-/// Loads the unified package registry and idempotently seeds newly shipped distribution-bundled
-/// packages on first boot without ever resurrecting packages explicitly uninstalled by the user.
-async fn load_registry_seeded(
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-) -> Result<PackageRegistryDoc, FsError> {
-    let mut doc = load_registry_raw(local_fs).await?;
-    let bundled_ids = discover_bundled_app_ids(sys).await?;
-    let bundled_set: BTreeSet<&str> = bundled_ids.iter().map(String::as_str).collect();
-    let mut dirty = false;
-
-    // Seed any newly bundled package that has never been seeded on this device.
-    for app_id in &bundled_ids {
-        if doc.seeded_bundled_ids.iter().any(|id| id == app_id) {
-            continue;
-        }
-        let Ok((manifest, hash_hex, icon_data_url, _)) =
-            read_bundled_package_source(sys, app_id).await
-        else {
-            continue;
-        };
-        let approved_capabilities = manifest.capabilities.clone();
-        let permission_set_hash_hex =
-            manifest.compute_permission_set_hash(&hash_hex, &approved_capabilities);
-        if !doc
-            .packages
-            .iter()
-            .any(|r| r.source_space_hex.is_none() && r.app_id == *app_id)
-        {
-            doc.packages.push(InstalledPackageRecord {
-                app_id: app_id.clone(),
-                source_space_hex: None,
-                source_path: format!("/sys/apps/{app_id}"),
-                installed_hash_hex: hash_hex,
-                permission_set_hash_hex,
-                installed_at_ms: 0,
-                manifest,
-                approved_capabilities,
-                installed_source_meta_fingerprint: None,
-                materialized_dir: None,
-                cached_icon_data_url: icon_data_url,
-            });
-        }
-        doc.seeded_bundled_ids.push(app_id.clone());
-        dirty = true;
-    }
-
-    // Keep still-installed bundled records synchronized when the binary bundle changes cleanly
-    // without expanding permissions, and drop stale bundled records whose tree vanished.
-    let mut retained = Vec::with_capacity(doc.packages.len());
-    for mut rec in doc.packages.drain(..) {
-        if rec.source_space_hex.is_some() {
-            retained.push(rec);
-            continue;
-        }
-        if !bundled_set.contains(rec.app_id.as_str()) {
-            dirty = true;
-            continue;
-        }
-        if let Ok((manifest, hash_hex, icon_data_url, _)) =
-            read_bundled_package_source(sys, &rec.app_id).await
-            && hash_hex != rec.installed_hash_hex
-            && !rec.manifest.has_expanded_permissions(&manifest)
-            && let Ok(existing_approved_set) = super::manifest::parse_capability_set(
-                rec.approved_capabilities.iter().map(String::as_str),
-            )
-            && let Ok(incoming_declared_set) = super::manifest::parse_capability_set(
-                manifest.capabilities.iter().map(String::as_str),
-            )
-        {
-            let granted_cap_set =
-                intersect_retained_capabilities(&existing_approved_set, &incoming_declared_set);
-            if validate_capability_invariants(&granted_cap_set).is_ok() {
-                let granted_caps: Vec<String> =
-                    granted_cap_set.into_iter().map(|c| c.to_key()).collect();
-                rec.permission_set_hash_hex =
-                    manifest.compute_permission_set_hash(&hash_hex, &granted_caps);
-                rec.installed_hash_hex = hash_hex;
-                rec.manifest = manifest;
-                rec.approved_capabilities = granted_caps;
-                rec.cached_icon_data_url = icon_data_url;
-                dirty = true;
-            }
-        }
-        retained.push(rec);
-    }
-    doc.packages = retained;
-
-    if dirty {
-        save_registry(local_fs, &doc).await?;
-    }
-    Ok(doc)
 }
 
 fn display_source_path(source_space_hex: Option<&str>, source_path: &str) -> String {
@@ -419,8 +339,13 @@ fn display_source_path(source_space_hex: Option<&str>, source_path: &str) -> Str
     }
 }
 
+fn cap_keys_from_set(caps: &BTreeSet<GrantedCapability>) -> Vec<String> {
+    caps.iter().map(GrantedCapability::to_key).collect()
+}
+
 fn summary_from_installed(
     record: &InstalledPackageRecord,
+    approved_capabilities: Vec<String>,
     source_summary: Option<(&AppManifest, &str)>,
     icon_data_url: Option<String>,
 ) -> PackageSummary {
@@ -437,7 +362,7 @@ fn summary_from_installed(
         ),
     };
     let perm_hash =
-        latest_manifest.compute_permission_set_hash(&latest_hash, &record.approved_capabilities);
+        latest_manifest.compute_permission_set_hash(&latest_hash, &approved_capabilities);
     let http_hosts = manifest_http_hosts(&latest_manifest);
     let capability_reasons = latest_manifest.capability_reasons();
     let provides = latest_manifest.all_provides();
@@ -459,7 +384,7 @@ fn summary_from_installed(
         permission_set_hash_hex: Some(perm_hash),
         http_hosts,
         requested_capabilities: latest_manifest.capabilities,
-        approved_capabilities: record.approved_capabilities.clone(),
+        approved_capabilities,
         capability_reasons,
         file_handlers: latest_manifest.file_handlers,
         services: latest_manifest.services,
@@ -512,6 +437,7 @@ fn is_safe_cached_icon_data_url(url: &str) -> bool {
         || url.starts_with("data:image/png;base64,")
         || url.starts_with("data:image/webp;base64,")
         || url.starts_with("data:image/jpeg;base64,")
+        || url.starts_with("data:image/gif;base64,")
 }
 
 async fn load_installed_icon(
@@ -536,53 +462,6 @@ async fn load_installed_icon(
         .ok()?;
     let backend = sys.backend();
     load_safe_icon_data_url(&**backend, &app_root, &rec.manifest.icon).await
-}
-
-pub(crate) async fn list_installed_unit_sources(
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-) -> Result<Vec<InstalledUnitSource>, FsError> {
-    let registry = load_registry_seeded(sys, local_fs).await?;
-    Ok(registry
-        .packages
-        .into_iter()
-        .map(|rec| InstalledUnitSource {
-            app_id: rec.app_id,
-            source_space_hex: rec.source_space_hex,
-            manifest: rec.manifest,
-        })
-        .collect())
-}
-
-pub(crate) async fn list_installed_packages(
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-) -> Result<Vec<PackageSummary>, FsError> {
-    let registry = load_registry_seeded(sys, local_fs).await?;
-
-    let mut out = Vec::new();
-    for rec in registry.packages {
-        let icon = load_installed_icon(sys, local_fs, &rec).await;
-        if rec.source_space_hex.is_none()
-            && let Ok((src_manifest, src_hash, src_icon, _)) =
-                read_bundled_package_source(sys, &rec.app_id).await
-            && src_hash != rec.installed_hash_hex
-        {
-            out.push(summary_from_installed(
-                &rec,
-                Some((&src_manifest, &src_hash)),
-                src_icon.or(icon),
-            ));
-            continue;
-        }
-        out.push(summary_from_installed(&rec, None, icon));
-    }
-    out.sort_by(|a, b| {
-        a.app_id
-            .cmp(&b.app_id)
-            .then_with(|| a.source_space_hex.cmp(&b.source_space_hex))
-    });
-    Ok(out)
 }
 
 /// Snapshots the entire Space package source tree in a SINGLE walk into an immutable `MemoryBackend`,
@@ -730,108 +609,6 @@ async fn snapshot_verified_source_tree(
     Ok((src_mem, manifest, source_hash, meta_fp, icon_data_url))
 }
 
-pub(crate) async fn inspect_source_package(
-    fabric: &Arc<dyn FabricDataPlane>,
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-    source_space_hex: Option<&str>,
-    source_path_or_app_id: &str,
-) -> Result<PackageSummary, FsError> {
-    let locator = parse_source_package_path(source_path_or_app_id)?;
-    let explicit_src = source_space_hex.map(str::trim).filter(|s| !s.is_empty());
-    let registry = load_registry_seeded(sys, local_fs).await?;
-
-    match locator {
-        PackageSourceLocator::Bundled { app_id } => {
-            if explicit_src.is_some() {
-                return Err(FsError::InvalidInput(
-                    "bundled package path '/sys/apps/...' must not specify source_space_hex".into(),
-                ));
-            }
-            let (manifest, source_hash, source_icon, _) =
-                read_bundled_package_source(sys, &app_id).await?;
-            let installed = registry
-                .packages
-                .into_iter()
-                .find(|r| r.source_space_hex.is_none() && r.app_id == app_id);
-            if let Some(rec) = installed {
-                let icon = if source_hash != rec.installed_hash_hex {
-                    source_icon
-                } else {
-                    load_installed_icon(sys, local_fs, &rec)
-                        .await
-                        .or(source_icon)
-                };
-                Ok(summary_from_installed(
-                    &rec,
-                    Some((&manifest, &source_hash)),
-                    icon,
-                ))
-            } else {
-                Ok(summary_from_uninstalled_source(
-                    app_id.clone(),
-                    None,
-                    format!("/sys/apps/{app_id}"),
-                    manifest,
-                    source_hash,
-                    source_icon,
-                ))
-            }
-        }
-        PackageSourceLocator::Space { app_src, app_id } => {
-            let raw_space = explicit_src.ok_or_else(|| {
-                FsError::InvalidInput(
-                    "Space-origin package source requires explicit source_space_hex".into(),
-                )
-            })?;
-            let source_space = parse_space_id_hex(raw_space)?;
-            let source_hex = hex::encode(source_space.as_bytes());
-            let source_backend =
-                Arc::new(SpaceFsBackend::for_space(Arc::clone(fabric), source_space));
-            let installed = registry.packages.into_iter().find(|r| {
-                r.source_space_hex.as_deref() == Some(source_hex.as_str()) && r.app_id == app_id
-            });
-
-            match snapshot_verified_source_tree(source_backend, &app_src, &app_id).await {
-                Ok((_, manifest, source_hash, _, source_icon)) => {
-                    if let Some(rec) = installed {
-                        let icon = if source_hash != rec.installed_hash_hex {
-                            Some(source_icon)
-                        } else {
-                            load_installed_icon(sys, local_fs, &rec)
-                                .await
-                                .or(Some(source_icon))
-                        };
-                        Ok(summary_from_installed(
-                            &rec,
-                            Some((&manifest, &source_hash)),
-                            icon,
-                        ))
-                    } else {
-                        Ok(summary_from_uninstalled_source(
-                            app_id,
-                            Some(source_hex.clone()),
-                            display_source_path(Some(&source_hex), app_src.as_str()),
-                            manifest,
-                            source_hash,
-                            Some(source_icon),
-                        ))
-                    }
-                }
-                Err(FsError::NotFound | FsError::NotADirectory) => {
-                    if let Some(rec) = installed {
-                        let icon = load_installed_icon(sys, local_fs, &rec).await;
-                        Ok(summary_from_installed(&rec, None, icon))
-                    } else {
-                        Err(FsError::NotFound)
-                    }
-                }
-                Err(e) => Err(e),
-            }
-        }
-    }
-}
-
 fn make_unique_stage_dir_name(
     fabric: &Arc<dyn FabricDataPlane>,
     source_hash: &str,
@@ -897,13 +674,13 @@ async fn prune_superseded_pkg_dirs(
 fn filter_approved_capabilities_against_manifest(
     manifest: &AppManifest,
     approved_capabilities: &[String],
-) -> Result<Vec<String>, FsError> {
+) -> Result<BTreeSet<GrantedCapability>, FsError> {
     let declared_cap_set =
         super::manifest::parse_capability_set(manifest.capabilities.iter().map(String::as_str))
             .map_err(|_| FsError::PermissionDenied)?;
     let mut granted_cap_set = BTreeSet::new();
     for raw in approved_capabilities {
-        let Some(parsed) = super::manifest::GrantedCapability::parse_key(raw) else {
+        let Some(parsed) = GrantedCapability::parse_key(raw) else {
             continue;
         };
         if declared_cap_set
@@ -914,142 +691,13 @@ fn filter_approved_capabilities_against_manifest(
         }
     }
     validate_capability_invariants(&granted_cap_set).map_err(|_| FsError::PermissionDenied)?;
-    Ok(granted_cap_set.into_iter().map(|c| c.to_key()).collect())
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit API/protocol parameters match bridge or workflow call contract"
-)]
-pub(crate) async fn install_from_source(
-    fabric: &Arc<dyn FabricDataPlane>,
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-    source_space: Option<SpaceId>,
-    source_path_or_app_id: &str,
-    approved_capabilities: Vec<String>,
-    installed_at_ms: u64,
-    expected_source_hash_hex: Option<&str>,
-) -> Result<PackageSummary, FsError> {
-    let locator = parse_source_package_path(source_path_or_app_id)?;
-
-    match locator {
-        PackageSourceLocator::Bundled { app_id } => {
-            if source_space.is_some() {
-                return Err(FsError::InvalidInput(
-                    "bundled package path '/sys/apps/...' must not specify source_space".into(),
-                ));
-            }
-            let (manifest, source_hash, cached_icon, _) =
-                read_bundled_package_source(sys, &app_id).await?;
-            if let Some(expected_hash) = expected_source_hash_hex
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && source_hash != expected_hash
-            {
-                return Err(FsError::Conflict);
-            }
-            let granted_caps =
-                filter_approved_capabilities_against_manifest(&manifest, &approved_capabilities)?;
-            let permission_set_hash_hex =
-                manifest.compute_permission_set_hash(&source_hash, &granted_caps);
-
-            let mut doc = load_registry_seeded(sys, local_fs).await?;
-            let record = InstalledPackageRecord {
-                app_id: app_id.clone(),
-                source_space_hex: None,
-                source_path: format!("/sys/apps/{app_id}"),
-                installed_hash_hex: source_hash.clone(),
-                permission_set_hash_hex,
-                installed_at_ms,
-                manifest: manifest.clone(),
-                approved_capabilities: granted_caps,
-                installed_source_meta_fingerprint: None,
-                materialized_dir: None,
-                cached_icon_data_url: cached_icon.clone(),
-            };
-            doc.packages
-                .retain(|r| !(r.source_space_hex.is_none() && r.app_id == app_id));
-            doc.packages.push(record.clone());
-            if !doc.seeded_bundled_ids.iter().any(|id| id == &app_id) {
-                doc.seeded_bundled_ids.push(app_id);
-            }
-            save_registry(local_fs, &doc).await?;
-            Ok(summary_from_installed(
-                &record,
-                Some((&manifest, &source_hash)),
-                cached_icon,
-            ))
-        }
-        PackageSourceLocator::Space { app_src, app_id } => {
-            let src_space = source_space.ok_or_else(|| {
-                FsError::InvalidInput(
-                    "Space-origin package install requires explicit source_space".into(),
-                )
-            })?;
-            let source_hex = hex::encode(src_space.as_bytes());
-            let source_backend = Arc::new(SpaceFsBackend::for_space(Arc::clone(fabric), src_space));
-
-            let (src_mem, manifest, source_hash, meta_fp, _) =
-                snapshot_verified_source_tree(source_backend, &app_src, &app_id).await?;
-            if let Some(expected_hash) = expected_source_hash_hex
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && source_hash != expected_hash
-            {
-                return Err(FsError::Conflict);
-            }
-
-            let (out_mem, _) = build_app_sandboxed(src_mem, &FsPath::root(), &manifest).await?;
-
-            let granted_caps =
-                filter_approved_capabilities_against_manifest(&manifest, &approved_capabilities)?;
-
-            let base_root = pkg_install_root_hex(&source_hex, &app_id)?;
-            let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash)?;
-            let stage_root = base_root.join_validated_segment(&stage_dir_name);
-            write_memory_tree_to_local_staged(&out_mem, local_fs, &stage_root).await?;
-            let cached_icon =
-                Some(require_valid_package_icon(local_fs, &stage_root, &manifest.icon).await?);
-
-            let mut doc = load_registry_seeded(sys, local_fs).await?;
-            let permission_set_hash_hex =
-                manifest.compute_permission_set_hash(&source_hash, &granted_caps);
-
-            let record = InstalledPackageRecord {
-                app_id: app_id.clone(),
-                source_space_hex: Some(source_hex.clone()),
-                source_path: app_src.as_str().to_owned(),
-                installed_hash_hex: source_hash.clone(),
-                permission_set_hash_hex,
-                installed_at_ms,
-                manifest: manifest.clone(),
-                approved_capabilities: granted_caps,
-                installed_source_meta_fingerprint: meta_fp,
-                materialized_dir: Some(stage_dir_name.clone()),
-                cached_icon_data_url: cached_icon.clone(),
-            };
-
-            doc.packages.retain(|r| {
-                !(r.source_space_hex.as_deref() == Some(source_hex.as_str()) && r.app_id == app_id)
-            });
-            doc.packages.push(record.clone());
-            save_registry(local_fs, &doc).await?;
-            prune_superseded_pkg_dirs(local_fs, &base_root, &stage_dir_name).await;
-
-            Ok(summary_from_installed(
-                &record,
-                Some((&manifest, &source_hash)),
-                cached_icon,
-            ))
-        }
-    }
+    Ok(granted_cap_set)
 }
 
 fn intersect_retained_capabilities(
-    existing_approved_set: &BTreeSet<super::manifest::GrantedCapability>,
-    incoming_declared_set: &BTreeSet<super::manifest::GrantedCapability>,
-) -> BTreeSet<super::manifest::GrantedCapability> {
+    existing_approved_set: &BTreeSet<GrantedCapability>,
+    incoming_declared_set: &BTreeSet<GrantedCapability>,
+) -> BTreeSet<GrantedCapability> {
     let mut retained = BTreeSet::new();
     // Keep existing locally-narrowed grants that remain covered by the incoming manifest
     // (e.g., user narrowed `rw` to `ro`, or a deeper subpath).
@@ -1074,243 +722,9 @@ fn intersect_retained_capabilities(
     retained
 }
 
-/// Updates an already-installed package strictly when the incoming manifest does NOT expand any
-/// capabilities, HTTP hosts, or FS mount grants. Any permission expansion returns
-/// `ReapprovalRequired(summary)` without mutating local state.
-pub(crate) async fn update_if_not_expanded(
-    fabric: &Arc<dyn FabricDataPlane>,
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-    source_space: Option<SpaceId>,
-    source_path_or_app_id: &str,
-    installed_at_ms: u64,
-) -> Result<UpdateIfNotExpandedOutcome, FsError> {
-    let locator = parse_source_package_path(source_path_or_app_id)?;
-    let mut doc = load_registry_seeded(sys, local_fs).await?;
-
-    match locator {
-        PackageSourceLocator::Bundled { app_id } => {
-            if source_space.is_some() {
-                return Err(FsError::InvalidInput(
-                    "bundled package path '/sys/apps/...' must not specify source_space".into(),
-                ));
-            }
-            let existing = doc
-                .packages
-                .iter()
-                .find(|r| r.source_space_hex.is_none() && r.app_id == app_id)
-                .cloned()
-                .ok_or(FsError::NotFound)?;
-            let (manifest, source_hash, source_icon, _) =
-                read_bundled_package_source(sys, &app_id).await?;
-            if existing.manifest.has_expanded_permissions(&manifest) {
-                let summary =
-                    summary_from_installed(&existing, Some((&manifest, &source_hash)), source_icon);
-                return Ok(UpdateIfNotExpandedOutcome::ReapprovalRequired(summary));
-            }
-            if source_hash == existing.installed_hash_hex {
-                let icon = load_installed_icon(sys, local_fs, &existing)
-                    .await
-                    .or(source_icon);
-                return Ok(UpdateIfNotExpandedOutcome::Unchanged(
-                    summary_from_installed(&existing, Some((&manifest, &source_hash)), icon),
-                ));
-            }
-            let existing_approved_set = super::manifest::parse_capability_set(
-                existing.approved_capabilities.iter().map(String::as_str),
-            )
-            .map_err(|_| FsError::PermissionDenied)?;
-            let incoming_declared_set = super::manifest::parse_capability_set(
-                manifest.capabilities.iter().map(String::as_str),
-            )
-            .map_err(|_| FsError::PermissionDenied)?;
-            let granted_cap_set =
-                intersect_retained_capabilities(&existing_approved_set, &incoming_declared_set);
-            validate_capability_invariants(&granted_cap_set)
-                .map_err(|_| FsError::PermissionDenied)?;
-            let granted_caps: Vec<String> =
-                granted_cap_set.into_iter().map(|c| c.to_key()).collect();
-            let permission_set_hash_hex =
-                manifest.compute_permission_set_hash(&source_hash, &granted_caps);
-            let record = InstalledPackageRecord {
-                app_id: app_id.clone(),
-                source_space_hex: None,
-                source_path: format!("/sys/apps/{app_id}"),
-                installed_hash_hex: source_hash.clone(),
-                permission_set_hash_hex,
-                installed_at_ms,
-                manifest: manifest.clone(),
-                approved_capabilities: granted_caps,
-                installed_source_meta_fingerprint: None,
-                materialized_dir: None,
-                cached_icon_data_url: source_icon.clone(),
-            };
-            doc.packages
-                .retain(|r| !(r.source_space_hex.is_none() && r.app_id == app_id));
-            doc.packages.push(record.clone());
-            save_registry(local_fs, &doc).await?;
-            Ok(UpdateIfNotExpandedOutcome::Updated(summary_from_installed(
-                &record,
-                Some((&manifest, &source_hash)),
-                source_icon,
-            )))
-        }
-        PackageSourceLocator::Space { app_src, app_id } => {
-            let src_space = source_space.ok_or_else(|| {
-                FsError::InvalidInput(
-                    "Space-origin package update requires explicit source_space".into(),
-                )
-            })?;
-            let source_hex = hex::encode(src_space.as_bytes());
-            let existing = doc
-                .packages
-                .iter()
-                .find(|r| {
-                    r.source_space_hex.as_deref() == Some(source_hex.as_str()) && r.app_id == app_id
-                })
-                .cloned()
-                .ok_or(FsError::NotFound)?;
-            if app_src.as_str() != existing.source_path {
-                return Err(FsError::Conflict);
-            }
-
-            let source_backend = Arc::new(SpaceFsBackend::for_space(Arc::clone(fabric), src_space));
-            let (src_mem, manifest, source_hash, meta_fp, source_icon) =
-                snapshot_verified_source_tree(source_backend, &app_src, &app_id).await?;
-
-            if existing.manifest.has_expanded_permissions(&manifest) {
-                let summary = summary_from_installed(
-                    &existing,
-                    Some((&manifest, &source_hash)),
-                    Some(source_icon),
-                );
-                return Ok(UpdateIfNotExpandedOutcome::ReapprovalRequired(summary));
-            }
-
-            if source_hash == existing.installed_hash_hex {
-                let icon = load_installed_icon(sys, local_fs, &existing)
-                    .await
-                    .or(Some(source_icon));
-                return Ok(UpdateIfNotExpandedOutcome::Unchanged(
-                    summary_from_installed(&existing, Some((&manifest, &source_hash)), icon),
-                ));
-            }
-
-            let (out_mem, _) = build_app_sandboxed(src_mem, &FsPath::root(), &manifest).await?;
-
-            let existing_approved_set = super::manifest::parse_capability_set(
-                existing.approved_capabilities.iter().map(String::as_str),
-            )
-            .map_err(|_| FsError::PermissionDenied)?;
-            let incoming_declared_set = super::manifest::parse_capability_set(
-                manifest.capabilities.iter().map(String::as_str),
-            )
-            .map_err(|_| FsError::PermissionDenied)?;
-            let granted_cap_set =
-                intersect_retained_capabilities(&existing_approved_set, &incoming_declared_set);
-            validate_capability_invariants(&granted_cap_set)
-                .map_err(|_| FsError::PermissionDenied)?;
-            let granted_caps: Vec<String> =
-                granted_cap_set.into_iter().map(|c| c.to_key()).collect();
-
-            let base_root = pkg_install_root_hex(&source_hex, &app_id)?;
-            let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash)?;
-            let stage_root = base_root.join_validated_segment(&stage_dir_name);
-            write_memory_tree_to_local_staged(&out_mem, local_fs, &stage_root).await?;
-            let cached_icon =
-                Some(require_valid_package_icon(local_fs, &stage_root, &manifest.icon).await?);
-
-            let permission_set_hash_hex =
-                manifest.compute_permission_set_hash(&source_hash, &granted_caps);
-
-            let record = InstalledPackageRecord {
-                app_id: app_id.clone(),
-                source_space_hex: Some(source_hex.clone()),
-                source_path: app_src.as_str().to_owned(),
-                installed_hash_hex: source_hash.clone(),
-                permission_set_hash_hex,
-                installed_at_ms,
-                manifest: manifest.clone(),
-                approved_capabilities: granted_caps,
-                installed_source_meta_fingerprint: meta_fp,
-                materialized_dir: Some(stage_dir_name.clone()),
-                cached_icon_data_url: cached_icon.clone(),
-            };
-
-            doc.packages.retain(|r| {
-                !(r.source_space_hex.as_deref() == Some(source_hex.as_str()) && r.app_id == app_id)
-            });
-            doc.packages.push(record.clone());
-            save_registry(local_fs, &doc).await?;
-            prune_superseded_pkg_dirs(local_fs, &base_root, &stage_dir_name).await;
-
-            Ok(UpdateIfNotExpandedOutcome::Updated(summary_from_installed(
-                &record,
-                Some((&manifest, &source_hash)),
-                cached_icon,
-            )))
-        }
-    }
-}
-
-pub(crate) async fn is_package_installed_in_any_space(
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-    source_space_hex: Option<&str>,
-    app_id: &str,
-) -> Result<bool, FsError> {
-    let registry = load_registry_seeded(sys, local_fs).await?;
-    Ok(registry
-        .packages
-        .iter()
-        .any(|r| r.app_id == app_id && r.source_space_hex.as_deref() == source_space_hex))
-}
-
-pub(crate) async fn uninstall_package(
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-    source_space: Option<SpaceId>,
-    app_id: &str,
-) -> Result<bool, FsError> {
-    validate_package_id(app_id)?;
-    let source_hex = source_space.map(|s| hex::encode(s.as_bytes()));
-    let mut doc = load_registry_seeded(sys, local_fs).await?;
-    let Some(idx) = doc
-        .packages
-        .iter()
-        .position(|r| r.source_space_hex == source_hex && r.app_id == app_id)
-    else {
-        return Ok(false);
-    };
-
-    // Uniform safety rule for ALL desktop environments (bundled or Space-authored):
-    // refuse to uninstall the last remaining installed provider of `CONTRACT_SURFACE_WM`.
-    if doc.packages[idx]
-        .manifest
-        .provides_contract(CONTRACT_SURFACE_WM)
-    {
-        let other_wm_exists = doc
-            .packages
-            .iter()
-            .enumerate()
-            .any(|(i, r)| i != idx && r.manifest.provides_contract(CONTRACT_SURFACE_WM));
-        if !other_wm_exists {
-            return Err(FsError::PermissionDenied);
-        }
-    }
-
-    let removed = doc.packages.remove(idx);
-    if let Some(src_hex) = removed.source_space_hex.as_deref() {
-        let pkg_root = pkg_install_root_hex(src_hex, app_id)?;
-        local_fs.remove_tree(&pkg_root).await?;
-    }
-    save_registry(local_fs, &doc).await?;
-    Ok(true)
-}
-
 /// Resolves an installed package record into a runnable package backed either by its materialized
 /// local directory (Space-origin) or the immutable distribution bundle tree (bundled-origin).
-async fn materialize_runnable_from_record(
+fn materialize_runnable_from_record(
     sys: &Arc<SysTree>,
     local_fs: &Arc<LocalFsBackend>,
     rec: InstalledPackageRecord,
@@ -1328,7 +742,7 @@ async fn materialize_runnable_from_record(
                 source_space: Some(src_space),
                 source_space_hex: Some(src_hex),
                 manifest: rec.manifest,
-                approved_capabilities: rec.approved_capabilities,
+                rescue_default_capabilities: false,
                 tree_hash_hex: rec.installed_hash_hex,
                 app_backend: sub,
             })
@@ -1344,7 +758,7 @@ async fn materialize_runnable_from_record(
                 source_space: None,
                 source_space_hex: None,
                 manifest: rec.manifest,
-                approved_capabilities: rec.approved_capabilities,
+                rescue_default_capabilities: false,
                 tree_hash_hex: rec.installed_hash_hex,
                 app_backend: sub,
             })
@@ -1366,7 +780,6 @@ pub(crate) async fn resolve_bundled_contract_provider(
         if !manifest.provides_contract(contract) {
             continue;
         }
-        let approved_capabilities = manifest.capabilities.clone();
         let sys_backend = sys.backend();
         let sub: Arc<dyn FsBackend> = Arc::new(ReadOnlyBackend::new(Arc::new(
             SubtreeBackend::new(sys_backend.clone(), app_root),
@@ -1376,7 +789,7 @@ pub(crate) async fn resolve_bundled_contract_provider(
             source_space: None,
             source_space_hex: None,
             manifest,
-            approved_capabilities,
+            rescue_default_capabilities: true,
             tree_hash_hex: hash_hex,
             app_backend: sub,
         });
@@ -1384,93 +797,878 @@ pub(crate) async fn resolve_bundled_contract_provider(
     Err(FsError::NotFound)
 }
 
-/// Resolves any installed package (regardless of origin) that provides `contract`.
-pub(crate) async fn resolve_installed_contract_provider(
-    sys: &Arc<SysTree>,
-    local_fs: &Arc<LocalFsBackend>,
-    contract: &str,
-) -> Result<Option<ResolvedRunnablePackage>, FsError> {
-    let registry = load_registry_seeded(sys, local_fs).await?;
-    let Some(rec) = registry
-        .packages
-        .into_iter()
-        .find(|r| r.manifest.provides_contract(contract))
-    else {
-        return Ok(None);
-    };
-    let resolved = materialize_runnable_from_record(sys, local_fs, rec).await?;
-    Ok(Some(resolved))
+/// Lock-owning store encapsulating `/apps/registry.json` and `/apps/pkg/*` with explicit boot-only
+/// bundled seeding and [`GrantStore`] as the single authoritative capability source of truth.
+pub(crate) struct PackageRegistryStore {
+    fabric: Arc<dyn FabricDataPlane>,
+    sys: Arc<SysTree>,
+    local_fs: Arc<LocalFsBackend>,
+    grants: Arc<GrantStore>,
+    io_lock: Mutex<()>,
+    boot_seeded: AtomicBool,
 }
 
-/// Resolves a runnable package uniformly from the local package registry (zero privileged origin
-/// shortcuts). In `rescue_mode`, only immutable read-only distribution-bundled sources are allowed.
-pub(crate) async fn resolve_runnable_package(
-    sys: &Arc<SysTree>,
-    local_fs: &Arc<LocalFsBackend>,
-    source_space_hex: Option<&str>,
-    app_id: &str,
-    rescue_mode: bool,
-) -> Result<ResolvedRunnablePackage, FsError> {
-    validate_package_id(app_id)?;
-    let explicit_src = source_space_hex.map(str::trim).filter(|s| !s.is_empty());
-    let registry = load_registry_seeded(sys, local_fs).await?;
-
-    let matches: Vec<InstalledPackageRecord> = registry
-        .packages
-        .into_iter()
-        .filter(|r| {
-            r.app_id == app_id
-                && explicit_src.is_none_or(|s| r.source_space_hex.as_deref() == Some(s))
-        })
-        .collect();
-
-    let rec = if matches.is_empty() {
-        return Err(FsError::NotFound);
-    } else if matches.len() == 1 {
-        matches.into_iter().next().ok_or(FsError::NotFound)?
-    } else {
-        return Err(FsError::InvalidInput(format!(
-            "ambiguous package id '{app_id}' across multiple package sources; specify source_space_hex"
-        )));
-    };
-
-    if rescue_mode && rec.source_space_hex.is_some() {
-        return Err(FsError::PermissionDenied);
+impl PackageRegistryStore {
+    pub(crate) fn new(
+        fabric: Arc<dyn FabricDataPlane>,
+        sys: Arc<SysTree>,
+        local_fs: Arc<LocalFsBackend>,
+        grants: Arc<GrantStore>,
+    ) -> Self {
+        Self {
+            fabric,
+            sys,
+            local_fs,
+            grants,
+            io_lock: Mutex::new(()),
+            boot_seeded: AtomicBool::new(false),
+        }
     }
 
-    materialize_runnable_from_record(sys, local_fs, rec).await
-}
-
-/// Resolves which installed source should be uninstalled when `source_space_hex` is omitted:
-/// succeeds uniquely if exactly one source is installed for `app_id`, rejecting ambiguity otherwise.
-pub(crate) async fn resolve_uninstall_source(
-    sys: &SysTree,
-    local_fs: &LocalFsBackend,
-    explicit_source_space_hex: Option<&str>,
-    app_id: &str,
-) -> Result<Option<SpaceId>, FsError> {
-    validate_package_id(app_id)?;
-    if let Some(raw) = explicit_source_space_hex
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(Some(parse_space_id_hex(raw)?));
+    async fn local_actor(&self) -> Result<UserId, FsError> {
+        self.fabric.local_user().await.map_err(map_fabric_err)
     }
-    let registry = load_registry_seeded(sys, local_fs).await?;
-    let matches: Vec<&InstalledPackageRecord> = registry
-        .packages
-        .iter()
-        .filter(|r| r.app_id == app_id)
-        .collect();
-    match matches.as_slice() {
-        [] => Ok(None),
-        [only] => match only.source_space_hex.as_deref() {
-            Some(hex) => Ok(Some(parse_space_id_hex(hex)?)),
-            None => Ok(None),
-        },
-        _ => Err(FsError::InvalidInput(format!(
-            "ambiguous package id '{app_id}' across multiple sources; specify source_space_hex"
-        ))),
+
+    async fn compute_retained_per_unit_grants(
+        &self,
+        actor: UserId,
+        pkg_ref: &PackageRef,
+        incoming_manifest: &AppManifest,
+    ) -> Result<Option<BTreeMap<String, BTreeSet<GrantedCapability>>>, FsError> {
+        let mut per_unit = BTreeMap::new();
+        let mut package_union = BTreeSet::new();
+        for unit in &incoming_manifest.units {
+            let existing_approved_set = self
+                .grants
+                .unit_effective_capabilities(actor, pkg_ref, &unit.id)
+                .await?;
+            let Ok(incoming_declared_set) = unit.granted_capabilities() else {
+                return Ok(None);
+            };
+            let granted_cap_set =
+                intersect_retained_capabilities(&existing_approved_set, &incoming_declared_set);
+            if validate_capability_invariants(&granted_cap_set).is_ok() {
+                package_union.extend(granted_cap_set.iter().cloned());
+                per_unit.insert(unit.id.clone(), granted_cap_set);
+            } else {
+                return Ok(None);
+            }
+        }
+        if validate_capability_invariants(&package_union).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(per_unit))
+    }
+
+    async fn sync_bundled_packages_on_boot_unlocked(&self) -> Result<(), FsError> {
+        let actor = self.local_actor().await?;
+        let mut doc = load_registry_raw(&self.local_fs).await?;
+        let bundled_ids = discover_bundled_app_ids(&self.sys).await?;
+        let bundled_set: BTreeSet<&str> = bundled_ids.iter().map(String::as_str).collect();
+        let mut dirty = false;
+
+        // Seed any newly bundled package that has never been seeded on this device.
+        for app_id in &bundled_ids {
+            if doc.seeded_bundled_ids.iter().any(|id| id == app_id) {
+                continue;
+            }
+            let Ok((manifest, hash_hex, icon_data_url, _)) =
+                read_bundled_package_source(&self.sys, app_id).await
+            else {
+                continue;
+            };
+            let Ok(declared_cap_set) = super::manifest::parse_capability_set(
+                manifest.capabilities.iter().map(String::as_str),
+            ) else {
+                continue;
+            };
+            if validate_capability_invariants(&declared_cap_set).is_err() {
+                continue;
+            }
+            if !doc
+                .packages
+                .iter()
+                .any(|r| r.source_space_hex.is_none() && r.app_id == *app_id)
+            {
+                let pkg_ref = PackageRef::bundled(app_id);
+                self.grants
+                    .replace_package_grants(
+                        actor,
+                        &pkg_ref,
+                        &manifest,
+                        &declared_cap_set,
+                        &BTreeMap::new(),
+                        true,
+                    )
+                    .await?;
+                doc.packages.push(InstalledPackageRecord {
+                    app_id: app_id.clone(),
+                    source_space_hex: None,
+                    source_path: format!("/sys/apps/{app_id}"),
+                    installed_hash_hex: hash_hex,
+                    installed_at_ms: 0,
+                    manifest,
+                    installed_source_meta_fingerprint: None,
+                    materialized_dir: None,
+                    cached_icon_data_url: Some(icon_data_url),
+                });
+            }
+            doc.seeded_bundled_ids.push(app_id.clone());
+            dirty = true;
+        }
+
+        // Keep still-installed bundled records synchronized when the binary bundle changes cleanly
+        // without expanding permissions, and drop stale bundled records whose tree vanished.
+        let mut retained = Vec::with_capacity(doc.packages.len());
+        for mut rec in doc.packages.drain(..) {
+            if rec.source_space_hex.is_some() {
+                retained.push(rec);
+                continue;
+            }
+            if !bundled_set.contains(rec.app_id.as_str()) {
+                dirty = true;
+                continue;
+            }
+            if let Ok((manifest, hash_hex, icon_data_url, _)) =
+                read_bundled_package_source(&self.sys, &rec.app_id).await
+                && hash_hex != rec.installed_hash_hex
+                && !rec.manifest.has_expanded_permissions(&manifest)
+            {
+                let pkg_ref = PackageRef::bundled(&rec.app_id);
+                if let Some(per_unit) = self
+                    .compute_retained_per_unit_grants(actor, &pkg_ref, &manifest)
+                    .await?
+                {
+                    self.grants
+                        .replace_per_unit_package_grants(
+                            actor,
+                            &pkg_ref,
+                            &manifest,
+                            &per_unit,
+                            &BTreeMap::new(),
+                            true,
+                        )
+                        .await?;
+                    rec.installed_hash_hex = hash_hex;
+                    rec.manifest = manifest;
+                    rec.cached_icon_data_url = Some(icon_data_url);
+                    dirty = true;
+                }
+            }
+            retained.push(rec);
+        }
+        doc.packages = retained;
+
+        if dirty {
+            save_registry(&self.local_fs, &doc).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs explicit one-time boot seeding and non-expanding bundled synchronization under `io_lock`.
+    /// Subsequent registry reads are strictly read-only and never mutate `/apps/registry.json`.
+    pub(crate) async fn seed_boot_packages(&self) -> Result<(), FsError> {
+        if self.boot_seeded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _lock = self.io_lock.lock().await;
+        if self.boot_seeded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.sync_bundled_packages_on_boot_unlocked().await?;
+        self.boot_seeded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn load_registry_read_only_unlocked(&self) -> Result<PackageRegistryDoc, FsError> {
+        if !self.boot_seeded.load(Ordering::Acquire) {
+            self.sync_bundled_packages_on_boot_unlocked().await?;
+            self.boot_seeded.store(true, Ordering::Release);
+        }
+        load_registry_raw(&self.local_fs).await
+    }
+
+    async fn approved_caps_for_record(
+        &self,
+        actor: UserId,
+        rec: &InstalledPackageRecord,
+    ) -> Result<Vec<String>, FsError> {
+        let pkg_ref = rec.package_ref()?;
+        let by_ref = self
+            .grants
+            .list_package_effective_caps_by_ref(actor)
+            .await?;
+        let key = pkg_ref.canonical_key();
+        Ok(by_ref.get(&key).map(cap_keys_from_set).unwrap_or_default())
+    }
+
+    pub(crate) async fn list_installed_unit_sources(
+        &self,
+    ) -> Result<Vec<InstalledUnitSource>, FsError> {
+        let _lock = self.io_lock.lock().await;
+        let registry = self.load_registry_read_only_unlocked().await?;
+        Ok(registry
+            .packages
+            .into_iter()
+            .map(|rec| InstalledUnitSource {
+                app_id: rec.app_id,
+                source_space_hex: rec.source_space_hex,
+                manifest: rec.manifest,
+            })
+            .collect())
+    }
+
+    pub(crate) async fn list_installed_packages(&self) -> Result<Vec<PackageSummary>, FsError> {
+        let _lock = self.io_lock.lock().await;
+        let registry = self.load_registry_read_only_unlocked().await?;
+        let actor = self.local_actor().await?;
+        let caps_by_ref = self
+            .grants
+            .list_package_effective_caps_by_ref(actor)
+            .await?;
+
+        let mut out = Vec::new();
+        for rec in registry.packages {
+            let pkg_key = rec.package_ref()?.canonical_key();
+            let approved = caps_by_ref
+                .get(&pkg_key)
+                .map(cap_keys_from_set)
+                .unwrap_or_default();
+            let icon = load_installed_icon(&self.sys, &self.local_fs, &rec).await;
+            if rec.source_space_hex.is_none()
+                && let Ok((src_manifest, src_hash, src_icon, _)) =
+                    read_bundled_package_source(&self.sys, &rec.app_id).await
+                && src_hash != rec.installed_hash_hex
+            {
+                out.push(summary_from_installed(
+                    &rec,
+                    approved,
+                    Some((&src_manifest, &src_hash)),
+                    Some(src_icon).or(icon),
+                ));
+                continue;
+            }
+            out.push(summary_from_installed(&rec, approved, None, icon));
+        }
+        out.sort_by(|a, b| {
+            a.app_id
+                .cmp(&b.app_id)
+                .then_with(|| a.source_space_hex.cmp(&b.source_space_hex))
+        });
+        Ok(out)
+    }
+
+    pub(crate) async fn inspect_source_package(
+        &self,
+        source_space_hex: Option<&str>,
+        source_path_or_app_id: &str,
+    ) -> Result<PackageSummary, FsError> {
+        let locator = parse_source_package_path(source_path_or_app_id)?;
+        let explicit_src = source_space_hex.map(str::trim).filter(|s| !s.is_empty());
+        let _lock = self.io_lock.lock().await;
+        let registry = self.load_registry_read_only_unlocked().await?;
+        let actor = self.local_actor().await?;
+
+        match locator {
+            PackageSourceLocator::Bundled { app_id } => {
+                if explicit_src.is_some() {
+                    return Err(FsError::InvalidInput(
+                        "bundled package path '/sys/apps/...' must not specify source_space_hex"
+                            .into(),
+                    ));
+                }
+                let (manifest, source_hash, source_icon, _) =
+                    read_bundled_package_source(&self.sys, &app_id).await?;
+                let installed = registry
+                    .packages
+                    .into_iter()
+                    .find(|r| r.source_space_hex.is_none() && r.app_id == app_id);
+                if let Some(rec) = installed {
+                    let approved = self.approved_caps_for_record(actor, &rec).await?;
+                    let icon = if source_hash != rec.installed_hash_hex {
+                        Some(source_icon)
+                    } else {
+                        load_installed_icon(&self.sys, &self.local_fs, &rec)
+                            .await
+                            .or(Some(source_icon))
+                    };
+                    Ok(summary_from_installed(
+                        &rec,
+                        approved,
+                        Some((&manifest, &source_hash)),
+                        icon,
+                    ))
+                } else {
+                    Ok(summary_from_uninstalled_source(
+                        app_id.clone(),
+                        None,
+                        format!("/sys/apps/{app_id}"),
+                        manifest,
+                        source_hash,
+                        Some(source_icon),
+                    ))
+                }
+            }
+            PackageSourceLocator::Space { app_src, app_id } => {
+                let raw_space = explicit_src.ok_or_else(|| {
+                    FsError::InvalidInput(
+                        "Space-origin package source requires explicit source_space_hex".into(),
+                    )
+                })?;
+                let source_space = parse_space_id_hex(raw_space)?;
+                let source_hex = hex::encode(source_space.as_bytes());
+                let source_backend = Arc::new(SpaceFsBackend::for_space(
+                    Arc::clone(&self.fabric),
+                    source_space,
+                ));
+                let installed = registry.packages.into_iter().find(|r| {
+                    r.source_space_hex.as_deref() == Some(source_hex.as_str()) && r.app_id == app_id
+                });
+
+                match snapshot_verified_source_tree(source_backend, &app_src, &app_id).await {
+                    Ok((_, manifest, source_hash, _, source_icon)) => {
+                        if let Some(rec) = installed {
+                            let approved = self.approved_caps_for_record(actor, &rec).await?;
+                            let icon = if source_hash != rec.installed_hash_hex {
+                                Some(source_icon)
+                            } else {
+                                load_installed_icon(&self.sys, &self.local_fs, &rec)
+                                    .await
+                                    .or(Some(source_icon))
+                            };
+                            Ok(summary_from_installed(
+                                &rec,
+                                approved,
+                                Some((&manifest, &source_hash)),
+                                icon,
+                            ))
+                        } else {
+                            Ok(summary_from_uninstalled_source(
+                                app_id,
+                                Some(source_hex.clone()),
+                                display_source_path(Some(&source_hex), app_src.as_str()),
+                                manifest,
+                                source_hash,
+                                Some(source_icon),
+                            ))
+                        }
+                    }
+                    Err(FsError::NotFound | FsError::NotADirectory) => {
+                        if let Some(rec) = installed {
+                            let approved = self.approved_caps_for_record(actor, &rec).await?;
+                            let icon = load_installed_icon(&self.sys, &self.local_fs, &rec).await;
+                            Ok(summary_from_installed(&rec, approved, None, icon))
+                        } else {
+                            Err(FsError::NotFound)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub(crate) async fn install_from_source(
+        &self,
+        source_space: Option<SpaceId>,
+        source_path_or_app_id: &str,
+        approved_capabilities: Vec<String>,
+        space_bindings: &BTreeMap<SpaceMountGrant, SpaceBinding>,
+        installed_at_ms: u64,
+        expected_source_hash_hex: Option<&str>,
+    ) -> Result<PackageSummary, FsError> {
+        let locator = parse_source_package_path(source_path_or_app_id)?;
+        let _lock = self.io_lock.lock().await;
+        let actor = self.local_actor().await?;
+
+        match locator {
+            PackageSourceLocator::Bundled { app_id } => {
+                if source_space.is_some() {
+                    return Err(FsError::InvalidInput(
+                        "bundled package path '/sys/apps/...' must not specify source_space".into(),
+                    ));
+                }
+                let (manifest, source_hash, cached_icon, _) =
+                    read_bundled_package_source(&self.sys, &app_id).await?;
+                if let Some(expected_hash) = expected_source_hash_hex
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && source_hash != expected_hash
+                {
+                    return Err(FsError::Conflict);
+                }
+                let granted_cap_set = filter_approved_capabilities_against_manifest(
+                    &manifest,
+                    &approved_capabilities,
+                )?;
+                let mut doc = self.load_registry_read_only_unlocked().await?;
+                let pkg_ref = PackageRef::bundled(&app_id);
+                self.grants
+                    .replace_package_grants(
+                        actor,
+                        &pkg_ref,
+                        &manifest,
+                        &granted_cap_set,
+                        space_bindings,
+                        true,
+                    )
+                    .await?;
+                let record = InstalledPackageRecord {
+                    app_id: app_id.clone(),
+                    source_space_hex: None,
+                    source_path: format!("/sys/apps/{app_id}"),
+                    installed_hash_hex: source_hash.clone(),
+                    installed_at_ms,
+                    manifest: manifest.clone(),
+                    installed_source_meta_fingerprint: None,
+                    materialized_dir: None,
+                    cached_icon_data_url: Some(cached_icon.clone()),
+                };
+                doc.packages
+                    .retain(|r| !(r.source_space_hex.is_none() && r.app_id == app_id));
+                doc.packages.push(record.clone());
+                if !doc.seeded_bundled_ids.iter().any(|id| id == &app_id) {
+                    doc.seeded_bundled_ids.push(app_id);
+                }
+                save_registry(&self.local_fs, &doc).await?;
+                Ok(summary_from_installed(
+                    &record,
+                    cap_keys_from_set(&granted_cap_set),
+                    Some((&manifest, &source_hash)),
+                    Some(cached_icon),
+                ))
+            }
+            PackageSourceLocator::Space { app_src, app_id } => {
+                let src_space = source_space.ok_or_else(|| {
+                    FsError::InvalidInput(
+                        "Space-origin package install requires explicit source_space".into(),
+                    )
+                })?;
+                let source_hex = hex::encode(src_space.as_bytes());
+                let source_backend = Arc::new(SpaceFsBackend::for_space(
+                    Arc::clone(&self.fabric),
+                    src_space,
+                ));
+
+                let (src_mem, manifest, source_hash, meta_fp, _) =
+                    snapshot_verified_source_tree(source_backend, &app_src, &app_id).await?;
+                if let Some(expected_hash) = expected_source_hash_hex
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && source_hash != expected_hash
+                {
+                    return Err(FsError::Conflict);
+                }
+
+                let (out_mem, _) = build_app_sandboxed(src_mem, &FsPath::root(), &manifest).await?;
+
+                let granted_cap_set = filter_approved_capabilities_against_manifest(
+                    &manifest,
+                    &approved_capabilities,
+                )?;
+
+                let base_root = pkg_install_root_hex(&source_hex, &app_id)?;
+                let stage_dir_name = make_unique_stage_dir_name(&self.fabric, &source_hash)?;
+                let stage_root = base_root.join_validated_segment(&stage_dir_name);
+                write_memory_tree_to_local_staged(&out_mem, &self.local_fs, &stage_root).await?;
+                let cached_icon = Some(
+                    require_valid_package_icon(&*self.local_fs, &stage_root, &manifest.icon)
+                        .await?,
+                );
+
+                let mut doc = self.load_registry_read_only_unlocked().await?;
+                let pkg_ref = PackageRef::domain(src_space.default_domain(), &app_id);
+                self.grants
+                    .replace_package_grants(
+                        actor,
+                        &pkg_ref,
+                        &manifest,
+                        &granted_cap_set,
+                        space_bindings,
+                        true,
+                    )
+                    .await?;
+
+                let record = InstalledPackageRecord {
+                    app_id: app_id.clone(),
+                    source_space_hex: Some(source_hex.clone()),
+                    source_path: app_src.as_str().to_owned(),
+                    installed_hash_hex: source_hash.clone(),
+                    installed_at_ms,
+                    manifest: manifest.clone(),
+                    installed_source_meta_fingerprint: meta_fp,
+                    materialized_dir: Some(stage_dir_name.clone()),
+                    cached_icon_data_url: cached_icon.clone(),
+                };
+
+                doc.packages.retain(|r| {
+                    !(r.source_space_hex.as_deref() == Some(source_hex.as_str())
+                        && r.app_id == app_id)
+                });
+                doc.packages.push(record.clone());
+                save_registry(&self.local_fs, &doc).await?;
+                prune_superseded_pkg_dirs(&self.local_fs, &base_root, &stage_dir_name).await;
+
+                Ok(summary_from_installed(
+                    &record,
+                    cap_keys_from_set(&granted_cap_set),
+                    Some((&manifest, &source_hash)),
+                    cached_icon,
+                ))
+            }
+        }
+    }
+
+    /// Updates an already-installed package strictly when the incoming manifest does NOT expand any
+    /// capabilities, HTTP hosts, or FS mount grants. Any permission expansion returns
+    /// `ReapprovalRequired(summary)` without mutating local state.
+    pub(crate) async fn update_if_not_expanded(
+        &self,
+        source_space: Option<SpaceId>,
+        source_path_or_app_id: &str,
+        installed_at_ms: u64,
+    ) -> Result<UpdateIfNotExpandedOutcome, FsError> {
+        let locator = parse_source_package_path(source_path_or_app_id)?;
+        let _lock = self.io_lock.lock().await;
+        let actor = self.local_actor().await?;
+        let mut doc = self.load_registry_read_only_unlocked().await?;
+
+        match locator {
+            PackageSourceLocator::Bundled { app_id } => {
+                if source_space.is_some() {
+                    return Err(FsError::InvalidInput(
+                        "bundled package path '/sys/apps/...' must not specify source_space".into(),
+                    ));
+                }
+                let existing = doc
+                    .packages
+                    .iter()
+                    .find(|r| r.source_space_hex.is_none() && r.app_id == app_id)
+                    .cloned()
+                    .ok_or(FsError::NotFound)?;
+                let existing_approved = self.approved_caps_for_record(actor, &existing).await?;
+                let (manifest, source_hash, source_icon, _) =
+                    read_bundled_package_source(&self.sys, &app_id).await?;
+                if existing.manifest.has_expanded_permissions(&manifest) {
+                    let summary = summary_from_installed(
+                        &existing,
+                        existing_approved,
+                        Some((&manifest, &source_hash)),
+                        Some(source_icon),
+                    );
+                    return Ok(UpdateIfNotExpandedOutcome::ReapprovalRequired(summary));
+                }
+                if source_hash == existing.installed_hash_hex {
+                    let icon = load_installed_icon(&self.sys, &self.local_fs, &existing)
+                        .await
+                        .or(Some(source_icon));
+                    return Ok(UpdateIfNotExpandedOutcome::Unchanged(
+                        summary_from_installed(
+                            &existing,
+                            existing_approved,
+                            Some((&manifest, &source_hash)),
+                            icon,
+                        ),
+                    ));
+                }
+                let pkg_ref = PackageRef::bundled(&app_id);
+                let per_unit = self
+                    .compute_retained_per_unit_grants(actor, &pkg_ref, &manifest)
+                    .await?
+                    .ok_or(FsError::PermissionDenied)?;
+                self.grants
+                    .replace_per_unit_package_grants(
+                        actor,
+                        &pkg_ref,
+                        &manifest,
+                        &per_unit,
+                        &BTreeMap::new(),
+                        true,
+                    )
+                    .await?;
+                let union_caps: BTreeSet<GrantedCapability> =
+                    per_unit.values().flatten().cloned().collect();
+                let record = InstalledPackageRecord {
+                    app_id: app_id.clone(),
+                    source_space_hex: None,
+                    source_path: format!("/sys/apps/{app_id}"),
+                    installed_hash_hex: source_hash.clone(),
+                    installed_at_ms,
+                    manifest: manifest.clone(),
+                    installed_source_meta_fingerprint: None,
+                    materialized_dir: None,
+                    cached_icon_data_url: Some(source_icon.clone()),
+                };
+                doc.packages
+                    .retain(|r| !(r.source_space_hex.is_none() && r.app_id == app_id));
+                doc.packages.push(record.clone());
+                save_registry(&self.local_fs, &doc).await?;
+                Ok(UpdateIfNotExpandedOutcome::Updated(summary_from_installed(
+                    &record,
+                    cap_keys_from_set(&union_caps),
+                    Some((&manifest, &source_hash)),
+                    Some(source_icon),
+                )))
+            }
+            PackageSourceLocator::Space { app_src, app_id } => {
+                let src_space = source_space.ok_or_else(|| {
+                    FsError::InvalidInput(
+                        "Space-origin package update requires explicit source_space".into(),
+                    )
+                })?;
+                let source_hex = hex::encode(src_space.as_bytes());
+                let existing = doc
+                    .packages
+                    .iter()
+                    .find(|r| {
+                        r.source_space_hex.as_deref() == Some(source_hex.as_str())
+                            && r.app_id == app_id
+                    })
+                    .cloned()
+                    .ok_or(FsError::NotFound)?;
+                if app_src.as_str() != existing.source_path {
+                    return Err(FsError::Conflict);
+                }
+                let existing_approved = self.approved_caps_for_record(actor, &existing).await?;
+
+                let source_backend = Arc::new(SpaceFsBackend::for_space(
+                    Arc::clone(&self.fabric),
+                    src_space,
+                ));
+                let (src_mem, manifest, source_hash, meta_fp, source_icon) =
+                    snapshot_verified_source_tree(source_backend, &app_src, &app_id).await?;
+
+                if existing.manifest.has_expanded_permissions(&manifest) {
+                    let summary = summary_from_installed(
+                        &existing,
+                        existing_approved,
+                        Some((&manifest, &source_hash)),
+                        Some(source_icon),
+                    );
+                    return Ok(UpdateIfNotExpandedOutcome::ReapprovalRequired(summary));
+                }
+
+                if source_hash == existing.installed_hash_hex {
+                    let icon = load_installed_icon(&self.sys, &self.local_fs, &existing)
+                        .await
+                        .or(Some(source_icon));
+                    return Ok(UpdateIfNotExpandedOutcome::Unchanged(
+                        summary_from_installed(
+                            &existing,
+                            existing_approved,
+                            Some((&manifest, &source_hash)),
+                            icon,
+                        ),
+                    ));
+                }
+
+                let (out_mem, _) = build_app_sandboxed(src_mem, &FsPath::root(), &manifest).await?;
+
+                let pkg_ref = PackageRef::domain(src_space.default_domain(), &app_id);
+                let per_unit = self
+                    .compute_retained_per_unit_grants(actor, &pkg_ref, &manifest)
+                    .await?
+                    .ok_or(FsError::PermissionDenied)?;
+
+                let base_root = pkg_install_root_hex(&source_hex, &app_id)?;
+                let stage_dir_name = make_unique_stage_dir_name(&self.fabric, &source_hash)?;
+                let stage_root = base_root.join_validated_segment(&stage_dir_name);
+                write_memory_tree_to_local_staged(&out_mem, &self.local_fs, &stage_root).await?;
+                let cached_icon = Some(
+                    require_valid_package_icon(&*self.local_fs, &stage_root, &manifest.icon)
+                        .await?,
+                );
+
+                self.grants
+                    .replace_per_unit_package_grants(
+                        actor,
+                        &pkg_ref,
+                        &manifest,
+                        &per_unit,
+                        &BTreeMap::new(),
+                        true,
+                    )
+                    .await?;
+                let union_caps: BTreeSet<GrantedCapability> =
+                    per_unit.values().flatten().cloned().collect();
+
+                let record = InstalledPackageRecord {
+                    app_id: app_id.clone(),
+                    source_space_hex: Some(source_hex.clone()),
+                    source_path: app_src.as_str().to_owned(),
+                    installed_hash_hex: source_hash.clone(),
+                    installed_at_ms,
+                    manifest: manifest.clone(),
+                    installed_source_meta_fingerprint: meta_fp,
+                    materialized_dir: Some(stage_dir_name.clone()),
+                    cached_icon_data_url: cached_icon.clone(),
+                };
+
+                doc.packages.retain(|r| {
+                    !(r.source_space_hex.as_deref() == Some(source_hex.as_str())
+                        && r.app_id == app_id)
+                });
+                doc.packages.push(record.clone());
+                save_registry(&self.local_fs, &doc).await?;
+                prune_superseded_pkg_dirs(&self.local_fs, &base_root, &stage_dir_name).await;
+
+                Ok(UpdateIfNotExpandedOutcome::Updated(summary_from_installed(
+                    &record,
+                    cap_keys_from_set(&union_caps),
+                    Some((&manifest, &source_hash)),
+                    cached_icon,
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn is_package_installed_in_any_space(
+        &self,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+    ) -> Result<bool, FsError> {
+        let _lock = self.io_lock.lock().await;
+        let registry = self.load_registry_read_only_unlocked().await?;
+        Ok(registry
+            .packages
+            .iter()
+            .any(|r| r.app_id == app_id && r.source_space_hex.as_deref() == source_space_hex))
+    }
+
+    pub(crate) async fn uninstall_package(
+        &self,
+        source_space: Option<SpaceId>,
+        app_id: &str,
+    ) -> Result<bool, FsError> {
+        validate_package_id(app_id)?;
+        let source_hex = source_space.map(|s| hex::encode(s.as_bytes()));
+        let _lock = self.io_lock.lock().await;
+        let mut doc = self.load_registry_read_only_unlocked().await?;
+        let Some(idx) = doc
+            .packages
+            .iter()
+            .position(|r| r.source_space_hex == source_hex && r.app_id == app_id)
+        else {
+            return Ok(false);
+        };
+
+        // Uniform safety rule for ALL desktop environments (bundled or Space-authored):
+        // refuse to uninstall the last remaining installed provider of `CONTRACT_SURFACE_WM`.
+        if doc.packages[idx]
+            .manifest
+            .provides_contract(CONTRACT_SURFACE_WM)
+        {
+            let other_wm_exists = doc
+                .packages
+                .iter()
+                .enumerate()
+                .any(|(i, r)| i != idx && r.manifest.provides_contract(CONTRACT_SURFACE_WM));
+            if !other_wm_exists {
+                return Err(FsError::PermissionDenied);
+            }
+        }
+
+        let removed = doc.packages.remove(idx);
+        if let Some(src_hex) = removed.source_space_hex.as_deref() {
+            let pkg_root = pkg_install_root_hex(src_hex, app_id)?;
+            self.local_fs.remove_tree(&pkg_root).await?;
+        }
+        save_registry(&self.local_fs, &doc).await?;
+        Ok(true)
+    }
+
+    /// Resolves any installed package (regardless of origin) that provides `contract`.
+    pub(crate) async fn resolve_installed_contract_provider(
+        &self,
+        contract: &str,
+    ) -> Result<Option<ResolvedRunnablePackage>, FsError> {
+        let _lock = self.io_lock.lock().await;
+        let registry = self.load_registry_read_only_unlocked().await?;
+        let Some(rec) = registry
+            .packages
+            .into_iter()
+            .find(|r| r.manifest.provides_contract(contract))
+        else {
+            return Ok(None);
+        };
+        let resolved = materialize_runnable_from_record(&self.sys, &self.local_fs, rec)?;
+        Ok(Some(resolved))
+    }
+
+    /// Resolves a runnable package uniformly from the local package registry (zero privileged origin
+    /// shortcuts). In `rescue_mode`, only immutable read-only distribution-bundled sources are allowed.
+    pub(crate) async fn resolve_runnable_package(
+        &self,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+        rescue_mode: bool,
+    ) -> Result<ResolvedRunnablePackage, FsError> {
+        validate_package_id(app_id)?;
+        let explicit_src = source_space_hex.map(str::trim).filter(|s| !s.is_empty());
+        let _lock = self.io_lock.lock().await;
+        let registry = self.load_registry_read_only_unlocked().await?;
+
+        let matches: Vec<InstalledPackageRecord> = registry
+            .packages
+            .into_iter()
+            .filter(|r| {
+                r.app_id == app_id
+                    && explicit_src.is_none_or(|s| r.source_space_hex.as_deref() == Some(s))
+            })
+            .collect();
+
+        let rec = if matches.is_empty() {
+            return Err(FsError::NotFound);
+        } else if matches.len() == 1 {
+            matches.into_iter().next().ok_or(FsError::NotFound)?
+        } else {
+            return Err(FsError::InvalidInput(format!(
+                "ambiguous package id '{app_id}' across multiple package sources; specify source_space_hex"
+            )));
+        };
+
+        if rescue_mode && rec.source_space_hex.is_some() {
+            return Err(FsError::PermissionDenied);
+        }
+
+        materialize_runnable_from_record(&self.sys, &self.local_fs, rec)
+    }
+
+    /// Resolves which installed source should be uninstalled when `source_space_hex` is omitted:
+    /// succeeds uniquely if exactly one source is installed for `app_id`, rejecting ambiguity otherwise.
+    pub(crate) async fn resolve_uninstall_source(
+        &self,
+        explicit_source_space_hex: Option<&str>,
+        app_id: &str,
+    ) -> Result<Option<SpaceId>, FsError> {
+        validate_package_id(app_id)?;
+        if let Some(raw) = explicit_source_space_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(parse_space_id_hex(raw)?));
+        }
+        let _lock = self.io_lock.lock().await;
+        let registry = self.load_registry_read_only_unlocked().await?;
+        let matches: Vec<&InstalledPackageRecord> = registry
+            .packages
+            .iter()
+            .filter(|r| r.app_id == app_id)
+            .collect();
+        match matches.as_slice() {
+            [] => Ok(None),
+            [only] => match only.source_space_hex.as_deref() {
+                Some(hex) => Ok(Some(parse_space_id_hex(hex)?)),
+                None => Ok(None),
+            },
+            _ => Err(FsError::InvalidInput(format!(
+                "ambiguous package id '{app_id}' across multiple sources; specify source_space_hex"
+            ))),
+        }
     }
 }
 
@@ -1491,7 +1689,13 @@ mod tests {
     use super::*;
     use crate::runtime_services::manifest::{CAP_FS_MOUNT, CAP_IO_HTTP};
 
-    async fn make_local_fs(seed: u8) -> Arc<LocalFsBackend> {
+    async fn make_store_parts(
+        seed: u8,
+    ) -> (
+        Arc<dyn FabricDataPlane>,
+        Arc<LocalFsBackend>,
+        Arc<GrantStore>,
+    ) {
         let hub = InMemoryNetHub::new();
         let env = Arc::new(DeterministicEnv::new(seed as u64, 1_760_000_000_000));
         let user = UserIdentity::from_seed([seed; 32]);
@@ -1527,14 +1731,16 @@ mod tests {
         .await
         .expect("fabric");
         let facade: Arc<dyn FabricDataPlane> = fabric;
-        Arc::new(LocalFsBackend::for_user_local(facade))
+        let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&facade)));
+        let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
+        (facade, local_fs, grants)
     }
 
     async fn build_bundled_sys_tree(
         app_id: &str,
         manifest_json: &serde_json::Value,
         html_body: &[u8],
-    ) -> SysTree {
+    ) -> Arc<SysTree> {
         let mem = Arc::new(MemoryBackend::new());
         let apps_dir = FsPath::parse("/apps").expect("apps");
         let app_root = apps_dir.join_segment(app_id).expect("seg");
@@ -1561,12 +1767,13 @@ mod tests {
         )
         .await
         .expect("write icon");
-        SysTree::new(mem, BTreeMap::new())
+        Arc::new(SysTree::new(mem, BTreeMap::new()))
     }
 
     #[tokio::test]
     async fn bundled_upgrade_preserves_narrowed_grants_without_escalation_or_loss() {
-        let local_fs = make_local_fs(41).await;
+        let (fabric, local_fs, grants) = make_store_parts(41).await;
+        let actor = fabric.local_user().await.expect("actor");
         let app_id = "org.example.bundled";
         let manifest_v1 = serde_json::json!({
             "name": app_id,
@@ -1593,45 +1800,71 @@ mod tests {
         });
 
         let sys_v1 = build_bundled_sys_tree(app_id, &manifest_v1, b"<html>v1</html>").await;
-        let mut seeded = load_registry_seeded(&sys_v1, &local_fs)
-            .await
-            .expect("seed v1");
-        let rec_v1 = seeded
-            .packages
-            .iter_mut()
+        let store_v1 = PackageRegistryStore::new(
+            Arc::clone(&fabric),
+            sys_v1,
+            Arc::clone(&local_fs),
+            Arc::clone(&grants),
+        );
+        store_v1.seed_boot_packages().await.expect("seed v1");
+        let pkgs_v1 = store_v1.list_installed_packages().await.expect("list v1");
+        let pkg_v1 = pkgs_v1
+            .iter()
             .find(|r| r.app_id == app_id)
             .expect("seeded record");
-        let v1_hash = rec_v1.installed_hash_hex.clone();
+        let v1_hash = pkg_v1.installed_hash_hex.clone().expect("v1 hash");
 
-        // User locally narrows `/data` from `rw` to `ro:/data/notes` and revokes `io:http`.
+        // User locally narrows `/data` from `rw` to `ro:/data/notes` and revokes `io:http` in GrantStore.
         let narrowed_grant = "fs:mount:ro:/data/notes".to_owned();
-        rec_v1.approved_capabilities = vec![narrowed_grant.clone()];
-        save_registry(&local_fs, &seeded)
-            .await
-            .expect("persist narrowed approval");
-
-        // v2 updates the bundled binary without expanding permissions.
-        let sys_v2 = build_bundled_sys_tree(app_id, &manifest_v1, b"<html>v2</html>").await;
-        let synced_v2 = load_registry_seeded(&sys_v2, &local_fs)
-            .await
-            .expect("sync v2");
-        let rec_v2 = synced_v2
+        let narrowed_set: BTreeSet<GrantedCapability> =
+            [GrantedCapability::parse_key(&narrowed_grant).expect("parse narrowed cap")]
+                .into_iter()
+                .collect();
+        let raw_doc = load_registry_raw(&local_fs).await.expect("raw doc");
+        let raw_v1 = raw_doc
             .packages
             .iter()
             .find(|r| r.app_id == app_id)
+            .expect("raw v1");
+        grants
+            .replace_package_grants(
+                actor,
+                &PackageRef::bundled(app_id),
+                &raw_v1.manifest,
+                &narrowed_set,
+                &BTreeMap::new(),
+                true,
+            )
+            .await
+            .expect("persist narrowed approval in GrantStore");
+
+        // v2 updates the bundled binary without expanding permissions.
+        let sys_v2 = build_bundled_sys_tree(app_id, &manifest_v1, b"<html>v2</html>").await;
+        let store_v2 = PackageRegistryStore::new(
+            Arc::clone(&fabric),
+            sys_v2,
+            Arc::clone(&local_fs),
+            Arc::clone(&grants),
+        );
+        store_v2.seed_boot_packages().await.expect("sync v2");
+        let pkgs_v2 = store_v2.list_installed_packages().await.expect("list v2");
+        let pkg_v2 = pkgs_v2
+            .iter()
+            .find(|r| r.app_id == app_id)
             .expect("v2 record");
+        let v2_hash = pkg_v2.installed_hash_hex.clone().expect("v2 hash");
         assert_ne!(
-            rec_v2.installed_hash_hex, v1_hash,
+            v2_hash, v1_hash,
             "bundled upgrade with non-expanding manifest must advance installed hash"
         );
         assert_eq!(
-            rec_v2.approved_capabilities,
+            pkg_v2.approved_capabilities,
             vec![narrowed_grant.clone()],
             "bundled upgrade MUST retain locally narrowed grants and MUST NOT re-grant revoked or broader caps"
         );
-        let v2_hash = rec_v2.installed_hash_hex.clone();
 
-        // v3 expands permissions (adds a second HTTP host): auto-sync MUST refuse silent upgrade.
+        // v3 expands permissions (adds a second HTTP host): boot sync MUST refuse silent upgrade
+        // and explicit update_if_not_expanded MUST return ReapprovalRequired.
         let manifest_v3_expanded = serde_json::json!({
             "name": app_id,
             "version": "1.1.0",
@@ -1657,19 +1890,32 @@ mod tests {
         });
         let sys_v3 =
             build_bundled_sys_tree(app_id, &manifest_v3_expanded, b"<html>v3</html>").await;
-        let synced_v3 = load_registry_seeded(&sys_v3, &local_fs)
-            .await
-            .expect("sync v3");
-        let rec_v3 = synced_v3
-            .packages
+        let store_v3 = PackageRegistryStore::new(
+            Arc::clone(&fabric),
+            sys_v3,
+            Arc::clone(&local_fs),
+            Arc::clone(&grants),
+        );
+        store_v3.seed_boot_packages().await.expect("sync v3");
+        let pkgs_v3 = store_v3.list_installed_packages().await.expect("list v3");
+        let pkg_v3 = pkgs_v3
             .iter()
             .find(|r| r.app_id == app_id)
             .expect("v3 record");
         assert_eq!(
-            rec_v3.installed_hash_hex, v2_hash,
+            pkg_v3.installed_hash_hex.as_deref(),
+            Some(v2_hash.as_str()),
             "expanding bundled manifest must stay pinned until explicit re-approval"
         );
-        assert_eq!(rec_v3.approved_capabilities, vec![narrowed_grant]);
+        assert_eq!(pkg_v3.approved_capabilities, vec![narrowed_grant.clone()]);
+        let update_v3 = store_v3
+            .update_if_not_expanded(None, &format!("/sys/apps/{app_id}"), 1234)
+            .await
+            .expect("update_if_not_expanded v3");
+        assert!(
+            matches!(update_v3, UpdateIfNotExpandedOutcome::ReapprovalRequired(_)),
+            "expanding bundled package MUST require reapproval"
+        );
 
         // v4 narrows manifest itself from `rw:/data` -> `ro:/data/notes/public`; user's `ro:/data/notes`
         // must automatically narrow to `ro:/data/notes/public` rather than keeping the broader path.
@@ -1693,19 +1939,27 @@ mod tests {
         });
         let sys_v4 =
             build_bundled_sys_tree(app_id, &manifest_v4_narrowed, b"<html>v4</html>").await;
-        let synced_v4 = load_registry_seeded(&sys_v4, &local_fs)
-            .await
-            .expect("sync v4");
-        let rec_v4 = synced_v4
-            .packages
+        let store_v4 = PackageRegistryStore::new(
+            Arc::clone(&fabric),
+            sys_v4,
+            Arc::clone(&local_fs),
+            Arc::clone(&grants),
+        );
+        store_v4.seed_boot_packages().await.expect("sync v4");
+        let pkgs_v4 = store_v4.list_installed_packages().await.expect("list v4");
+        let pkg_v4 = pkgs_v4
             .iter()
             .find(|r| r.app_id == app_id)
             .expect("v4 record");
-        assert_ne!(rec_v4.installed_hash_hex, v2_hash);
+        assert_ne!(pkg_v4.installed_hash_hex.as_deref(), Some(v2_hash.as_str()));
         assert_eq!(
-            rec_v4.approved_capabilities,
+            pkg_v4.approved_capabilities,
             vec!["fs:mount:ro:/data/notes/public".to_owned()],
             "when incoming bundled manifest narrows further, retained grants must also narrow"
         );
+
+        assert!(is_safe_cached_icon_data_url(
+            "data:image/gif;base64,R0lGODlh"
+        ));
     }
 }

@@ -199,6 +199,8 @@ pub enum KernelContract {
     HostStorage,
     HostAssetsRead,
     HostAssetsWrite,
+    PermissionsRead,
+    PermissionsManage,
     Wm,
     Media,
     PortalOpen,
@@ -225,6 +227,8 @@ impl KernelContract {
         Self::HostStorage,
         Self::HostAssetsRead,
         Self::HostAssetsWrite,
+        Self::PermissionsRead,
+        Self::PermissionsManage,
         Self::Wm,
         Self::Media,
         Self::PortalOpen,
@@ -251,6 +255,8 @@ impl KernelContract {
             "kernel.host.storage@1" => Some(Self::HostStorage),
             "kernel.host.assets.read@1" => Some(Self::HostAssetsRead),
             "kernel.host.assets.write@1" => Some(Self::HostAssetsWrite),
+            "kernel.permissions.read@1" => Some(Self::PermissionsRead),
+            "kernel.permissions.manage@1" => Some(Self::PermissionsManage),
             "kernel.wm@1" => Some(Self::Wm),
             "kernel.media@1" => Some(Self::Media),
             "kernel.portal.open@1" => Some(Self::PortalOpen),
@@ -279,6 +285,8 @@ impl KernelContract {
             Self::HostStorage => "kernel.host.storage@1",
             Self::HostAssetsRead => "kernel.host.assets.read@1",
             Self::HostAssetsWrite => "kernel.host.assets.write@1",
+            Self::PermissionsRead => "kernel.permissions.read@1",
+            Self::PermissionsManage => "kernel.permissions.manage@1",
             Self::Wm => "kernel.wm@1",
             Self::Media => "kernel.media@1",
             Self::PortalOpen => "kernel.portal.open@1",
@@ -307,6 +315,8 @@ impl KernelContract {
             | Self::HostStorage
             | Self::HostAssetsRead
             | Self::HostAssetsWrite
+            | Self::PermissionsRead
+            | Self::PermissionsManage
             | Self::Wm
             | Self::PortalSecuritySpace
             | Self::PortalSecurityAccount => CapabilityTier::Tier2,
@@ -324,6 +334,8 @@ impl KernelContract {
                 | Self::HostStorage
                 | Self::HostAssetsRead
                 | Self::HostAssetsWrite
+                | Self::PermissionsRead
+                | Self::PermissionsManage
                 | Self::PortalOpen
                 | Self::PortalPick
                 | Self::PortalSecuritySpace
@@ -344,6 +356,7 @@ impl KernelContract {
                 Self::DomainsRead | Self::DomainsAllRead
             ) | (Self::DomainsRead, Self::DomainsAllRead)
                 | (Self::PkgRead, Self::PkgManage)
+                | (Self::PermissionsRead, Self::PermissionsManage)
         )
     }
 }
@@ -562,7 +575,9 @@ impl HttpHostPattern {
             (Self::Exact(a), Self::WildcardSubdomain(b)) => {
                 http_host_matches_pattern(&format!("*.{b}"), a)
             }
-            (Self::WildcardSubdomain(a), Self::WildcardSubdomain(b)) => a == b,
+            (Self::WildcardSubdomain(a), Self::WildcardSubdomain(b)) => {
+                a == b || a.ends_with(&format!(".{b}"))
+            }
             (Self::WildcardSubdomain(_), Self::Exact(_)) => false,
         }
     }

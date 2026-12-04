@@ -309,6 +309,29 @@ pub async fn set_storage_quota(
     .await
 }
 
+pub async fn set_storage_quota_for_pid(
+    node_id: u64,
+    caller_pid: u64,
+    quota_bytes: Option<u64>,
+) -> Result<StorageOverview, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_fs(node_id)?;
+        let caller = pm
+            .process(caller_pid)
+            .map_err(|e| ClientError::from_fs("set storage quota caller", &e))?;
+        if !caller
+            .has_kernel_contract(crate::runtime_services::manifest::KernelContract::HostStorage)
+        {
+            return Err(ClientError::new(
+                crate::runtime_services::error::ClientErrorCode::PermissionDenied,
+                "kernel.host.storage@1 is required to modify storage quota",
+            ));
+        }
+        set_storage_quota(node_id, quota_bytes).await
+    })
+    .await
+}
+
 pub async fn reclaim_storage(node_id: u64) -> Result<StorageReclaimResult, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
@@ -325,6 +348,28 @@ pub async fn reclaim_storage(node_id: u64) -> Result<StorageReclaimResult, Clien
             remaining_physical_bytes: report.remaining_physical_bytes,
             aborted_pending_deps: report.aborted_pending_deps,
         })
+    })
+    .await
+}
+
+pub async fn reclaim_storage_for_pid(
+    node_id: u64,
+    caller_pid: u64,
+) -> Result<StorageReclaimResult, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_fs(node_id)?;
+        let caller = pm
+            .process(caller_pid)
+            .map_err(|e| ClientError::from_fs("reclaim storage caller", &e))?;
+        if !caller
+            .has_kernel_contract(crate::runtime_services::manifest::KernelContract::HostStorage)
+        {
+            return Err(ClientError::new(
+                crate::runtime_services::error::ClientErrorCode::PermissionDenied,
+                "kernel.host.storage@1 is required to reclaim local storage",
+            ));
+        }
+        reclaim_storage(node_id).await
     })
     .await
 }

@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
 use space_fs::{FsBackend, FsError, FsPath};
+use tokio::sync::Mutex;
 
 use super::manifest::{CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, validate_package_id};
 use crate::fs::LocalFsBackend;
@@ -302,6 +305,83 @@ pub async fn purge_global_bindings_for_package(
         write_local_doc(local_fs, &local_path, &local_doc).await?;
     }
     Ok(())
+}
+
+/// Lock-owning store encapsulating `/etc/bindings.json` and per-Space `/etc/spaces/<hex>/bindings.json`.
+pub(crate) struct BindingsStore {
+    local_fs: Arc<LocalFsBackend>,
+    io_lock: Mutex<()>,
+}
+
+impl BindingsStore {
+    pub(crate) fn new(local_fs: Arc<LocalFsBackend>) -> Self {
+        Self {
+            local_fs,
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) async fn list_bindings(&self, space: SpaceId) -> Result<Vec<BindingEntry>, FsError> {
+        let _lock = self.io_lock.lock().await;
+        list_bindings(&self.local_fs, space).await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub(crate) async fn set_binding(
+        &self,
+        space: SpaceId,
+        scope: BindingScope,
+        match_kind: BindingMatchKind,
+        key: &str,
+        target_package_id: &str,
+        target_source_space_hex: Option<String>,
+        target_unit_id: Option<String>,
+    ) -> Result<(), FsError> {
+        let _lock = self.io_lock.lock().await;
+        set_binding(
+            &self.local_fs,
+            space,
+            scope,
+            match_kind,
+            key,
+            target_package_id,
+            target_source_space_hex,
+            target_unit_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn clear_binding(
+        &self,
+        space: SpaceId,
+        scope: BindingScope,
+        match_kind: BindingMatchKind,
+        key: &str,
+    ) -> Result<(), FsError> {
+        let _lock = self.io_lock.lock().await;
+        clear_binding(&self.local_fs, space, scope, match_kind, key).await
+    }
+
+    pub(crate) async fn purge_global_bindings_for_package(
+        &self,
+        package_id: &str,
+        source_space_hex: Option<&str>,
+    ) -> Result<(), FsError> {
+        let _lock = self.io_lock.lock().await;
+        purge_global_bindings_for_package(&self.local_fs, package_id, source_space_hex).await
+    }
+
+    pub(crate) async fn purge_all_space_bindings_for_package(
+        &self,
+        package_id: &str,
+        source_space_hex: Option<&str>,
+    ) -> Result<(), FsError> {
+        let _lock = self.io_lock.lock().await;
+        purge_all_space_bindings_for_package(&self.local_fs, package_id, source_space_hex).await
+    }
 }
 
 pub(crate) async fn purge_all_space_bindings_for_package(

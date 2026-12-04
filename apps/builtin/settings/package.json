@@ -51,12 +51,14 @@
                 "kernel.host.assets.read@1",
                 "kernel.host.assets.write@1",
                 "kernel.host.node@1",
-                "kernel.host.storage@1"
+                "kernel.host.storage@1",
+                "kernel.permissions.read@1",
+                "kernel.permissions.manage@1"
               ]
             },
             "reason": {
-              "en": "Read and update appearance preferences, workbench backdrop media, local node status, and local storage settings",
-              "zh": "读取和更新外观偏好、工作台背景媒体、本地节点状态与本机存储设置"
+              "en": "Read and update appearance preferences, workbench backdrop media, local node status, local storage settings, and app permissions",
+              "zh": "读取和更新外观偏好、工作台背景媒体、本地节点状态、本机存储设置与应用权限"
             }
           },
           {

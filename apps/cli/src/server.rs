@@ -5,7 +5,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,9 +21,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use space_os::runtime_services::error::ClientErrorCode;
 use space_os::runtime_services::host;
-use space_os::runtime_services::host_dispatch::dispatch_host_command;
+use space_os::runtime_services::host_dispatch::{
+    HostAdminOp, HostCommand, RemoteCommandPolicy, dispatch_typed_host_command,
+};
+use space_os::runtime_services::model::WatchBatch;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -65,6 +68,7 @@ pub struct ServerConfig {
     pub key_file: Option<String>,
     pub bind_addr: Option<String>,
     pub no_relay: bool,
+    pub trust_proxy: bool,
     pub web_dir: Option<PathBuf>,
     pub secret: String,
 }
@@ -93,6 +97,7 @@ struct ServerState {
     key_file: Option<String>,
     bind_addr: Option<String>,
     no_relay: bool,
+    trust_proxy: bool,
     web_dir: Option<PathBuf>,
     verifier: AuthVerifier,
     rate_limiter: Mutex<AuthRateLimiter>,
@@ -118,10 +123,14 @@ pub async fn start_server(cfg: ServerConfig) -> Result<ServerHandle, String> {
     let verifier = AuthVerifier::from_secret(&cfg.secret)?;
     let sessions = SessionStore::new()?;
     let web_dir = match cfg.web_dir {
-        Some(dir) => Some(
-            std::fs::canonicalize(&dir)
-                .map_err(|e| format!("invalid web dir '{}': {e}", dir.display()))?,
-        ),
+        Some(dir) => {
+            let display = dir.display().to_string();
+            let canonical = tokio::task::spawn_blocking(move || std::fs::canonicalize(&dir))
+                .await
+                .map_err(|e| format!("canonicalize task failed for '{display}': {e}"))?
+                .map_err(|e| format!("invalid web dir '{display}': {e}"))?;
+            Some(canonical)
+        }
         None => None,
     };
 
@@ -138,6 +147,7 @@ pub async fn start_server(cfg: ServerConfig) -> Result<ServerHandle, String> {
         key_file: cfg.key_file,
         bind_addr: cfg.bind_addr,
         no_relay: cfg.no_relay,
+        trust_proxy: cfg.trust_proxy,
         web_dir,
         verifier,
         rate_limiter: Mutex::new(AuthRateLimiter::default()),
@@ -200,7 +210,7 @@ async fn handle_request(
         (Method::POST, "/_host/auth/logout") => handle_auth_logout(&state, req.headers()),
         (Method::POST, "/_host/invoke") => handle_invoke(&state, req).await,
         (Method::GET, "/_host/events") => handle_events_ws(state, req),
-        (Method::GET | Method::HEAD, _) => handle_static(&state, req.method(), &path),
+        (Method::GET | Method::HEAD, _) => handle_static(&state, req.method(), &path).await,
         _ => json_response(
             StatusCode::METHOD_NOT_ALLOWED,
             &json!({ "ok": false, "code": "InvalidInput", "message": "method not allowed" }),
@@ -250,7 +260,7 @@ async fn handle_auth_login(
         return rate_limited_response(retry_after);
     }
 
-    let secure = is_secure_request(req.headers());
+    let secure = is_secure_request(req.headers(), state.trust_proxy);
     let body = match read_bounded_body(req.into_body(), MAX_LOGIN_BODY_BYTES).await {
         Ok(b) => b,
         Err(BodyReadError::TooLarge) => {
@@ -355,7 +365,7 @@ fn handle_auth_logout(state: &ServerState, headers: &HeaderMap) -> Response<Full
     }
 
     let mut resp = json_response(StatusCode::OK, &json!({ "ok": true }));
-    let secure = is_secure_request(headers);
+    let secure = is_secure_request(headers, state.trust_proxy);
     let clear_cookie = if secure {
         format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure")
     } else {
@@ -436,13 +446,14 @@ async fn handle_invoke(state: &ServerState, req: Request<Incoming>) -> Response<
         }
     };
 
-    let sanitized_params = match sanitize_remote_command(state, &header.command, header.params) {
-        Ok(p) => p,
-        Err((code, msg)) => {
-            return frame_response(&json!({ "ok": false, "code": code, "message": msg }), None);
-        }
-    };
-    match dispatch_host_command(&header.command, sanitized_params, binary).await {
+    let (cmd, sanitized_params) =
+        match sanitize_remote_command(state, &header.command, header.params) {
+            Ok(parsed) => parsed,
+            Err((code, msg)) => {
+                return frame_response(&json!({ "ok": false, "code": code, "message": msg }), None);
+            }
+        };
+    match dispatch_typed_host_command(cmd, sanitized_params, binary).await {
         Ok(resp) => frame_response(
             &json!({ "ok": true, "result": resp.result }),
             resp.binary.as_deref(),
@@ -458,16 +469,24 @@ fn sanitize_remote_command(
     state: &ServerState,
     command: &str,
     params: Value,
-) -> Result<Value, (ClientErrorCode, String)> {
-    match command {
-        "open_node" | "close_node" | "close_accounts_workspace" => Err((
+) -> Result<(HostCommand, Value), (ClientErrorCode, String)> {
+    let Some(cmd) = HostCommand::parse(command) else {
+        return Err((
+            ClientErrorCode::PermissionDenied,
+            format!("command '{command}' is not permitted over remote host transport"),
+        ));
+    };
+    match cmd.remote_policy() {
+        RemoteCommandPolicy::Denied => Err((
             ClientErrorCode::PermissionDenied,
             format!("command '{command}' is disabled over remote host transport"),
         )),
-        "open_accounts_workspace" | "create_account_slot" | "reopen_account" | "remove_account" => {
+        RemoteCommandPolicy::PinWorkspaceAndNodeConfig => {
             let mut obj = match params {
                 Value::Object(m) => m,
-                Value::Null if command == "open_accounts_workspace" => Map::new(),
+                Value::Null if cmd == HostCommand::Admin(HostAdminOp::OpenAccountsWorkspace) => {
+                    Map::new()
+                }
                 _ => {
                     return Err((
                         ClientErrorCode::InvalidInput,
@@ -493,9 +512,9 @@ fn sanitize_remote_command(
                 }
             }
             obj.insert("noRelay".to_owned(), Value::Bool(state.no_relay));
-            Ok(Value::Object(obj))
+            Ok((cmd, Value::Object(obj)))
         }
-        "set_active_account" | "rename_account" | "update_client_preferences" => {
+        RemoteCommandPolicy::PinWorkspaceRoot => {
             let mut obj = match params {
                 Value::Object(m) => m,
                 _ => {
@@ -506,9 +525,9 @@ fn sanitize_remote_command(
                 }
             };
             obj.insert("rootDir".to_owned(), Value::String(state.data_dir.clone()));
-            Ok(Value::Object(obj))
+            Ok((cmd, Value::Object(obj)))
         }
-        _ => Ok(params),
+        RemoteCommandPolicy::Allowed => Ok((cmd, params)),
     }
 }
 
@@ -578,17 +597,31 @@ fn handle_events_ws(state: Arc<ServerState>, mut req: Request<Incoming>) -> Resp
 
         let (tx, mut rx) = mpsc::channel::<String>(WS_EVENT_CHANNEL_CAPACITY);
         let active = Arc::new(AtomicBool::new(true));
+        let lagged = Arc::new(AtomicBool::new(false));
+        let lagged_cursor = Arc::new(AtomicU64::new(cursor));
+        let lagged_notify = Arc::new(Notify::new());
         let cb_active = Arc::clone(&active);
+        let cb_lagged = Arc::clone(&lagged);
+        let cb_lagged_cursor = Arc::clone(&lagged_cursor);
+        let cb_lagged_notify = Arc::clone(&lagged_notify);
         let sub_res = host::subscribe_events(node_id, cursor, move |batch| {
             if !cb_active.load(Ordering::Acquire) {
                 return false;
             }
+            let batch_cursor = batch.next_cursor;
             let Ok(text) = serde_json::to_string(&batch) else {
                 return true;
             };
             match tx.try_send(text) {
                 Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(_)) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Never silently drop a WatchBatch: latch resync state and wake the writer
+                    // loop so the client receives a `lagged: true` batch and resynchronizes.
+                    cb_lagged_cursor.fetch_max(batch_cursor, Ordering::AcqRel);
+                    cb_lagged.store(true, Ordering::Release);
+                    cb_lagged_notify.notify_one();
+                    true
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
         });
@@ -609,12 +642,33 @@ fn handle_events_ws(state: Arc<ServerState>, mut req: Request<Incoming>) -> Resp
         ping_ticker.tick().await;
 
         loop {
+            if lagged.swap(false, Ordering::AcqRel) {
+                while rx.try_recv().is_ok() {}
+                let resync = WatchBatch {
+                    events: Vec::new(),
+                    service_events: Vec::new(),
+                    service_directives: Vec::new(),
+                    fs_watch_events: Vec::new(),
+                    next_cursor: lagged_cursor.load(Ordering::Acquire),
+                    lagged: true,
+                    fault: None,
+                };
+                if let Ok(text) = serde_json::to_string(&resync)
+                    && ws.send(WsMessage::Text(text.into())).await.is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
+                }
+                () = lagged_notify.notified() => {
+                    // Handled at the top of the loop to drain stale frames and emit lagged resync.
                 }
                 maybe_msg = rx.recv() => {
                     let Some(text) = maybe_msg else {
@@ -683,7 +737,11 @@ fn parse_events_query(query: Option<&str>) -> Result<(u64, u64), String> {
     Ok((id, cursor))
 }
 
-fn handle_static(state: &ServerState, method: &Method, req_path: &str) -> Response<Full<Bytes>> {
+async fn handle_static(
+    state: &ServerState,
+    method: &Method,
+    req_path: &str,
+) -> Response<Full<Bytes>> {
     // Never expose the offline WASM Service Worker over the remote C/S server.
     if req_path == "/sw.js" {
         return text_response(
@@ -698,7 +756,8 @@ fn handle_static(state: &ServerState, method: &Method, req_path: &str) -> Respon
     // Prefer explicit `--web-dir` / disk override when provided; otherwise serve the embedded
     // single-binary Web shell assets directly from memory.
     if let Some(web_dir) = state.web_dir.as_deref() {
-        return serve_static_from_disk(web_dir, method, req_path, rel);
+        return serve_static_from_disk(web_dir.to_path_buf(), method, req_path, rel.to_owned())
+            .await;
     }
 
     if !embedded_web::EMBEDDED_WEB_ASSETS.is_empty() {
@@ -737,52 +796,67 @@ fn serve_static_from_embedded(method: &Method, req_path: &str, rel: &str) -> Res
     build_static_response(method, req_path, Path::new(&resolved_path), raw_bytes)
 }
 
-fn serve_static_from_disk(
-    web_dir: &Path,
+enum StaticDiskResult {
+    Found { path: PathBuf, bytes: Vec<u8> },
+    NotFound,
+    ReadError,
+}
+
+async fn serve_static_from_disk(
+    web_dir: PathBuf,
     method: &Method,
     req_path: &str,
-    rel: &str,
+    rel: String,
 ) -> Response<Full<Bytes>> {
-    let resolved = if rel.is_empty() {
-        Some(web_dir.join("index.html"))
-    } else {
-        resolve_safe_static_path(web_dir, rel)
-    };
+    let loaded = tokio::task::spawn_blocking(move || {
+        let resolved = if rel.is_empty() {
+            Some(web_dir.join("index.html"))
+        } else {
+            resolve_safe_static_path(&web_dir, &rel)
+        };
 
-    let target = match resolved {
-        Some(p) if p.is_file() => p,
-        _ => {
-            // SPA fallback only for non-asset navigation routes (no file extension).
-            if !rel.contains('.') {
-                let fallback = web_dir.join("index.html");
-                if fallback.is_file() {
-                    fallback
+        let target = match resolved {
+            Some(p) if p.is_file() => p,
+            _ => {
+                // SPA fallback only for non-asset navigation routes (no file extension).
+                if !rel.contains('.') {
+                    let fallback = web_dir.join("index.html");
+                    if fallback.is_file() {
+                        fallback
+                    } else {
+                        return StaticDiskResult::NotFound;
+                    }
                 } else {
-                    return text_response(
-                        StatusCode::NOT_FOUND,
-                        "text/plain; charset=utf-8",
-                        "Not found",
-                    );
+                    return StaticDiskResult::NotFound;
                 }
-            } else {
-                return text_response(
-                    StatusCode::NOT_FOUND,
-                    "text/plain; charset=utf-8",
-                    "Not found",
-                );
             }
-        }
-    };
+        };
 
-    let Ok(bytes) = std::fs::read(&target) else {
-        return text_response(
+        match std::fs::read(&target) {
+            Ok(bytes) => StaticDiskResult::Found {
+                path: target,
+                bytes,
+            },
+            Err(_) => StaticDiskResult::ReadError,
+        }
+    })
+    .await;
+
+    match loaded {
+        Ok(StaticDiskResult::Found { path, bytes }) => {
+            build_static_response(method, req_path, &path, &bytes)
+        }
+        Ok(StaticDiskResult::NotFound) => text_response(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "Not found",
+        ),
+        Ok(StaticDiskResult::ReadError) | Err(_) => text_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "text/plain; charset=utf-8",
             "Failed to read asset",
-        );
-    };
-
-    build_static_response(method, req_path, &target, &bytes)
+        ),
+    }
 }
 
 fn build_static_response(
@@ -1112,6 +1186,7 @@ mod tests {
             key_file: Some(key_file),
             bind_addr: None,
             no_relay: true,
+            trust_proxy: false,
             web_dir: Some(web_dir.clone()),
             secret: secret.to_owned(),
         })
@@ -1210,40 +1285,54 @@ mod tests {
         .await;
         assert_eq!(no_csrf_st, StatusCode::FORBIDDEN);
 
-        // 5. Disallowed `open_node` command is denied over remote transport.
-        let open_node_body = encode_invoke_frame(
-            &json!({ "command": "open_node", "params": { "dataDir": "/tmp/escape" } }),
-            None,
-        );
-        let (deny_st, _, deny_bytes) = send_http(
-            addr,
-            Request::builder()
-                .method(Method::POST)
-                .uri("/_host/invoke")
-                .header(header::HOST, &host_header)
-                .header(header::ORIGIN, format!("http://{host_header}"))
-                .header(header::COOKIE, &cookie_pair)
-                .header(CSRF_HEADER_NAME, &csrf)
-                .header(header::CONTENT_TYPE, SPACEKERNEL_FRAME_MIME)
-                .body(Full::new(open_node_body))
-                .expect("req"),
-        )
-        .await;
-        assert_eq!(deny_st, StatusCode::OK);
-        let header_len = usize::try_from(u32::from_be_bytes([
-            deny_bytes[0],
-            deny_bytes[1],
-            deny_bytes[2],
-            deny_bytes[3],
-        ]))
-        .expect("len");
-        let deny_json: Value =
-            serde_json::from_slice(&deny_bytes[4..4 + header_len]).expect("json");
-        assert_eq!(deny_json["ok"], Value::Bool(false));
-        assert_eq!(
-            deny_json["code"],
-            Value::String("PermissionDenied".to_owned())
-        );
+        // 5. Explicit typed remote allowlist denies local-OS-path, lifecycle, and unknown commands.
+        for (cmd, params) in [
+            ("open_node", json!({ "dataDir": "/tmp/escape" })),
+            ("close_node", json!({ "nodeId": 1 })),
+            ("close_accounts_workspace", json!({ "rootDir": "/tmp" })),
+            (
+                "export_space_content",
+                json!({ "nodeId": 1, "spaceHex": "00".repeat(32), "destDir": "/etc/cron.d" }),
+            ),
+            (
+                "export_recovery_card_file",
+                json!({ "targetPath": "/tmp/pwn", "disallowedDataDir": "/nonexistent" }),
+            ),
+            ("future_unrecognized_admin_cmd", json!({})),
+        ] {
+            let blocked_body =
+                encode_invoke_frame(&json!({ "command": cmd, "params": params }), None);
+            let (deny_st, _, deny_bytes) = send_http(
+                addr,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_host/invoke")
+                    .header(header::HOST, &host_header)
+                    .header(header::ORIGIN, format!("http://{host_header}"))
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(CSRF_HEADER_NAME, &csrf)
+                    .header(header::CONTENT_TYPE, SPACEKERNEL_FRAME_MIME)
+                    .body(Full::new(blocked_body))
+                    .expect("req"),
+            )
+            .await;
+            assert_eq!(deny_st, StatusCode::OK, "cmd={cmd}");
+            let header_len = usize::try_from(u32::from_be_bytes([
+                deny_bytes[0],
+                deny_bytes[1],
+                deny_bytes[2],
+                deny_bytes[3],
+            ]))
+            .expect("len");
+            let deny_json: Value =
+                serde_json::from_slice(&deny_bytes[4..4 + header_len]).expect("json");
+            assert_eq!(deny_json["ok"], Value::Bool(false), "cmd={cmd}");
+            assert_eq!(
+                deny_json["code"],
+                Value::String("PermissionDenied".to_owned()),
+                "cmd={cmd} must fail closed with PermissionDenied"
+            );
+        }
 
         // 6. `open_accounts_workspace` with spoofed rootDir is pinned to server's data_dir.
         let ws_body = encode_invoke_frame(

@@ -59,7 +59,7 @@ export function SafeModeView(props: SafeModeViewProps) {
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await props.bridge.invoke<StorageReclaimResult>("reclaim_storage", {
+      const res = await props.bridge.invoke<StorageReclaimResult>("host_reclaim_storage", {
         nodeId: props.nodeId,
       });
       setFeedback({
@@ -130,7 +130,7 @@ export function SafeModeView(props: SafeModeViewProps) {
     } finally {
       if (tempPid !== null) {
         await props.bridge
-          .invoke("proc_kill", { nodeId: props.nodeId, pid: tempPid })
+          .invoke("host_proc_kill", { nodeId: props.nodeId, pid: tempPid })
           .catch(() => {});
       }
       setBusy(false);

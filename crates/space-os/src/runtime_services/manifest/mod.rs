@@ -45,11 +45,6 @@ pub const CAP_IO_HTTP: &str = "io:http";
 pub const CAP_IO_MEDIA: &str = "io:media";
 pub const CAP_IO_SHELL: &str = "io:shell";
 
-// Legacy built-in `/srv` names kept until Step 5 consolidates all kernel services onto `kernel.*`:
-pub const SRV_DOMAINS: &str = "sys.domains@1";
-pub const SRV_PUBSUB: &str = "sys.pubsub@1";
-pub const SRV_STREAM: &str = "sys.stream@1";
-
 pub const MIN_TIMER_TRIGGER_INTERVAL_SECS: u64 = 300;
 pub const MAX_SERVICE_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_SERVICE_IDLE_TIMEOUT_SECS: u64 = 60;

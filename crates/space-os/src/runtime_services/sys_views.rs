@@ -15,14 +15,14 @@ use space_fs::{
 };
 use web_time::Instant;
 
-use crate::fs::{LocalFsBackend, map_fabric_err};
+use crate::fs::map_fabric_err;
 use crate::runtime_services::accounts::{AccountBinding, read_account_summary};
 use crate::runtime_services::host::{StagedSpaceRegistry, build_space_info, is_space_visible};
 use crate::runtime_services::manifest::{GrantedCapability, KernelContract};
 use crate::runtime_services::model::{
     DomainSyncPhaseKind, DomainSyncProgressInfo, KeySecurityTierKind, MemberRole, StorageOverview,
 };
-use crate::runtime_services::package::{PackageSummary, list_installed_packages};
+use crate::runtime_services::package::{PackageRegistryStore, PackageSummary};
 use crate::runtime_services::storage::compute_storage_overview;
 use crate::runtime_services::sys_tree::SysTree;
 
@@ -99,7 +99,7 @@ impl SysWatchTopic {
         match self {
             Self::Spaces => has(KernelContract::SpacesRead),
             Self::Node | Self::Devices | Self::Storage => has(KernelContract::HostNode),
-            Self::Packages => has(KernelContract::PkgRead) || has(KernelContract::Wm),
+            Self::Packages => has(KernelContract::PkgRead),
         }
     }
 }
@@ -736,8 +736,7 @@ fn can_assist_offline_sync() -> bool {
 pub struct SysNamespaceBackend {
     static_sys: Arc<dyn FsBackend>,
     fabric: Arc<dyn FabricDataPlane>,
-    sys: Arc<SysTree>,
-    local_fs: Arc<LocalFsBackend>,
+    packages: Arc<PackageRegistryStore>,
     sys_runtime: Option<Arc<SysRuntimeContext>>,
     watch_hub: Arc<SysWatchHub>,
     caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
@@ -748,7 +747,7 @@ impl SysNamespaceBackend {
     pub(crate) fn new(
         fabric: Arc<dyn FabricDataPlane>,
         sys: Arc<SysTree>,
-        local_fs: Arc<LocalFsBackend>,
+        packages: Arc<PackageRegistryStore>,
         sys_runtime: Option<Arc<SysRuntimeContext>>,
         watch_hub: Arc<SysWatchHub>,
         caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
@@ -757,8 +756,7 @@ impl SysNamespaceBackend {
         Self {
             static_sys,
             fabric,
-            sys,
-            local_fs,
+            packages,
             sys_runtime,
             watch_hub,
             caps,
@@ -1025,7 +1023,7 @@ impl SysNamespaceBackend {
     }
 
     async fn render_packages_json(&self) -> Result<Vec<u8>, FsError> {
-        let packages = list_installed_packages(&self.sys, &self.local_fs).await?;
+        let packages = self.packages.list_installed_packages().await?;
         serde_json::to_vec(&SysPackagesDoc {
             schema_version: 1,
             packages,

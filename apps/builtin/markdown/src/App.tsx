@@ -26,7 +26,6 @@ import {
   type SearchStats,
 } from "@spacekernel/editor-core";
 import {
-  SRV_PUBSUB,
   isSpaceKernelError,
   localizeError,
   spacekernel,
@@ -981,9 +980,9 @@ export function App() {
 
     void spacekernel.ready().then(async (readyMeta) => {
       setSdkReady(true);
-      pubsubConn = await spacekernel
-        .connect(SRV_PUBSUB, "1")
-        .catch(() => null);
+      pubsubConn = await (
+        spacekernel.connect("kernel.pubsub@1", "1") as unknown as Promise<PubsubServiceConnection>
+      ).catch(() => null);
       const prefsPromise = loadMarkdownPrefs()
         .then((loadedPrefs) => {
           setPrefs(loadedPrefs);

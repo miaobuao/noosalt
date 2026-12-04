@@ -94,6 +94,9 @@ pub struct MemoryBackend {
     root: RwLock<MemDir>,
     watchers: Arc<Mutex<BTreeMap<u64, MemWatcher>>>,
     next_watcher: AtomicU64,
+    used_bytes: AtomicU64,
+    max_total_bytes: Option<u64>,
+    max_file_bytes: Option<u64>,
 }
 
 impl Default for MemoryBackend {
@@ -108,6 +111,20 @@ impl MemoryBackend {
             root: RwLock::new(MemDir::new(FsWritePolicy::DomainEditors)),
             watchers: Arc::new(Mutex::new(BTreeMap::new())),
             next_watcher: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(0),
+            max_total_bytes: None,
+            max_file_bytes: None,
+        }
+    }
+
+    pub fn with_limits(max_total_bytes: u64, max_file_bytes: u64) -> Self {
+        Self {
+            root: RwLock::new(MemDir::new(FsWritePolicy::DomainEditors)),
+            watchers: Arc::new(Mutex::new(BTreeMap::new())),
+            next_watcher: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(0),
+            max_total_bytes: Some(max_total_bytes),
+            max_file_bytes: Some(max_file_bytes),
         }
     }
 
@@ -256,25 +273,45 @@ impl MemoryBackend {
         if path.is_root() {
             return Err(FsError::IsADirectory);
         }
+        let new_len = data.len() as u64;
+        if let Some(limit) = self.max_file_bytes
+            && new_len > limit
+        {
+            return Err(FsError::InvalidInput(format!(
+                "file size {new_len} exceeds memory backend limit of {limit} bytes"
+            )));
+        }
         let mut root = self
             .root
             .write()
             .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
         let (parent, leaf) = Self::get_parent_dir_mut(&mut root, path)?;
         let parent_policy = parent.write_policy;
-        let write_policy = match parent.children.get(&leaf) {
+        let (write_policy, prev_len) = match parent.children.get(&leaf) {
             Some(MemNode::Dir(_)) => return Err(FsError::IsADirectory),
             Some(MemNode::AppendLog { .. }) => return Err(FsError::Unsupported),
-            Some(MemNode::File { write_policy, .. }) => {
+            Some(MemNode::File {
+                bytes,
+                write_policy,
+            }) => {
                 if let Some(requested) = policy
                     && requested != *write_policy
                 {
                     return Err(FsError::PermissionDenied);
                 }
-                *write_policy
+                (*write_policy, bytes.len() as u64)
             }
-            None => policy.unwrap_or(parent_policy),
+            None => (policy.unwrap_or(parent_policy), 0),
         };
+        let cur_used = self.used_bytes.load(Ordering::Relaxed);
+        let next_used = cur_used.saturating_sub(prev_len).saturating_add(new_len);
+        if let Some(max_total) = self.max_total_bytes
+            && next_used > max_total
+        {
+            return Err(FsError::InvalidInput(format!(
+                "memory backend total size limit of {max_total} bytes exceeded"
+            )));
+        }
         parent.children.insert(
             leaf,
             MemNode::File {
@@ -282,6 +319,7 @@ impl MemoryBackend {
                 write_policy,
             },
         );
+        self.used_bytes.store(next_used, Ordering::Relaxed);
         drop(root);
         self.notify_path_changed(path);
         Ok(())
@@ -453,7 +491,11 @@ impl FsBackend for MemoryBackend {
                 }
                 Some(_) => {}
             }
-            parent.children.remove(&leaf);
+            if let Some(MemNode::File { bytes, .. }) = parent.children.remove(&leaf) {
+                let prev = self.used_bytes.load(Ordering::Relaxed);
+                self.used_bytes
+                    .store(prev.saturating_sub(bytes.len() as u64), Ordering::Relaxed);
+            }
             drop(root);
             self.notify_path_changed(path);
             Ok(())
@@ -509,7 +551,12 @@ impl FsBackend for MemoryBackend {
                 .remove(&from_leaf)
                 .ok_or(FsError::NotFound)?;
             let (to_parent_mut, to_leaf) = Self::get_parent_dir_mut(&mut root, to)?;
-            to_parent_mut.children.insert(to_leaf, node);
+            if let Some(MemNode::File { bytes, .. }) = to_parent_mut.children.insert(to_leaf, node)
+            {
+                let prev = self.used_bytes.load(Ordering::Relaxed);
+                self.used_bytes
+                    .store(prev.saturating_sub(bytes.len() as u64), Ordering::Relaxed);
+            }
             drop(root);
             self.notify_path_changed(from);
             self.notify_path_changed(to);

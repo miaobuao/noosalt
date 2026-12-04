@@ -7,25 +7,20 @@ use super::{
     PackageInstallOutcome, PackageUninstallOutcome, PackageUpdateOutcome, ProcessManager,
     ResolvedUserlandProvider, space_binding_from_info,
 };
-use crate::fs::map_fabric_err;
 use crate::runtime_services::bindings::{
-    BindingEntry, BindingMatchKind, BindingScope, clear_binding, is_local_only_binding,
-    list_bindings, normalize_binding_key, purge_all_space_bindings_for_package,
-    purge_global_bindings_for_package, resolve_contract_binding, set_binding,
+    BindingEntry, BindingMatchKind, BindingScope, is_local_only_binding, normalize_binding_key,
+    resolve_contract_binding,
 };
-use crate::runtime_services::grants::{SpaceBinding, SubjectKey};
+use crate::runtime_services::grants::SpaceBinding;
 use crate::runtime_services::manifest::{
-    FsGrant, GrantedCapability, KernelContract, PackageRef, SpaceMountGrant, UnitKind, UnitSubject,
-    validate_package_id,
+    FsGrant, GrantedCapability, PackageRef, SpaceMountGrant, UnitKind, validate_package_id,
 };
 use crate::runtime_services::model::{
     ServiceProviderCandidateInfo, SpaceMountBindingInput, UnitKindInfo,
 };
 use crate::runtime_services::package::{
-    PackageSourceLocator, PackageSummary, UpdateIfNotExpandedOutcome, inspect_source_package,
-    install_from_source, is_package_installed_in_any_space, list_installed_packages,
-    list_installed_unit_sources, parse_source_package_path, parse_space_id_hex,
-    resolve_uninstall_source, uninstall_package, update_if_not_expanded,
+    PackageSourceLocator, PackageSummary, UpdateIfNotExpandedOutcome, parse_source_package_path,
+    parse_space_id_hex,
 };
 use crate::runtime_services::sys_views::SysWatchTopic;
 
@@ -34,20 +29,12 @@ impl ProcessManager {
         &self,
         pid: u64,
     ) -> Result<Vec<PackageSummary>, FsError> {
-        let proc_ref = self.process(pid)?;
-        if !(proc_ref.has_kernel_contract(KernelContract::Wm) || proc_ref.has_pkg_read()) {
-            return Err(FsError::PermissionDenied);
-        }
+        let _ = self.ensure_pkg_read(pid)?;
         self.list_installed_packages().await
     }
 
-    pub(super) async fn list_installed_unlocked(&self) -> Result<Vec<PackageSummary>, FsError> {
-        list_installed_packages(&self.sys, &self.local_fs).await
-    }
-
     pub async fn list_installed_packages(&self) -> Result<Vec<PackageSummary>, FsError> {
-        let _guard = self.registry_lock.lock().await;
-        self.list_installed_unlocked().await
+        self.packages.list_installed_packages().await
     }
 
     pub async fn inspect_source_package(
@@ -55,15 +42,9 @@ impl ProcessManager {
         source_space_hex: Option<&str>,
         source_path: &str,
     ) -> Result<PackageSummary, FsError> {
-        let _guard = self.registry_lock.lock().await;
-        inspect_source_package(
-            &self.fabric,
-            &self.sys,
-            &self.local_fs,
-            source_space_hex,
-            source_path,
-        )
-        .await
+        self.packages
+            .inspect_source_package(source_space_hex, source_path)
+            .await
     }
 
     pub async fn inspect_source_package_for_pid(
@@ -158,46 +139,15 @@ impl ProcessManager {
             };
             parsed_bindings.insert(mount, space_binding_from_info(&item.binding)?);
         }
-        let _guard = self.registry_lock.lock().await;
-        let summary = Box::pin(install_from_source(
-            &self.fabric,
-            &self.sys,
-            &self.local_fs,
+        let summary = Box::pin(self.packages.install_from_source(
             resolved_src_space,
             source_path,
             approved_capabilities,
+            &parsed_bindings,
             installed_at_ms,
             expected_source_hash_hex,
         ))
         .await?;
-        if !parsed_bindings.is_empty() {
-            let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-            let pkg_ref = match resolved_src_space {
-                Some(sp) => PackageRef::domain(sp.default_domain(), &app_id),
-                None => PackageRef::bundled(&app_id),
-            };
-            for unit in &summary.units {
-                let mut unit_bindings = BTreeMap::new();
-                for cap_str in &unit.capabilities {
-                    if let Some(GrantedCapability::Fs(FsGrant::Space(mount))) =
-                        GrantedCapability::parse_key(cap_str)
-                        && let Some(binding) = parsed_bindings.get(&mount)
-                    {
-                        unit_bindings.insert(mount, binding.clone());
-                    }
-                }
-                if !unit_bindings.is_empty() {
-                    let subject = SubjectKey::from_unit_subject(&UnitSubject {
-                        actor,
-                        package_ref: pkg_ref.clone(),
-                        unit_id: unit.id.clone(),
-                    });
-                    self.grants
-                        .set_initial_space_bindings(&subject, &unit_bindings)
-                        .await?;
-                }
-            }
-        }
         let killed_pids = self.kill_processes_for_package(resolved_src_space, &app_id)?;
         self.notify_sys_topic(SysWatchTopic::Packages);
         Ok(PackageInstallOutcome {
@@ -259,11 +209,7 @@ impl ProcessManager {
                 )
             })?),
         };
-        let _guard = self.registry_lock.lock().await;
-        let outcome = Box::pin(update_if_not_expanded(
-            &self.fabric,
-            &self.sys,
-            &self.local_fs,
+        let outcome = Box::pin(self.packages.update_if_not_expanded(
             resolved_src_space,
             source_path,
             installed_at_ms,
@@ -303,23 +249,24 @@ impl ProcessManager {
         source_space: Option<SpaceId>,
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, FsError> {
-        let _guard = self.registry_lock.lock().await;
-        let removed = uninstall_package(&self.sys, &self.local_fs, source_space, app_id).await?;
+        let removed = self
+            .packages
+            .uninstall_package(source_space, app_id)
+            .await?;
         let mut killed_pids = Vec::new();
         let mut grant_purge_err: Option<FsError> = None;
         if removed {
             let source_hex = source_space.map(|s| hex::encode(s.as_bytes()));
-            purge_all_space_bindings_for_package(&self.local_fs, app_id, source_hex.as_deref())
+            self.bindings
+                .purge_all_space_bindings_for_package(app_id, source_hex.as_deref())
                 .await?;
-            if !is_package_installed_in_any_space(
-                &self.sys,
-                &self.local_fs,
-                source_hex.as_deref(),
-                app_id,
-            )
-            .await?
+            if !self
+                .packages
+                .is_package_installed_in_any_space(source_hex.as_deref(), app_id)
+                .await?
             {
-                purge_global_bindings_for_package(&self.local_fs, app_id, source_hex.as_deref())
+                self.bindings
+                    .purge_global_bindings_for_package(app_id, source_hex.as_deref())
                     .await?;
                 match self.fabric.local_user().await {
                     Ok(actor) => {
@@ -357,10 +304,10 @@ impl ProcessManager {
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, FsError> {
         let _ = self.ensure_pkg_manage(pid)?;
-        let source_space = {
-            let _guard = self.registry_lock.lock().await;
-            resolve_uninstall_source(&self.sys, &self.local_fs, source_space_hex, app_id).await?
-        };
+        let source_space = self
+            .packages
+            .resolve_uninstall_source(source_space_hex, app_id)
+            .await?;
         self.uninstall_package(source_space, app_id).await
     }
 
@@ -387,15 +334,11 @@ impl ProcessManager {
     }
 
     pub async fn list_bindings(&self, space: SpaceId) -> Result<Vec<BindingEntry>, FsError> {
-        let _guard = self.registry_lock.lock().await;
-        list_bindings(&self.local_fs, space).await
+        self.bindings.list_bindings(space).await
     }
 
     pub async fn list_bindings_for_pid(&self, pid: u64) -> Result<Vec<BindingEntry>, FsError> {
-        let proc_ref = self.process(pid)?;
-        if !(proc_ref.has_pkg_read() || proc_ref.has_kernel_contract(KernelContract::Wm)) {
-            return Err(FsError::PermissionDenied);
-        }
+        let proc_ref = self.ensure_pkg_read(pid)?;
         self.list_bindings(proc_ref.personal_space).await
     }
 
@@ -414,8 +357,7 @@ impl ProcessManager {
         target_unit_id: Option<String>,
     ) -> Result<(), FsError> {
         validate_package_id(target_package_id)?;
-        let _guard = self.registry_lock.lock().await;
-        let installed = self.list_installed_unlocked().await?;
+        let installed = self.packages.list_installed_packages().await?;
         let req_src = target_source_space_hex
             .as_deref()
             .map(str::trim)
@@ -461,17 +403,17 @@ impl ProcessManager {
             }
         }
         let resolved_src_hex = pkg.source_space_hex.clone();
-        set_binding(
-            &self.local_fs,
-            proc_space,
-            scope,
-            match_kind,
-            key,
-            target_package_id,
-            resolved_src_hex,
-            target_unit_id,
-        )
-        .await
+        self.bindings
+            .set_binding(
+                proc_space,
+                scope,
+                match_kind,
+                key,
+                target_package_id,
+                resolved_src_hex,
+                target_unit_id,
+            )
+            .await
     }
 
     #[allow(
@@ -571,8 +513,9 @@ impl ProcessManager {
         match_kind: BindingMatchKind,
         key: &str,
     ) -> Result<(), FsError> {
-        let _guard = self.registry_lock.lock().await;
-        clear_binding(&self.local_fs, space, scope, match_kind, key).await
+        self.bindings
+            .clear_binding(space, scope, match_kind, key)
+            .await
     }
 
     pub async fn clear_binding_for_pid(
@@ -598,9 +541,9 @@ impl ProcessManager {
         contract: &str,
     ) -> Result<Vec<ServiceProviderCandidateInfo>, FsError> {
         let trimmed = contract.trim();
-        let bindings = list_bindings(&self.local_fs, space).await?;
+        let bindings = self.bindings.list_bindings(space).await?;
         let bound = resolve_contract_binding(&bindings, trimmed);
-        let installed = list_installed_packages(&self.sys, &self.local_fs).await?;
+        let installed = self.packages.list_installed_packages().await?;
         let mut out = Vec::new();
         for pkg in installed {
             let pkg_ref = match pkg.source_space_hex.as_deref() {
@@ -655,9 +598,9 @@ impl ProcessManager {
         contract: &str,
     ) -> Result<ResolvedUserlandProvider, FsError> {
         let trimmed = contract.trim();
-        let bindings = list_bindings(&self.local_fs, space).await?;
+        let bindings = self.bindings.list_bindings(space).await?;
         let bound = resolve_contract_binding(&bindings, trimmed).cloned();
-        let units = list_installed_unit_sources(&self.sys, &self.local_fs).await?;
+        let units = self.packages.list_installed_unit_sources().await?;
         let mut matches: Vec<ResolvedUserlandProvider> = Vec::new();
         for src in units {
             let source_space = match src.source_space_hex.as_deref() {
