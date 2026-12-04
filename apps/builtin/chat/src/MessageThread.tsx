@@ -786,10 +786,12 @@ export function MessageThread(props: MessageThreadProps) {
           props.receipts(),
           props.selfHex(),
         );
+      const showDeliveryStatus = () =>
+        isOwn() && props.conv().kind !== "SpaceChannel";
       return (
         <span
           class={`msg-inline-meta ${variant}`}
-          title={isOwn() ? props.deliveryLabel(status()) : undefined}
+          title={showDeliveryStatus() ? props.deliveryLabel(status()) : undefined}
         >
           <Show when={msg().editedAtMs}>
             <span class="msg-edited-tag" data-testid="msg-edited-tag">
@@ -797,7 +799,7 @@ export function MessageThread(props: MessageThreadProps) {
             </span>
           </Show>
           <span class="msg-inline-time">{formatMessageTime(msg().sentAtMs)}</span>
-          <Show when={isOwn()}>
+          <Show when={showDeliveryStatus()}>
             <span
               class={`msg-status-dot${
                 status() === "Read"

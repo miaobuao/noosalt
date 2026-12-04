@@ -30,6 +30,7 @@ const COMPOSER_DRAFT_KNOWN_KEYS = new Set([
 
 const FAILED_DRAFT_KNOWN_KEYS = new Set([
   "schema_version",
+  "domainHex",
   "conversationId",
   "clientMessageId",
   "body",
@@ -66,6 +67,7 @@ export interface ConversationDraft {
 }
 
 export interface FailedOutgoingDraft {
+  domainHex?: string;
   conversationId: string;
   clientMessageId: string;
   body: string;
@@ -100,6 +102,7 @@ interface ComposerDraftRecordV1 {
 
 interface FailedDraftRecordV1 {
   schema_version: 1;
+  domainHex?: string;
   conversationId: string;
   clientMessageId: string;
   body: string;
@@ -153,6 +156,39 @@ export function hasDraftContent(draft: ConversationDraft | undefined): boolean {
     normalizeDraftAttachments(draft).length > 0 ||
     Boolean(draft.replyTo)
   );
+}
+
+export interface DraftScopeTarget {
+  domainHex?: string | null;
+  parentSpaceHex?: string | null;
+  conversationId: string;
+}
+
+function resolveDraftScopeDomain(target: DraftScopeTarget): string {
+  return (target.domainHex ?? target.parentSpaceHex ?? "").trim().toLowerCase();
+}
+
+export function conversationDraftKey(target: DraftScopeTarget): string {
+  const cleanConv = target.conversationId.trim();
+  if (!cleanConv) return "";
+  const cleanDomain = resolveDraftScopeDomain(target);
+  return cleanDomain ? `${cleanDomain}:${cleanConv}` : cleanConv;
+}
+
+export function failedDraftMatchesConversation(
+  draft: Pick<FailedOutgoingDraft, "domainHex" | "conversationId">,
+  target: DraftScopeTarget,
+): boolean {
+  if (draft.conversationId !== target.conversationId) return false;
+  const draftDomain = (draft.domainHex ?? "").trim().toLowerCase();
+  const targetDomain = resolveDraftScopeDomain(target);
+  if (draftDomain && targetDomain) {
+    return draftDomain === targetDomain;
+  }
+  if (!draftDomain && targetDomain && draft.conversationId.startsWith("channel:")) {
+    return false;
+  }
+  return true;
 }
 
 export function encodeDraftKey(raw: string): string {
@@ -563,8 +599,10 @@ export async function saveFailedDraft(
   }
 
   const cleanReplyTo = sanitizeMessageReplyRef(draft.replyTo) ?? null;
+  const cleanDomain = (draft.domainHex ?? "").trim().toLowerCase();
   const record: FailedDraftRecordV1 = {
     schema_version: DRAFT_SCHEMA_VERSION,
+    ...(cleanDomain ? { domainHex: cleanDomain } : {}),
     conversationId: draft.conversationId,
     clientMessageId: cleanMsgId,
     body: draft.body,
@@ -617,9 +655,10 @@ export async function commitOutgoingSendIntent(
   intent: FailedOutgoingDraft,
   chunkBytes = DEFAULT_DRAFT_CHUNK_BYTES,
 ): Promise<void> {
-  const existingNonce = await readComposerDraftNonce(fs, intent.conversationId);
+  const composerKey = conversationDraftKey(intent);
+  const existingNonce = await readComposerDraftNonce(fs, composerKey);
   await saveFailedDraft(fs, intent, chunkBytes, existingNonce);
-  await deleteComposerDraft(fs, intent.conversationId);
+  await deleteComposerDraft(fs, composerKey);
 }
 
 async function readAttachmentMetas(
@@ -711,6 +750,10 @@ export async function loadAllPersistedDrafts(
     }
 
     if (prefix.startsWith("f_")) {
+      const domainHex =
+        typeof obj.domainHex === "string" && obj.domainHex.trim().length > 0
+          ? obj.domainHex.trim().toLowerCase()
+          : undefined;
       const convId = typeof obj.conversationId === "string" ? obj.conversationId : "";
       const clientMessageId =
         typeof obj.clientMessageId === "string" ? obj.clientMessageId : "";
@@ -722,10 +765,11 @@ export async function loadAllPersistedDrafts(
         typeof obj.supersedesComposerNonce === "string" &&
         obj.supersedesComposerNonce.length > 0
       ) {
-        let set = supersededNoncesByConv.get(convId);
+        const composerKey = conversationDraftKey({ domainHex, conversationId: convId });
+        let set = supersededNoncesByConv.get(composerKey);
         if (!set) {
           set = new Set<string>();
-          supersededNoncesByConv.set(convId, set);
+          supersededNoncesByConv.set(composerKey, set);
         }
         set.add(obj.supersedesComposerNonce);
       }
@@ -739,6 +783,7 @@ export async function loadAllPersistedDrafts(
       failedWithTs.push({
         updatedAtMs,
         draft: {
+          ...(domainHex ? { domainHex } : {}),
           conversationId: convId,
           clientMessageId,
           body,
