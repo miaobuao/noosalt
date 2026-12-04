@@ -2182,7 +2182,7 @@ export function App() {
       }
     }
     if (disposed || !conv || !recorded) return;
-    appendPendingAttachmentFiles(conv.conversationId, [recorded.file]);
+    appendPendingAttachmentFiles(conversationDraftKey(conv), [recorded.file]);
     setErrorMsg(null);
   }
 
