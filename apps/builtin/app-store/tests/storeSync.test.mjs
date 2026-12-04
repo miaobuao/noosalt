@@ -17,6 +17,7 @@ import {
   recordInstalledInDoc,
   recordUninstalledInDoc,
   storeSyncPath,
+  wasPackageInstallCommitted,
 } from "../src/storage/storeSync.ts";
 
 const PERSONAL = "0".repeat(64);
@@ -548,4 +549,19 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
     () => publishPackageBetweenSpaces(fs, { sourceSpaceHex: SPACE_A, sourceDirName: "com.acme.app", targetSpaceHex: SPACE_A }),
     /must differ/,
   );
+
+  // Overwrite republishing succeeds cleanly for v1.1+ updates
+  const republished = await publishPackageBetweenSpaces(fs, {
+    sourceSpaceHex: SPACE_A,
+    sourceDirName: "com.acme.app",
+    targetSpaceHex: SPACE_B,
+    overwrite: true,
+  });
+  assert.ok(republished.filesCopied > 0);
+});
+
+test("wasPackageInstallCommitted rejects cancelled approval outcomes so rejected apps are never synced across devices", () => {
+  assert.equal(wasPackageInstallCommitted({ status: "cancelled" }), false);
+  assert.equal(wasPackageInstallCommitted({ status: "installed" }), true);
+  assert.equal(wasPackageInstallCommitted({ status: "updated" }), true);
 });

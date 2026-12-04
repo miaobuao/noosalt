@@ -88,6 +88,10 @@ export const storeEn = {
   detailNoPermissions: "No extra capabilities or folder mounts requested.",
   launchSingle: "Single window",
   launchMulti: "Multi-window",
+  publishOverwriteTitle: "Update published app?",
+  publishOverwriteBody: (name: string, spaceName: string) =>
+    `"${name}" already exists in ${spaceName}. Replace it with this version?`,
+  publishOverwriteAction: "Replace",
   close: "Close",
   refresh: "Refresh catalog",
   viewDetails: "View details",

@@ -90,6 +90,10 @@ export const storeZh: StoreDict = {
   detailNoPermissions: "此应用未请求额外的系统能力或目录访问权限。",
   launchSingle: "单实例窗口",
   launchMulti: "多窗口",
+  publishOverwriteTitle: "更新已发布的应用？",
+  publishOverwriteBody: (name: string, spaceName: string) =>
+    `「${spaceName}」中已存在「${name}」，是否用当前版本覆盖更新？`,
+  publishOverwriteAction: "覆盖更新",
   close: "关闭",
   refresh: "刷新目录",
   viewDetails: "查看详情",
