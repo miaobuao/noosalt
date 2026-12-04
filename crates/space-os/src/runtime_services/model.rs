@@ -53,6 +53,7 @@ pub enum InvitationPhaseKind {
 #[serde(rename_all = "camelCase")]
 pub enum WatchEventKind {
     HostChanged,
+    NetworkChanged,
     DomainConverged,
     SpaceChanged,
     ResourceUpdated,
@@ -154,6 +155,8 @@ pub struct NodeStatus {
     pub identity: NodeIdentityState,
     pub endpoint_hex: String,
     pub addrs: Vec<String>,
+    pub relay_urls: Vec<String>,
+    pub relay_connected: bool,
     pub default_display_name: Option<String>,
     pub connected_peers: usize,
     pub known_peers: usize,

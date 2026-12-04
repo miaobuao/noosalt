@@ -730,14 +730,19 @@ pub(crate) struct InFlightSyncGuard {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for InFlightSyncGuard {
     fn drop(&mut self) {
+        let mut became_idle = false;
         if let Ok(mut st) = self.fabric.state.lock() {
             st.in_flight_syncs.remove(&self.key);
             if let Some(count) = st.in_flight_syncs_per_domain.get_mut(&self.key.1) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     st.in_flight_syncs_per_domain.remove(&self.key.1);
+                    became_idle = true;
                 }
             }
+        }
+        if became_idle {
+            self.fabric.emit_network_state_changed();
         }
     }
 }
@@ -1435,49 +1440,55 @@ impl FabricNode {
         if let Ok(reg) = self.stream_cancellations.lock() {
             reg.cancel_matching(|entry| entry.peer == retired);
         }
-        let (sessions_to_close, endpoints_to_disconnect) = if let Ok(mut st) = self.state.lock() {
-            let mut endpoints = BTreeSet::new();
-            let mut sessions = Vec::new();
-            st.peer_caps.retain(|ep, (dev, _)| {
-                if *dev == retired {
-                    endpoints.insert(*ep);
-                    false
-                } else {
-                    true
-                }
-            });
-            let all_eps: Vec<EndpointId> = st.all_sessions.keys().copied().collect();
-            for ep in all_eps {
-                if let Some(list) = st.all_sessions.get_mut(&ep) {
-                    let mut i = 0;
-                    while i < list.len() {
-                        if list[i].verified.peer() == retired {
-                            endpoints.insert(ep);
-                            sessions.push(list.swap_remove(i));
-                        } else {
-                            i += 1;
+        let (sessions_to_close, endpoints_to_disconnect, dropped_preferred) =
+            if let Ok(mut st) = self.state.lock() {
+                let mut endpoints = BTreeSet::new();
+                let mut sessions = Vec::new();
+                let mut dropped_preferred = false;
+                st.peer_caps.retain(|ep, (dev, _)| {
+                    if *dev == retired {
+                        endpoints.insert(*ep);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let all_eps: Vec<EndpointId> = st.all_sessions.keys().copied().collect();
+                for ep in all_eps {
+                    if let Some(list) = st.all_sessions.get_mut(&ep) {
+                        let mut i = 0;
+                        while i < list.len() {
+                            if list[i].verified.peer() == retired {
+                                endpoints.insert(ep);
+                                sessions.push(list.swap_remove(i));
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if list.is_empty() {
+                            st.all_sessions.remove(&ep);
                         }
                     }
-                    if list.is_empty() {
-                        st.all_sessions.remove(&ep);
+                    if st
+                        .preferred_sessions
+                        .get(&ep)
+                        .is_some_and(|s| s.verified.peer() == retired)
+                    {
+                        endpoints.insert(ep);
+                        st.preferred_sessions.remove(&ep);
+                        dropped_preferred = true;
                     }
                 }
-                if st
-                    .preferred_sessions
-                    .get(&ep)
-                    .is_some_and(|s| s.verified.peer() == retired)
-                {
-                    endpoints.insert(ep);
-                    st.preferred_sessions.remove(&ep);
+                for ep in &endpoints {
+                    st.known_peers.remove(ep);
                 }
-            }
-            for ep in &endpoints {
-                st.known_peers.remove(ep);
-            }
-            (sessions, endpoints)
-        } else {
-            (Vec::new(), BTreeSet::new())
-        };
+                (sessions, endpoints, dropped_preferred)
+            } else {
+                (Vec::new(), BTreeSet::new(), false)
+            };
+        if dropped_preferred {
+            self.emit_network_state_changed();
+        }
         if let Ok(mut locks) = self.peer_dial_locks.lock() {
             for ep in &endpoints_to_disconnect {
                 locks.remove(ep);
@@ -1556,23 +1567,28 @@ impl FabricNode {
                 .leave_topic(crate::drop::blind_volunteer_topic_id())
                 .await;
         }
-        let (sessions_to_close, endpoints_to_disconnect) = if let Ok(mut st) = self.state.lock() {
-            let mut endpoints: BTreeSet<EndpointId> = st.all_sessions.keys().copied().collect();
-            endpoints.extend(st.peer_caps.keys().copied());
-            let mut sessions = Vec::new();
-            for list in st.all_sessions.values() {
-                sessions.extend(list.iter().cloned());
-            }
-            st.all_sessions.clear();
-            st.preferred_sessions.clear();
-            st.peer_caps.clear();
-            st.sparse_peers.clear();
-            st.recent_peer_offers.clear();
-            st.recent_peer_queries.clear();
-            (sessions, endpoints)
-        } else {
-            (Vec::new(), BTreeSet::new())
-        };
+        let (sessions_to_close, endpoints_to_disconnect, dropped_preferred) =
+            if let Ok(mut st) = self.state.lock() {
+                let mut endpoints: BTreeSet<EndpointId> = st.all_sessions.keys().copied().collect();
+                endpoints.extend(st.peer_caps.keys().copied());
+                let mut sessions = Vec::new();
+                for list in st.all_sessions.values() {
+                    sessions.extend(list.iter().cloned());
+                }
+                let had_preferred = !st.preferred_sessions.is_empty();
+                st.all_sessions.clear();
+                st.preferred_sessions.clear();
+                st.peer_caps.clear();
+                st.sparse_peers.clear();
+                st.recent_peer_offers.clear();
+                st.recent_peer_queries.clear();
+                (sessions, endpoints, had_preferred)
+            } else {
+                (Vec::new(), BTreeSet::new(), false)
+            };
+        if dropped_preferred {
+            self.emit_network_state_changed();
+        }
         if let Ok(mut locks) = self.peer_dial_locks.lock() {
             locks.clear();
         }
@@ -1994,7 +2010,8 @@ impl FabricNode {
         verified: VerifiedFabricPeerLink,
         conn: Arc<dyn RawConnection>,
     ) -> Arc<PeerSession> {
-        if let Ok(mut st) = self.state.lock() {
+        let mut peer_newly_connected = false;
+        let session = if let Ok(mut st) = self.state.lock() {
             st.known_peers.insert(endpoint);
             st.peer_caps
                 .insert(endpoint, (verified.peer(), verified.caps()));
@@ -2005,7 +2022,10 @@ impl FabricNode {
                 verified,
                 conn,
             });
-            st.preferred_sessions.insert(endpoint, Arc::clone(&s));
+            peer_newly_connected = st
+                .preferred_sessions
+                .insert(endpoint, Arc::clone(&s))
+                .is_none();
             let list = st.all_sessions.entry(endpoint).or_default();
             list.retain(|existing| !existing.is_closed());
             list.push(Arc::clone(&s));
@@ -2017,10 +2037,15 @@ impl FabricNode {
                 verified,
                 conn,
             })
+        };
+        if peer_newly_connected {
+            self.emit_network_state_changed();
         }
+        session
     }
 
     fn unregister_session(&self, session: &PeerSession) {
+        let mut peer_disconnected = false;
         if let Ok(mut st) = self.state.lock() {
             if let Some(list) = st.all_sessions.get_mut(&session.endpoint) {
                 list.retain(|s| s.id != session.id && !s.is_closed());
@@ -2040,8 +2065,13 @@ impl FabricNode {
                     .and_then(|list| list.last().cloned())
                 {
                     st.preferred_sessions.insert(session.endpoint, replacement);
+                } else {
+                    peer_disconnected = true;
                 }
             }
+        }
+        if peer_disconnected {
+            self.emit_network_state_changed();
         }
     }
 
@@ -2474,18 +2504,29 @@ impl FabricNode {
         Ok(session)
     }
 
+    pub(crate) fn emit_network_state_changed(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "watch channel may have no active subscribers"
+        )]
+        let _ = self.events_tx.send(FabricEvent::NetworkStateChanged);
+    }
+
     /// Evicts and closes all pooled sessions for `peer` so the next `get_or_connect_session`
     /// is guaranteed to dial a fresh connection (handles 2+ simultaneous-dial stale sessions).
     async fn evict_all_sessions_for_peer(&self, peer: EndpointId) {
-        let stale = self
+        let (stale, dropped_preferred) = self
             .state
             .lock()
             .ok()
             .map(|mut st| {
-                st.preferred_sessions.remove(&peer);
-                st.all_sessions.remove(&peer).unwrap_or_default()
+                let dropped = st.preferred_sessions.remove(&peer).is_some();
+                (st.all_sessions.remove(&peer).unwrap_or_default(), dropped)
             })
             .unwrap_or_default();
+        if dropped_preferred {
+            self.emit_network_state_changed();
+        }
         for s in stale {
             s.conn.close().await;
         }

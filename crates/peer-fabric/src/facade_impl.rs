@@ -59,10 +59,14 @@ impl FabricCeremonies for FabricNode {
                 .lock()
                 .map(|st| (st.preferred_sessions.len(), st.known_peers.len()))
                 .unwrap_or((0, 0));
+            let relay_urls = net.local_relay_urls();
+            let relay_connected = !relay_urls.is_empty();
             Ok(FabricNodeStatus {
                 identity,
                 endpoint: net.local_endpoint_id(),
                 addrs: net.local_addrs(),
+                relay_urls,
+                relay_connected,
                 connected_peers,
                 known_peers,
                 key_security_tier: self.node.key_security_tier(),
@@ -1960,5 +1964,144 @@ impl FabricNode {
             head: new_head,
         });
         Ok(new_head)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod network_status_tests {
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Mutex};
+
+    use bytes::Bytes;
+    use node_substrate::hal::{
+        AlpnId, EnvPort, HalError, HalFuture, KeyPort, MeshEvent, RawConnection, RawNetPort,
+        RawStorePort, TopicId,
+    };
+    use node_substrate::mem_hal::{
+        DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
+    };
+    use node_substrate::{EndpointId, LocalNode, UserIdentity};
+
+    use crate::engine::FabricNode;
+    use crate::facade::{FabricCeremonies, FabricDataPlane, FabricEvent};
+    use crate::{PeerCaps, ProtocolFlags, StorageClass};
+
+    struct RelayAwareNet {
+        inner: Arc<dyn RawNetPort>,
+        addrs: Mutex<Vec<String>>,
+        relays: Mutex<Vec<String>>,
+    }
+
+    impl RawNetPort for RelayAwareNet {
+        fn local_endpoint_id(&self) -> EndpointId {
+            self.inner.local_endpoint_id()
+        }
+
+        fn max_mesh_frame_bytes(&self) -> usize {
+            self.inner.max_mesh_frame_bytes()
+        }
+
+        fn local_addrs(&self) -> Vec<String> {
+            self.addrs.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+
+        fn local_relay_urls(&self) -> Vec<String> {
+            self.relays.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+
+        fn join_topic(
+            &self,
+            topic: TopicId,
+            bootstrap_peers: Vec<EndpointId>,
+        ) -> HalFuture<'_, Result<(), HalError>> {
+            self.inner.join_topic(topic, bootstrap_peers)
+        }
+
+        fn leave_topic(&self, topic: TopicId) -> HalFuture<'_, Result<(), HalError>> {
+            self.inner.leave_topic(topic)
+        }
+
+        fn broadcast(&self, topic: TopicId, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+            self.inner.broadcast(topic, frame)
+        }
+
+        fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>> {
+            self.inner.next_mesh_event()
+        }
+
+        fn connect(
+            &self,
+            peer: EndpointId,
+            alpn: AlpnId,
+        ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>> {
+            self.inner.connect(peer, alpn)
+        }
+
+        fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>> {
+            self.inner.accept_connection()
+        }
+
+        fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()> {
+            self.inner.disconnect_endpoint(peer)
+        }
+    }
+
+    #[tokio::test]
+    async fn status_distinguishes_local_bind_addrs_from_live_relay_and_emits_network_event() {
+        let hub = InMemoryNetHub::new();
+        let inner = hub.register_endpoint(EndpointId::from_bytes([0x41; 32]));
+        let net = Arc::new(RelayAwareNet {
+            inner,
+            addrs: Mutex::new(vec!["127.0.0.1:41234".to_owned()]),
+            relays: Mutex::new(Vec::new()),
+        });
+        let local = LocalNode::open_store(
+            Arc::clone(&net) as Arc<dyn RawNetPort>,
+            Arc::new(InMemoryRawStore::new()) as Arc<dyn RawStorePort>,
+            Arc::new(InMemoryKey::from_seed([0x42; 32])) as Arc<dyn KeyPort>,
+            Arc::new(DeterministicEnv::new(1_000, 1_750_000_000_000)) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("open store");
+        let user = UserIdentity::from_seed([0x43; 32]);
+        let _ = local
+            .initialize_identity(&user, [0x44; 32])
+            .await
+            .expect("init identity");
+        let fabric = FabricNode::boot(
+            Arc::clone(&local),
+            PeerCaps::new(
+                StorageClass::Durable,
+                NonZeroU32::new(48 * 1024).expect("nz"),
+                ProtocolFlags::V1,
+            ),
+        )
+        .await
+        .expect("boot fabric");
+
+        // Local bind address alone does NOT mark relay_connected = true.
+        let initial = fabric.status().await.expect("initial status");
+        assert_eq!(initial.addrs, vec!["127.0.0.1:41234".to_owned()]);
+        assert!(!initial.relay_connected);
+        assert!(initial.relay_urls.is_empty());
+
+        let mut rx = fabric.watch();
+        {
+            let mut relays = net.relays.lock().expect("lock relays");
+            relays.push("https://relay.example.invalid/".to_owned());
+        }
+        fabric
+            .process_mesh_event(MeshEvent::NetworkChanged)
+            .await
+            .expect("process network change");
+        let ev = rx.try_recv().expect("network change event emitted");
+        assert!(matches!(ev, FabricEvent::NetworkStateChanged));
+
+        let updated = fabric.status().await.expect("updated status");
+        assert!(updated.relay_connected);
+        assert_eq!(
+            updated.relay_urls,
+            vec!["https://relay.example.invalid/".to_owned()]
+        );
     }
 }

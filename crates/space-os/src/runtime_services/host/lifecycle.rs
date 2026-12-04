@@ -175,6 +175,8 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             identity,
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
             addrs: status.addrs,
+            relay_urls: status.relay_urls,
+            relay_connected: status.relay_connected,
             default_display_name,
             connected_peers: status.connected_peers,
             known_peers: status.known_peers,
@@ -253,6 +255,13 @@ pub async fn latest_cursor(node_id: u64) -> Result<u64, ClientError> {
 fn map_fabric_event_to_watch(cursor: u64, ev: &FabricEvent) -> Option<WatchEvent> {
     let (kind, domain_hex, space_hex, resource_hex, detail) = match ev {
         FabricEvent::HostChanged => (WatchEventKind::HostChanged, None, None, None, String::new()),
+        FabricEvent::NetworkStateChanged => (
+            WatchEventKind::NetworkChanged,
+            None,
+            None,
+            None,
+            String::new(),
+        ),
         FabricEvent::LocalRetired => (
             WatchEventKind::LocalRetired,
             None,

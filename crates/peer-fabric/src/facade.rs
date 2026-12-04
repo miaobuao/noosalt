@@ -49,6 +49,8 @@ pub struct FabricNodeStatus {
     pub identity: NodeIdentityStatus,
     pub endpoint: EndpointId,
     pub addrs: Vec<String>,
+    pub relay_urls: Vec<String>,
+    pub relay_connected: bool,
     pub connected_peers: usize,
     pub known_peers: usize,
     pub key_security_tier: KeyHostSecurityTier,
@@ -326,6 +328,7 @@ pub enum FabricEvent {
     PairingUpdated,
     InvitationUpdated,
     HostChanged,
+    NetworkStateChanged,
     LocalRetired,
 }
 
