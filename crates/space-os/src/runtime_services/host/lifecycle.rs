@@ -25,6 +25,7 @@ use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 /// Best-effort startup sweep that forgets abandoned non-personal root Spaces
 /// created by the local founder before `SetDomainRoot` committed (e.g. crash or
@@ -88,6 +89,7 @@ pub(crate) async fn open_node_with_binding(
 ) -> Result<u64, ClientError> {
     run_on_runtime(async move {
         let driver = platform_driver()?;
+        let data_dir_for_sys = data_dir.clone();
         let opened = driver
             .open_node(OpenNodeRequest {
                 data_dir,
@@ -109,9 +111,12 @@ pub(crate) async fn open_node_with_binding(
         guard.insert(
             id,
             NodeEntry {
-                fs_apps: Arc::new(ProcessManager::with_sys_tree(
-                    Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
+                fs_apps: Arc::new(ProcessManager::with_runtime(
+                    Arc::clone(&fabric),
                     sys,
+                    Arc::clone(&staged_spaces),
+                    account_binding.clone(),
+                    data_dir_for_sys,
                 )),
                 service_bus: Arc::new(ServiceBusState::new()),
                 streaming: Arc::new(StreamingSessionRegistry::new()),
@@ -444,12 +449,14 @@ pub fn subscribe_events(
         let mut fabric_rx = fabric.watch();
         let mut local_rx = service_bus.subscribe_local_events();
         let mut directive_rx = service_bus.subscribe_directives();
+        let mut sys_topic_rx = pm.subscribe_sys_topics();
         loop {
             enum NextPoll {
                 Closed,
                 Fabric(Result<FabricEvent, tokio::sync::broadcast::error::RecvError>),
                 Local(Result<ServiceEvent, tokio::sync::broadcast::error::RecvError>),
                 Directive(Result<ServiceBusDirective, tokio::sync::broadcast::error::RecvError>),
+                SysTopic(Result<SysWatchTopic, tokio::sync::broadcast::error::RecvError>),
             }
 
             let next = tokio::select! {
@@ -458,10 +465,57 @@ pub fn subscribe_events(
                 res = fabric_rx.recv() => NextPoll::Fabric(res),
                 res = local_rx.recv() => NextPoll::Local(res),
                 res = directive_rx.recv() => NextPoll::Directive(res),
+                res = sys_topic_rx.recv() => NextPoll::SysTopic(res),
             };
 
             match next {
                 NextPoll::Closed => break,
+                NextPoll::SysTopic(Ok(first)) => {
+                    let (topics, lagged) = drain_broadcast_batch(&mut sys_topic_rx, first, 64);
+                    let unique_topics: Vec<SysWatchTopic> = topics
+                        .into_iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let mut fs_watch_events =
+                        fs_watches.match_synthetic_topics(&pm, &unique_topics);
+                    if lagged {
+                        fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
+                    }
+                    if !lagged && fs_watch_events.is_empty() {
+                        continue;
+                    }
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives: Vec::new(),
+                        fs_watch_events,
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::SysTopic(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives: Vec::new(),
+                        fs_watch_events,
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: true,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::SysTopic(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break;
+                }
                 NextPoll::Directive(Ok(first)) => {
                     let (service_directives, lagged) =
                         drain_broadcast_batch(&mut directive_rx, first, 64);
@@ -533,12 +587,38 @@ pub fn subscribe_events(
                     let mut fs_watch_seen: BTreeSet<(u64, String)> = BTreeSet::new();
                     let mut fs_watch_events = Vec::new();
                     let mut fs_trigger_domains = BTreeSet::new();
+                    let mut sys_topics = BTreeSet::new();
                     for fev in &raw_events {
                         let cur = cursor_counter
                             .fetch_add(1, Ordering::Relaxed)
                             .wrapping_add(1);
                         if let Some(we) = map_fabric_event_to_watch(cur, fev) {
                             watch_events.push(we);
+                        }
+                        match fev {
+                            FabricEvent::DomainControlUpdated { .. } => {
+                                sys_topics.insert(SysWatchTopic::Spaces);
+                                sys_topics.insert(SysWatchTopic::Storage);
+                            }
+                            FabricEvent::InvitationUpdated => {
+                                sys_topics.insert(SysWatchTopic::Spaces);
+                            }
+                            FabricEvent::NetworkStateChanged => {
+                                sys_topics.insert(SysWatchTopic::Node);
+                                sys_topics.insert(SysWatchTopic::Spaces);
+                            }
+                            FabricEvent::HostChanged | FabricEvent::LocalRetired => {
+                                sys_topics.insert(SysWatchTopic::Node);
+                                sys_topics.insert(SysWatchTopic::Devices);
+                                sys_topics.insert(SysWatchTopic::Spaces);
+                            }
+                            FabricEvent::PairingUpdated => {
+                                sys_topics.insert(SysWatchTopic::Devices);
+                            }
+                            FabricEvent::RecordAccepted { .. } => {
+                                sys_topics.insert(SysWatchTopic::Storage);
+                            }
+                            _ => {}
                         }
                         // Refresh mounts & prune revoked watches/pubsub/streams IMMEDIATELY
                         // mid-batch on DomainControlUpdated / InvitationUpdated / LocalRetired
@@ -564,6 +644,14 @@ pub fn subscribe_events(
                         }
                         service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
                         for vwe in fs_watches.match_fabric_event(&data_plane, &pm, fev).await {
+                            if fs_watch_seen.insert((vwe.pid, vwe.watch_id.clone())) {
+                                fs_watch_events.push(vwe);
+                            }
+                        }
+                    }
+                    if !sys_topics.is_empty() {
+                        let topic_vec: Vec<SysWatchTopic> = sys_topics.into_iter().collect();
+                        for vwe in fs_watches.match_synthetic_topics(&pm, &topic_vec) {
                             if fs_watch_seen.insert((vwe.pid, vwe.watch_id.clone())) {
                                 fs_watch_events.push(vwe);
                             }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
-use peer_fabric::{AccessDomainId, FabricDataPlane, ObjectId, SpaceId};
+use peer_fabric::{AccessDomainId, FabricDataPlane, FabricFacade, ObjectId, SpaceId};
 use serde::{Deserialize, Serialize};
 use space_fs::{
     FsBackend, FsError, FsPath, FsSegment, MountInfo, Namespace, ScopedFuture, StaticTreeBackend,
@@ -23,6 +23,7 @@ use crate::runtime_services::grants::{
     GrantPersistence, GrantState, GrantStore, HandleGrant, HandleResourceKind, HostGrantDecision,
     HttpEndpointScheme, ResourceRef, SpaceBinding,
 };
+use crate::runtime_services::host::StagedSpaceRegistry;
 use crate::runtime_services::instances::{InstanceCloseReason, InstanceRegistry};
 use crate::runtime_services::manifest::{
     GrantedCapability, LaunchType, PackageRef, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
@@ -36,6 +37,7 @@ use crate::runtime_services::model::{
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::{PackageSummary, UpdateIfNotExpandedOutcome};
 use crate::runtime_services::sys_tree::SysTree;
+use crate::runtime_services::sys_views::{SysNamespaceBackend, SysRuntimeContext, SysWatchTopic};
 
 pub use app_process::AppProcess;
 #[cfg(kani)]
@@ -378,6 +380,8 @@ pub struct ProcessManager {
     sys: Arc<SysTree>,
     local_fs: Arc<LocalFsBackend>,
     grants: Arc<GrantStore>,
+    sys_runtime: Option<Arc<SysRuntimeContext>>,
+    sys_events_tx: tokio::sync::broadcast::Sender<SysWatchTopic>,
     processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
     next_pid: AtomicU64,
     registry_lock: Mutex<()>,
@@ -388,16 +392,74 @@ impl ProcessManager {
     pub fn with_sys_tree(fabric: Arc<dyn FabricDataPlane>, sys: Arc<SysTree>) -> Self {
         let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&fabric)));
         let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
+        let (sys_events_tx, _) = tokio::sync::broadcast::channel(128);
         Self {
             fabric,
             sys,
             local_fs,
             grants,
+            sys_runtime: None,
+            sys_events_tx,
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
             instances: RwLock::new(InstanceRegistry::new()),
         }
+    }
+
+    pub(crate) fn with_runtime(
+        fabric: Arc<dyn FabricFacade>,
+        sys: Arc<SysTree>,
+        staged_spaces: Arc<StagedSpaceRegistry>,
+        account_binding: Option<crate::runtime_services::accounts::AccountBinding>,
+        data_dir: String,
+    ) -> Self {
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&data_plane)));
+        let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
+        let (sys_events_tx, _) = tokio::sync::broadcast::channel(128);
+        Self {
+            fabric: data_plane,
+            sys,
+            local_fs,
+            grants,
+            sys_runtime: Some(Arc::new(SysRuntimeContext {
+                fabric,
+                staged_spaces,
+                account_binding,
+                data_dir,
+            })),
+            sys_events_tx,
+            processes: RwLock::new(BTreeMap::new()),
+            next_pid: AtomicU64::new(1),
+            registry_lock: Mutex::new(()),
+            instances: RwLock::new(InstanceRegistry::new()),
+        }
+    }
+
+    pub(crate) fn notify_sys_topic(&self, topic: SysWatchTopic) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "no active subscribers is normal when no event stream is attached"
+        )]
+        let _ = self.sys_events_tx.send(topic);
+    }
+
+    pub(crate) fn subscribe_sys_topics(&self) -> tokio::sync::broadcast::Receiver<SysWatchTopic> {
+        self.sys_events_tx.subscribe()
+    }
+
+    pub(super) fn build_sys_backend(
+        &self,
+        caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
+    ) -> Arc<dyn FsBackend> {
+        Arc::new(SysNamespaceBackend::new(
+            Arc::clone(&self.fabric),
+            Arc::clone(&self.sys),
+            Arc::clone(&self.local_fs),
+            self.sys_runtime.as_ref().map(Arc::clone),
+            caps,
+        ))
     }
 
     pub fn grant_store(&self) -> &Arc<GrantStore> {

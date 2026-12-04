@@ -17,6 +17,7 @@ use crate::fs::{SpaceFsBackend, commit_domain_root, create_staged_domain_root};
 use crate::runtime_services::driver::platform_driver;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::model::*;
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 pub(in crate::runtime_services) fn build_space_info(
     local_user: Option<UserId>,
@@ -222,6 +223,8 @@ pub async fn commit_create_space(
             return Err(ClientError::from_fs("commit staged domain root", &err));
         }
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+        pm.notify_sys_topic(SysWatchTopic::Spaces);
+        pm.notify_sys_topic(SysWatchTopic::Storage);
         let info = data_plane
             .domain_info(entry.domain)
             .await
@@ -271,6 +274,8 @@ pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientE
             .await
             .map_err(|e| ClientError::from_fabric("remove space forget_domain_tree", &e))?;
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+        pm.notify_sys_topic(SysWatchTopic::Spaces);
+        pm.notify_sys_topic(SysWatchTopic::Storage);
         Ok(())
     })
     .await
@@ -289,6 +294,7 @@ pub async fn claim_invitation(
             .await
             .map_err(|e| ClientError::from_fabric("claim invitation", &e))?;
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+        pm.notify_sys_topic(SysWatchTopic::Spaces);
         Ok(InvitationClaimed {
             invitation_hex: hex::encode(status.invitation_id.as_bytes()),
             domain_hex: hex::encode(status.domain.as_bytes()),

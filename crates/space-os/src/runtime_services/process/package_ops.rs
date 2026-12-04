@@ -27,6 +27,7 @@ use crate::runtime_services::package::{
     list_installed_unit_sources, parse_source_package_path, parse_space_id_hex,
     resolve_uninstall_source, uninstall_package, update_if_not_expanded,
 };
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 impl ProcessManager {
     pub async fn list_installed_packages_for_pid(
@@ -198,6 +199,7 @@ impl ProcessManager {
             }
         }
         let killed_pids = self.kill_processes_for_package(resolved_src_space, &app_id)?;
+        self.notify_sys_topic(SysWatchTopic::Packages);
         Ok(PackageInstallOutcome {
             summary,
             killed_pids,
@@ -269,6 +271,7 @@ impl ProcessManager {
         .await?;
         let killed_pids = match &outcome {
             UpdateIfNotExpandedOutcome::Updated(_) => {
+                self.notify_sys_topic(SysWatchTopic::Packages);
                 self.kill_processes_for_package(resolved_src_space, &app_id)?
             }
             UpdateIfNotExpandedOutcome::Unchanged(_)
@@ -336,6 +339,7 @@ impl ProcessManager {
                 }
             }
             killed_pids = self.kill_processes_for_package(source_space, app_id)?;
+            self.notify_sys_topic(SysWatchTopic::Packages);
             if let Some(err) = grant_purge_err {
                 return Err(err);
             }

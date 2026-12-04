@@ -22,6 +22,7 @@ use crate::runtime_services::manifest::{
     Actor, FsGrant, FsMountMode, GrantedCapability, IoGrant, KernelContract, PackageRef,
     SpaceMountGrant, UnitKind, UnitSubject,
 };
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 pub struct AppProcess {
     pub pid: u64,
@@ -46,7 +47,7 @@ pub struct AppProcess {
     pub(super) durable_handles: RwLock<BTreeMap<String, HandleGrant>>,
     pub(super) host_handle_revocations: RwLock<BTreeMap<String, Arc<AtomicBool>>>,
     pub(super) declared_capabilities: BTreeSet<GrantedCapability>,
-    pub(super) capabilities: RwLock<BTreeSet<GrantedCapability>>,
+    pub(super) capabilities: Arc<RwLock<BTreeSet<GrantedCapability>>>,
     pub(super) next_handle_seq: AtomicU64,
 }
 
@@ -100,6 +101,13 @@ impl AppProcess {
 
     pub fn has_kernel_contract(&self, contract: KernelContract) -> bool {
         self.has_capability(&GrantedCapability::kernel_srv(contract))
+    }
+
+    pub fn can_read_sys_topic(&self, topic: SysWatchTopic) -> bool {
+        let Ok(caps) = self.capabilities.read() else {
+            return false;
+        };
+        topic.is_readable_with(&caps)
     }
 
     pub fn has_http_egress(&self) -> bool {

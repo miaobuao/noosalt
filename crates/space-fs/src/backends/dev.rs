@@ -1,7 +1,9 @@
+use std::sync::Weak;
+
 use serde::Serialize;
 
 use crate::{
-    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
+    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat, Namespace,
     ScopedFuture, clamp_byte_range,
 };
 
@@ -14,13 +16,38 @@ struct DevSessionInfo<'a> {
     app_id: &'a str,
 }
 
-/// Virtual device backend exposing `/dev/null`, `/dev/random`, and `/dev/session`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevMountWire {
+    mount_point: String,
+    readonly: bool,
+    source: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevMountsDoc {
+    schema_version: u64,
+    mounts: Vec<DevMountWire>,
+}
+
+/// Virtual device backend exposing `/dev/null`, `/dev/random`, `/dev/session`, and `/dev/mounts`.
 pub struct DevBackend {
     session_info_json: Vec<u8>,
+    namespace: Weak<Namespace>,
 }
 
 impl DevBackend {
     pub fn new(pid: u64, space_hex: &str, app_id: &str) -> Self {
+        Self::with_namespace(pid, space_hex, app_id, Weak::new())
+    }
+
+    pub fn with_namespace(
+        pid: u64,
+        space_hex: &str,
+        app_id: &str,
+        namespace: Weak<Namespace>,
+    ) -> Self {
         let info = DevSessionInfo {
             schema_version: 1,
             pid,
@@ -30,7 +57,28 @@ impl DevBackend {
         };
         Self {
             session_info_json: serde_json::to_vec(&info).unwrap_or_default(),
+            namespace,
         }
+    }
+
+    fn render_mounts_json(&self) -> Result<Vec<u8>, FsError> {
+        let mounts = match self.namespace.upgrade() {
+            Some(ns) => ns
+                .mounts()?
+                .into_iter()
+                .map(|m| DevMountWire {
+                    mount_point: m.mount_point.as_str().to_owned(),
+                    readonly: !m.writable,
+                    source: m.label,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        serde_json::to_vec(&DevMountsDoc {
+            schema_version: 1,
+            mounts,
+        })
+        .map_err(|e| FsError::Backend(format!("encode /dev/mounts: {e}")))
     }
 }
 
@@ -82,6 +130,20 @@ impl FsBackend for DevBackend {
                     write_policy: None,
                     creator_user_hex: None,
                 }),
+                "/mounts" => {
+                    let bytes = self.render_mounts_json()?;
+                    Ok(FsStat {
+                        path: path.clone(),
+                        kind: FsNodeKind::File,
+                        size: bytes.len() as u64,
+                        readonly: true,
+                        version_hex: None,
+                        resource_hex: None,
+                        entry_hex: None,
+                        write_policy: None,
+                        creator_user_hex: None,
+                    })
+                }
                 _ => Err(FsError::NotFound),
             }
         })
@@ -93,13 +155,28 @@ impl FsBackend for DevBackend {
     ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
             if !path.is_root() {
-                return if matches!(path.as_str(), "/null" | "/random" | "/session") {
+                return if matches!(path.as_str(), "/null" | "/random" | "/session" | "/mounts") {
                     Err(FsError::NotADirectory)
                 } else {
                     Err(FsError::NotFound)
                 };
             }
+            let mounts_len = self
+                .render_mounts_json()
+                .map(|b| b.len() as u64)
+                .unwrap_or(0);
             Ok(vec![
+                FsDirEntry {
+                    name: FsSegment::parse("mounts")?,
+                    kind: FsNodeKind::File,
+                    size: mounts_len,
+                    readonly: true,
+                    version_hex: None,
+                    resource_hex: None,
+                    entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
+                },
                 FsDirEntry {
                     name: FsSegment::parse("null")?,
                     kind: FsNodeKind::File,
@@ -149,6 +226,7 @@ impl FsBackend for DevBackend {
                     Ok(bytes.to_vec())
                 }
                 "/session" => Ok(self.session_info_json.clone()),
+                "/mounts" => self.render_mounts_json(),
                 _ => Err(FsError::NotFound),
             }
         })
@@ -179,7 +257,7 @@ impl FsBackend for DevBackend {
             match path.as_str() {
                 "/null" => Ok(()),
                 "/" => Err(FsError::IsADirectory),
-                "/random" | "/session" => Err(FsError::ReadOnly),
+                "/random" | "/session" | "/mounts" => Err(FsError::ReadOnly),
                 _ => Err(FsError::NotFound),
             }
         })

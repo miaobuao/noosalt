@@ -5,10 +5,11 @@ use peer_fabric::{AccessDomainId, DomainStorageAccounting, FabricFacade, SpaceId
 use space_fs::{FsBackend, FsNodeKind, FsPath};
 
 use super::error::ClientError;
-use super::host::{get_node, run_on_runtime};
+use super::host::{get_node, get_node_fs, run_on_runtime};
 use super::model::{
     LargeFileInfo, SpaceStorageInfo, StorageItemCategory, StorageOverview, StorageReclaimResult,
 };
+use super::sys_views::SysWatchTopic;
 use crate::fs::SpaceFsBackend;
 
 pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
@@ -115,7 +116,7 @@ fn sort_large_files_desc(items: &mut [LargeFileInfo]) {
     });
 }
 
-async fn compute_storage_overview(
+pub(crate) async fn compute_storage_overview(
     fabric: &Arc<dyn FabricFacade>,
 ) -> Result<StorageOverview, ClientError> {
     let acct = fabric
@@ -300,6 +301,9 @@ pub async fn set_storage_quota(
             .set_physical_quota_bytes(quota_bytes)
             .await
             .map_err(|e| ClientError::from_fabric("set storage quota", &e))?;
+        if let Ok((_, pm)) = get_node_fs(node_id) {
+            pm.notify_sys_topic(SysWatchTopic::Storage);
+        }
         compute_storage_overview(&fabric).await
     })
     .await
@@ -312,6 +316,9 @@ pub async fn reclaim_storage(node_id: u64) -> Result<StorageReclaimResult, Clien
             .reclaim_storage()
             .await
             .map_err(|e| ClientError::from_fabric("reclaim storage", &e))?;
+        if let Ok((_, pm)) = get_node_fs(node_id) {
+            pm.notify_sys_topic(SysWatchTopic::Storage);
+        }
         Ok(StorageReclaimResult {
             freed_bytes: report.freed_bytes,
             freed_chunks: report.freed_chunks,

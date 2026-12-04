@@ -10,6 +10,7 @@ use crate::projectors::NodeKind;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::model::{FsWatchEvent, FsWatchInfo};
 use crate::runtime_services::process::{AppProcess, FsAnchorTarget, FsPathAnchor, ProcessManager};
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 const MAX_WATCHES_PER_PID: usize = 64;
 const MAX_INDEXED_OBJECTS_PER_DOMAIN: usize = 4_096;
@@ -17,7 +18,71 @@ const MAX_SEED_DIRS: usize = 256;
 const MAX_ANCESTOR_WALK_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
+enum FsWatchTarget {
+    Space(FsPathAnchor),
+    Synthetic {
+        fs_path: FsPath,
+        mount_point: FsPath,
+        mount_generation: u64,
+        topic: SysWatchTopic,
+    },
+}
+
+impl FsWatchTarget {
+    fn fs_path(&self) -> &FsPath {
+        match self {
+            Self::Space(anchor) => &anchor.fs_path,
+            Self::Synthetic { fs_path, .. } => fs_path,
+        }
+    }
+
+    fn space_domain(&self) -> Option<AccessDomainId> {
+        match self {
+            Self::Space(anchor) => Some(anchor.domain()),
+            Self::Synthetic { .. } => None,
+        }
+    }
+
+    fn synthetic_topic(&self) -> Option<SysWatchTopic> {
+        match self {
+            Self::Space(_) => None,
+            Self::Synthetic { topic, .. } => Some(*topic),
+        }
+    }
+
+    fn is_valid_for(&self, proc_ref: &AppProcess) -> bool {
+        match self {
+            Self::Space(anchor) => proc_ref.is_anchor_valid(anchor),
+            Self::Synthetic {
+                fs_path,
+                mount_point,
+                mount_generation,
+                topic,
+            } => {
+                if proc_ref.namespace.is_invalidated() || !proc_ref.can_read_sys_topic(*topic) {
+                    return false;
+                }
+                proc_ref
+                    .namespace
+                    .mount_generation_at(fs_path)
+                    .is_some_and(|(mp, cur_gen, _)| {
+                        &mp == mount_point && cur_gen == *mount_generation
+                    })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct FsWatchEntry {
+    watch_id: String,
+    pid: u64,
+    target: FsWatchTarget,
+    recursive: bool,
+}
+
+#[derive(Clone)]
+struct SpaceWatchCandidate {
     watch_id: String,
     pid: u64,
     anchor: FsPathAnchor,
@@ -148,7 +213,7 @@ impl FsWatchRegistry {
             .watches
             .lock()
             .ok()
-            .map(|g| g.values().map(|w| w.anchor.domain()).collect())
+            .map(|g| g.values().filter_map(|w| w.target.space_domain()).collect())
             .unwrap_or_default();
         if let Ok(mut idx) = self.parent_index.lock() {
             idx.retain(|dom, _| active_domains.contains(dom));
@@ -218,39 +283,64 @@ impl FsWatchRegistry {
             }
         }
 
-        let anchor = proc_ref
-            .resolve_path_anchor(fs_path, false, true)
-            .await
-            .map_err(|e| ClientError::from_fs("fs.watch", &e))?;
+        let target = if let Some(topic) = SysWatchTopic::from_fs_path(fs_path) {
+            if proc_ref.namespace.is_invalidated() {
+                return Err(ClientError::from_fs(
+                    "fs.watch",
+                    &space_fs::FsError::SessionInvalidated,
+                ));
+            }
+            if !proc_ref.can_read_sys_topic(topic) {
+                return Err(ClientError::from_fs(
+                    "fs.watch",
+                    &space_fs::FsError::NotFound,
+                ));
+            }
+            let (mount_point, mount_generation, _) = proc_ref
+                .namespace
+                .mount_generation_at(fs_path)
+                .ok_or_else(|| ClientError::from_fs("fs.watch", &space_fs::FsError::NotFound))?;
+            FsWatchTarget::Synthetic {
+                fs_path: fs_path.clone(),
+                mount_point,
+                mount_generation,
+                topic,
+            }
+        } else {
+            let anchor = proc_ref
+                .resolve_path_anchor(fs_path, false, true)
+                .await
+                .map_err(|e| ClientError::from_fs("fs.watch", &e))?;
+            if let FsAnchorTarget::SpaceObject {
+                domain,
+                ref siblings,
+                kind: NodeKind::Dir,
+                ..
+            } = anchor.target
+            {
+                let _ = self
+                    .seed_dir_subtree(fabric, domain, siblings, recursive)
+                    .await;
+            }
+            FsWatchTarget::Space(anchor)
+        };
 
         let mut rand_bytes = [0u8; 8];
         fabric.fill_random(&mut rand_bytes);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let watch_id = format!("watch-{seq}-{}", hex::encode(rand_bytes));
 
-        if let FsAnchorTarget::SpaceObject {
-            domain,
-            ref siblings,
-            kind: NodeKind::Dir,
-            ..
-        } = anchor.target
-        {
-            let _ = self
-                .seed_dir_subtree(fabric, domain, siblings, recursive)
-                .await;
-        }
-
         let entry = FsWatchEntry {
             watch_id: watch_id.clone(),
             pid: proc_ref.pid,
-            anchor,
+            target,
             recursive,
         };
         let mut guard = self
             .watches
             .lock()
             .map_err(|_| ClientError::internal("fs watch registry lock poisoned"))?;
-        if !proc_ref.is_anchor_valid(&entry.anchor) {
+        if !entry.target.is_valid_for(proc_ref) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "watch mount was revoked before registration committed",
@@ -313,22 +403,44 @@ impl FsWatchRegistry {
                 if w.pid != pid {
                     return true;
                 }
-                if proc_ref.is_anchor_valid(&w.anchor) {
+                if w.target.is_valid_for(&proc_ref) {
                     return true;
                 }
-                // Preserve read-only watches across benign writability toggles (e.g. Viewer <-> Editor
-                // role change) ONLY when the exact same mount point still maps to the exact same domain.
-                if !w.anchor.require_writable
-                    && let Some((cur_mp, cur_gen, _)) =
-                        proc_ref.namespace.mount_generation_at(&w.anchor.fs_path)
-                    && cur_mp == w.anchor.mount_point
-                    && let Ok((backend, _)) = proc_ref.resolve_space_mount(&w.anchor.fs_path, false)
-                    && backend.domain() == w.anchor.domain()
-                {
-                    w.anchor.mount_generation = cur_gen;
-                    return true;
+                match &mut w.target {
+                    FsWatchTarget::Space(anchor) => {
+                        // Preserve read-only watches across benign writability toggles (e.g. Viewer <-> Editor
+                        // role change) ONLY when the exact same mount point still maps to the exact same domain.
+                        if !anchor.require_writable
+                            && let Some((cur_mp, cur_gen, _)) =
+                                proc_ref.namespace.mount_generation_at(&anchor.fs_path)
+                            && cur_mp == anchor.mount_point
+                            && let Ok((backend, _)) =
+                                proc_ref.resolve_space_mount(&anchor.fs_path, false)
+                            && backend.domain() == anchor.domain()
+                        {
+                            anchor.mount_generation = cur_gen;
+                            return true;
+                        }
+                        false
+                    }
+                    FsWatchTarget::Synthetic {
+                        fs_path,
+                        mount_point,
+                        mount_generation,
+                        topic,
+                    } => {
+                        if !proc_ref.namespace.is_invalidated()
+                            && proc_ref.can_read_sys_topic(*topic)
+                            && let Some((cur_mp, cur_gen, _)) =
+                                proc_ref.namespace.mount_generation_at(fs_path)
+                            && &cur_mp == mount_point
+                        {
+                            *mount_generation = cur_gen;
+                            return true;
+                        }
+                        false
+                    }
                 }
-                false
             });
         }
         self.evict_empty_domains();
@@ -341,6 +453,64 @@ impl FsWatchRegistry {
         if let Ok(mut idx) = self.parent_index.lock() {
             idx.clear();
         }
+    }
+
+    /// Evaluates synthetic `/sys/*` topic updates against all active synthetic `fs.watch` handles,
+    /// enforcing live process capability & mount liveness and pruning revoked watches immediately.
+    pub(crate) fn match_synthetic_topics(
+        &self,
+        pm: &ProcessManager,
+        topics: &[SysWatchTopic],
+    ) -> Vec<FsWatchEvent> {
+        if topics.is_empty() {
+            return Vec::new();
+        }
+        let candidates: Vec<FsWatchEntry> = self
+            .watches
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter(|w| {
+                        w.target
+                            .synthetic_topic()
+                            .is_some_and(|t| topics.contains(&t))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut stale_ids = Vec::new();
+        let mut matched = Vec::new();
+        for w in candidates {
+            let Ok(proc_ref) = pm.process(w.pid) else {
+                stale_ids.push(w.watch_id);
+                continue;
+            };
+            if !w.target.is_valid_for(&proc_ref) {
+                stale_ids.push(w.watch_id);
+                continue;
+            }
+            matched.push(FsWatchEvent {
+                pid: w.pid,
+                watch_id: w.watch_id,
+                path: w.target.fs_path().as_str().to_owned(),
+                lagged: false,
+            });
+        }
+        if !stale_ids.is_empty()
+            && let Ok(mut guard) = self.watches.lock()
+        {
+            for id in stale_ids {
+                guard.remove(&id);
+            }
+        }
+        matched
     }
 
     /// Evaluates one `FabricEvent` against all active `fs.watch` handles, refreshing the
@@ -358,15 +528,24 @@ impl FsWatchRegistry {
             _ => return Vec::new(),
         };
 
-        let candidates: Vec<FsWatchEntry> = self
+        let candidates: Vec<SpaceWatchCandidate> = self
             .watches
             .lock()
             .ok()
             .map(|guard| {
                 guard
                     .values()
-                    .filter(|w| w.anchor.domain() == target_domain)
-                    .cloned()
+                    .filter_map(|w| match &w.target {
+                        FsWatchTarget::Space(anchor) if anchor.domain() == target_domain => {
+                            Some(SpaceWatchCandidate {
+                                watch_id: w.watch_id.clone(),
+                                pid: w.pid,
+                                anchor: anchor.clone(),
+                                recursive: w.recursive,
+                            })
+                        }
+                        _ => None,
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -496,10 +675,11 @@ impl FsWatchRegistry {
                                 }
                                 if let Ok(mut guard) = self.watches.lock()
                                     && let Some(slot) = guard.get_mut(&w.watch_id)
-                                    && slot.anchor.mount_point == refreshed.mount_point
-                                    && slot.anchor.mount_generation == refreshed.mount_generation
+                                    && let FsWatchTarget::Space(ref mut slot_anchor) = slot.target
+                                    && slot_anchor.mount_point == refreshed.mount_point
+                                    && slot_anchor.mount_generation == refreshed.mount_generation
                                 {
-                                    slot.anchor = refreshed;
+                                    *slot_anchor = refreshed;
                                 }
                             }
                         }
@@ -524,10 +704,11 @@ impl FsWatchRegistry {
                                 }
                                 if let Ok(mut guard) = self.watches.lock()
                                     && let Some(slot) = guard.get_mut(&w.watch_id)
-                                    && slot.anchor.mount_point == refreshed.mount_point
-                                    && slot.anchor.mount_generation == refreshed.mount_generation
+                                    && let FsWatchTarget::Space(ref mut slot_anchor) = slot.target
+                                    && slot_anchor.mount_point == refreshed.mount_point
+                                    && slot_anchor.mount_generation == refreshed.mount_generation
                                 {
-                                    slot.anchor = refreshed;
+                                    *slot_anchor = refreshed;
                                 }
                                 did_match = true;
                             }
@@ -618,13 +799,13 @@ impl FsWatchRegistry {
             let Ok(proc_ref) = pm.process(w.pid) else {
                 return false;
             };
-            if !proc_ref.is_anchor_valid(&w.anchor) {
+            if !w.target.is_valid_for(&proc_ref) {
                 return false;
             }
             out.push(FsWatchEvent {
                 pid: w.pid,
                 watch_id: w.watch_id.clone(),
-                path: w.anchor.fs_path.as_str().to_owned(),
+                path: w.target.fs_path().as_str().to_owned(),
                 lagged: true,
             });
             true
