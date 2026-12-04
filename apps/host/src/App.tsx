@@ -176,6 +176,9 @@ export function App() {
     width: window.innerWidth || 1280,
     height: window.innerHeight || 800,
   });
+  const [storagePersistence, setStoragePersistence] = createSignal<
+    "granted" | "denied" | "unsupported"
+  >(bridge.kind === "web" ? "unsupported" : "granted");
   const [updateAvailable, setUpdateAvailable] = createSignal(false);
   let pwaHandle: PwaUpdateHandle | null = null;
 
@@ -273,6 +276,10 @@ export function App() {
   const appEnv = createMemo(() => {
     const status = nodeStatus();
     const userHex = status?.identity.kind === "unlocked" ? status.identity.userHex : null;
+    const personalSpaceHex =
+      status?.identity.kind === "unlocked"
+        ? status.identity.personalSpaceHex
+        : (spaces().find((s) => s.isPersonal)?.spaceHex ?? "");
     return buildHostAppEnv({
       locale: resolvedLocale(),
       isDark: isDark(),
@@ -284,8 +291,9 @@ export function App() {
       surfacePrefs: preferences().surfacePrefs,
       hostAssets: hostAssets(),
       userHex,
+      personalSpaceHex,
       activeSpace: activeSpace(),
-      availableSpaces: spaces(),
+      storagePersistence: storagePersistence(),
     });
   });
 
@@ -837,6 +845,14 @@ export function App() {
       }
       await bootWorkspace();
       if (bridge.kind === "web") {
+        if (typeof navigator !== "undefined" && navigator.storage?.persisted) {
+          try {
+            const persisted = await navigator.storage.persisted();
+            setStoragePersistence(persisted ? "granted" : "denied");
+          } catch {
+            setStoragePersistence("unsupported");
+          }
+        }
         pwaHandle = registerHostServiceWorker(() => {
           setUpdateAvailable(true);
         });
@@ -1218,7 +1234,6 @@ export function App() {
                 appEnv={appEnv()}
                 preferences={preferences()}
                 spaces={spaces()}
-                nodeStatus={nodeStatus()}
                 onUpdatePreferences={handleUpdatePreferences}
                 onSpacesDirty={async () => refreshNodeState(activeNodeId)}
                 onFlushPendingJoinProfiles={async () => runFlushPendingJoinProfiles(activeNodeId)}

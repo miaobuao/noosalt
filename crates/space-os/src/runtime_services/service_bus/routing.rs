@@ -635,18 +635,6 @@ impl ServiceBusState {
                 }
                 p
             }
-            ServiceKind::Spaces => {
-                let p = pm
-                    .process(pid)
-                    .map_err(|e| ClientError::from_fs("srv.connect spaces", &e))?;
-                if !p.has_kernel_contract(KernelContract::SpacesRead) {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "process lacks kernel.spaces.read@1 capability",
-                    ));
-                }
-                p
-            }
             ServiceKind::HostAssets => {
                 let p = pm
                     .process(pid)

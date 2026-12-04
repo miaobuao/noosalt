@@ -1698,11 +1698,6 @@ async fn dispatch_fs_and_shell(
                 .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "fs_list_mounts" => {
-            let p: NodePidParams = parse_params(params)?;
-            let out = host::fs_list_mounts(p.node_id, p.pid).await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
-        }
         "fs_file_history" => {
             let p: FsPathParams = parse_params(params)?;
             let out = host::fs_file_history(p.node_id, p.pid, p.path).await?;

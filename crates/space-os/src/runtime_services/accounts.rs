@@ -1290,7 +1290,7 @@ pub async fn create_account_slot(
         let root = resolve_root(&root_dir)?;
         let normalized_label = normalize_account_label(label)?;
         let root_key = root.key.clone();
-        with_root_lock(&root_key, async move {
+        let session = with_root_lock(&root_key, async move {
             let (mut record, network_prefs) = update_registry(&root, move |current| {
                 let mut reg = match current {
                     Some(existing) => existing,
@@ -1322,7 +1322,12 @@ pub async fn create_account_slot(
                 )),
             }
         })
-        .await
+        .await?;
+        host::notify_root_sys_topic(
+            &root_key,
+            crate::runtime_services::sys_views::SysWatchTopic::Node,
+        );
+        Ok(session)
     })
     .await
 }
@@ -1461,7 +1466,7 @@ pub async fn remove_account(
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
-        with_root_lock(&root_key, async move {
+        let workspace = with_root_lock(&root_key, async move {
             let reg = read_registry(&root)
                 .await?
                 .ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
@@ -1531,7 +1536,12 @@ pub async fn remove_account(
                 preferences: updated_reg.preferences(),
             })
         })
-        .await
+        .await?;
+        host::notify_root_sys_topic(
+            &root_key,
+            crate::runtime_services::sys_views::SysWatchTopic::Node,
+        );
+        Ok(workspace)
     })
     .await
 }

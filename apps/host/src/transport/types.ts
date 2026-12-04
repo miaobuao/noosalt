@@ -127,6 +127,8 @@ export interface NodeStatus {
   identity: NodeIdentityState;
   endpointHex: string;
   addrs: string[];
+  relayUrls?: string[];
+  relayConnected?: boolean;
   connectedPeers?: number;
   knownPeers?: number;
   keySecurityTier?: KeySecurityTierKind;
@@ -331,7 +333,8 @@ export interface WatchEvent {
     | "outboxUpdated"
     | "pairingUpdated"
     | "invitationUpdated"
-    | "localRetired";
+    | "localRetired"
+    | "networkChanged";
   domainHex: string | null;
   spaceHex: string | null;
   resourceHex: string | null;

@@ -32,6 +32,9 @@ import {
   type SpaceBinding,
   type SpaceStatusSummary,
   type SubjectPermissions,
+  type SysDevicesDoc,
+  type SysNodeDoc,
+  type SysStorageDoc,
   isSpaceKernelError,
 } from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
@@ -198,8 +201,10 @@ export function App() {
     try {
       const profile = await api.members.getSelfProfile();
       if (seq !== profileRefreshSeq) return;
+      const prevSynced = selfProfile()?.defaultDisplayName ?? "";
+      const isDraftClean = profileNameDraft() === prevSynced;
       setSelfProfile(profile);
-      if (!profileSaving()) {
+      if (!profileSaving() && isDraftClean) {
         setProfileNameDraft(profile.defaultDisplayName ?? "");
       }
       await syncSelfAvatar(profile);
@@ -258,11 +263,41 @@ export function App() {
     }
   }
 
-  async function refreshNodeStatus(refreshDevices = false): Promise<void> {
+  async function refreshNodeStatus(): Promise<void> {
     const seq = ++nodeRefreshSeq;
     try {
-      const nextNode = await api.host.getNodeStatus({ refreshDevices });
+      const [nodeText, devicesText] = await Promise.all([
+        api.fs.readText("/sys/node"),
+        api.fs.readText("/sys/devices"),
+      ]);
       if (seq !== nodeRefreshSeq) return;
+      const nodeDoc = JSON.parse(nodeText) as Partial<SysNodeDoc>;
+      const devicesDoc = JSON.parse(devicesText) as Partial<SysDevicesDoc>;
+      const nextNode: HostNodeStatus = {
+        accountLabel: nodeDoc.accountLabel ?? null,
+        userHex: nodeDoc.userHex ?? null,
+        localAccountCount: typeof nodeDoc.localAccountCount === "number" ? nodeDoc.localAccountCount : 1,
+        online: Boolean(nodeDoc.online),
+        syncing: Boolean(nodeDoc.syncing),
+        connectivityState: nodeDoc.connectivityState ?? "offline",
+        relayConnected: Boolean(nodeDoc.relayConnected),
+        relayUrls: Array.isArray(nodeDoc.relayUrls) ? nodeDoc.relayUrls : [],
+        connectedPeers: typeof nodeDoc.connectedPeers === "number" ? nodeDoc.connectedPeers : 0,
+        knownPeers: typeof nodeDoc.knownPeers === "number" ? nodeDoc.knownPeers : 0,
+        syncProgress: Array.isArray(nodeDoc.syncProgress) ? nodeDoc.syncProgress : [],
+        dataDir: typeof nodeDoc.dataDir === "string" ? nodeDoc.dataDir : "",
+        deviceHex: nodeDoc.deviceHex ?? null,
+        endpointHex: nodeDoc.endpointHex ?? null,
+        addrs: Array.isArray(nodeDoc.addrs) ? nodeDoc.addrs : [],
+        devices: Array.isArray(devicesDoc.devices) ? devicesDoc.devices : [],
+        pendingPairingsCount:
+          typeof devicesDoc.pendingPairingsCount === "number" ? devicesDoc.pendingPairingsCount : 0,
+        keySecurityTier: nodeDoc.keySecurityTier,
+        hasSealedRoot: Boolean(nodeDoc.hasSealedRoot),
+        recoveryBackupExportedAtMs: nodeDoc.recoveryBackupExportedAtMs ?? null,
+        canAssistOfflineSync: Boolean(nodeDoc.canAssistOfflineSync),
+        storagePersistence: api.env().storagePersistence,
+      };
       setNodeStatus(nextNode);
     } catch {
       // Keep cached node status snapshot on transient failure.
@@ -273,9 +308,10 @@ export function App() {
     const seq = ++storageRefreshSeq;
     setStorageLoading(true);
     try {
-      const nextOverview = await api.host.getStorageOverview();
+      const text = await api.fs.readText("/sys/storage");
       if (seq !== storageRefreshSeq) return;
-      setStorageOverview(nextOverview);
+      const doc = JSON.parse(text) as SysStorageDoc;
+      setStorageOverview(doc);
     } catch {
       // Keep cached storage overview snapshot on transient failure.
     } finally {
@@ -296,11 +332,11 @@ export function App() {
     return result;
   }
 
-  async function refreshAll(refreshDevices = false): Promise<void> {
+  async function refreshAll(): Promise<void> {
     await Promise.all([
       refreshPreferences(),
       refreshBackdropMeta(),
-      refreshNodeStatus(refreshDevices),
+      refreshNodeStatus(),
       refreshSelfProfile(),
       ...(section() === "storage" ? [refreshStorageOverview()] : []),
       api.spaces
@@ -347,7 +383,7 @@ export function App() {
           }
         : prev,
     );
-    void refreshNodeStatus(false);
+    void refreshNodeStatus();
     return res.network;
   }
 
@@ -477,7 +513,7 @@ export function App() {
   ): Promise<void> {
     try {
       await api.host.openSecurityAction(action, opts);
-      await refreshAll(action === "devices_pairing");
+      await refreshAll();
     } catch {
       // Host modal handles its own errors.
     }
@@ -545,15 +581,21 @@ export function App() {
           surfacePrefs: env.surfacePrefs ?? prev.surfacePrefs,
         };
       });
+      if (env.storagePersistence !== undefined) {
+        setNodeStatus((prev) =>
+          prev && prev.storagePersistence !== env.storagePersistence
+            ? { ...prev, storagePersistence: env.storagePersistence }
+            : prev,
+        );
+      }
       void refreshPreferences();
     });
     const watchAbort = new AbortController();
     const offSpaces = api.spaces.subscribe((next) => {
       setSpaces(next);
-      void refreshAll(false);
     });
     const onFocus = () => {
-      void refreshAll(false);
+      void refreshAll();
     };
     window.addEventListener("focus", onFocus);
 
@@ -575,14 +617,43 @@ export function App() {
     });
 
     void api.ready().then((readyMeta) => {
-      void refreshAll(true);
+      void refreshAll();
+      void api.fs
+        .watch(
+          "/sys/node",
+          () => {
+            void refreshNodeStatus();
+          },
+          { signal: watchAbort.signal },
+        )
+        .catch(() => {});
+      void api.fs
+        .watch(
+          "/sys/devices",
+          () => {
+            void refreshNodeStatus();
+          },
+          { signal: watchAbort.signal },
+        )
+        .catch(() => {});
+      void api.fs
+        .watch(
+          "/sys/storage",
+          () => {
+            if (section() === "storage") {
+              void refreshStorageOverview();
+            }
+          },
+          { signal: watchAbort.signal },
+        )
+        .catch(() => {});
       const personalHex = (readyMeta?.personalSpaceHex ?? api.info().personalSpaceHex ?? "").trim();
       if (personalHex) {
         void api.fs
           .watch(
             `/spaces/${personalHex}/.meta`,
             () => {
-              void refreshAll(false);
+              void refreshSelfProfile();
             },
             { recursive: true, signal: watchAbort.signal },
           )
@@ -731,10 +802,10 @@ export function App() {
                   onClick={() => {
                     setSection(item.id);
                     if (item.id === "devices") {
-                      void refreshNodeStatus(true);
+                      void refreshNodeStatus();
                     } else if (item.id === "network") {
                       void refreshPreferences();
-                      void refreshNodeStatus(false);
+                      void refreshNodeStatus();
                     } else if (item.id === "permissions") {
                       void refreshPermissions();
                     } else if (item.id === "storage") {
@@ -2021,7 +2092,7 @@ export function App() {
                   locale={locale()}
                   network={s().network}
                   nodeStatus={nodeStatus()}
-                  onRefresh={() => refreshNodeStatus(false)}
+                  onRefresh={() => refreshNodeStatus()}
                   onSave={saveNetworkPrefs}
                 />
               )}

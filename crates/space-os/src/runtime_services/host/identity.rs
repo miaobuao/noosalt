@@ -23,7 +23,8 @@ use super::tokio_rt;
 use super::{
     ENROLLEE_PAIRING_FAST_ATTEMPTS, ENROLLEE_PAIRING_FAST_POLL_MS,
     ENROLLEE_PAIRING_MAX_POLL_ATTEMPTS, ENROLLEE_PAIRING_SLOW_POLL_MS, get_node,
-    has_recorded_subject, mark_recorded_subject, nodes_map, parse_id_hex, rand_32, run_on_runtime,
+    has_recorded_subject, mark_recorded_subject, nodes_map, notify_node_sys_topic, parse_id_hex,
+    rand_32, run_on_runtime,
 };
 use crate::runtime_services::accounts::{
     ensure_no_duplicate_user, now_epoch_ms, record_bound_identity,
@@ -32,6 +33,7 @@ use crate::runtime_services::error::ClientError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::error::ClientErrorCode;
 use crate::runtime_services::model::*;
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_for_containment(path: &Path) -> Result<PathBuf, ClientError> {
@@ -222,6 +224,7 @@ pub async fn export_recovery_card(
             .mark_recovery_backup_exported(exported_at_ms)
             .await
             .map_err(|e| ClientError::from_fabric("record recovery backup export", &e))?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Node);
         Ok(exported)
     })
     .await
@@ -526,6 +529,7 @@ pub async fn request_management_handover(
             .request_management_handover()
             .await
             .map_err(|e| ClientError::from_fabric("request management handover", &e))?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Devices);
         Ok(ManagementActionResult {
             control_hex: hex::encode(blake3::hash(&rec.to_canonical_bytes()).as_bytes()),
         })
@@ -544,6 +548,8 @@ pub async fn retire_device(
             .retire_device(device)
             .await
             .map_err(|e| ClientError::from_fabric("retire device", &e))?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Devices);
+        notify_node_sys_topic(node_id, SysWatchTopic::Spaces);
         Ok(ManagementActionResult {
             control_hex: hex::encode(blake3::hash(&rec.to_canonical_bytes()).as_bytes()),
         })
@@ -560,6 +566,7 @@ pub async fn create_pairing_offer(node_id: u64) -> Result<PairingOfferInfo, Clie
             .create_pairing_offer()
             .await
             .map_err(|e| ClientError::from_fabric("create pairing offer", &e))?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Devices);
         Ok(PairingOfferInfo {
             ceremony_hex: hex::encode(bundle.offer.ceremony.as_bytes()),
             bundle_hex: bundle.to_hex(),
@@ -760,6 +767,8 @@ pub async fn approve_pairing(
             .approve_pairing(ceremony)
             .await
             .map_err(|e| ClientError::from_fabric("approve pairing", &e))?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Devices);
+        notify_node_sys_topic(node_id, SysWatchTopic::Spaces);
         Ok(map_approver_pairing(p))
     })
     .await
@@ -776,6 +785,7 @@ pub async fn reject_pairing(
             .reject_pairing(ceremony)
             .await
             .map_err(|e| ClientError::from_fabric("reject pairing", &e))?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Devices);
         Ok(map_approver_pairing(p))
     })
     .await
@@ -788,7 +798,9 @@ pub async fn dismiss_pairing(node_id: u64, ceremony_hex: String) -> Result<(), C
         fabric
             .dismiss_pairing(ceremony)
             .await
-            .map_err(|e| ClientError::from_fabric("dismiss pairing", &e))
+            .map_err(|e| ClientError::from_fabric("dismiss pairing", &e))?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Devices);
+        Ok(())
     })
     .await
 }

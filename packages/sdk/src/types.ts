@@ -506,14 +506,42 @@ export type CompositorEvent =
       crashLoopTripped: boolean;
     };
 
+export type DomainSyncPhase =
+  | "idle"
+  | "waitingPeer"
+  | "waitingHost"
+  | "connecting"
+  | "syncingMetadata"
+  | "syncingBodies";
+
+export interface DomainSyncProgress {
+  domainHex: string;
+  phase: DomainSyncPhase;
+  metaDone: number;
+  metaTotal: number;
+  filesDone: number;
+  filesTotal: number;
+  bytesDone: number;
+  bytesTotal: number;
+}
+
+export type SysSpaceSyncState = "synced" | "syncing" | "offline" | "idle";
+
+export type SysConnectivityState = "reachable" | "relay" | "known" | "unknown" | "offline";
+
 export interface SpaceStatusSummary {
   spaceHex: string;
+  domainHex?: string;
+  rootResourceHex?: string;
+  ownerHex?: string;
   name: string;
   role: MemberRole;
   canWrite: boolean;
   isPersonal: boolean;
+  cryptoReady?: boolean;
   memberCount: number;
-  syncState: "synced" | "syncing" | "offline" | "idle";
+  syncState: SysSpaceSyncState;
+  syncProgress?: DomainSyncProgress | null;
 }
 
 export type HostSecurityAction =
@@ -616,9 +644,12 @@ export interface HostNodeStatus {
   localAccountCount: number;
   online: boolean;
   syncing: boolean;
-  connectivityState?: "offline" | "reachable" | "known" | "unknown";
+  connectivityState?: SysConnectivityState;
+  relayConnected?: boolean;
+  relayUrls?: string[];
   connectedPeers?: number;
   knownPeers?: number;
+  syncProgress?: DomainSyncProgress[];
   dataDir: string;
   deviceHex: string | null;
   endpointHex: string | null;
@@ -630,6 +661,77 @@ export interface HostNodeStatus {
   recoveryBackupExportedAtMs?: number | null;
   canAssistOfflineSync?: boolean;
   storagePersistence?: HostStoragePersistence;
+}
+
+export interface DevMountsDoc {
+  schemaVersion: number;
+  mounts: Array<{
+    mountPoint: string;
+    writable?: boolean;
+    readonly?: boolean;
+    source: string;
+  }>;
+}
+
+export interface SysSpaceEntry {
+  spaceHex: string;
+  domainHex: string;
+  rootResourceHex: string;
+  ownerHex: string;
+  role: MemberRole | null;
+  canWrite: boolean;
+  isPersonal: boolean;
+  cryptoReady: boolean;
+  memberCount: number;
+  syncState: SysSpaceSyncState;
+  syncProgress?: DomainSyncProgress | null;
+}
+
+export interface SysSpacesDoc {
+  schemaVersion: number;
+  spaces: SysSpaceEntry[];
+}
+
+export interface SysNodeDoc {
+  schemaVersion: number;
+  accountLabel: string | null;
+  localAccountCount: number;
+  userHex: string | null;
+  deviceHex: string | null;
+  endpointHex: string;
+  dataDir: string;
+  online: boolean;
+  syncing: boolean;
+  connectivityState: SysConnectivityState;
+  relayConnected: boolean;
+  relayUrls: string[];
+  connectedPeers: number;
+  knownPeers: number;
+  addrs: string[];
+  syncProgress: DomainSyncProgress[];
+  keySecurityTier: HostKeySecurityTier;
+  hasSealedRoot: boolean;
+  recoveryBackupExportedAtMs: number | null;
+  canAssistOfflineSync: boolean;
+}
+
+export interface SysDeviceItem extends HostDeviceSummary {
+  endpointHex: string;
+}
+
+export interface SysDevicesDoc {
+  schemaVersion: number;
+  pendingPairingsCount: number;
+  devices: SysDeviceItem[];
+}
+
+export interface SysStorageDoc extends HostStorageOverview {
+  schemaVersion: number;
+}
+
+export interface SysPackagesDoc {
+  schemaVersion: number;
+  packages: PackageSummary[];
 }
 
 export type HostStorageItemCategory = "file" | "app_data";
@@ -767,7 +869,7 @@ export interface AppEnv {
   memberCount?: number;
   userHex?: string | null;
   activeSpace?: AvailableSpaceSummary | null;
-  availableSpaces?: AvailableSpaceSummary[];
+  storagePersistence?: HostStoragePersistence;
 }
 
 export interface HttpRequest {
@@ -1811,10 +1913,6 @@ export interface SpaceKernelApi {
       opts?: ({ spaceHex?: string } & CallOptions),
     ) => Promise<void>;
     getPreferences: (opts?: CallOptions) => Promise<HostPreferencesState>;
-    getNodeStatus: (
-      opts?: { refreshDevices?: boolean } & CallOptions,
-    ) => Promise<HostNodeStatus>;
-    getStorageOverview: (opts?: CallOptions) => Promise<HostStorageOverview>;
     setStorageQuota: (
       quotaBytes: number | null,
       opts?: CallOptions,

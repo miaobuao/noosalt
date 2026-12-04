@@ -5,7 +5,6 @@ import {
   type AccountsWorkspace,
   type ClientPreferences,
   type CommittedOpenInfo,
-  type DomainSyncProgressInfo,
   type HostAssetInfo,
   type HostBridge,
   HostClientError,
@@ -14,7 +13,6 @@ import {
   type NativeCommittedOpenResult,
   type NativeSpawnedSurface,
   type NativeUiRpcRequest,
-  type NodeStatus,
   type OpenTargetInfo,
   type ServiceBusDirective,
   type SpaceInfo,
@@ -57,7 +55,6 @@ export interface HostStageProps {
   appEnv: Record<string, unknown>;
   preferences: ClientPreferences;
   spaces: SpaceInfo[];
-  nodeStatus: NodeStatus | null;
   onUpdatePreferences: (next: ClientPreferences) => Promise<ClientPreferences>;
   onSpacesDirty: () => Promise<SpaceInfo[]>;
   onFlushPendingJoinProfiles?: () => Promise<void>;
@@ -167,7 +164,6 @@ export function HostStage(props: HostStageProps) {
 
   let workbenchPid: number | null = null;
   let wmSeq = 0;
-  let packagesChangeSeq = 0;
   let disposed = false;
   let sdkJsText = "";
   let uiKitCssText: string | null = null;
@@ -272,7 +268,6 @@ export function HostStage(props: HostStageProps) {
     };
     const canReadSpaces = proc.capabilities.includes("srv:connect:kernel.spaces.read@1");
     if (!canReadSpaces) {
-      env.availableSpaces = [];
       env.activeSpace = null;
     }
     const canReadAssets =
@@ -950,67 +945,6 @@ export function HostStage(props: HostStageProps) {
     pushSeatFocusChanged();
   }
 
-  async function broadcastSpacesChanged(): Promise<void> {
-    const latestSpaces = await props.onSpacesDirty();
-    let progressByDomain = new Map<string, DomainSyncProgressInfo>();
-    try {
-      const progress = (
-        await props.bridge.invoke<DomainSyncProgressInfo[]>("list_domain_sync_progress", {
-          nodeId: props.nodeId,
-        })
-      ).result;
-      progressByDomain = new Map(progress.map((p) => [p.domainHex.toLowerCase(), p]));
-    } catch {
-      progressByDomain = new Map();
-    }
-    const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
-    const nodeReachable =
-      !browserOffline &&
-      ((props.nodeStatus?.connectedPeers ?? 0) > 0 || (props.nodeStatus?.addrs.length ?? 0) > 0);
-    const wireSpaces = latestSpaces.map((s) => {
-      const prog = progressByDomain.get(s.domainHex.toLowerCase());
-      let syncState: "synced" | "syncing" | "offline" | "idle" = "idle";
-      if (!nodeReachable) {
-        syncState = "offline";
-      } else if (
-        prog &&
-        (prog.phase === "syncingMetadata" ||
-          prog.phase === "syncingBodies" ||
-          prog.phase === "connecting")
-      ) {
-        syncState = "syncing";
-      } else if (prog && (prog.phase === "waitingPeer" || prog.phase === "waitingHost")) {
-        syncState = "offline";
-      } else if (
-        (props.nodeStatus?.connectedPeers ?? 0) > 0 ||
-        (s.isPersonal && s.memberCount <= 1)
-      ) {
-        syncState = "synced";
-      }
-      return {
-        spaceHex: s.spaceHex,
-        name: s.name,
-        role: s.role ?? "Viewer",
-        canWrite: s.role === "Owner" || s.role === "Manager" || s.role === "Editor",
-        isPersonal: s.isPersonal,
-        memberCount: s.memberCount,
-        syncState,
-      };
-    });
-    for (const surface of surfacesByPid.values()) {
-      if (surface.process.capabilities.includes("srv:connect:kernel.spaces.read@1")) {
-        pushEventToPid(surface.pid, "spaces-changed", { spaces: wireSpaces });
-      }
-    }
-  }
-
-  function broadcastPackagesChanged(): void {
-    packagesChangeSeq += 1;
-    for (const pid of surfacesByPid.keys()) {
-      pushEventToPid(pid, "packages-changed", { seq: packagesChangeSeq });
-    }
-  }
-
   function makeRpcContext(): RpcHostContext {
     return {
       bridge: props.bridge,
@@ -1025,7 +959,6 @@ export function HostStage(props: HostStageProps) {
       getEffectiveUiScale: () => props.effectiveUiScale,
       updatePreferences: props.onUpdatePreferences,
       getSpaces: () => props.spaces,
-      getNodeStatus: () => props.nodeStatus,
       getProcessSummary: (pid) => getAnyProcessSummary(pid),
       buildSessionMetaForPid: (pid) => {
         const s = surfacesByPid.get(pid);
@@ -1035,8 +968,7 @@ export function HostStage(props: HostStageProps) {
         return null;
       },
       pushEventToPid,
-      broadcastSpacesChanged,
-      broadcastPackagesChanged,
+      onSpacesDirty: props.onSpacesDirty,
       onProcessMountsUpdated: (pid, mounts, capabilities, httpRevoked) => {
         const surface = surfacesByPid.get(pid);
         if (surface) {
@@ -1790,7 +1722,7 @@ export function HostStage(props: HostStageProps) {
       }
     }
     if (spacesNeedRefresh) {
-      void broadcastSpacesChanged();
+      void props.onSpacesDirty();
     } else if (pendingJoinNeedsFlush && hasPendingJoinProfiles(activeAccountId)) {
       void props.onFlushPendingJoinProfiles?.();
     }
@@ -1979,13 +1911,6 @@ export function HostStage(props: HostStageProps) {
     };
     window.addEventListener("beforeunload", onBeforeUnload);
 
-    const onConnectivityChange = () => {
-      if (disposed) return;
-      void broadcastSpacesChanged();
-    };
-    window.addEventListener("online", onConnectivityChange);
-    window.addEventListener("offline", onConnectivityChange);
-
     // Periodic nested-iframe container integrity sweep (500ms Web / 150ms Native).
     const sweepIntervalMs = props.bridge.kind === "tauri" ? 150 : 500;
     const containerSweepTimer = window.setInterval(() => {
@@ -2107,8 +2032,6 @@ export function HostStage(props: HostStageProps) {
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("beforeunload", onBeforeUnload);
-      window.removeEventListener("online", onConnectivityChange);
-      window.removeEventListener("offline", onConnectivityChange);
       unlistenNativeUiRpc?.();
       unsubEvents?.();
       webShell.disposeAll();
