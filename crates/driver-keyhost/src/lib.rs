@@ -92,6 +92,21 @@ pub(crate) fn random_staging_suffix() -> Result<String, HalError> {
     Ok(hex::encode(raw))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn run_blocking_key_io<T, F>(f: F) -> Result<T, HalError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HalError> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle
+            .spawn_blocking(f)
+            .await
+            .map_err(|e| HalError::Key(format!("blocking keyhost task failed: {e}")))?,
+        Err(_) => f(),
+    }
+}
+
 /// Ephemeral in-memory software key port (explicitly selected for ephemeral sessions/tests;
 /// never used as a silent fallback for OS keychain failures).
 pub struct MemoryKeyPort {
@@ -186,8 +201,10 @@ pub fn open_native_key_port(
             }
             #[cfg(windows)]
             {
-                let _ = installation_id;
-                Ok(Arc::new(WindowsDpapiKeyPort::open(data_dir)?))
+                Ok(Arc::new(WindowsDpapiKeyPort::open(
+                    data_dir,
+                    installation_id,
+                )?))
             }
             #[cfg(not(any(
                 target_os = "android",

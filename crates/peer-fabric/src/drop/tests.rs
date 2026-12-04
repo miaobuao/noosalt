@@ -205,3 +205,213 @@ async fn live_seq_gap_recovery_does_not_deadlock_on_drop_recv_gate() {
         h.abort();
     }
 }
+
+#[test]
+fn push_to_subscribers_evicts_lagged_subscriber_across_all_subscribed_buckets() {
+    use std::collections::BTreeSet;
+    use tokio::sync::mpsc;
+
+    use crate::drop::custodian::CustodianState;
+    use crate::drop::{DropBucketId, DropStreamFrame};
+
+    let mut custodian = CustodianState::default();
+    let b1 = DropBucketId::from_bytes([0x11; 32]);
+    let b2 = DropBucketId::from_bytes([0x22; 32]);
+    let b3 = DropBucketId::from_bytes([0x33; 32]);
+    let buckets: BTreeSet<DropBucketId> = [b1, b2, b3].into_iter().collect();
+
+    let (tx, _rx) = mpsc::channel(1);
+    let _sub_id = custodian.register_subscriber(&buckets, tx);
+    assert_eq!(custodian.subscribers.len(), 3);
+
+    // Fill the 1-slot channel on `b1`, then push one more frame to trigger `Full`.
+    custodian.push_to_subscribers(b1, DropStreamFrame::Unauthorized);
+    assert_eq!(custodian.subscribers.len(), 3);
+    custodian.push_to_subscribers(b1, DropStreamFrame::Unauthorized);
+
+    // Lagged subscriber MUST be unregistered across ALL subscribed buckets (`b1`, `b2`, `b3`).
+    assert!(
+        custodian.subscribers.is_empty(),
+        "lagged subscriber must be pruned from all buckets, remaining: {:?}",
+        custodian.subscribers.keys().collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn sync_obligation_quorum_requires_r_distinct_peers_and_deletes_satisfied_row() {
+    use std::num::{NonZeroU8, NonZeroU32};
+    use std::sync::Arc;
+
+    use node_substrate::hal::{EnvPort, KeyPort, RawStorePort};
+    use node_substrate::mem_hal::{
+        DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
+    };
+    use node_substrate::{
+        AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DeviceIdentity,
+        DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, GrantableRole,
+        InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PhaseSecret, RecordPayloadV1,
+        TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
+        derive_phase_secret_commit,
+    };
+
+    use crate::engine::{FabricBucket, FabricNode};
+    use crate::facade::FabricDataPlane;
+    use crate::wire::{PeerCaps, ProtocolFlags, StorageClass};
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(0x55, 1_700_000_000_000));
+
+    let make_peer = |u_seed: [u8; 32], d_seed: [u8; 32], ep_seed: [u8; 32], k_seed: [u8; 32]| {
+        let hub = hub.clone();
+        let env = Arc::clone(&env);
+        async move {
+            let user = UserIdentity::from_seed(u_seed);
+            let dev = DeviceIdentity::from_seed(user.user_id(), d_seed);
+            let ep = EndpointId::from_bytes(ep_seed);
+            let store = Arc::new(InMemoryRawStore::new());
+            let node = LocalNode::boot_from_store(
+                dev.clone(),
+                hub.register_endpoint(ep),
+                Arc::clone(&store) as Arc<dyn RawStorePort>,
+                Arc::new(InMemoryKey::from_seed(k_seed)) as Arc<dyn KeyPort>,
+                Arc::clone(&env) as Arc<dyn EnvPort>,
+            )
+            .await
+            .expect("boot");
+            let uc = UserControlRecordV1::sign_genesis(
+                &user,
+                UserControlOp::AuthorizeDevice {
+                    device: dev.device_id(),
+                    hpke_pubkey: dev.hpke_public_key(),
+                },
+            );
+            node.apply_user_control(uc).await.expect("uc");
+            let fab = FabricNode::boot(
+                Arc::clone(&node),
+                PeerCaps::new(
+                    StorageClass::Durable,
+                    NonZeroU32::new(256 * 1024).expect("nz"),
+                    ProtocolFlags::V1,
+                ),
+            )
+            .await
+            .expect("fab");
+            let tasks = fab.spawn_handlers();
+            (user, dev, ep, store, node, fab, tasks)
+        }
+    };
+
+    let (alice_u, alice_d, _alice_ep, _a_store, alice_node, alice_fab, alice_tasks) =
+        make_peer([1; 32], [11; 32], [21; 32], [31; 32]).await;
+    let (bob_u, _bob_d, bob_ep, _b_store, bob_node, _bob_fab, bob_tasks) =
+        make_peer([2; 32], [12; 32], [22; 32], [32; 32]).await;
+    let (carol_u, _carol_d, carol_ep, _c_store, carol_node, _carol_fab, carol_tasks) =
+        make_peer([3; 32], [13; 32], [23; 32], [33; 32]).await;
+
+    for (u, src) in [
+        (alice_u.user_id(), &alice_node),
+        (bob_u.user_id(), &bob_node),
+        (carol_u.user_id(), &carol_node),
+    ] {
+        for uc in src.user_control_records(u).expect("ucs") {
+            for dst in [&alice_node, &bob_node, &carol_node] {
+                dst.apply_user_control(uc.clone()).await.expect("apply uc");
+            }
+        }
+    }
+
+    let dom = AccessDomainId::from_bytes([0x66; 32]);
+    let sec = PhaseSecret::from_bytes([0x67; 32]);
+    let gen_dc = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
+        },
+        std::collections::BTreeMap::from([
+            (bob_u.user_id(), GrantableRole::Editor),
+            (carol_u.user_id(), GrantableRole::Editor),
+        ]),
+        derive_phase_secret_commit(dom, &sec),
+        None,
+        &alice_d,
+    );
+    let head = gen_dc.control_id();
+    for dst in [&alice_node, &bob_node, &carol_node] {
+        let _ = dst.apply_domain_control(gen_dc.clone()).await.expect("dc");
+        dst.register_phase_secret(dom, head, sec.clone())
+            .await
+            .expect("sec");
+    }
+
+    // Require R = 2 distinct durable peers before an obligation clears!
+    alice_fab.set_required_sync_replicas(NonZeroU8::new(2).expect("nz2"));
+    let payload = RecordPayloadV1::Inline(InlinePayload::from_slice(b"quorum-two").expect("in"));
+    let (_, rid) = alice_fab
+        .create_object(
+            dom,
+            ObjectGenesisV1 {
+                type_id: TypeId::new("core.note@1").expect("t"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                dag_policy: DagPolicy::mergeable(8).expect("dag"),
+                flags: ObjectFlags::NONE,
+                creator_user: alice_u.user_id(),
+                creation_nonce: [0x68; 32],
+                initial_content_root: Some(payload.content_root()),
+            },
+            Some(payload),
+            BoundedCanonicalSet::empty(),
+        )
+        .await
+        .expect("create");
+
+    // Syncing ONLY with Bob (1 replica) must leave obligation pending!
+    alice_fab
+        .sync_with_peer(bob_ep, dom)
+        .await
+        .expect("sync bob");
+    let prog_after_1 = alice_fab.sync_progress(dom).await.expect("prog1");
+    assert_eq!(prog_after_1.meta.completed, 0);
+    assert_eq!(prog_after_1.meta.remaining, 1);
+    assert!(
+        alice_node
+            .fabric_kv()
+            .get(FabricBucket::Obligations as u8, rid.as_bytes())
+            .await
+            .expect("kv get")
+            .is_some(),
+        "obligation row must stay persisted after only 1/2 replicas acked"
+    );
+
+    // Syncing with Bob AGAIN must NOT double-count Bob!
+    alice_fab
+        .sync_with_peer(bob_ep, dom)
+        .await
+        .expect("sync bob 2");
+    let prog_after_1_dup = alice_fab.sync_progress(dom).await.expect("prog1 dup");
+    assert_eq!(prog_after_1_dup.meta.completed, 0);
+    assert_eq!(prog_after_1_dup.meta.remaining, 1);
+
+    // Syncing with Carol (2nd distinct peer) satisfies quorum R=2, DELETES the durable KV row,
+    // and updates O(1) `sync_progress` cleanly!
+    alice_fab
+        .sync_with_peer(carol_ep, dom)
+        .await
+        .expect("sync carol");
+    let prog_after_2 = alice_fab.sync_progress(dom).await.expect("prog2");
+    assert_eq!(prog_after_2.meta.completed, 1);
+    assert_eq!(prog_after_2.meta.remaining, 0);
+    assert!(
+        alice_node
+            .fabric_kv()
+            .get(FabricBucket::Obligations as u8, rid.as_bytes())
+            .await
+            .expect("kv get 2")
+            .is_none(),
+        "satisfied obligation row MUST be deleted from FabricBucket::Obligations"
+    );
+
+    for t in alice_tasks.into_iter().chain(bob_tasks).chain(carol_tasks) {
+        t.abort();
+    }
+}

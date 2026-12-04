@@ -21,7 +21,8 @@ pub mod volunteer_directory;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -94,6 +95,10 @@ const MESH_CHANNEL_CAPACITY: usize = 2048;
 /// Per-topic queued `MeshEvent::Message` budget in the shared mesh channel so one high-volume
 /// Space cannot monopolize the queue and starve hundreds of other online Spaces.
 const MAX_QUEUED_EVENTS_PER_TOPIC: usize = 64;
+/// Hard upper bound on peer address entries retained inside in-memory address lookup.
+const MAX_MEMORY_LOOKUP_PEERS: usize = 4_096;
+/// Maximum duration to wait on `watch_addr()` for a replacement home relay before retiring.
+const RELAY_VERIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Zeroized-on-drop, redacted-in-Debug 32-byte iroh endpoint secret key seed.
 #[derive(Clone)]
@@ -325,6 +330,62 @@ enum DriverState {
     Closed,
 }
 
+#[derive(Default)]
+struct MemoryLookupLru {
+    tick: u64,
+    by_peer: BTreeMap<iroh::EndpointId, u64>,
+    by_tick: BTreeMap<(u64, iroh::EndpointId), ()>,
+}
+
+/// Bounded O(log N) LRU wrapper around `iroh::address_lookup::memory::MemoryLookup` preventing
+/// unbounded memory growth from peer address hints and LAN beacons.
+#[derive(Clone)]
+pub(crate) struct BoundedMemoryLookup {
+    inner: MemoryLookup,
+    lru: Arc<Mutex<MemoryLookupLru>>,
+    max_entries: usize,
+}
+
+impl BoundedMemoryLookup {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            inner: MemoryLookup::new(),
+            lru: Arc::new(Mutex::new(MemoryLookupLru::default())),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn inner_lookup(&self) -> MemoryLookup {
+        self.inner.clone()
+    }
+
+    pub(crate) fn add_endpoint_info(&self, addr: EndpointAddr) {
+        let peer_id = addr.id;
+        let mut evicted: Vec<iroh::EndpointId> = Vec::new();
+        if let Ok(mut guard) = self.lru.lock() {
+            if let Some(old_tick) = guard.by_peer.remove(&peer_id) {
+                guard.by_tick.remove(&(old_tick, peer_id));
+            }
+            while guard.by_peer.len() >= self.max_entries {
+                let Some((&(oldest_tick, oldest_peer), ())) = guard.by_tick.iter().next() else {
+                    break;
+                };
+                guard.by_tick.remove(&(oldest_tick, oldest_peer));
+                guard.by_peer.remove(&oldest_peer);
+                evicted.push(oldest_peer);
+            }
+            guard.tick = guard.tick.saturating_add(1);
+            let tick = guard.tick;
+            guard.by_peer.insert(peer_id, tick);
+            guard.by_tick.insert((tick, peer_id), ());
+        }
+        for old_peer in evicted {
+            let _ = self.inner.remove_endpoint_info(old_peer);
+        }
+        self.inner.add_endpoint_info(addr);
+    }
+}
+
 /// Real `iroh` + `iroh-gossip` peripheral driver implementing [`RawNetPort`].
 pub struct IrohNetDriver {
     endpoint: Endpoint,
@@ -332,7 +393,7 @@ pub struct IrohNetDriver {
     relay_enabled: bool,
     official_infrastructure_enabled: bool,
     active_relays: AsyncMutex<BTreeSet<RelayUrl>>,
-    memory_lookup: MemoryLookup,
+    memory_lookup: BoundedMemoryLookup,
     gossip: Gossip,
     state: Arc<Mutex<DriverState>>,
     topic_gate: AsyncMutex<()>,
@@ -443,9 +504,9 @@ impl IrohNetDriver {
             .await
             .map_err(|e| HalError::Net(format!("iroh endpoint bind: {e}")))?;
 
-        let memory_lookup = MemoryLookup::new();
+        let memory_lookup = BoundedMemoryLookup::new(MAX_MEMORY_LOOKUP_PEERS);
         if let Ok(lookup) = endpoint.address_lookup().as_ref() {
-            lookup.add(memory_lookup.clone());
+            lookup.add(memory_lookup.inner_lookup());
         }
 
         let gossip = Gossip::builder()
@@ -518,21 +579,26 @@ impl IrohNetDriver {
     }
 
     /// Hot-reconciles active relays on a running endpoint using add-then-verify-then-remove:
-    /// inserts newly desired relays first, verifies reachability before retiring the currently
-    /// active home relay, and retains the active home relay as fallback if no new relay connects.
+    /// inserts newly desired relays first, waits via event-driven `watch_addr()` for reachability
+    /// before retiring the currently active home relay, and retains the active home relay as
+    /// fallback if no replacement relay connects. Passing an empty `desired` slice explicitly
+    /// clears all active relays (supporting direct-only / relay-disabled transitions).
     pub async fn reconcile_relays(
         &self,
         desired: &[RelayUrl],
     ) -> Result<RelayReconcileReport, HalError> {
+        let desired_set: BTreeSet<RelayUrl> = desired.iter().cloned().collect();
         if !self.relay_enabled {
+            if desired_set.is_empty() {
+                return Ok(RelayReconcileReport {
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    retained_fallback: Vec::new(),
+                    active: Vec::new(),
+                });
+            }
             return Err(HalError::Net(
                 "cannot reconcile relays while relay transport is disabled".into(),
-            ));
-        }
-        let desired_set: BTreeSet<RelayUrl> = desired.iter().cloned().collect();
-        if desired_set.is_empty() {
-            return Err(HalError::Net(
-                "refusing to remove all relays from a relay-enabled endpoint".into(),
             ));
         }
 
@@ -554,24 +620,32 @@ impl IrohNetDriver {
             .collect();
 
         let current_home: BTreeSet<RelayUrl> = self.endpoint.addr().relay_urls().cloned().collect();
-        let home_is_retiring =
-            !current_home.is_empty() && current_home.iter().all(|u| !desired_set.contains(u));
+        let home_is_retiring = !desired_set.is_empty()
+            && !current_home.is_empty()
+            && current_home.iter().all(|u| !desired_set.contains(u));
 
-        let mut can_drop_home = !home_is_retiring;
-        if home_is_retiring {
-            for _ in 0..10 {
-                if self
-                    .endpoint
-                    .addr()
-                    .relay_urls()
-                    .any(|u| desired_set.contains(u))
-                {
-                    can_drop_home = true;
-                    break;
+        let can_drop_home = if home_is_retiring {
+            let mut watcher = self.endpoint.watch_addr();
+            if watcher.get().relay_urls().any(|u| desired_set.contains(u)) {
+                true
+            } else {
+                let mut addr_stream = watcher.stream();
+                let verify_fut = async {
+                    while let Some(addr) = addr_stream.next().await {
+                        if addr.relay_urls().any(|u| desired_set.contains(u)) {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                tokio::select! {
+                    reached = verify_fut => reached,
+                    () = n0_future::time::sleep(RELAY_VERIFY_TIMEOUT) => false,
                 }
-                n0_future::time::sleep(Duration::from_millis(150)).await;
             }
-        }
+        } else {
+            true
+        };
 
         let mut removed = Vec::new();
         let mut retained_fallback = Vec::new();
@@ -1184,20 +1258,22 @@ impl Drop for InboundConnGuard {
     }
 }
 
+fn addr_snapshot(addr: &EndpointAddr) -> (BTreeSet<SocketAddr>, BTreeSet<String>) {
+    let ips = addr.ip_addrs().copied().collect();
+    let relays = addr.relay_urls().map(ToString::to_string).collect();
+    (ips, relays)
+}
+
 async fn run_addr_watch_loop(endpoint: Endpoint, state: Arc<Mutex<DriverState>>) {
     let mut watcher = endpoint.watch_addr();
-    let mut last_relays: BTreeSet<String> = watcher
-        .get()
-        .relay_urls()
-        .map(ToString::to_string)
-        .collect();
+    let mut last_snapshot = addr_snapshot(&watcher.get());
     let mut stream = watcher.stream();
     while let Some(addr) = stream.next().await {
-        let next_relays: BTreeSet<String> = addr.relay_urls().map(ToString::to_string).collect();
-        if next_relays == last_relays {
+        let next_snapshot = addr_snapshot(&addr);
+        if next_snapshot == last_snapshot {
             continue;
         }
-        last_relays = next_relays;
+        last_snapshot = next_snapshot;
         let Ok(guard) = state.lock() else {
             break;
         };
@@ -1885,16 +1961,39 @@ mod tests {
         let drv = IrohNetDriver::bind(cfg).await.expect("bind");
         assert!(!drv.official_infrastructure_enabled());
 
-        assert!(drv.reconcile_relays(&[]).await.is_err());
-
         let report = drv
             .reconcile_relays(std::slice::from_ref(&next_url))
             .await
             .expect("reconcile");
         assert_eq!(report.added, vec![next_url.clone()]);
         assert_eq!(report.removed, vec![initial_url]);
-        assert_eq!(report.active, vec![next_url]);
+        assert_eq!(report.active, vec![next_url.clone()]);
+
+        let cleared = drv
+            .reconcile_relays(&[])
+            .await
+            .expect("reconcile empty clears relays");
+        assert!(cleared.added.is_empty());
+        assert_eq!(cleared.removed, vec![next_url]);
+        assert!(cleared.retained_fallback.is_empty());
+        assert!(cleared.active.is_empty());
 
         drv.close().await;
+    }
+
+    #[test]
+    fn bounded_memory_lookup_evicts_least_recently_used_entries() {
+        let lookup = BoundedMemoryLookup::new(2);
+        let k1 = SecretKey::from_bytes(&[1u8; 32]).public();
+        let k2 = SecretKey::from_bytes(&[2u8; 32]).public();
+        let k3 = SecretKey::from_bytes(&[3u8; 32]).public();
+        lookup.add_endpoint_info(EndpointAddr::new(k1));
+        lookup.add_endpoint_info(EndpointAddr::new(k2));
+        // Refresh k1 so k2 becomes the least recently used entry.
+        lookup.add_endpoint_info(EndpointAddr::new(k1));
+        lookup.add_endpoint_info(EndpointAddr::new(k3));
+        assert!(lookup.inner_lookup().get_endpoint_info(k1).is_some());
+        assert!(lookup.inner_lookup().get_endpoint_info(k2).is_none());
+        assert!(lookup.inner_lookup().get_endpoint_info(k3).is_some());
     }
 }

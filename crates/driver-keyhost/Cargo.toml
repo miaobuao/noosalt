@@ -17,9 +17,11 @@ rustix.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt", "sync"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service.workspace = true
-tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 core-foundation.workspace = true

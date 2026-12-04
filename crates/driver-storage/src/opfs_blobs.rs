@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use js_sys::{Array, ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
@@ -21,7 +22,13 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 const OPFS_ROOT_DIR: &str = "spacekernel-blobs";
+const OPFS_STAGING_DIR: &str = ".staging";
 const MAX_NS_SEGMENT_LEN: usize = 240;
+static OPFS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_staging_temp_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".tmp.")
+}
 
 fn js_error_name(err: &JsValue) -> Option<String> {
     Reflect::get(err, &JsValue::from_str("name"))
@@ -296,6 +303,7 @@ async fn write_file_handle(
     name: &str,
     fh: &JsValue,
     bytes: &[u8],
+    verify_sync_readback: bool,
 ) -> Result<(), HalError> {
     let data = Uint8Array::from(bytes);
     if has_method(fh, "createSyncAccessHandle") {
@@ -319,6 +327,36 @@ async fn write_file_handle(
                 }
             }
             call_sync_method(&sah, "flush", &[]).map_err(|e| map_opfs_err("OPFS sync flush", e))?;
+            if verify_sync_readback {
+                let actual_size = call_sync_method(&sah, "getSize", &[])
+                    .map_err(|e| map_opfs_err("OPFS sync getSize", e))?;
+                if js_size_to_u64(&actual_size)? != bytes.len() as u64 {
+                    return Err(HalError::Corrupt(
+                        "OPFS sync write size verification mismatch".into(),
+                    ));
+                }
+                if !bytes.is_empty() {
+                    let len_u32 = u32::try_from(bytes.len())
+                        .map_err(|_| HalError::Store("OPFS blob exceeds u32 length".into()))?;
+                    let verify_buf = Uint8Array::new_with_length(len_u32);
+                    let at_opts = Object::new();
+                    Reflect::set(&at_opts, &JsValue::from_str("at"), &JsValue::from_f64(0.0))
+                        .map_err(|_| HalError::Store("OPFS sync read options failed".into()))?;
+                    let read_val = call_sync_method(
+                        &sah,
+                        "read",
+                        &[verify_buf.clone().into(), at_opts.into()],
+                    )
+                    .map_err(|e| map_opfs_err("OPFS sync readback", e))?;
+                    if js_size_to_u64(&read_val)? != bytes.len() as u64
+                        || verify_buf.to_vec().as_slice() != bytes
+                    {
+                        return Err(HalError::Corrupt(
+                            "OPFS sync write readback verification mismatch".into(),
+                        ));
+                    }
+                }
+            }
             Ok(())
         })();
         #[expect(
@@ -356,8 +394,20 @@ async fn write_file_handle(
     ))
 }
 
+async fn sweep_staging_dir(staging_dir: &JsValue) {
+    let Ok(entries) = list_dir_entries(staging_dir).await else {
+        return;
+    };
+    for (name, _) in entries {
+        if is_staging_temp_name(&name) {
+            remove_entry_best_effort(staging_dir, &name, false).await;
+        }
+    }
+}
+
 pub(crate) struct OpfsBlobStore {
     ns_dir: JsValue,
+    staging_dir: JsValue,
 }
 
 impl OpfsBlobStore {
@@ -391,7 +441,22 @@ impl OpfsBlobStore {
             Err(err) if is_opfs_unavailable(&err) => return Ok(None),
             Err(err) => return Err(map_opfs_err("OPFS open namespace blobs dir", err)),
         };
-        Ok(Some(Self { ns_dir }))
+        let staging_dir = match call_promise_method(
+            &ns_dir,
+            "getDirectoryHandle",
+            &[JsValue::from_str(OPFS_STAGING_DIR), create_opt(true)?],
+        )
+        .await
+        {
+            Ok(dir) => dir,
+            Err(err) if is_opfs_unavailable(&err) => return Ok(None),
+            Err(err) => return Err(map_opfs_err("OPFS open staging dir", err)),
+        };
+        sweep_staging_dir(&staging_dir).await;
+        Ok(Some(Self {
+            ns_dir,
+            staging_dir,
+        }))
     }
 
     pub(crate) async fn destroy_namespace(namespace: &str) {
@@ -418,10 +483,79 @@ impl OpfsBlobStore {
             let l2 = get_dir_handle(&l1, bb, true)
                 .await?
                 .ok_or_else(|| HalError::Store("OPFS create l2 shard returned none".into()))?;
+
+            // Stage into `.staging/.<hex>.tmp.<seq>`, flush + close, then atomically `move(l2, hex_id)`
+            // so a crash or quota failure mid-write can NEVER leave a 0-byte or torn blob at `<hex_id>`.
+            let seq = OPFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".{hex_id}.tmp.{seq}");
+            let tmp_fh = get_file_handle(&self.staging_dir, &tmp_name, true)
+                .await?
+                .ok_or_else(|| {
+                    HalError::Store("OPFS create staging handle returned none".into())
+                })?;
+
+            if has_method(&tmp_fh, "move") {
+                if let Err(err) =
+                    write_file_handle(&self.staging_dir, &tmp_name, &tmp_fh, bytes.as_ref(), false)
+                        .await
+                {
+                    remove_entry_best_effort(&self.staging_dir, &tmp_name, false).await;
+                    return Err(err);
+                }
+                match call_promise_method(
+                    &tmp_fh,
+                    "move",
+                    &[l2.clone(), JsValue::from_str(&hex_id)],
+                )
+                .await
+                {
+                    Ok(_) => continue,
+                    Err(err) if is_opfs_unavailable(&err) => {
+                        // Some browsers only support single-argument same-directory `move(newName)`.
+                        remove_entry_best_effort(&self.staging_dir, &tmp_name, false).await;
+                        let local_tmp =
+                            get_file_handle(&l2, &tmp_name, true)
+                                .await?
+                                .ok_or_else(|| {
+                                    HalError::Store(
+                                        "OPFS create local staging handle failed".into(),
+                                    )
+                                })?;
+                        if let Err(werr) =
+                            write_file_handle(&l2, &tmp_name, &local_tmp, bytes.as_ref(), false)
+                                .await
+                        {
+                            remove_entry_best_effort(&l2, &tmp_name, false).await;
+                            return Err(werr);
+                        }
+                        match call_promise_method(&local_tmp, "move", &[JsValue::from_str(&hex_id)])
+                            .await
+                        {
+                            Ok(_) => continue,
+                            Err(merr) if is_opfs_unavailable(&merr) => {
+                                remove_entry_best_effort(&l2, &tmp_name, false).await;
+                            }
+                            Err(merr) => {
+                                remove_entry_best_effort(&l2, &tmp_name, false).await;
+                                return Err(map_opfs_err("OPFS local move", merr));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        remove_entry_best_effort(&self.staging_dir, &tmp_name, false).await;
+                        return Err(map_opfs_err("OPFS move staged blob", err));
+                    }
+                }
+            } else {
+                remove_entry_best_effort(&self.staging_dir, &tmp_name, false).await;
+            }
+
+            // Fallback when `FileSystemFileHandle.move()` is unavailable: write directly with
+            // `createWritable` (browser-managed atomic swap) or readback-verified sync handle.
             let fh = get_file_handle(&l2, &hex_id, true)
                 .await?
                 .ok_or_else(|| HalError::Store("OPFS create blob handle returned none".into()))?;
-            write_file_handle(&l2, &hex_id, &fh, bytes.as_ref()).await?;
+            write_file_handle(&l2, &hex_id, &fh, bytes.as_ref(), true).await?;
         }
         Ok(())
     }
@@ -547,10 +681,18 @@ impl OpfsBlobStore {
 
         let mut l1_entries = Vec::new();
         for (name, handle) in list_dir_entries(&self.ns_dir).await? {
+            if name == OPFS_STAGING_DIR || is_staging_temp_name(&name) {
+                continue;
+            }
             if !is_two_hex_lower(&name) || handle_kind(&handle).as_deref() != Some("directory") {
                 return Err(HalError::Corrupt(format!(
                     "unexpected OPFS l1 blob entry '{name}'"
                 )));
+            }
+            if let Some(caa) = cursor_aa
+                && name.as_str() < caa
+            {
+                continue;
             }
             l1_entries.push((name, handle));
         }
@@ -560,32 +702,33 @@ impl OpfsBlobStore {
         let mut has_more = false;
 
         'outer: for (aa, l1_handle) in l1_entries {
-            if let Some(caa) = cursor_aa
-                && aa.as_str() < caa
-            {
-                continue;
-            }
             let mut l2_entries = Vec::new();
             for (name, handle) in list_dir_entries(&l1_handle).await? {
+                if is_staging_temp_name(&name) {
+                    continue;
+                }
                 if !is_two_hex_lower(&name) || handle_kind(&handle).as_deref() != Some("directory")
                 {
                     return Err(HalError::Corrupt(format!(
                         "unexpected OPFS l2 blob entry '{aa}/{name}'"
                     )));
                 }
+                if let (Some(caa), Some(cbb)) = (cursor_aa, cursor_bb)
+                    && aa.as_str() == caa
+                    && name.as_str() < cbb
+                {
+                    continue;
+                }
                 l2_entries.push((name, handle));
             }
             l2_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
             for (bb, l2_handle) in l2_entries {
-                if let (Some(caa), Some(cbb)) = (cursor_aa, cursor_bb)
-                    && aa.as_str() == caa
-                    && bb.as_str() < cbb
-                {
-                    continue;
-                }
                 let mut files: Vec<(BlobChunkId, JsValue)> = Vec::new();
                 for (name, handle) in list_dir_entries(&l2_handle).await? {
+                    if is_staging_temp_name(&name) {
+                        continue;
+                    }
                     if handle_kind(&handle).as_deref() != Some("file") {
                         return Err(HalError::Corrupt(format!(
                             "unexpected non-file OPFS blob entry '{aa}/{bb}/{name}'"

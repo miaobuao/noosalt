@@ -21,19 +21,24 @@ use replica_kernel::{
 };
 
 use crate::blob_store::update_physical_bytes;
-use crate::hal::{HalError, KvWriteOp};
+use crate::hal::{HalError, KeyRange, KvWriteOp};
 use crate::lifecycle::{LocalNode, NodeError, NodeLifecycle};
 use crate::local_kv::FabricKvOp;
 use crate::store_schema::{
-    META_KEY_PHYSICAL_BLOB_BYTES, NS_META, NS_RETENTION_PINS, decode_retention_pin,
-    encode_retention_pin, encode_u64_meta,
+    META_KEY_PHYSICAL_BLOB_BYTES, NS_BLOB_REFCOUNTS, NS_META, NS_PENDING_MANIFEST_INDEX,
+    NS_RETENTION_PINS, NS_TREE_BLOB_OWNERS, blob_refcount_key, decode_retention_pin,
+    encode_retention_pin, encode_u64_meta, tree_blob_owner_key,
 };
 
-/// Domain-agnostic persistent retention pin with Fail-Closed Monotonic Clock TTL.
+/// Domain-agnostic or domain-scoped persistent retention pin with Fail-Closed Monotonic Clock TTL.
 /// Immune to wall-clock forward/backward jumps and never trusts wall-clock across crash/reboot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetentionPin {
     pub pin_id: RecordId,
+    /// Optional owning domain tag. When `Some(domain)` and `protected_chunks` is empty, the pin
+    /// acts as a compact domain-scoped retention pin protecting chunks of `domain` without
+    /// per-chunk enumeration, and is purged in O(1) by `forget_domain(domain)`.
+    pub domain: Option<AccessDomainId>,
     pub protected_chunks: BTreeSet<BlobChunkId>,
     pub remaining_ttl_ms: u64,
     pub checkpoint_boot_epoch: u64,
@@ -41,6 +46,17 @@ pub struct RetentionPin {
 }
 
 impl RetentionPin {
+    pub const fn domain(&self) -> Option<AccessDomainId> {
+        self.domain
+    }
+
+    pub fn belongs_to_domain(&self, domain: AccessDomainId) -> bool {
+        self.domain == Some(domain)
+    }
+
+    pub fn is_domain_scoped(&self) -> bool {
+        self.domain.is_some() && self.protected_chunks.is_empty()
+    }
     /// Returns remaining protected duration in ms at `(current_boot_epoch, current_mono_ms)`.
     /// Fail-closed across crashes (`current_boot_epoch != checkpoint_boot_epoch`): preserves full
     /// persisted `remaining_ttl_ms` until re-anchored and elapsed monotonically in the new boot.
@@ -121,6 +137,15 @@ pub struct RetentionPinRequest {
     pub ttl_ms: NonZeroU64,
 }
 
+/// Compact domain-scoped persistent retention request (zero per-chunk enumeration, purged in O(1)
+/// by `forget_domain`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DomainRetentionPinRequest {
+    pub pin_id: RecordId,
+    pub domain: AccessDomainId,
+    pub ttl_ms: NonZeroU64,
+}
+
 /// Receipt returned ONLY AFTER durable `commit_batch` + `flush_durable`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetentionPinReceipt {
@@ -165,6 +190,54 @@ pub struct StorageReclaimReport {
     pub aborted_pending_deps: bool,
 }
 
+/// Hard bound on entries retained in the incremental GC write barrier before failing closed.
+const MAX_GC_WRITE_BARRIER_ENTRIES: usize = 65_536;
+
+/// Snapshot of the last completed incremental mark pass paired with its root generation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CompletedGcMark {
+    pub generation: u64,
+    pub reclaimable: BTreeSet<BlobChunkId>,
+    pub live_manifest_roots: Vec<ManifestBranchRef>,
+}
+
+/// Bounded write-barrier delta recorded while incremental marking is active or awaiting sweep.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct GcWriteBarrierState {
+    pub active: bool,
+    pub start_generation: u64,
+    pub protected_chunks: BTreeSet<BlobChunkId>,
+    pub manifest_roots: BTreeMap<BlobChunkId, ManifestBranchRef>,
+    pub root_objects: BTreeSet<(AccessDomainId, ObjectId)>,
+    pub overflowed: bool,
+}
+
+impl GcWriteBarrierState {
+    fn reset_active(&mut self, generation: u64) {
+        self.active = true;
+        self.start_generation = generation;
+        self.protected_chunks.clear();
+        self.manifest_roots.clear();
+        self.root_objects.clear();
+        self.overflowed = false;
+    }
+
+    fn clear_inactive(&mut self) {
+        self.active = false;
+        self.protected_chunks.clear();
+        self.manifest_roots.clear();
+        self.root_objects.clear();
+        self.overflowed = false;
+    }
+
+    fn total_entries(&self) -> usize {
+        self.protected_chunks
+            .len()
+            .saturating_add(self.manifest_roots.len())
+            .saturating_add(self.root_objects.len())
+    }
+}
+
 /// Single-node in-memory GC root tracker owned by `LocalNode`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalGcState {
@@ -174,6 +247,8 @@ pub(crate) struct LocalGcState {
     pub next_lease_id: u64,
     pub retention_root_generation: u64,
     pub gc_state: GcMarkState,
+    pub write_barrier: GcWriteBarrierState,
+    pub last_completed_mark: Option<CompletedGcMark>,
 }
 
 impl LocalGcState {
@@ -182,9 +257,72 @@ impl LocalGcState {
         self.retention_root_generation
     }
 
+    pub fn invalidate_completed_mark(&mut self) {
+        self.gc_state = GcMarkState::Idle;
+        self.last_completed_mark = None;
+        self.write_barrier.clear_inactive();
+    }
+
+    pub fn record_write_barrier_chunks(&mut self, chunks: impl IntoIterator<Item = BlobChunkId>) {
+        if !self.write_barrier.active || self.write_barrier.overflowed {
+            return;
+        }
+        for cid in chunks {
+            if self.write_barrier.protected_chunks.contains(&cid) {
+                continue;
+            }
+            if self.write_barrier.total_entries() >= MAX_GC_WRITE_BARRIER_ENTRIES {
+                self.write_barrier.overflowed = true;
+                return;
+            }
+            self.write_barrier.protected_chunks.insert(cid);
+        }
+    }
+
+    pub fn record_write_barrier_manifest_roots(
+        &mut self,
+        roots: impl IntoIterator<Item = ManifestBranchRef>,
+    ) {
+        if !self.write_barrier.active || self.write_barrier.overflowed {
+            return;
+        }
+        for root in roots {
+            let cid = root.chunk_id();
+            if self.write_barrier.manifest_roots.contains_key(&cid) {
+                continue;
+            }
+            if self.write_barrier.total_entries() >= MAX_GC_WRITE_BARRIER_ENTRIES {
+                self.write_barrier.overflowed = true;
+                return;
+            }
+            self.write_barrier.manifest_roots.insert(cid, root);
+        }
+    }
+
+    pub fn record_write_barrier_objects(
+        &mut self,
+        objects: impl IntoIterator<Item = (AccessDomainId, ObjectId)>,
+    ) {
+        if !self.write_barrier.active || self.write_barrier.overflowed {
+            return;
+        }
+        for key in objects {
+            if self.write_barrier.root_objects.contains(&key) {
+                continue;
+            }
+            if self.write_barrier.total_entries() >= MAX_GC_WRITE_BARRIER_ENTRIES {
+                self.write_barrier.overflowed = true;
+                return;
+            }
+            self.write_barrier.root_objects.insert(key);
+        }
+    }
+
     pub fn clear_ephemeral_session_state(&mut self) {
         self.object_leases.clear();
         self.gc_state = GcMarkState::Idle;
+        self.last_completed_mark = None;
+        self.write_barrier.clear_inactive();
         let _ = self.bump_generation();
     }
 
@@ -208,6 +346,7 @@ impl LocalGcState {
             let merged_ttl = merge_retention_pin_ttl(rem, incoming.remaining_ttl_ms);
             RetentionPin {
                 pin_id: incoming.pin_id,
+                domain: incoming.domain.or(existing.domain),
                 protected_chunks: merged_chunks,
                 remaining_ttl_ms: merged_ttl,
                 checkpoint_boot_epoch: boot_epoch,
@@ -216,6 +355,7 @@ impl LocalGcState {
         } else {
             RetentionPin {
                 pin_id: incoming.pin_id,
+                domain: incoming.domain,
                 protected_chunks: incoming.protected_chunks,
                 remaining_ttl_ms: incoming.remaining_ttl_ms,
                 checkpoint_boot_epoch: boot_epoch,
@@ -231,6 +371,7 @@ impl LocalGcState {
         now_mono_ms: u64,
     ) -> (RetentionPin, u64) {
         let merged = self.preview_upsert_retention_pin(incoming, boot_epoch, now_mono_ms);
+        self.record_write_barrier_chunks(merged.protected_chunks.iter().copied());
         self.retention_pins.insert(merged.pin_id, merged.clone());
         let gen_id = self.bump_generation();
         (merged, gen_id)
@@ -258,6 +399,8 @@ impl LocalGcState {
     }
 
     pub fn acquire_object_lease(&mut self, lease: ObjectLease) -> (LeaseId, u64) {
+        self.record_write_barrier_chunks(lease.chunks.iter().copied());
+        self.record_write_barrier_objects(lease.objects.iter().copied());
         self.next_lease_id = self.next_lease_id.saturating_add(1);
         let id = LeaseId(self.next_lease_id);
         self.object_leases.insert(id, lease);
@@ -270,10 +413,12 @@ impl LocalGcState {
         id: LeaseId,
         chunks: impl IntoIterator<Item = BlobChunkId>,
     ) -> bool {
+        let collected: Vec<BlobChunkId> = chunks.into_iter().collect();
         let Some(lease) = self.object_leases.get_mut(&id) else {
             return false;
         };
-        lease.chunks.extend(chunks);
+        lease.chunks.extend(collected.iter().copied());
+        self.record_write_barrier_chunks(collected);
         let _ = self.bump_generation();
         true
     }
@@ -303,6 +448,23 @@ impl LocalGcState {
         }
         protected
     }
+
+    pub fn collect_active_pinned_domains(
+        &self,
+        boot_epoch: u64,
+        mono_ms: u64,
+    ) -> BTreeSet<AccessDomainId> {
+        let mut domains = BTreeSet::new();
+        for pin in self.retention_pins.values() {
+            if pin.is_domain_scoped()
+                && pin.is_active(boot_epoch, mono_ms)
+                && let Some(dom) = pin.domain
+            {
+                domains.insert(dom);
+            }
+        }
+        domains
+    }
 }
 
 /// Maximum `BlobChunkId` entries permitted in a single persisted `RetentionPin` row.
@@ -311,9 +473,10 @@ pub const MAX_RETENTION_PIN_CHUNKS: usize = 16_384;
 
 pub(crate) fn encode_pin_payload(pin: &RetentionPin) -> Vec<u8> {
     let mut enc = Encoder::default();
-    enc.array(6);
+    enc.array(7);
     SchemaVersion.encode(&mut enc);
     pin.pin_id.encode(&mut enc);
+    enc.option(pin.domain.as_ref());
     enc.unsigned(pin.remaining_ttl_ms);
     enc.unsigned(pin.checkpoint_boot_epoch);
     enc.unsigned(pin.checkpoint_mono_ms);
@@ -326,9 +489,10 @@ pub(crate) fn encode_pin_payload(pin: &RetentionPin) -> Vec<u8> {
 
 pub(crate) fn decode_pin_payload(bytes: &[u8]) -> Result<RetentionPin, NodeError> {
     let mut dec = Decoder::new(bytes);
-    dec.array(6).map_err(KernelError::from)?;
+    dec.array(7).map_err(KernelError::from)?;
     SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
     let pin_id = RecordId::decode(&mut dec).map_err(KernelError::from)?;
+    let domain = dec.option().map_err(KernelError::from)?;
     let remaining_ttl_ms = dec.unsigned().map_err(KernelError::from)?;
     let checkpoint_boot_epoch = dec.unsigned().map_err(KernelError::from)?;
     let checkpoint_mono_ms = dec.unsigned().map_err(KernelError::from)?;
@@ -348,6 +512,7 @@ pub(crate) fn decode_pin_payload(bytes: &[u8]) -> Result<RetentionPin, NodeError
     dec.finish().map_err(KernelError::from)?;
     Ok(RetentionPin {
         pin_id,
+        domain,
         protected_chunks,
         remaining_ttl_ms,
         checkpoint_boot_epoch,
@@ -375,6 +540,7 @@ impl LocalNode {
             guard.quota.check_current_quota()?;
             let incoming = RetentionPin {
                 pin_id: req.pin_id,
+                domain: None,
                 protected_chunks: req.protected_chunks.clone(),
                 remaining_ttl_ms: req.ttl_ms.get(),
                 checkpoint_boot_epoch: guard.boot_epoch,
@@ -399,6 +565,60 @@ impl LocalNode {
         }
         let encoded = Bytes::from(encode_retention_pin(&merged_pin));
 
+        let mut kv_ops: Vec<KvWriteOp> =
+            fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
+        kv_ops.push(KvWriteOp::Put {
+            ns: NS_RETENTION_PINS,
+            key: req.pin_id.as_bytes().to_vec(),
+            value: encoded,
+        });
+        self.persist_batch_durable(kv_ops).await?;
+
+        let mut guard = self.lock_inner()?;
+        let (committed_pin, generation) = guard
+            .gc
+            .upsert_retention_pin(merged_pin, boot_epoch, now_mono);
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+
+        Ok(RetentionPinReceipt {
+            pin_id: req.pin_id,
+            generation,
+            remaining_ttl_ms: committed_pin.remaining_ttl_ms,
+        })
+    }
+
+    /// Upserts a compact domain-scoped persistent retention pin (tagged with `req.domain`, zero
+    /// per-chunk enumeration) so `FinalizeSync` protects domain chunks in O(1) storage and
+    /// `forget_domain(req.domain)` purges the pin immediately.
+    pub async fn pin_domain_retention(
+        &self,
+        req: DomainRetentionPinRequest,
+        fabric_ops: Vec<FabricKvOp>,
+    ) -> Result<RetentionPinReceipt, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+
+        let now_mono = self.env.monotonic_ms();
+        let (boot_epoch, merged_pin) = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            guard.quota.check_current_quota()?;
+            let incoming = RetentionPin {
+                pin_id: req.pin_id,
+                domain: Some(req.domain),
+                protected_chunks: BTreeSet::new(),
+                remaining_ttl_ms: req.ttl_ms.get(),
+                checkpoint_boot_epoch: guard.boot_epoch,
+                checkpoint_mono_ms: now_mono,
+            };
+            let merged =
+                guard
+                    .gc
+                    .preview_upsert_retention_pin(incoming, guard.boot_epoch, now_mono);
+            (guard.boot_epoch, merged)
+        };
+
+        let encoded = Bytes::from(encode_retention_pin(&merged_pin));
         let mut kv_ops: Vec<KvWriteOp> =
             fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
         kv_ops.push(KvWriteOp::Put {
@@ -458,6 +678,7 @@ impl LocalNode {
             for req in new_pins {
                 let pin = RetentionPin {
                     pin_id: req.pin_id,
+                    domain: None,
                     protected_chunks: req.protected_chunks,
                     remaining_ttl_ms: req.ttl_ms.get(),
                     checkpoint_boot_epoch: guard.boot_epoch,
@@ -658,24 +879,30 @@ impl LocalNode {
 
         let now_mono = self.env.monotonic_ms();
         let is_new_chunk = self.store.has_blob_chunks(&[chunk_id]).await?.is_empty();
-        let (boot_epoch, next_physical_bytes, merged_pin) = {
+        let (boot_epoch, next_physical_bytes, next_disk_physical_bytes, merged_pin) = {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
-            let next_bytes = if is_new_chunk {
+            let (next_bytes, next_disk) = if is_new_chunk {
                 guard.quota.check_additional_bytes(added_physical)?;
-                update_physical_bytes(
+                let next = update_physical_bytes(
                     guard.quota.stats().physical_bytes,
                     None,
                     Some(added_physical),
-                )
+                );
+                let disk = guard.quota.preview_disk_physical_bytes(next);
+                (next, disk)
             } else {
                 guard.quota.check_current_quota()?;
-                guard.quota.stats().physical_bytes
+                (
+                    guard.quota.stats().physical_bytes,
+                    guard.quota.disk_physical_bytes(),
+                )
             };
             let mut protected_chunks = BTreeSet::new();
             protected_chunks.insert(chunk_id);
             let incoming = RetentionPin {
                 pin_id,
+                domain: None,
                 protected_chunks,
                 remaining_ttl_ms: ttl_ms.get(),
                 checkpoint_boot_epoch: guard.boot_epoch,
@@ -685,7 +912,7 @@ impl LocalNode {
                 guard
                     .gc
                     .preview_upsert_retention_pin(incoming, guard.boot_epoch, now_mono);
-            (guard.boot_epoch, next_bytes, merged)
+            (guard.boot_epoch, next_bytes, next_disk, merged)
         };
 
         let encoded_pin = Bytes::from(encode_retention_pin(&merged_pin));
@@ -700,7 +927,7 @@ impl LocalNode {
             kv_ops.push(KvWriteOp::Put {
                 ns: NS_META,
                 key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
-                value: encode_u64_meta(next_physical_bytes),
+                value: encode_u64_meta(next_disk_physical_bytes),
             });
             self.put_blob_chunk_guarded(chunk_id, bytes).await?;
         }
@@ -893,6 +1120,32 @@ impl LocalNode {
         Ok(safe)
     }
 
+    /// Filters candidate reclaimable chunks against active domain-scoped retention pins:
+    /// chunks whose `CipherHeaderV1.domain_id` belongs to a pinned domain stay protected until the
+    /// pin expires or the domain is forgotten.
+    async fn filter_reclaimable_for_pinned_domains(
+        &self,
+        candidates: Vec<BlobChunkId>,
+        pinned_domains: &BTreeSet<AccessDomainId>,
+    ) -> Result<Vec<BlobChunkId>, NodeError> {
+        if pinned_domains.is_empty() || candidates.is_empty() {
+            return Ok(candidates);
+        }
+        let mut safe = Vec::new();
+        for cid in candidates {
+            let Some(raw) = self.store.get_blob_chunk(cid).await? else {
+                continue;
+            };
+            if let Ok(dom_id) = CipherObjectV1::peek_domain_id(&raw)
+                && pinned_domains.contains(&dom_id)
+            {
+                continue;
+            }
+            safe.push(cid);
+        }
+        Ok(safe)
+    }
+
     /// Lock-free resumable Mark step over `NS_OBJECTS` (never requires all objects resident in RAM).
     pub async fn step_gc_mark_only(&self, step_budget: usize) -> Result<GcStepOutcome, NodeError> {
         self.check_commit_healthy()?;
@@ -905,12 +1158,7 @@ impl LocalNode {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
             let cur_gen = guard.gc.retention_root_generation;
-            let init = match &guard.gc.gc_state {
-                GcMarkState::Idle => true,
-                GcMarkState::Marking {
-                    start_generation, ..
-                } => *start_generation != cur_gen,
-            };
+            let init = matches!(guard.gc.gc_state, GcMarkState::Idle);
             (cur_gen, init)
         };
 
@@ -918,12 +1166,15 @@ impl LocalNode {
             let seeds = self.collect_gc_root_objects().await?;
             let mut guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
+            let start_gen = guard.gc.retention_root_generation.max(current_gen);
+            guard.gc.last_completed_mark = None;
+            guard.gc.write_barrier.reset_active(start_gen);
             guard.gc.gc_state = GcMarkState::Marking {
                 worklist: seeds,
                 visited_objects: BTreeSet::new(),
                 visited_chunks: BTreeSet::new(),
                 visited_manifest_roots: BTreeMap::new(),
-                start_generation: current_gen,
+                start_generation: start_gen,
             };
         }
 
@@ -932,20 +1183,12 @@ impl LocalNode {
             let next_obj = {
                 let mut guard = self.lock_inner()?;
                 let _ = guard.unlocked()?;
-                let cur_gen = guard.gc.retention_root_generation;
                 match &mut guard.gc.gc_state {
                     GcMarkState::Marking {
                         worklist,
                         visited_objects,
-                        start_generation,
                         ..
                     } => {
-                        if *start_generation != cur_gen {
-                            guard.gc.gc_state = GcMarkState::Idle;
-                            return Ok(GcStepOutcome::BudgetPaused {
-                                visited: visited_this_step,
-                            });
-                        }
                         let mut popped = None;
                         while let Some(cand) = worklist.pop() {
                             if visited_objects.insert(cand) {
@@ -994,13 +1237,8 @@ impl LocalNode {
         let completed_mark = {
             let mut guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
-            let cur_gen = guard.gc.retention_root_generation;
             let done = match &guard.gc.gc_state {
-                GcMarkState::Marking {
-                    worklist,
-                    start_generation,
-                    ..
-                } => worklist.is_empty() && *start_generation == cur_gen,
+                GcMarkState::Marking { worklist, .. } => worklist.is_empty(),
                 GcMarkState::Idle => false,
             };
             if !done {
@@ -1009,29 +1247,81 @@ impl LocalNode {
                 });
             }
             let prev = std::mem::replace(&mut guard.gc.gc_state, GcMarkState::Idle);
+            let cur_gen = guard.gc.retention_root_generation;
             match prev {
                 GcMarkState::Marking {
                     visited_chunks,
                     visited_manifest_roots,
-                    start_generation,
                     ..
-                } => (visited_chunks, visited_manifest_roots, start_generation),
+                } => (visited_chunks, visited_manifest_roots, cur_gen),
                 GcMarkState::Idle => unreachable!(),
             }
         };
 
-        let (mut protected, manifest_map, verified_generation) = completed_mark;
+        let (mut protected, mut manifest_map, verified_generation) = completed_mark;
         let mono_ms = self.env.monotonic_ms();
-        let (non_obj_protected, pending_domains) = {
+        let (
+            non_obj_protected,
+            pinned_domains,
+            pending_domains,
+            barrier_overflowed,
+            barrier_chunks,
+            barrier_roots,
+            barrier_objects,
+        ) = {
             let guard = self.lock_inner()?;
             let non_obj = guard
                 .gc
                 .collect_non_object_protected_chunks(guard.boot_epoch, mono_ms);
+            let pinned_doms = guard
+                .gc
+                .collect_active_pinned_domains(guard.boot_epoch, mono_ms);
             let pending_doms: BTreeSet<AccessDomainId> =
                 guard.pending_deps.values().map(|d| d.domain).collect();
-            (non_obj, pending_doms)
+            (
+                non_obj,
+                pinned_doms,
+                pending_doms,
+                guard.gc.write_barrier.overflowed,
+                guard.gc.write_barrier.protected_chunks.clone(),
+                guard.gc.write_barrier.manifest_roots.clone(),
+                guard.gc.write_barrier.root_objects.clone(),
+            )
         };
+        if barrier_overflowed {
+            if let Ok(mut guard) = self.lock_inner() {
+                guard.gc.invalidate_completed_mark();
+            }
+            return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+        }
         protected.extend(non_obj_protected);
+        protected.extend(barrier_chunks);
+        for (cid, root) in barrier_roots {
+            manifest_map.entry(cid).or_insert(root);
+        }
+
+        // Traverse any bounded delta objects added concurrently via the write barrier during Mark.
+        let mut delta_worklist: Vec<(AccessDomainId, ObjectId)> =
+            barrier_objects.into_iter().collect();
+        let mut delta_visited = BTreeSet::new();
+        while let Some((dom_id, obj_id)) = delta_worklist.pop() {
+            if !delta_visited.insert((dom_id, obj_id)) {
+                continue;
+            }
+            if let Some((delta_chunks, live_roots, live_objs)) =
+                self.load_object_live_refs_for_gc(dom_id, obj_id).await?
+            {
+                protected.extend(delta_chunks);
+                for r in live_roots {
+                    manifest_map.entry(r.chunk_id()).or_insert(r);
+                }
+                for child in live_objs {
+                    if !delta_visited.contains(&(dom_id, child)) {
+                        delta_worklist.push((dom_id, child));
+                    }
+                }
+            }
+        }
 
         let mut all_manifest_roots: Vec<ManifestBranchRef> = manifest_map.into_values().collect();
         let Some((lw_chunks, lw_roots)) = self.collect_local_work_protection()? else {
@@ -1069,11 +1359,26 @@ impl LocalNode {
                 None => break,
             }
         }
+        let unpinned = self
+            .filter_reclaimable_for_pinned_domains(unreferenced, &pinned_domains)
+            .await?;
         let reclaimable = self
-            .filter_reclaimable_for_pending_domains(unreferenced, &pending_domains)
+            .filter_reclaimable_for_pending_domains(unpinned, &pending_domains)
             .await?;
         if reclaimable.is_empty() && !pending_domains.is_empty() {
             return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+        }
+
+        {
+            let mut guard = self.lock_inner()?;
+            guard.gc.last_completed_mark = Some(CompletedGcMark {
+                generation: verified_generation,
+                reclaimable: reclaimable.iter().copied().collect(),
+                live_manifest_roots: all_manifest_roots,
+            });
+            // Keep write_barrier active until `finish_gc_sweep` completes so every concurrent
+            // admission, lease, pin, or root update landing in the Mark -> Sweep window is caught.
+            guard.gc.write_barrier.active = true;
         }
 
         Ok(GcStepOutcome::Complete {
@@ -1082,11 +1387,11 @@ impl LocalNode {
         })
     }
 
-    /// Executes the linearized Sweep phase inside `write_sweep_gate`:
-    /// re-verifies ALL 5 retention roots against current authoritative state (catching any writes,
-    /// leases, or pins that landed after Mark finished), deletes only genuinely unprotected chunks
-    /// belonging to domains with zero unresolved pending dependencies, flushes durable, and prunes
-    /// deleted chunk IDs from `dedup_index` & `quota`.
+    /// Executes the linearized Sweep phase inside `write_sweep_gate` in O(|candidates| + |delta|)
+    /// time without full-node object/manifest re-traversal:
+    /// validates `candidates` against non-object roots (active pins, domain-scoped pins, leases,
+    /// history, local works), the bounded GC write-barrier delta, and direct `NS_BLOB_REFCOUNTS` /
+    /// `NS_TREE_BLOB_OWNERS` / `NS_PENDING_MANIFEST_INDEX` lookups for any unmarked candidates.
     pub async fn finish_gc_sweep(
         &self,
         candidates: &[BlobChunkId],
@@ -1094,34 +1399,95 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
 
-        let (verified_gen, mut protected, mut pending_domains) = {
+        let (
+            verified_gen,
+            mut protected,
+            mut pinned_domains,
+            mut pending_domains,
+            active_domains,
+            barrier_overflowed,
+            barrier_chunks,
+            barrier_manifest_roots,
+            marked_manifest_roots,
+            mut worklist,
+            marked_reclaimable,
+        ) = {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
             let mono_ms = self.env.monotonic_ms();
             let base_protected = guard
                 .gc
                 .collect_non_object_protected_chunks(guard.boot_epoch, mono_ms);
+            let pinned_doms = guard
+                .gc
+                .collect_active_pinned_domains(guard.boot_epoch, mono_ms);
             let pending_doms: BTreeSet<AccessDomainId> =
                 guard.pending_deps.values().map(|d| d.domain).collect();
+            let doms: Vec<AccessDomainId> = guard.domains.keys().copied().collect();
+            let mut delta_objs: Vec<(AccessDomainId, ObjectId)> = guard
+                .gc
+                .write_barrier
+                .root_objects
+                .iter()
+                .copied()
+                .collect();
+            for lease in guard.gc.object_leases.values() {
+                delta_objs.extend(lease.objects.iter().copied());
+            }
+            let (marked, marked_roots) = guard
+                .gc
+                .last_completed_mark
+                .as_ref()
+                .map(|m| (m.reclaimable.clone(), m.live_manifest_roots.clone()))
+                .unwrap_or_default();
             (
                 guard.gc.retention_root_generation,
                 base_protected,
+                pinned_doms,
                 pending_doms,
+                doms,
+                guard.gc.write_barrier.overflowed,
+                guard.gc.write_barrier.protected_chunks.clone(),
+                guard
+                    .gc
+                    .write_barrier
+                    .manifest_roots
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                marked_roots,
+                delta_objs,
+                marked,
             )
         };
+
+        if barrier_overflowed {
+            if let Ok(mut guard) = self.lock_inner() {
+                guard.gc.invalidate_completed_mark();
+            }
+            return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+        }
+
+        protected.extend(barrier_chunks);
 
         let Some((lw_chunks, mut manifest_roots)) = self.collect_local_work_protection()? else {
             return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
         };
         protected.extend(lw_chunks);
-
-        // Full reachability re-verification from current roots inside `write_sweep_gate`.
-        let mut worklist = self.collect_gc_root_objects().await?;
-        let mut visited_objs = BTreeSet::new();
-        let mut seen_manifest_roots = BTreeSet::new();
-        for r in &manifest_roots {
-            seen_manifest_roots.insert(r.chunk_id());
+        let mut seen_manifest_roots: BTreeSet<BlobChunkId> =
+            manifest_roots.iter().map(|r| r.chunk_id()).collect();
+        for r in marked_manifest_roots
+            .into_iter()
+            .chain(barrier_manifest_roots)
+        {
+            if seen_manifest_roots.insert(r.chunk_id()) {
+                manifest_roots.push(r);
+            }
         }
+
+        // O(|delta|) traversal strictly over concurrently leased objects and write-barrier delta
+        // root objects (zero full-node object scan!).
+        let mut visited_objs = BTreeSet::new();
         while let Some((dom_id, obj_id)) = worklist.pop() {
             if !visited_objs.insert((dom_id, obj_id)) {
                 continue;
@@ -1151,20 +1517,138 @@ impl LocalNode {
             protected.extend(tree_protected);
         }
 
+        // O(|candidates|) direct verification against `NS_BLOB_REFCOUNTS`, `NS_TREE_BLOB_OWNERS`,
+        // and `NS_PENDING_MANIFEST_INDEX` for any candidate not already proven unreachable by the
+        // completed Mark pass (blocks adversarial direct `finish_gc_sweep` calls with live IDs).
+        let mut seen_unmarked = BTreeSet::new();
+        let unmarked_candidates: Vec<BlobChunkId> = candidates
+            .iter()
+            .copied()
+            .filter(|cid| {
+                !protected.contains(cid)
+                    && !marked_reclaimable.contains(cid)
+                    && seen_unmarked.insert(*cid)
+            })
+            .collect();
+        if !unmarked_candidates.is_empty() && !active_domains.is_empty() {
+            let one = NonZeroU32::MIN;
+            for &dom_id in &active_domains {
+                if !pending_domains.contains(&dom_id)
+                    && !self
+                        .store
+                        .scan_range(
+                            NS_PENDING_MANIFEST_INDEX,
+                            KeyRange {
+                                prefix: dom_id.as_bytes().to_vec(),
+                            },
+                            None,
+                            one,
+                        )
+                        .await?
+                        .entries()
+                        .is_empty()
+                {
+                    pending_domains.insert(dom_id);
+                }
+            }
+            let mut lookup_pairs: Vec<(AccessDomainId, BlobChunkId)> = Vec::new();
+            for &cid in &unmarked_candidates {
+                if active_domains.len() == 1 {
+                    lookup_pairs.push((active_domains[0], cid));
+                } else if let Some(raw) = self.store.get_blob_chunk(cid).await?
+                    && let Ok(dom_id) = CipherObjectV1::peek_domain_id(&raw)
+                {
+                    lookup_pairs.push((dom_id, cid));
+                } else {
+                    for &dom_id in &active_domains {
+                        lookup_pairs.push((dom_id, cid));
+                    }
+                }
+            }
+            if !lookup_pairs.is_empty() {
+                let ref_keys: Vec<Vec<u8>> = lookup_pairs
+                    .iter()
+                    .map(|&(dom, cid)| blob_refcount_key(dom, cid))
+                    .collect();
+                let tree_keys: Vec<Vec<u8>> = lookup_pairs
+                    .iter()
+                    .map(|&(dom, cid)| tree_blob_owner_key(dom, cid))
+                    .collect();
+                let ref_vals = self.store.multi_get(NS_BLOB_REFCOUNTS, &ref_keys).await?;
+                let tree_vals = self
+                    .store
+                    .multi_get(NS_TREE_BLOB_OWNERS, &tree_keys)
+                    .await?;
+                for (((_, cid), ref_opt), tree_opt) in
+                    lookup_pairs.into_iter().zip(ref_vals).zip(tree_vals)
+                {
+                    if ref_opt.is_some() || tree_opt.is_some() {
+                        protected.insert(cid);
+                    }
+                }
+            }
+        }
+
         // Re-verify generation and pending domains did not move during async reads (inside
         // write_sweep_gate, leases can still be acquired lock-free!).
-        {
+        let extra_leased_objects: Vec<(AccessDomainId, ObjectId)> = {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
             pending_domains.extend(guard.pending_deps.values().map(|d| d.domain));
             if guard.gc.retention_root_generation != verified_gen {
-                // Re-collect lock-free leases/pins that could have been added concurrently.
                 let mono_ms = self.env.monotonic_ms();
                 protected.extend(
                     guard
                         .gc
                         .collect_non_object_protected_chunks(guard.boot_epoch, mono_ms),
                 );
+                pinned_domains.extend(
+                    guard
+                        .gc
+                        .collect_active_pinned_domains(guard.boot_epoch, mono_ms),
+                );
+                protected.extend(guard.gc.write_barrier.protected_chunks.iter().copied());
+                guard
+                    .gc
+                    .object_leases
+                    .values()
+                    .flat_map(|l| l.objects.iter().copied())
+                    .filter(|key| !visited_objs.contains(key))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !extra_leased_objects.is_empty() {
+            let mut extra_stack = extra_leased_objects;
+            let mut extra_manifests = Vec::new();
+            while let Some((dom_id, obj_id)) = extra_stack.pop() {
+                if !visited_objs.insert((dom_id, obj_id)) {
+                    continue;
+                }
+                if let Some((live_chunks, live_roots, live_objs)) =
+                    self.load_object_live_refs_for_gc(dom_id, obj_id).await?
+                {
+                    protected.extend(live_chunks);
+                    for r in live_roots {
+                        if seen_manifest_roots.insert(r.chunk_id()) {
+                            extra_manifests.push(r);
+                        }
+                    }
+                    for child in live_objs {
+                        if !visited_objs.contains(&(dom_id, child)) {
+                            extra_stack.push((dom_id, child));
+                        }
+                    }
+                }
+            }
+            if !extra_manifests.is_empty() {
+                let Some(tree_protected) =
+                    self.expand_manifest_roots_for_gc(&extra_manifests).await?
+                else {
+                    return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+                };
+                protected.extend(tree_protected);
             }
         }
 
@@ -1174,33 +1658,36 @@ impl LocalNode {
             .copied()
             .filter(|cid| !protected.contains(cid) && seen_cand.insert(*cid))
             .collect();
+        let unpinned_candidates = self
+            .filter_reclaimable_for_pinned_domains(filtered_candidates, &pinned_domains)
+            .await?;
         let final_reclaimable = self
-            .filter_reclaimable_for_pending_domains(filtered_candidates, &pending_domains)
+            .filter_reclaimable_for_pending_domains(unpinned_candidates, &pending_domains)
             .await?;
 
         if final_reclaimable.is_empty() && !pending_domains.is_empty() {
+            if let Ok(mut guard) = self.lock_inner() {
+                guard.gc.invalidate_completed_mark();
+            }
             return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
         }
 
         if !final_reclaimable.is_empty() {
             let deleting_sizes = self.store.blob_chunk_sizes(&final_reclaimable).await?;
-            let freed_total: u64 = deleting_sizes
-                .values()
-                .copied()
-                .fold(0u64, u64::saturating_add);
             if let Err(err) = self.store.delete_blob_chunks(&final_reclaimable).await {
                 return Err(
                     self.latch_indeterminate(format!("gc delete_blob_chunks failed: {err}"))
                 );
             }
-            let next_physical_bytes = {
+            let next_disk_physical_bytes = {
                 let guard = self.lock_inner()?;
-                update_physical_bytes(guard.quota.stats().physical_bytes, Some(freed_total), None)
+                let (_, next_disk) = guard.quota.preview_gc_deletion(&deleting_sizes);
+                next_disk
             };
             self.persist_batch_durable(vec![KvWriteOp::Put {
                 ns: NS_META,
                 key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
-                value: encode_u64_meta(next_physical_bytes),
+                value: encode_u64_meta(next_disk_physical_bytes),
             }])
             .await?;
 
@@ -1211,10 +1698,14 @@ impl LocalNode {
                     .dedup_index
                     .retain(|_, desc| !deleted_set.contains(&desc.chunk_id()));
             }
-            guard.quota.set_physical_bytes(next_physical_bytes);
+            guard.quota.apply_gc_deletion(&deleting_sizes);
         }
 
-        let final_gen = self.lock_inner()?.gc.retention_root_generation;
+        let final_gen = {
+            let mut guard = self.lock_inner()?;
+            guard.gc.invalidate_completed_mark();
+            guard.gc.retention_root_generation
+        };
         Ok(GcStepOutcome::Complete {
             reclaimable: final_reclaimable,
             verified_generation: final_gen,
@@ -1387,7 +1878,7 @@ impl LocalNode {
             }
         }
 
-        let (quota_bytes, history_retained_chunks) = {
+        let (quota_bytes, history_retained_chunks, pinned_domains) = {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
             let mono_ms = self.env.monotonic_ms();
@@ -1403,6 +1894,9 @@ impl LocalNode {
             (
                 guard.quota.physical_quota_bytes(),
                 guard.gc.history_retained_chunks.clone(),
+                guard
+                    .gc
+                    .collect_active_pinned_domains(guard.boot_epoch, mono_ms),
             )
         };
 
@@ -1433,6 +1927,12 @@ impl LocalNode {
                 } else if history_retained_chunks.contains(&cid) {
                     history_blob_bytes = history_blob_bytes.saturating_add(sz);
                 } else if other_protected_chunks.contains(&cid) {
+                    protected_other_blob_bytes = protected_other_blob_bytes.saturating_add(sz);
+                } else if !pinned_domains.is_empty()
+                    && let Some(raw) = self.store.get_blob_chunk(cid).await?
+                    && let Ok(dom_id) = CipherObjectV1::peek_domain_id(&raw)
+                    && pinned_domains.contains(&dom_id)
+                {
                     protected_other_blob_bytes = protected_other_blob_bytes.saturating_add(sz);
                 } else if !truncated && !manifest_incomplete {
                     unreferenced_candidates.push((cid, sz));

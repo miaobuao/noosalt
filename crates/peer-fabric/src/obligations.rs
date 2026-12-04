@@ -2,18 +2,23 @@
 //! registration, shared AOI root computation, and background obligation reconciliation.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU8;
 
 use bytes::Bytes;
 use node_substrate::{
-    AcceptOutcome, AccessDomainId, AdmissionOrigin, BoundedCanonicalSet, ContentHash, Decoder,
-    Encoder, EndpointId, FabricKvOp, KernelError, LeaseId, MAX_MERGEABLE_PARENTS, ObjectId,
-    ObjectNonce, RecordContextV1, RecordId, RecordPlaintextV1, RetentionRef, SchemaVersion,
-    SignedRecordV1, WireValue, derive_content_hash,
+    AcceptOutcome, AccessDomainId, AdmissionOrigin, BoundedCanonicalSet, ContentHash, DecodeError,
+    Decoder, DeviceRef, Encoder, EndpointId, FabricKvOp, KernelError, LeaseId,
+    MAX_MERGEABLE_PARENTS, ObjectId, ObjectNonce, RecordBodyV1, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RetentionRef, SchemaVersion, SignedRecordV1, WireValue,
+    derive_content_hash, domain_separated_hash,
 };
 
 use crate::engine::{FabricBucket, FabricError, FabricNode};
 use crate::facade::FabricEvent;
 use crate::wire::{AckCoverageKind, GossipFrameV1, ObjectScope};
+
+pub const MAX_SYNC_OBLIGATION_REPLICAS: usize = 64;
+const PURPOSE_SCOPED_SYNC_ROOT: &[u8] = b"spacekernel/scoped-sync-root/v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncObligationEntry {
@@ -21,7 +26,9 @@ pub struct SyncObligationEntry {
     pub domain: AccessDomainId,
     pub object: ObjectId,
     pub required_coverage: AckCoverageKind,
-    pub satisfied: bool,
+    pub required_replicas: NonZeroU8,
+    pub acked_by: BTreeSet<DeviceRef>,
+    pub logical_blob_bytes: u64,
 }
 
 impl SyncObligationEntry {
@@ -31,40 +38,96 @@ impl SyncObligationEntry {
             AckCoverageKind::FullClosureWithBlobs
         )
     }
+
+    pub fn is_satisfied(&self) -> bool {
+        self.acked_by.len() >= usize::from(self.required_replicas.get())
+    }
 }
 
 impl WireValue for SyncObligationEntry {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(6);
+        encoder.array(8);
         SchemaVersion.encode(encoder);
         self.record_id.encode(encoder);
         self.domain.encode(encoder);
         self.object.encode(encoder);
         self.required_coverage.encode(encoder);
-        encoder.boolean(self.satisfied);
+        encoder.unsigned(u64::from(self.required_replicas.get()));
+        encoder.array(self.acked_by.len() as u64);
+        for dev in &self.acked_by {
+            dev.encode(encoder);
+        }
+        encoder.unsigned(self.logical_blob_bytes);
     }
 
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, node_substrate::DecodeError> {
-        decoder.array(6)?;
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(8)?;
         SchemaVersion::decode(decoder)?;
+        let record_id = RecordId::decode(decoder)?;
+        let domain = AccessDomainId::decode(decoder)?;
+        let object = ObjectId::decode(decoder)?;
+        let required_coverage = AckCoverageKind::decode(decoder)?;
+        let req_raw = decoder.unsigned()?;
+        let req_u8 = u8::try_from(req_raw).map_err(|_| DecodeError::InvalidValue)?;
+        if usize::from(req_u8) == 0 || usize::from(req_u8) > MAX_SYNC_OBLIGATION_REPLICAS {
+            return Err(DecodeError::InvalidValue);
+        }
+        let required_replicas = NonZeroU8::new(req_u8).ok_or(DecodeError::InvalidValue)?;
+        let ack_len = decoder.bounded_array_len_max(MAX_SYNC_OBLIGATION_REPLICAS)?;
+        let mut acked_by = BTreeSet::new();
+        let mut prev: Option<DeviceRef> = None;
+        for _ in 0..ack_len {
+            let dev = DeviceRef::decode(decoder)?;
+            if let Some(p) = prev
+                && dev <= p
+            {
+                return Err(DecodeError::NonCanonical);
+            }
+            prev = Some(dev);
+            acked_by.insert(dev);
+        }
+        let logical_blob_bytes = decoder.unsigned()?;
         Ok(Self {
-            record_id: RecordId::decode(decoder)?,
-            domain: AccessDomainId::decode(decoder)?,
-            object: ObjectId::decode(decoder)?,
-            required_coverage: AckCoverageKind::decode(decoder)?,
-            satisfied: decoder.boolean()?,
+            record_id,
+            domain,
+            object,
+            required_coverage,
+            required_replicas,
+            acked_by,
+            logical_blob_bytes,
         })
     }
 }
 
 impl FabricNode {
+    /// Configures the replica quorum $R$ (number of distinct non-ephemeral peer devices that must
+    /// durably acknowledge each newly committed local record before its `SyncObligation` is cleared).
+    pub fn set_required_sync_replicas(&self, replicas: NonZeroU8) {
+        let clamped = NonZeroU8::new(
+            replicas
+                .get()
+                .min(u8::try_from(MAX_SYNC_OBLIGATION_REPLICAS).unwrap_or(u8::MAX)),
+        )
+        .unwrap_or(NonZeroU8::MIN);
+        if let Ok(mut st) = self.state.lock() {
+            st.required_sync_replicas = clamped;
+        }
+    }
+
+    pub fn required_sync_replicas(&self) -> NonZeroU8 {
+        self.state
+            .lock()
+            .map(|st| st.required_sync_replicas)
+            .unwrap_or(NonZeroU8::MIN)
+    }
+
     pub fn pending_obligations(&self) -> Vec<SyncObligationEntry> {
         self.state
             .lock()
             .map(|st| {
                 st.obligations
                     .values()
-                    .filter(|o| !o.satisfied)
+                    .filter(|o| !o.is_satisfied())
                     .cloned()
                     .collect()
             })
@@ -72,26 +135,34 @@ impl FabricNode {
     }
 
     /// Prunes any local `SyncObligation` entries whose record was retroactively evicted when a
-    /// `HistorySeal` or preempting control arrived.
+    /// `HistorySeal` or preempting control arrived. Checks ONLY the pending obligation IDs via
+    /// batched `multi_get` instead of scanning all records in the Space.
     pub(crate) async fn prune_evicted_obligations(
         &self,
         domain: AccessDomainId,
     ) -> Result<(), FabricError> {
-        let admitted: BTreeSet<RecordId> = self
-            .node
-            .domain_record_ids_in_scope_async(domain, None)
-            .await?;
-        let evicted_ids: Vec<RecordId> = self
+        let pending_ids: Vec<RecordId> = self
             .state
             .lock()
             .map(|st| {
                 st.obligations
                     .values()
-                    .filter(|o| o.domain == domain && !admitted.contains(&o.record_id))
+                    .filter(|o| o.domain == domain)
                     .map(|o| o.record_id)
                     .collect()
             })
             .unwrap_or_default();
+        if pending_ids.is_empty() {
+            return Ok(());
+        }
+        let still_present = self
+            .node
+            .domain_has_records_batch_async(domain, &pending_ids)
+            .await?;
+        let evicted_ids: Vec<RecordId> = pending_ids
+            .into_iter()
+            .filter(|rid| !still_present.contains(rid))
+            .collect();
         if evicted_ids.is_empty() {
             return Ok(());
         }
@@ -112,7 +183,8 @@ impl FabricNode {
     }
 
     /// Computes deterministic `scoped_sync_root` over all admitted records in `domain` whose
-    /// object belongs to `scope`.
+    /// object belongs to `scope` in O(1) (for `ObjectScope::All`) or O(|scope|) (for `Subset`)
+    /// directly from the persisted incremental range-fingerprint index.
     pub(crate) async fn compute_scoped_root(
         &self,
         domain: AccessDomainId,
@@ -123,16 +195,24 @@ impl FabricNode {
         scope.encode(&mut scope_enc);
         let scope_hash = derive_content_hash(&scope_enc.into_bytes());
 
-        let ids = self
+        let acc = self
             .node
-            .domain_record_ids_in_scope_async(domain, scope.as_subset())
+            .domain_scoped_reconcile_accumulator(domain, scope.as_subset())
             .await?;
-        let mut root_enc = Encoder::default();
-        root_enc.array(ids.len() as u64);
-        for id in ids {
-            id.encode(&mut root_enc);
+        let limbs = acc.sum_limbs();
+        let mut sum_bytes = [0u8; 32];
+        for (idx, limb) in limbs.into_iter().enumerate() {
+            sum_bytes[idx * 8..(idx + 1) * 8].copy_from_slice(&limb.to_le_bytes());
         }
-        let sync_root = derive_content_hash(&root_enc.into_bytes());
+        let sync_root = ContentHash::from_bytes(domain_separated_hash(
+            PURPOSE_SCOPED_SYNC_ROOT,
+            &[
+                domain.as_bytes(),
+                &acc.count().to_be_bytes(),
+                &sum_bytes,
+                acc.finalize().as_bytes(),
+            ],
+        ));
         Ok((scope_hash, sync_root))
     }
 
@@ -162,7 +242,7 @@ impl FabricNode {
             let domains = st
                 .obligations
                 .values()
-                .filter(|o| !o.satisfied)
+                .filter(|o| !o.is_satisfied())
                 .map(|o| o.domain)
                 .collect();
             let peers = st.known_peers.iter().copied().collect();
@@ -231,12 +311,32 @@ impl FabricNode {
         } else {
             AckCoverageKind::RecordsOnly
         };
+        let logical_blob_bytes = {
+            let payload = match plaintext.body() {
+                RecordBodyV1::Genesis {
+                    initial_payload, ..
+                } => initial_payload.as_ref(),
+                RecordBodyV1::Append { payload } => Some(payload),
+            };
+            match payload {
+                Some(RecordPayloadV1::External(bref)) => bref.total_logical_length(),
+                _ => retained_refs
+                    .iter()
+                    .filter_map(|r| match r {
+                        RetentionRef::Blob(b) => Some(b.total_logical_length()),
+                        RetentionRef::Object { .. } => None,
+                    })
+                    .fold(0u64, u64::saturating_add),
+            }
+        };
         let obl = SyncObligationEntry {
             record_id,
             domain,
             object,
             required_coverage,
-            satisfied: false,
+            required_replicas: self.required_sync_replicas(),
+            acked_by: BTreeSet::new(),
+            logical_blob_bytes,
         };
         let fabric_op = FabricKvOp::Put {
             bucket: FabricBucket::Obligations as u8,

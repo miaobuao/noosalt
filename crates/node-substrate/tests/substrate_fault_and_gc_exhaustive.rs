@@ -738,3 +738,157 @@ fn pending_deps_isolated_per_domain_and_cleared_on_register_phase_secret() {
             .is_none()
     );
 }
+
+#[test]
+fn incremental_reconcile_index_matches_exact_set_and_abort_blob_write_preserves_quota_across_reboot()
+ {
+    let h = setup_harness(0xA7);
+    let dom = h.dom_id;
+    let phase = h.phase0;
+    let secret = h.secret0.clone();
+
+    // 1. Verify incremental persisted reconcile accumulators match `ReconcileIndex::from_ids`
+    //    across multiple objects & records, and clear cleanly on `forget_domain`.
+    let mut all_rids = Vec::new();
+    let mut obj_ids = Vec::new();
+    for obj_idx in 0u8..4 {
+        let spec = ObjectGenesisV1 {
+            type_id: TypeId::new("core.note@1").expect("t"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(8).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: h.user.user_id(),
+            creation_nonce: [0xA0u8.wrapping_add(obj_idx); 32],
+            initial_content_root: None,
+        };
+        let oid = spec.derive_object_id(dom);
+        obj_ids.push(oid);
+        let gen_rec = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom,
+                object: oid,
+                author: h.device.device_ref(),
+                policy_phase: phase,
+                parents: BoundedCanonicalSet::empty(),
+            },
+            &RecordPlaintextV1::genesis(spec, None, BoundedCanonicalSet::empty()).expect("gen"),
+            &secret,
+            ObjectNonce::from_bytes([0xB0u8.wrapping_add(obj_idx); 24]),
+            &h.device,
+        )
+        .expect("seal gen");
+        let gen_id = gen_rec.record_id();
+        assert!(matches!(
+            block_on(h.node.admit_record_with_fabric_ops(
+                gen_rec,
+                AdmissionOrigin::Local,
+                Vec::new()
+            )),
+            Ok(AcceptOutcome::Admitted { .. })
+        ));
+        all_rids.push(gen_id);
+    }
+
+    let exact_index = node_substrate::ReconcileIndex::from_ids(all_rids.clone());
+    let (exact_cnt, exact_fp) = node_substrate::ReconcileStore::range_summary(
+        &exact_index,
+        node_substrate::ReconcileBound::ZERO,
+        node_substrate::ReconcileBound::Infinity,
+    );
+    let inc_acc = block_on(h.node.domain_scoped_reconcile_accumulator(dom, None)).expect("acc");
+    assert_eq!(inc_acc.count(), exact_cnt);
+    assert_eq!(inc_acc.finalize(), exact_fp);
+
+    let mut store = block_on(h.node.load_domain_reconcile_store(dom, None)).expect("store");
+    block_on(store.prepare_initial(&h.node)).expect("prep");
+    let (store_cnt, store_fp) = node_substrate::ReconcileStore::range_summary(
+        &store,
+        node_substrate::ReconcileBound::ZERO,
+        node_substrate::ReconcileBound::Infinity,
+    );
+    assert_eq!((store_cnt, store_fp), (exact_cnt, exact_fp));
+
+    // 2. Verify `abort_blob_write` frees quota immediately, survives cold reboot without drifting
+    //    `total_physical_blob_bytes`, and GC sweep does not double-subtract aborted staged chunks.
+    let session = h
+        .node
+        .begin_blob_write(dom, node_substrate::BlobCompressionPolicy::Off)
+        .expect("begin blob");
+    // Stream > MAX_CHUNK_BYTES (4 MiB) of varying bytes so finalized FastCDC chunks flush to disk
+    // before the session is aborted.
+    let stream_len = usize::try_from(node_substrate::MAX_CHUNK_BYTES).expect("fits") + 64 * 1024;
+    let mut staged_payload = vec![0u8; stream_len];
+    let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for byte in &mut staged_payload {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *byte = (prng >> 56) as u8;
+    }
+    block_on(h.node.write_blob_chunk(session, &staged_payload)).expect("write staged");
+    let before_abort_stats = h.node.storage_stats().expect("stats before").physical_bytes;
+    let before_abort_disk = block_on(h.node.inspect_storage_accounting(1024))
+        .expect("acct before")
+        .total_physical_blob_bytes;
+    assert!(
+        before_abort_stats > 0 && before_abort_disk == before_abort_stats,
+        "staged blob must flush chunks and charge physical quota (stats={before_abort_stats}, disk={before_abort_disk})"
+    );
+    h.node.abort_blob_write(session).expect("abort");
+    let after_abort_stats = h
+        .node
+        .storage_stats()
+        .expect("stats after abort")
+        .physical_bytes;
+    assert_eq!(
+        after_abort_stats, 0,
+        "abort_blob_write must immediately release staged physical quota"
+    );
+    let after_abort_acct =
+        block_on(h.node.inspect_storage_accounting(1024)).expect("acct after abort");
+    assert_eq!(
+        after_abort_acct.reclaimable_blob_bytes, before_abort_disk,
+        "aborted staged chunks must become immediately reclaimable by GC"
+    );
+
+    // GC sweep reclaims the orphaned staged chunks without underflowing or double-subtracting.
+    let gc_out = block_on(h.node.step_conservative_gc(128)).expect("gc after abort");
+    assert!(matches!(gc_out, GcStepOutcome::Complete { .. }));
+    assert_eq!(
+        h.node
+            .storage_stats()
+            .expect("stats after gc")
+            .physical_bytes,
+        0
+    );
+    let after_gc = block_on(h.node.inspect_storage_accounting(1024))
+        .expect("acct after gc")
+        .total_physical_blob_bytes;
+    assert_eq!(after_gc, 0);
+
+    // Cold reboot recomputes exact physical quota = 0 (no persisted drift!).
+    let reboot_store = h.store.crash_and_recover();
+    let rebooted = block_on(LocalNode::boot_from_store(
+        h.device.clone(),
+        h.net_hub.register_endpoint(h.endpoint) as Arc<dyn RawNetPort>,
+        Arc::new(reboot_store) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(h.key_seed)) as Arc<dyn KeyPort>,
+        Arc::clone(&h.env) as Arc<dyn EnvPort>,
+    ))
+    .expect("cold reboot after abort_blob_write");
+    assert_eq!(
+        rebooted
+            .storage_stats()
+            .expect("stats reboot")
+            .physical_bytes,
+        0
+    );
+    let after_reboot = block_on(rebooted.inspect_storage_accounting(1024))
+        .expect("acct reboot")
+        .total_physical_blob_bytes;
+    assert_eq!(after_reboot, 0);
+
+    // `forget_domain` wipes incremental reconcile index cleanly.
+    block_on(rebooted.forget_domain(dom)).expect("forget");
+    let after_forget = block_on(rebooted.domain_scoped_reconcile_accumulator(dom, None))
+        .expect("acc after forget");
+    assert_eq!(after_forget.count(), 0);
+}

@@ -6,13 +6,13 @@ use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use node_substrate::{
-    AcceptOutcome, AccessDomainId, AdmissionOrigin, DeviceRef, DomainControlId, EndpointId,
-    FabricKvOp, KernelError, MAX_RETENTION_PIN_CHUNKS, NodeError, ReconcileIndex, RecordId,
-    RetentionPinRequest, SignedRecordV1, UserControlOp, WireValue, domain_separated_hash,
-    reconcile_step,
+    AcceptOutcome, AccessDomainId, AdmissionOrigin, DeviceRef, DomainControlId,
+    DomainReconcileStore, DomainRetentionPinRequest, EndpointId, FabricKvOp, KernelError,
+    NodeError, RecordId, SignedRecordV1, UserControlOp, WireValue, domain_separated_hash,
+    initial_message_for_store, reconcile_step_with_store,
 };
 
-use crate::control_sync::domain_frontier_id;
+use crate::control_sync::{CachedControlSyncUsers, domain_frontier_id};
 use crate::engine::{
     ConvergedSharedCache, DEFAULT_SYNC_PIN_TTL_MS, FabricBucket, FabricError, FabricNode,
     MAX_FETCH_CHUNKS_RESP_BYTES, MAX_RBSR_ROUNDS, MAX_SYNC_RECORDS_BYTES,
@@ -21,11 +21,10 @@ use crate::engine::{
 use crate::facade::FabricEvent;
 use crate::wire::{
     AckCoverageKind, AckScope, DurableAckV1, FinalizeSyncResponsePayload, HandoverRootSecret,
-    MAX_RECONCILE_RESP_IDS, MAX_SYNC_CONTROL_PAGE_ITEMS, ObjectScope, PeerLinkReq, PeerLinkResp,
-    StorageClass,
+    MAX_SYNC_CONTROL_PAGE_ITEMS, ObjectScope, PeerLinkReq, PeerLinkResp, StorageClass,
 };
 
-const PURPOSE_SYNC_PIN_SHARD_ID: &[u8] = b"spacekernel/sync-pin-shard-id/v1";
+const MAX_CONSECUTIVE_EMPTY_FETCH_ROUNDS: usize = 16;
 
 fn derive_sync_pin_id(peer: DeviceRef, domain: AccessDomainId) -> RecordId {
     RecordId::from_bytes(domain_separated_hash(
@@ -35,17 +34,6 @@ fn derive_sync_pin_id(peer: DeviceRef, domain: AccessDomainId) -> RecordId {
             peer.device.as_bytes(),
             domain.as_bytes(),
         ],
-    ))
-}
-
-fn derive_sync_pin_shard_id(peer: DeviceRef, domain: AccessDomainId, shard_idx: u32) -> RecordId {
-    let base = derive_sync_pin_id(peer, domain);
-    if shard_idx == 0 {
-        return base;
-    }
-    RecordId::from_bytes(domain_separated_hash(
-        PURPOSE_SYNC_PIN_SHARD_ID,
-        &[base.as_bytes(), &shard_idx.to_be_bytes()],
     ))
 }
 
@@ -163,7 +151,8 @@ impl FabricNode {
         &self,
         peer: DeviceRef,
         req: PeerLinkReq,
-        cached_reconcile: &mut Option<(AccessDomainId, ObjectScope, ReconcileIndex)>,
+        cached_reconcile: &mut Option<(AccessDomainId, ObjectScope, DomainReconcileStore)>,
+        cached_uc_users: &mut Option<CachedControlSyncUsers>,
     ) -> Result<PeerLinkResp, FabricError> {
         if !self.node.is_device_active(peer)? {
             return Ok(PeerLinkResp::Unauthorized);
@@ -201,6 +190,7 @@ impl FabricNode {
                     offered_domain_controls,
                     offered_user_controls,
                     offered_endpoint_beacons,
+                    cached_uc_users,
                 )
                 .await
             }
@@ -222,19 +212,17 @@ impl FabricNode {
                     None => true,
                 };
                 if needs_rebuild {
-                    let ids = self
+                    let store = self
                         .node
-                        .domain_record_ids_in_scope_async(domain, shared_s.as_subset())
+                        .load_domain_reconcile_store(domain, shared_s.as_subset())
                         .await?;
-                    let idx = ReconcileIndex::from_ids(ids.into_iter().collect());
-                    *cached_reconcile = Some((domain, shared_s, idx));
+                    *cached_reconcile = Some((domain, shared_s, store));
                 }
-                let Some((_, _, idx)) = cached_reconcile.as_ref() else {
+                let Some((_, _, store)) = cached_reconcile.as_mut() else {
                     return Err(FabricError::Transport("reconcile index missing".into()));
                 };
-                let mut step = reconcile_step(idx, &message).map_err(KernelError::from)?;
-                step.need_from_peer.truncate(MAX_RECONCILE_RESP_IDS);
-                step.have_for_peer.truncate(MAX_RECONCILE_RESP_IDS);
+                store.prepare_for_incoming(&self.node, &message).await?;
+                let step = reconcile_step_with_store(store, &message).map_err(KernelError::from)?;
                 Ok(PeerLinkResp::Reconcile {
                     message: step.response,
                     request_ids: step.need_from_peer,
@@ -302,78 +290,50 @@ impl FabricNode {
                     self.compute_scoped_root(domain, &shared_s).await?;
                 let (_, peer_aoi_digest) = self.compute_scoped_root(domain, &local_aoi).await?;
 
-                let (all_blobs_present, shared_chunks) = self
-                    .collect_blobs_for_domain(domain, shared_s.as_subset())
-                    .await?;
+                let all_blobs_present = self
+                    .node
+                    .missing_blob_chunks_for_domain(domain, shared_s.as_subset())
+                    .await?
+                    .is_empty();
                 let dev = self.node.local_device()?;
                 let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
                     None
                 } else if all_blobs_present {
-                    if !shared_chunks.is_empty() {
-                        // Collect any active superseded sync pin shards for `(peer, domain)` and
-                        // atomically replace them with bounded `MAX_RETENTION_PIN_CHUNKS` shards.
-                        let mut old_pin_ids = Vec::new();
-                        for idx in 0u32.. {
-                            let pid = derive_sync_pin_shard_id(peer, domain, idx);
-                            if self.node.is_retention_pin_active(pid)? {
-                                old_pin_ids.push(pid);
-                            } else {
-                                break;
-                            }
-                        }
-                        let ordered_chunks: Vec<_> = shared_chunks.into_iter().collect();
-                        let mut new_pins = Vec::new();
-                        for (idx, slice) in
-                            ordered_chunks.chunks(MAX_RETENTION_PIN_CHUNKS).enumerate()
-                        {
-                            let shard_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-                            new_pins.push(RetentionPinRequest {
-                                pin_id: derive_sync_pin_shard_id(peer, domain, shard_idx),
-                                protected_chunks: slice.iter().copied().collect(),
+                    // Use one compact O(1) domain-scoped RetentionPin instead of chunk-enumerating
+                    // pin shards so multi-million-chunk Spaces commit in constant time and
+                    // `forget_domain` purges sync pins cleanly in O(1).
+                    match self
+                        .node
+                        .pin_domain_retention(
+                            DomainRetentionPinRequest {
+                                pin_id: derive_sync_pin_id(peer, domain),
+                                domain,
                                 ttl_ms: DEFAULT_SYNC_PIN_TTL_MS,
-                            });
-                        }
-                        match self
-                            .node
-                            .replace_retention_pin_shards(&old_pin_ids, new_pins, Vec::new())
-                            .await
-                        {
-                            Ok(receipts) => receipts
-                                .iter()
-                                .map(|r| r.remaining_ttl_ms)
-                                .min()
-                                .and_then(NonZeroU64::new)
-                                .map(|ttl| {
-                                    DurableAckV1::sign(
-                                        &dev,
-                                        AckScope::Domain {
-                                            domain,
-                                            coverage: AckCoverageKind::FullClosureWithBlobs,
-                                        },
-                                        shared_scope_root,
-                                        ttl,
-                                    )
-                                }),
-                            Err(_) => Some(DurableAckV1::sign(
+                            },
+                            Vec::new(),
+                        )
+                        .await
+                    {
+                        Ok(receipt) => NonZeroU64::new(receipt.remaining_ttl_ms).map(|ttl| {
+                            DurableAckV1::sign(
                                 &dev,
                                 AckScope::Domain {
                                     domain,
-                                    coverage: AckCoverageKind::RecordsOnly,
+                                    coverage: AckCoverageKind::FullClosureWithBlobs,
                                 },
                                 shared_scope_root,
-                                DEFAULT_SYNC_PIN_TTL_MS,
-                            )),
-                        }
-                    } else {
-                        Some(DurableAckV1::sign(
+                                ttl,
+                            )
+                        }),
+                        Err(_) => Some(DurableAckV1::sign(
                             &dev,
                             AckScope::Domain {
                                 domain,
-                                coverage: AckCoverageKind::FullClosureWithBlobs,
+                                coverage: AckCoverageKind::RecordsOnly,
                             },
                             shared_scope_root,
                             DEFAULT_SYNC_PIN_TTL_MS,
-                        ))
+                        )),
                     }
                 } else {
                     Some(DurableAckV1::sign(
@@ -554,7 +514,7 @@ impl FabricNode {
             .unwrap_or((0, ObjectScope::All));
 
         let negotiated_shared_objects = match self
-            .sync_controls_with_peer(stream.as_ref(), verified, domain, &local_aoi)
+            .sync_controls_with_peer(stream.as_ref(), peer, verified, domain, &local_aoi)
             .await
         {
             Ok(shared) => shared,
@@ -570,20 +530,20 @@ impl FabricNode {
             local_aoi.clone()
         };
 
-        // Multi-Round Negentropy / RBSR Record Set Reconciliation
-        let local_ids = self
+        // Multi-Round Streaming Negentropy / RBSR Record Set Reconciliation backed by persisted
+        // incremental range fingerprints (no arbitrary round cap when rounds make forward progress).
+        let mut local_store = self
             .node
-            .domain_record_ids_in_scope_async(domain, rbsr_scope.as_subset())
+            .load_domain_reconcile_store(domain, rbsr_scope.as_subset())
             .await?;
-        let local_index = ReconcileIndex::from_ids(local_ids.into_iter().collect());
-        let mut outgoing_msg = Some(local_index.initial_message());
+        local_store.prepare_initial(&self.node).await?;
+        let mut outgoing_msg = Some(initial_message_for_store(&local_store));
         let mut to_push: BTreeSet<RecordId> = BTreeSet::new();
         let mut to_fetch: BTreeSet<RecordId> = BTreeSet::new();
+        let mut stalled_rounds: usize = 0;
 
-        for _round in 0..MAX_RBSR_ROUNDS {
-            let Some(msg) = outgoing_msg.take() else {
-                break;
-            };
+        while let Some(msg) = outgoing_msg.take() {
+            let discovered_before = to_push.len().saturating_add(to_fetch.len());
             let req = PeerLinkReq::Reconcile {
                 domain,
                 aoi: rbsr_scope.clone(),
@@ -603,19 +563,28 @@ impl FabricNode {
             to_fetch.extend(offer_ids);
 
             if let Some(rm) = remote_msg {
-                let step = reconcile_step(&local_index, &rm).map_err(KernelError::from)?;
+                local_store.prepare_for_incoming(&self.node, &rm).await?;
+                let step =
+                    reconcile_step_with_store(&local_store, &rm).map_err(KernelError::from)?;
                 to_fetch.extend(step.need_from_peer);
                 to_push.extend(step.have_for_peer);
                 outgoing_msg = step.response;
             } else {
                 break;
             }
-        }
-        if outgoing_msg.is_some() {
-            stream.close().await;
-            return Err(FabricError::Transport(
-                "reconcile failed to converge within round limit".into(),
-            ));
+
+            let discovered_after = to_push.len().saturating_add(to_fetch.len());
+            if discovered_after > discovered_before {
+                stalled_rounds = 0;
+            } else {
+                stalled_rounds = stalled_rounds.saturating_add(1);
+                if stalled_rounds >= MAX_RBSR_ROUNDS {
+                    stream.close().await;
+                    return Err(FabricError::Transport(
+                        "reconcile failed to converge within round limit".into(),
+                    ));
+                }
+            }
         }
 
         // Push exact missing records to responder
@@ -664,19 +633,12 @@ impl FabricNode {
             }
         }
 
-        // Fetch exact missing records from responder
-        const MAX_FETCH_RECORDS_ROUNDS: usize = 256;
+        // Progress-based streaming FetchRecords: no arbitrary 256-round / 65,536-record ceiling
+        // when the responder returns records, while failing closed on stalled Byzantine peers.
         let mut fetch_remaining: Vec<RecordId> = to_fetch.into_iter().collect();
         let mut deferred_pending: Vec<SignedRecordV1> = Vec::new();
-        let mut fetch_rounds: usize = 0;
+        let mut consecutive_empty_rounds: usize = 0;
         while !fetch_remaining.is_empty() {
-            if fetch_rounds >= MAX_FETCH_RECORDS_ROUNDS {
-                stream.close().await;
-                return Err(FabricError::Transport(
-                    "fetch_records exceeded maximum round limit".into(),
-                ));
-            }
-            fetch_rounds = fetch_rounds.saturating_add(1);
             let take = fetch_remaining.len().min(MAX_SYNC_RECORDS_PER_ROUND);
             let req_ids: Vec<RecordId> = fetch_remaining.drain(..take).collect();
             let requested_set: BTreeSet<RecordId> = req_ids.iter().copied().collect();
@@ -709,10 +671,21 @@ impl FabricNode {
                     batch_to_admit.push(rec);
                 }
             }
-            if !received_ids.is_empty() && received_ids.len() < requested_set.len() {
-                for rid in requested_set {
-                    if !received_ids.contains(&rid) {
-                        fetch_remaining.push(rid);
+            if received_ids.is_empty() {
+                consecutive_empty_rounds = consecutive_empty_rounds.saturating_add(1);
+                if consecutive_empty_rounds >= MAX_CONSECUTIVE_EMPTY_FETCH_ROUNDS {
+                    stream.close().await;
+                    return Err(FabricError::Transport(
+                        "fetch_records stalled with consecutive empty responses".into(),
+                    ));
+                }
+            } else {
+                consecutive_empty_rounds = 0;
+                if received_ids.len() < requested_set.len() {
+                    for rid in requested_set {
+                        if !received_ids.contains(&rid) {
+                            fetch_remaining.push(rid);
+                        }
                     }
                 }
             }
@@ -780,8 +753,9 @@ impl FabricNode {
             shared_subset_valid && local_shared_root_after == shared_scope_root;
         let verified_ack = durable_ack.and_then(DurableAckV1::into_verified);
 
-        let mut staged_satisfied_ids = Vec::new();
-        let mut satisfied_ops = Vec::new();
+        let mut staged_deleted_ids = Vec::new();
+        let mut staged_partial_updates = Vec::new();
+        let mut obligation_ops = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             if converged_in_shared
                 && verified.caps().storage_class != StorageClass::Ephemeral
@@ -794,8 +768,9 @@ impl FabricNode {
                 } = ack.scope()
                 && ack_domain == domain
             {
+                let ack_peer = ack.ack_node();
                 for obl in st.obligations.values() {
-                    if obl.domain != domain || obl.satisfied {
+                    if obl.domain != domain || obl.is_satisfied() {
                         continue;
                     }
                     if !shared_objects.contains(&obl.object) {
@@ -803,15 +778,23 @@ impl FabricNode {
                     }
                     let coverage_ok =
                         !obl.requires_blobs() || coverage == AckCoverageKind::FullClosureWithBlobs;
-                    if coverage_ok {
+                    if coverage_ok && !obl.acked_by.contains(&ack_peer) {
                         let mut updated = obl.clone();
-                        updated.satisfied = true;
-                        staged_satisfied_ids.push(updated.record_id);
-                        satisfied_ops.push(FabricKvOp::Put {
-                            bucket: FabricBucket::Obligations as u8,
-                            key: updated.record_id.as_bytes().to_vec(),
-                            value: Bytes::from(updated.to_canonical_bytes()),
-                        });
+                        updated.acked_by.insert(ack_peer);
+                        if updated.is_satisfied() {
+                            staged_deleted_ids.push(updated.record_id);
+                            obligation_ops.push(FabricKvOp::Delete {
+                                bucket: FabricBucket::Obligations as u8,
+                                key: updated.record_id.as_bytes().to_vec(),
+                            });
+                        } else {
+                            obligation_ops.push(FabricKvOp::Put {
+                                bucket: FabricBucket::Obligations as u8,
+                                key: updated.record_id.as_bytes().to_vec(),
+                                value: Bytes::from(updated.to_canonical_bytes()),
+                            });
+                            staged_partial_updates.push(updated);
+                        }
                     }
                 }
             }
@@ -833,13 +816,22 @@ impl FabricNode {
                 );
             }
         }
-        if !satisfied_ops.is_empty() {
-            self.node.fabric_kv().commit(satisfied_ops).await?;
+        if !obligation_ops.is_empty() {
+            self.node.fabric_kv().commit(obligation_ops).await?;
             if let Ok(mut st) = self.state.lock() {
-                for id in staged_satisfied_ids {
-                    if let Some(obl) = st.obligations.get_mut(&id) {
-                        obl.satisfied = true;
+                for id in staged_deleted_ids {
+                    if let Some(obl) = st.obligations.remove(&id) {
+                        let stats = st.completed_obligations.entry(obl.domain).or_default();
+                        stats.meta_done = stats.meta_done.saturating_add(1);
+                        if obl.requires_blobs() {
+                            stats.files_done = stats.files_done.saturating_add(1);
+                            stats.bytes_done =
+                                stats.bytes_done.saturating_add(obl.logical_blob_bytes);
+                        }
                     }
+                }
+                for updated in staged_partial_updates {
+                    st.obligations.insert(updated.record_id, updated);
                 }
             }
         }

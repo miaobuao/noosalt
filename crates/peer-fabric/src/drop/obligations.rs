@@ -62,10 +62,12 @@ impl crate::engine::FabricNode {
     }
 
     pub fn offline_obligation(&self, obligation_id: RecordId) -> Option<OfflineDeliveryObligation> {
-        self.drop
-            .lock()
-            .ok()
-            .and_then(|st| st.offline_obligations.get(&obligation_id).cloned())
+        self.drop.lock().ok().and_then(|st| {
+            st.offline_obligations
+                .get(&obligation_id)
+                .or_else(|| st.delivered_offline_obligations.get(&obligation_id))
+                .cloned()
+        })
     }
 
     /// Selects up to `k` deadlock-free HRW custodians (excluding `self` & `Ephemeral`) and delivers
@@ -359,19 +361,34 @@ impl crate::engine::FabricNode {
         }
 
         // Persist-Before-Commit: commit durable KV FIRST!
+        // Terminal `RecipientDelivered` obligations are deleted from `FabricBucket::OfflineObl`
+        // so durable storage stays bounded strictly to active pending deliveries.
         if !staged_updates.is_empty() {
             let ops: Vec<FabricKvOp> = staged_updates
                 .iter()
-                .map(|obl| FabricKvOp::Put {
-                    bucket: FabricBucket::OfflineObl as u8,
-                    key: obl.obligation_id.as_bytes().to_vec(),
-                    value: Bytes::from(obl.to_canonical_bytes()),
+                .map(|obl| {
+                    if matches!(obl.state, OfflineDeliveryState::RecipientDelivered) {
+                        FabricKvOp::Delete {
+                            bucket: FabricBucket::OfflineObl as u8,
+                            key: obl.obligation_id.as_bytes().to_vec(),
+                        }
+                    } else {
+                        FabricKvOp::Put {
+                            bucket: FabricBucket::OfflineObl as u8,
+                            key: obl.obligation_id.as_bytes().to_vec(),
+                            value: Bytes::from(obl.to_canonical_bytes()),
+                        }
+                    }
                 })
                 .collect();
             self.node.fabric_kv().commit(ops).await?;
             if let Ok(mut st) = self.drop.lock() {
                 for obl in staged_updates {
-                    st.offline_obligations.insert(obl.obligation_id, obl);
+                    if matches!(obl.state, OfflineDeliveryState::RecipientDelivered) {
+                        st.record_delivered_offline(obl);
+                    } else {
+                        st.offline_obligations.insert(obl.obligation_id, obl);
+                    }
                 }
             }
         }
@@ -426,17 +443,27 @@ impl crate::engine::FabricNode {
     ) -> Result<(), crate::engine::FabricError> {
         let id = obl.obligation_id;
         let state = obl.state.clone();
-        // Persist-Before-Commit: commit durable KV FIRST!
-        self.node
-            .fabric_kv()
-            .commit(vec![FabricKvOp::Put {
+        let is_delivered = matches!(state, OfflineDeliveryState::RecipientDelivered);
+        // Persist-Before-Commit: commit durable KV FIRST! Delete terminal delivered rows.
+        let op = if is_delivered {
+            FabricKvOp::Delete {
+                bucket: FabricBucket::OfflineObl as u8,
+                key: id.as_bytes().to_vec(),
+            }
+        } else {
+            FabricKvOp::Put {
                 bucket: FabricBucket::OfflineObl as u8,
                 key: id.as_bytes().to_vec(),
                 value: Bytes::from(obl.to_canonical_bytes()),
-            }])
-            .await?;
+            }
+        };
+        self.node.fabric_kv().commit(vec![op]).await?;
         if let Ok(mut st) = self.drop.lock() {
-            st.offline_obligations.insert(id, obl);
+            if is_delivered {
+                st.record_delivered_offline(obl);
+            } else {
+                st.offline_obligations.insert(id, obl);
+            }
         }
         #[expect(
             clippy::let_underscore_must_use,

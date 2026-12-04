@@ -6,7 +6,7 @@
 //! - Sets `kSecAttrSynchronizable = false` and `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
 //! - Uses `SecItemAdd` (atomic create-only; fails on duplicates instead of clobbering).
 
-use std::sync::Mutex;
+use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,12 +25,14 @@ use security_framework_sys::item::{
     kSecMatchLimit, kSecReturnData, kSecValueData,
 };
 use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
+use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
-use crate::{InstallationId, generate_master_key};
+use crate::{InstallationId, generate_master_key, run_blocking_key_io};
 
 const SERVICE_NAME: &str = "spacekernel.master-key.v1";
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
 #[cfg(target_os = "macos")]
 const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
 
@@ -67,27 +69,40 @@ macro_rules! sec_cf_string {
     }};
 }
 
+enum ApplePublishOutcome {
+    Published,
+    AlreadyExists,
+}
+
+struct AppleKeyInner {
+    account: InstallationId,
+    #[cfg(target_os = "macos")]
+    use_data_protection: AtomicBool,
+}
+
 /// Apple Keychain generic-password adapter for macOS and iOS.
 /// On macOS, prefers the modern Data Protection Keychain (`kSecUseDataProtectionKeychain = true`)
 /// when signed with entitlements, falling back to the legacy Login Keychain ONLY on
 /// `errSecMissingEntitlement` (`-34018`) for ad-hoc/unsigned dev builds.
 pub struct AppleKeychainKeyPort {
-    account: InstallationId,
-    gate: Mutex<()>,
-    #[cfg(target_os = "macos")]
-    use_data_protection: AtomicBool,
+    inner: Arc<AppleKeyInner>,
+    gate: AsyncMutex<()>,
 }
 
 impl AppleKeychainKeyPort {
     pub fn new(installation_id: InstallationId) -> Self {
         Self {
-            account: installation_id,
-            gate: Mutex::new(()),
-            #[cfg(target_os = "macos")]
-            use_data_protection: AtomicBool::new(true),
+            inner: Arc::new(AppleKeyInner {
+                account: installation_id,
+                #[cfg(target_os = "macos")]
+                use_data_protection: AtomicBool::new(true),
+            }),
+            gate: AsyncMutex::new(()),
         }
     }
+}
 
+impl AppleKeyInner {
     fn append_dp_flag(pairs: &mut Vec<(CFString, CFType)>, use_dp: bool) {
         #[cfg(target_os = "macos")]
         if use_dp {
@@ -246,7 +261,7 @@ impl AppleKeychainKeyPort {
         }
     }
 
-    fn store_new(&self, key: &[u8; 32]) -> Result<(), HalError> {
+    fn store_new(&self, key: &[u8; 32]) -> Result<ApplePublishOutcome, HalError> {
         #[cfg(target_os = "macos")]
         let use_dp = self.use_data_protection.load(Ordering::Acquire);
         #[cfg(not(target_os = "macos"))]
@@ -257,12 +272,15 @@ impl AppleKeychainKeyPort {
             self.use_data_protection.store(false, Ordering::Release);
             status = self.store_new_with_mode(key, false);
         }
-        if status != 0 {
-            return Err(HalError::Key(format!(
-                "Apple Keychain SecItemAdd failed (OSStatus={status})"
-            )));
+        if status == 0 {
+            return Ok(ApplePublishOutcome::Published);
         }
-        Ok(())
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            return Ok(ApplePublishOutcome::AlreadyExists);
+        }
+        Err(HalError::Key(format!(
+            "Apple Keychain SecItemAdd failed (OSStatus={status})"
+        )))
     }
 
     fn delete_with_mode(&self, use_dp: bool) -> i32 {
@@ -295,6 +313,38 @@ impl AppleKeychainKeyPort {
             SecItemDelete(query.as_concrete_TypeRef())
         }
     }
+    fn load_or_create_sync(&self) -> Result<Zeroizing<[u8; 32]>, HalError> {
+        if let Some(existing) = self.read_existing()? {
+            return Ok(existing);
+        }
+        let key = generate_master_key()?;
+        match self.store_new(&key)? {
+            ApplePublishOutcome::Published => Ok(key),
+            ApplePublishOutcome::AlreadyExists => self.read_existing()?.ok_or_else(|| {
+                HalError::Key("Apple Keychain item vanished during concurrent creation".into())
+            }),
+        }
+    }
+
+    fn wipe_sync(&self) -> Result<(), HalError> {
+        #[cfg(target_os = "macos")]
+        let use_dp = self.use_data_protection.load(Ordering::Acquire);
+        #[cfg(not(target_os = "macos"))]
+        let use_dp = false;
+        let mut status = self.delete_with_mode(use_dp);
+        #[cfg(target_os = "macos")]
+        if use_dp && status == ERR_SEC_MISSING_ENTITLEMENT {
+            self.use_data_protection.store(false, Ordering::Release);
+            status = self.delete_with_mode(false);
+        }
+        if status == 0 || status == ERR_SEC_ITEM_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(HalError::Key(format!(
+                "Apple Keychain delete failed (OSStatus={status})"
+            )))
+        }
+    }
 }
 
 impl KeyPort for AppleKeychainKeyPort {
@@ -304,42 +354,17 @@ impl KeyPort for AppleKeychainKeyPort {
 
     fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
         Box::pin(async move {
-            let _guard = self
-                .gate
-                .lock()
-                .map_err(|_| HalError::Key("apple keyhost lock poisoned".into()))?;
-            if let Some(existing) = self.read_existing()? {
-                return Ok(existing);
-            }
-            let key = generate_master_key()?;
-            self.store_new(&key)?;
-            Ok(key)
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || inner.load_or_create_sync()).await
         })
     }
 
     fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>> {
         Box::pin(async move {
-            let _guard = self
-                .gate
-                .lock()
-                .map_err(|_| HalError::Key("apple keyhost lock poisoned".into()))?;
-            #[cfg(target_os = "macos")]
-            let use_dp = self.use_data_protection.load(Ordering::Acquire);
-            #[cfg(not(target_os = "macos"))]
-            let use_dp = false;
-            let mut status = self.delete_with_mode(use_dp);
-            #[cfg(target_os = "macos")]
-            if use_dp && status == ERR_SEC_MISSING_ENTITLEMENT {
-                self.use_data_protection.store(false, Ordering::Release);
-                status = self.delete_with_mode(false);
-            }
-            if status == 0 || status == ERR_SEC_ITEM_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(HalError::Key(format!(
-                    "Apple Keychain delete failed (OSStatus={status})"
-                )))
-            }
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || inner.wipe_sync()).await
         })
     }
 }

@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use node_substrate::{
     DecodeError, Decoder, Ed25519PublicKey, Ed25519Signature, Encoder, EndpointId, FabricKvOp,
-    SchemaVersion, SigningKeyPair, TopicId, WireValue, domain_separated_hash, verify_ed25519,
+    NodeError, SchemaVersion, SigningKeyPair, TopicId, WireValue, domain_separated_hash,
+    verify_ed25519,
 };
+use zeroize::Zeroizing;
 
 use super::bucket::{DropCandidate, has_leading_zero_bits};
 use super::wire::BlindDropCustodianMode;
@@ -27,7 +29,7 @@ use crate::wire::StorageClass;
 const PURPOSE_BLIND_VOLUNTEER_TOPIC: &[u8] = b"spacekernel/blind-volunteers-topic/v1";
 const PURPOSE_BLIND_VOLUNTEER_SIG: &[u8] = b"spacekernel/blind-volunteer-sig/v1";
 const PURPOSE_BLIND_VOLUNTEER_POW: &[u8] = b"spacekernel/blind-volunteer-pow/v1";
-pub(crate) const META_KEY_VOLUNTEER_SIGNER: &[u8] = b"blind_volunteer_signer_v1";
+pub(crate) const SEALED_KEY_VOLUNTEER_SIGNER: &[u8] = b"blind_volunteer_signer_v1";
 
 /// PoW difficulty for volunteer cards (12 leading zero bits; ~4K BLAKE3 hashes, < 1 ms).
 pub const DEFAULT_VOLUNTEER_POW_BITS: u8 = 12;
@@ -304,9 +306,9 @@ impl WireValue for BlindVolunteerGossipV1 {
     }
 }
 
-/// Persisted local volunteer identity seed + monotonic sequence counter (`FabricBucket::Meta`).
+/// Sealed local volunteer identity seed + monotonic sequence counter (`NS_SEALED_LOCAL_KV`).
 struct PersistedVolunteerSigner {
-    seed: [u8; 32],
+    seed: Zeroizing<[u8; 32]>,
     seq: u64,
 }
 
@@ -314,14 +316,14 @@ impl WireValue for PersistedVolunteerSigner {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(3);
         SchemaVersion.encode(encoder);
-        encoder.bytes(&self.seed);
+        encoder.bytes(self.seed.as_slice());
         encoder.unsigned(self.seq);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(3)?;
         SchemaVersion::decode(decoder)?;
-        let seed = decoder.fixed_bytes()?;
+        let seed = Zeroizing::new(decoder.fixed_bytes()?);
         let seq = decoder.unsigned()?;
         Ok(Self { seed, seq })
     }
@@ -347,7 +349,7 @@ pub(crate) enum VolunteerIngestAction {
 
 #[derive(Default)]
 pub(crate) struct VolunteerDirectoryState {
-    pub local_seed: [u8; 32],
+    pub local_seed: Zeroizing<[u8; 32]>,
     pub local_seed_initialized: bool,
     pub local_seq: u64,
     pub last_announced_mono_ms: Option<u64>,
@@ -475,32 +477,69 @@ impl VolunteerDirectoryState {
 }
 
 impl crate::engine::FabricNode {
-    /// Hydrates locally persisted equal-peer volunteer cards and local volunteer signer state on boot.
-    pub(crate) async fn boot_volunteer_directory(&self) -> Result<(), crate::engine::FabricError> {
-        let kv = self.node.fabric_kv();
-        let now_mono = self.node.env().monotonic_ms();
-        let persisted_signer = kv
-            .get(FabricBucket::Meta as u8, META_KEY_VOLUNTEER_SIGNER)
-            .await?
-            .and_then(|raw| PersistedVolunteerSigner::from_canonical_bytes(&raw).ok());
+    /// Hydrates or initializes the local volunteer Ed25519 signer seed inside AEAD-sealed
+    /// local KV (`NS_SEALED_LOCAL_KV`). Safe to call while locked/uninitialized (no-op until
+    /// unlock or identity creation).
+    pub(crate) async fn ensure_volunteer_signer_hydrated(
+        &self,
+    ) -> Result<(), crate::engine::FabricError> {
+        if self
+            .drop
+            .lock()
+            .is_ok_and(|st| st.volunteers.local_seed_initialized)
+        {
+            return Ok(());
+        }
+        let persisted_signer = match self
+            .node
+            .get_sealed_local_kv(SEALED_KEY_VOLUNTEER_SIGNER)
+            .await
+        {
+            Ok(Some(raw)) => PersistedVolunteerSigner::from_canonical_bytes(&raw).ok(),
+            Ok(None) => None,
+            Err(NodeError::Locked) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
 
         let (seed, seq, need_persist_signer) = match persisted_signer {
             Some(s) => (s.seed, s.seq, false),
             None => {
-                let mut fresh = [0u8; 32];
-                self.node.env().fill_random(&mut fresh);
+                let mut fresh = Zeroizing::new([0u8; 32]);
+                self.node.env().fill_random(&mut *fresh);
                 (fresh, 0, true)
             }
         };
         if need_persist_signer {
-            let doc = PersistedVolunteerSigner { seed, seq };
-            kv.commit(vec![FabricKvOp::Put {
-                bucket: FabricBucket::Meta as u8,
-                key: META_KEY_VOLUNTEER_SIGNER.to_vec(),
-                value: Bytes::from(doc.to_canonical_bytes()),
-            }])
-            .await?;
+            let doc = PersistedVolunteerSigner {
+                seed: seed.clone(),
+                seq,
+            };
+            let encoded = Zeroizing::new(doc.to_canonical_bytes());
+            match self
+                .node
+                .put_sealed_local_kv(SEALED_KEY_VOLUNTEER_SIGNER, &encoded)
+                .await
+            {
+                Ok(()) => {}
+                Err(NodeError::Locked) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            }
         }
+        if let Ok(mut st) = self.drop.lock()
+            && !st.volunteers.local_seed_initialized
+        {
+            st.volunteers.local_seed = seed;
+            st.volunteers.local_seed_initialized = true;
+            st.volunteers.local_seq = seq;
+        }
+        Ok(())
+    }
+
+    /// Hydrates locally persisted equal-peer volunteer cards and local volunteer signer state on boot.
+    pub(crate) async fn boot_volunteer_directory(&self) -> Result<(), crate::engine::FabricError> {
+        let kv = self.node.fabric_kv();
+        let now_mono = self.node.env().monotonic_ms();
+        self.ensure_volunteer_signer_hydrated().await?;
 
         let mut loaded_cards = BTreeMap::new();
         let mut cursor = None;
@@ -542,9 +581,6 @@ impl crate::engine::FabricNode {
         }
 
         if let Ok(mut st) = self.drop.lock() {
-            st.volunteers.local_seed = seed;
-            st.volunteers.local_seed_initialized = true;
-            st.volunteers.local_seq = seq;
             st.volunteers.cards = loaded_cards;
         }
         Ok(())
@@ -647,6 +683,9 @@ impl crate::engine::FabricNode {
         {
             return None;
         }
+        if self.ensure_volunteer_signer_hydrated().await.is_err() {
+            return None;
+        }
         let now_mono = self.node.env().monotonic_ms();
         let current_mode = self.blind_drop_custodian_mode();
         let (need_new, seed, next_seq, cached_card) = {
@@ -671,23 +710,28 @@ impl crate::engine::FabricNode {
             if should_build {
                 (
                     true,
-                    st.volunteers.local_seed,
+                    st.volunteers.local_seed.clone(),
                     st.volunteers.local_seq.saturating_add(1),
                     None,
                 )
             } else if st.volunteers.announce_enabled
                 && current_mode == BlindDropCustodianMode::Active
             {
-                (false, [0u8; 32], 0, st.volunteers.local_card.clone())
+                (
+                    false,
+                    Zeroizing::new([0u8; 32]),
+                    0,
+                    st.volunteers.local_card.clone(),
+                )
             } else {
-                (false, [0u8; 32], 0, None)
+                (false, Zeroizing::new([0u8; 32]), 0, None)
             }
         };
         if !need_new {
             return cached_card;
         }
 
-        let signer = SigningKeyPair::from_seed(seed);
+        let signer = SigningKeyPair::from_seed(*seed);
         let addrs = crate::ceremonies::sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
         let card = BlindVolunteerCardV1::sign(
             self.endpoint_id(),
@@ -701,18 +745,14 @@ impl crate::engine::FabricNode {
             seed,
             seq: next_seq,
         };
+        let encoded = Zeroizing::new(doc.to_canonical_bytes());
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "best-effort persistence of monotonic volunteer card sequence"
+            reason = "best-effort sealed persistence of monotonic volunteer card sequence"
         )]
         let _ = self
             .node
-            .fabric_kv()
-            .commit(vec![FabricKvOp::Put {
-                bucket: FabricBucket::Meta as u8,
-                key: META_KEY_VOLUNTEER_SIGNER.to_vec(),
-                value: Bytes::from(doc.to_canonical_bytes()),
-            }])
+            .put_sealed_local_kv(SEALED_KEY_VOLUNTEER_SIGNER, &encoded)
             .await;
         if let Ok(mut st) = self.drop.lock() {
             st.volunteers.local_seq = next_seq;
@@ -729,6 +769,9 @@ impl crate::engine::FabricNode {
         if !self.is_local_device_unlocked_and_active()
             || self.caps.storage_class == StorageClass::Ephemeral
         {
+            return;
+        }
+        if self.ensure_volunteer_signer_hydrated().await.is_err() {
             return;
         }
         let now_mono = self.node.env().monotonic_ms();

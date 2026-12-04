@@ -49,6 +49,7 @@ pub(crate) enum KernelBucket {
     RecordScopeIndex = 20,
     ScopeOriginIndex = 21,
     DeviceEndpoints = 22,
+    ReconcileIndex = 23,
 }
 
 pub(crate) const NS_META: KvNamespace = KvNamespace::Kernel(KernelBucket::Meta as u8);
@@ -89,6 +90,8 @@ pub(crate) const NS_SCOPE_ORIGIN_INDEX: KvNamespace =
     KvNamespace::Kernel(KernelBucket::ScopeOriginIndex as u8);
 pub(crate) const NS_DEVICE_ENDPOINTS: KvNamespace =
     KvNamespace::Kernel(KernelBucket::DeviceEndpoints as u8);
+pub(crate) const NS_RECONCILE_INDEX: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::ReconcileIndex as u8);
 
 /// Exhaustive list of every kernel KV namespace checked by empty-store detection.
 pub(crate) const ALL_KERNEL_NAMESPACES: &[KvNamespace] = &[
@@ -115,6 +118,7 @@ pub(crate) const ALL_KERNEL_NAMESPACES: &[KvNamespace] = &[
     NS_RECORD_SCOPE_INDEX,
     NS_SCOPE_ORIGIN_INDEX,
     NS_DEVICE_ENDPOINTS,
+    NS_RECONCILE_INDEX,
 ];
 
 pub(crate) const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
@@ -1339,4 +1343,76 @@ pub(crate) fn decode_local_work(raw: &[u8]) -> Result<LocalWorkEntry, NodeError>
     let record = SignedRecordV1::decode(&mut dec).map_err(KernelError::from)?;
     dec.finish().map_err(KernelError::from)?;
     Ok(LocalWorkEntry { reason, record })
+}
+
+// ==================== Persisted Incremental Range-Fingerprint Index ====================
+
+const RECONCILE_TAG_DOMAIN_TOTAL: u8 = 0x00;
+const RECONCILE_TAG_PREFIX_BUCKET: u8 = 0x01;
+const RECONCILE_TAG_OBJECT_ACC: u8 = 0x02;
+
+pub(crate) fn reconcile_domain_total_key(domain: AccessDomainId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(33);
+    k.extend_from_slice(domain.as_bytes());
+    k.push(RECONCILE_TAG_DOMAIN_TOTAL);
+    k
+}
+
+pub(crate) fn reconcile_bucket_prefix(domain: AccessDomainId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(33);
+    k.extend_from_slice(domain.as_bytes());
+    k.push(RECONCILE_TAG_PREFIX_BUCKET);
+    k
+}
+
+pub(crate) fn reconcile_bucket_key(domain: AccessDomainId, bucket: u8) -> Vec<u8> {
+    let mut k = Vec::with_capacity(34);
+    k.extend_from_slice(domain.as_bytes());
+    k.push(RECONCILE_TAG_PREFIX_BUCKET);
+    k.push(bucket);
+    k
+}
+
+pub(crate) fn reconcile_object_key(domain: AccessDomainId, object: ObjectId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(65);
+    k.extend_from_slice(domain.as_bytes());
+    k.push(RECONCILE_TAG_OBJECT_ACC);
+    k.extend_from_slice(object.as_bytes());
+    k
+}
+
+pub(crate) fn record_index_bucket_prefix(domain: AccessDomainId, bucket: u8) -> Vec<u8> {
+    let mut k = Vec::with_capacity(33);
+    k.extend_from_slice(domain.as_bytes());
+    k.push(bucket);
+    k
+}
+
+pub(crate) fn encode_reconcile_accumulator(acc: replica_kernel::ReconcileAccumulator) -> Bytes {
+    let limbs = acc.sum_limbs();
+    let mut enc = Encoder::with_capacity(48);
+    enc.array(6);
+    SchemaVersion.encode(&mut enc);
+    enc.unsigned(acc.count());
+    for limb in limbs {
+        enc.unsigned(limb);
+    }
+    Bytes::from(enc.into_bytes())
+}
+
+pub(crate) fn decode_reconcile_accumulator(
+    raw: &[u8],
+) -> Result<replica_kernel::ReconcileAccumulator, NodeError> {
+    let mut dec = Decoder::new(raw);
+    dec.array(6).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let count = dec.unsigned().map_err(KernelError::from)?;
+    let mut limbs = [0u64; 4];
+    for limb in &mut limbs {
+        *limb = dec.unsigned().map_err(KernelError::from)?;
+    }
+    dec.finish().map_err(KernelError::from)?;
+    Ok(replica_kernel::ReconcileAccumulator::from_parts(
+        limbs, count,
+    ))
 }

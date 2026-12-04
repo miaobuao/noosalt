@@ -98,6 +98,8 @@ pub struct BootstrappedNode {
     pub fabric: Arc<FabricNode>,
     pub os: Arc<SpaceOs>,
     pub iroh: Option<Arc<IrohNetDriver>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sqlite: Option<Arc<st::SqliteRawStore>>,
     bg_tasks: Vec<AbortOnDropHandle<()>>,
 }
 impl BootstrappedNode {
@@ -109,6 +111,10 @@ impl BootstrappedNode {
         }
         if let Some(iroh) = self.iroh {
             iroh.close().await;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sqlite) = self.sqlite {
+            sqlite.close_async().await;
         }
     }
 }
@@ -145,6 +151,8 @@ async fn boot_core(
         fabric,
         os,
         iroh,
+        #[cfg(not(target_arch = "wasm32"))]
+        sqlite: None,
         bg_tasks,
     })
 }
@@ -175,10 +183,12 @@ pub async fn boot_native(
     mut cfg: NativeBootstrapConfig,
 ) -> Result<BootstrappedNode, BootstrapError> {
     cfg.iroh.ensure_alpns(&FABRIC_ALPNS).map_err(herr("alpn"))?;
-    let store: Arc<dyn RawStorePort> =
-        Arc::new(st::SqliteRawStore::open(&cfg.data_dir).map_err(herr("store"))?);
+    let sqlite = Arc::new(st::SqliteRawStore::open(&cfg.data_dir).map_err(herr("store"))?);
+    let store: Arc<dyn RawStorePort> = Arc::clone(&sqlite) as Arc<dyn RawStorePort>;
     let kp = kh::open_native_key_port(&cfg.data_dir, cfg.key_mode).map_err(herr("keyhost"))?;
-    boot_iroh(store, kp, cfg.iroh, Some(cfg.device), cfg.storage_class).await
+    let mut node = boot_iroh(store, kp, cfg.iroh, Some(cfg.device), cfg.storage_class).await?;
+    node.sqlite = Some(sqlite);
+    Ok(node)
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "web-lazy-sys-apps"))]
@@ -237,6 +247,16 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
     ) -> FabricFuture<'_, Result<OpenedPlatformNode, ClientError>> {
         Box::pin(async move {
             let d = &req.data_dir;
+            #[cfg(not(target_arch = "wasm32"))]
+            let (store, sqlite_store) = {
+                let dir = std::path::Path::new(d);
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| herr("store")(HalError::Store(format!("create data_dir: {e}"))))?;
+                let sqlite = Arc::new(st::SqliteRawStore::open(dir).map_err(herr("store"))?);
+                let port: Arc<dyn RawStorePort> = Arc::clone(&sqlite) as Arc<dyn RawStorePort>;
+                (port, Some(sqlite))
+            };
+            #[cfg(target_arch = "wasm32")]
             let store = st::open_platform_store(d).await.map_err(herr("store"))?;
             LocalNode::check_store_version_gate(store.as_ref())
                 .await
@@ -296,6 +316,10 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 StorageClass::Durable
             };
             let mut node = boot_iroh(store, kp, cfg, None, cls).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                node.sqlite = sqlite_store;
+            }
 
             let shared_network_prefs = Arc::new(RwLock::new(req.network.clone()));
             let shared_directory_relays = Arc::new(RwLock::new(initial_directory_relays));
@@ -467,11 +491,9 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                         let urls = policy
                             .resolved_relay_urls()
                             .map_err(herr("resolve relays"))?;
-                        if !urls.is_empty() {
-                            drv.reconcile_relays(&urls)
-                                .await
-                                .map_err(herr("reconcile relays"))?;
-                        }
+                        drv.reconcile_relays(&urls)
+                            .await
+                            .map_err(herr("reconcile relays"))?;
                         Ok(())
                     }) as FabricFuture<'static, Result<(), ClientError>>
                 }) as NetworkReconcileHook

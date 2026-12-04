@@ -18,9 +18,10 @@ use bytes::Bytes;
 use replica_kernel::{
     AcceptOutcome, AcceptPlan, AccessDomainId, AdmissionContextView, AdmissionOrigin, BlobChunkId,
     BoundedCanonicalSet, CipherObjectV1, ControlApplyDelta, DeviceEndpointBeaconV1, DeviceRef,
-    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, JoinGrantSpec,
-    KernelError, LocalWorkEntry, MAX_MERGEABLE_PARENTS, ManifestBranchNodeV1, ManifestBranchRef,
-    ObjectHeadCoreV1, ObjectId, PhaseFrontierSeal, PhaseSecret, RecordAdmissionState, RecordId,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, GrantAudience,
+    JoinGrantSpec, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
+    MAX_MERGEABLE_PARENTS, ManifestBranchNodeV1, ManifestBranchRef, ObjectHeadCoreV1, ObjectId,
+    PhaseFrontierSeal, PhaseSecret, ReconcileAccumulator, RecordAdmissionState, RecordId,
     RecordMetaV1, RefScope, RetentionRef, Role, SealedMembership, SignedRecordV1, SubkeyId,
     UserControlOp, UserControlRecordV1, UserId, WireValue, certified_replay_prefix_ids,
     harvest_sealed_frontier_witnesses, open_manifest_branch, plan_object_eviction,
@@ -35,26 +36,31 @@ use crate::lifecycle::{
 };
 use crate::local_kv::FabricKvOp;
 use crate::store_schema::{
-    MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DEVICE_ENDPOINTS, NS_DOMAINS, NS_LOCAL_WORKS,
-    NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS,
-    NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX,
-    NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_SCOPE_ORIGIN_INDEX,
-    NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1, blob_refcount_key,
-    compute_object_genesis_mac, compute_object_tip_mac, decode_u64_meta, device_endpoint_key,
-    domain_control_key, encode_local_work, encode_scope_origin_value, encode_u64_meta,
-    object_active_ref_key, object_head_key, parse_phase_record_key, parse_record_scope_index_key,
-    pending_manifest_key, phase_record_key, phase_record_prefix, phase_secret_key,
-    record_index_key, record_object_prefix, record_row_key, record_scope_index_key,
-    record_scope_prefix, scope_origin_index_key, seal_active_refs_row, seal_object_head_row,
-    seal_pending_manifest_row, seal_phase_secret_row, tree_blob_owner_key, unseal_active_refs_row,
-    user_control_key,
+    MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DEVICE_ENDPOINTS, NS_DOMAINS, NS_KEY_SHARDS,
+    NS_LOCAL_WORKS, NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS,
+    NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS,
+    NS_RECONCILE_INDEX, NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_REJECTED_RECORDS,
+    NS_SCOPE_ORIGIN_INDEX, NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1,
+    blob_refcount_key, compute_object_genesis_mac, compute_object_tip_mac,
+    decode_reconcile_accumulator, decode_u64_meta, device_endpoint_key, domain_control_key,
+    encode_key_shard_bundle, encode_local_work, encode_reconcile_accumulator,
+    encode_scope_origin_value, encode_u64_meta, key_shard_key, object_active_ref_key,
+    object_head_key, parse_phase_record_key, parse_record_scope_index_key, pending_manifest_key,
+    phase_record_key, phase_record_prefix, phase_secret_key, reconcile_bucket_key,
+    reconcile_domain_total_key, reconcile_object_key, record_index_key, record_object_prefix,
+    record_row_key, record_scope_index_key, record_scope_prefix, scope_origin_index_key,
+    seal_active_refs_row, seal_object_head_row, seal_pending_manifest_row, seal_phase_secret_row,
+    tree_blob_owner_key, unseal_active_refs_row, user_control_key,
 };
+
+type AdmitReplyPayload = Result<(AcceptOutcome, Option<Vec<RetentionRef>>), NodeError>;
+type StagedKeyShardRanges = Option<(DomainControlId, Vec<(UserId, UserId, u32)>)>;
 
 pub(crate) struct QueuedAdmitItem {
     pub(crate) record: SignedRecordV1,
     pub(crate) origin: AdmissionOrigin,
     pub(crate) fabric_ops_on_admit: Vec<FabricKvOp>,
-    pub(crate) reply: oneshot::Sender<Result<AcceptOutcome, NodeError>>,
+    pub(crate) reply: oneshot::Sender<AdmitReplyPayload>,
 }
 
 struct PreparedAdmitEntry {
@@ -113,6 +119,7 @@ impl LocalNode {
             .device_endpoints
             .prune_inactive_for_user(&staged_state);
         guard.users.insert(record.user, staged_state);
+        guard.record_recent_uc_user(record.user);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(record)
     }
@@ -179,6 +186,7 @@ impl LocalNode {
             .device_endpoints
             .prune_inactive_for_user(&staged_state);
         guard.users.insert(record.user, staged_state);
+        guard.record_recent_uc_user(record.user);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(())
     }
@@ -290,6 +298,7 @@ impl LocalNode {
         for (user, st) in staged_users {
             let _ = guard.device_endpoints.prune_inactive_for_user(&st);
             guard.users.insert(user, st);
+            guard.record_recent_uc_user(user);
         }
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(accepted_count)
@@ -465,6 +474,23 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
         replay_prefix: bool,
     ) -> Result<DomainControlId, NodeError> {
+        self.apply_domain_controls_atomic_with_crypto(records, None, &[], fabric_ops, replay_prefix)
+            .await
+    }
+
+    /// Atomically stages and commits a same-domain sequence of `DomainControlRecordV1`s together
+    /// with an optional `PhaseSecret` and optional sharded HPKE `KeyShardV1` payloads for the
+    /// final control head (plus optional `FabricKvOp`s) inside ONE single ACID `commit_batch`
+    /// transaction. Eliminates any crash window where a committed `phase_secret_commit` lacks its
+    /// local `PhaseSecret` or key distribution shards.
+    pub async fn apply_domain_controls_atomic_with_crypto(
+        &self,
+        records: Vec<DomainControlRecordV1>,
+        phase_secret: Option<PhaseSecret>,
+        key_shards: &[(KeyShardV1, KeyShardInclusionProofV1)],
+        fabric_ops: Vec<FabricKvOp>,
+        replay_prefix: bool,
+    ) -> Result<DomainControlId, NodeError> {
         let Some(first) = records.first() else {
             return Err(KernelError::InvalidControlChain.into());
         };
@@ -475,8 +501,17 @@ impl LocalNode {
             .ok_or(KernelError::InvalidControlChain)?;
         let tagged: Vec<(DomainControlRecordV1, bool)> =
             records.into_iter().map(|r| (r, replay_prefix)).collect();
+        let phase_secret_pair = phase_secret.map(|s| (last_cid, s));
+        let key_shards_bundle = (!key_shards.is_empty()).then_some((last_cid, key_shards));
         let _ = self
-            .apply_domain_controls_inner(domain_id, tagged, fabric_ops, true)
+            .apply_domain_controls_inner(
+                domain_id,
+                tagged,
+                phase_secret_pair,
+                key_shards_bundle,
+                fabric_ops,
+                true,
+            )
             .await?;
         Ok(last_cid)
     }
@@ -492,7 +527,7 @@ impl LocalNode {
         if records.is_empty() {
             return Ok(Vec::new());
         }
-        self.apply_domain_controls_inner(domain_id, records, Vec::new(), false)
+        self.apply_domain_controls_inner(domain_id, records, None, None, Vec::new(), false)
             .await
     }
 
@@ -500,15 +535,17 @@ impl LocalNode {
         &self,
         domain_id: AccessDomainId,
         records: Vec<(DomainControlRecordV1, bool)>,
+        phase_secret: Option<(DomainControlId, PhaseSecret)>,
+        key_shards: Option<(DomainControlId, &[(KeyShardV1, KeyShardInclusionProofV1)])>,
         fabric_ops: Vec<FabricKvOp>,
         fail_fast: bool,
     ) -> Result<Vec<DomainControlId>, NodeError> {
         if fail_fast && records.iter().any(|(r, _)| r.domain != domain_id) {
             return Err(KernelError::InvalidControlChain.into());
         }
-        // Zero-clone fast-path: if `fabric_ops` is empty and every record for `domain_id` is
-        // already admitted, avoid acquiring `write_sweep_gate` or cloning `DomainState`.
-        if fabric_ops.is_empty() {
+        // Zero-clone fast-path: if no auxiliary crypto/fabric ops are attached and every record
+        // for `domain_id` is already admitted, avoid acquiring `write_sweep_gate` or cloning `DomainState`.
+        if fabric_ops.is_empty() && phase_secret.is_none() && key_shards.is_none() {
             let guard = self.lock_inner()?;
             if let Some(existing) = guard.domains.get(&domain_id)
                 && records
@@ -534,6 +571,8 @@ impl LocalNode {
             staged_children,
             store_id,
             master_key_opt,
+            validated_phase_secret,
+            stale_secret_pending,
         ) = {
             let guard = self.lock_inner()?;
             let mk_opt = guard.unlocked().ok().map(|u| u.master_key.clone());
@@ -606,6 +645,33 @@ impl LocalNode {
             if fail_fast && staged_opt.is_none() {
                 return Err(KernelError::UnknownDomain.into());
             }
+
+            let mut validated_secret: Option<(DomainControlId, PhaseSecret)> = None;
+            let mut stale_pending: Vec<RecordId> = Vec::new();
+            if let Some((phase, secret)) = phase_secret {
+                let staged_dom = staged_opt.as_ref().ok_or(KernelError::UnknownDomain)?;
+                if mk_opt.is_none() {
+                    return Err(NodeError::Locked);
+                }
+                let existing = guard.resolve_phase_secret(domain_id, phase);
+                let is_new = validate_phase_secret(staged_dom, phase, &secret, existing)?;
+                let secret_commit = replica_kernel::derive_phase_secret_commit(domain_id, &secret);
+                stale_pending = guard
+                    .pending_deps
+                    .iter()
+                    .filter_map(|(&rid, dep)| {
+                        let matches_phase = dep.policy_phase == phase
+                            || staged_dom.effective_phase_secret_commit(dep.policy_phase)
+                                == Some(secret_commit);
+                        (dep.domain == domain_id && matches_phase && dep.missing_parents.is_empty())
+                            .then_some(rid)
+                    })
+                    .collect();
+                if is_new {
+                    validated_secret = Some((phase, secret));
+                }
+            }
+
             let mut children = Vec::new();
             if let Some(ref staged_domain) = staged_opt
                 && !new_records.is_empty()
@@ -631,6 +697,8 @@ impl LocalNode {
                 children,
                 guard.store_id,
                 mk_opt,
+                validated_secret,
+                stale_pending,
             )
         };
 
@@ -644,6 +712,41 @@ impl LocalNode {
                 value: Bytes::from(record.to_canonical_bytes()),
             });
         }
+        if let Some((phase, ref secret)) = validated_phase_secret {
+            let Some(master_key) = master_key_opt.as_ref() else {
+                return Err(NodeError::Locked);
+            };
+            let mut nonce = [0u8; 24];
+            self.env.fill_random(&mut nonce);
+            let sealed_row =
+                seal_phase_secret_row(master_key, &store_id, domain_id, phase, nonce, secret)?;
+            kv_ops.push(KvWriteOp::Put {
+                ns: NS_PHASE_SECRETS,
+                key: phase_secret_key(domain_id, phase),
+                value: sealed_row,
+            });
+        }
+        for &rid in &stale_secret_pending {
+            kv_ops.push(KvWriteOp::Delete {
+                ns: NS_PENDING_DEPS,
+                key: rid.as_bytes().to_vec(),
+            });
+        }
+        let staged_shard_ranges: StagedKeyShardRanges = if let Some((phase, shards)) = key_shards {
+            let mut ranges = Vec::with_capacity(shards.len());
+            for (shard, proof) in shards {
+                kv_ops.push(KvWriteOp::Put {
+                    ns: NS_KEY_SHARDS,
+                    key: key_shard_key(domain_id, phase, shard.shard_index()),
+                    value: Bytes::from(encode_key_shard_bundle(shard, proof)),
+                });
+                ranges.push((shard.first_user(), shard.last_user(), shard.shard_index()));
+            }
+            ranges.sort_by_key(|(first, _, _)| *first);
+            Some((phase, ranges))
+        } else {
+            None
+        };
 
         // Track post-commit in-memory cache/pending updates for retroactive eviction across both
         // `domain_id` and any `ManagedChild` domains invalidated by parent refresh.
@@ -719,37 +822,76 @@ impl LocalNode {
             self.persist_batch_durable(kv_ops).await?;
         }
 
-        if !already_present && let Some(staged_domain) = staged_domain_opt {
+        let has_crypto_updates = validated_phase_secret.is_some()
+            || !stale_secret_pending.is_empty()
+            || staged_shard_ranges.is_some();
+        if (!already_present && staged_domain_opt.is_some()) || has_crypto_updates {
             let mut guard = self.lock_inner()?;
-            guard.domains.insert(domain_id, staged_domain);
-            for (child_id, staged_child, _) in staged_children {
-                guard.domains.insert(child_id, staged_child);
-            }
-            for ((w_dom, w_obj), edges) in preserved_witnesses {
-                let entry = guard
-                    .sealed_witness_parents
-                    .entry((w_dom, w_obj))
-                    .or_default();
-                for (rid, parents) in edges {
-                    entry.insert(rid, parents);
+            if !already_present && let Some(staged_domain) = staged_domain_opt {
+                let prev_roots = guard
+                    .domains
+                    .get(&domain_id)
+                    .map(|d| d.domain_roots().clone());
+                let new_roots = staged_domain.domain_roots();
+                if let Some(prev) = prev_roots {
+                    if !prev.is_empty() && new_roots.is_empty() {
+                        // Switching from explicit domain roots to implicit all-objects-rooted
+                        // broadens reachability across the whole domain; invalidate cached mark.
+                        guard.gc.invalidate_completed_mark();
+                    } else {
+                        let added_roots: Vec<(AccessDomainId, ObjectId)> = new_roots
+                            .iter()
+                            .filter(|oid| !prev.contains(*oid))
+                            .map(|&oid| (domain_id, oid))
+                            .collect();
+                        guard.gc.record_write_barrier_objects(added_roots);
+                    }
+                } else {
+                    guard.gc.record_write_barrier_objects(
+                        new_roots.iter().map(|&oid| (domain_id, oid)),
+                    );
                 }
-            }
-
-            for rid in cascade_rejected_pending {
-                guard.clear_pending_dep(rid);
-            }
-            if let Ok(unlocked) = guard.unlocked_mut() {
-                for ((ev_dom, oid), head_opt) in evicted_cache_heads {
-                    match head_opt {
-                        Some(head) => unlocked.object_cache.insert((ev_dom, oid), head),
-                        None => unlocked.object_cache.remove(&(ev_dom, oid)),
+                guard.domains.insert(domain_id, staged_domain);
+                for (child_id, staged_child, _) in staged_children {
+                    guard.domains.insert(child_id, staged_child);
+                }
+                for ((w_dom, w_obj), edges) in preserved_witnesses {
+                    let entry = guard
+                        .sealed_witness_parents
+                        .entry((w_dom, w_obj))
+                        .or_default();
+                    for (rid, parents) in edges {
+                        entry.insert(rid, parents);
                     }
                 }
-                for (ev_dom, oid, rid) in evicted_record_keys {
-                    unlocked.record_meta_cache.remove(&(ev_dom, oid, rid));
+
+                for rid in cascade_rejected_pending {
+                    guard.clear_pending_dep(rid);
                 }
+                if let Ok(unlocked) = guard.unlocked_mut() {
+                    for ((ev_dom, oid), head_opt) in evicted_cache_heads {
+                        match head_opt {
+                            Some(head) => unlocked.object_cache.insert((ev_dom, oid), head),
+                            None => unlocked.object_cache.remove(&(ev_dom, oid)),
+                        }
+                    }
+                    for (ev_dom, oid, rid) in evicted_record_keys {
+                        unlocked.record_meta_cache.remove(&(ev_dom, oid, rid));
+                    }
+                }
+                let _ = guard.gc.bump_generation();
             }
-            let _ = guard.gc.bump_generation();
+            if let Some((phase, secret)) = validated_phase_secret {
+                guard.insert_phase_secret_indexed(domain_id, phase, secret);
+            }
+            for rid in stale_secret_pending {
+                guard.clear_pending_dep(rid);
+            }
+            if let Some((phase, ranges)) = staged_shard_ranges
+                && let Ok(unlocked) = guard.unlocked_mut()
+            {
+                unlocked.key_shard_ranges.insert((domain_id, phase), ranges);
+            }
             guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         }
 
@@ -1236,6 +1378,16 @@ impl LocalNode {
             .await?;
         }
 
+        // 5. Subtract all evicted records from the persisted incremental range-fingerprint index.
+        if !evicted_record_keys.is_empty() {
+            let removed: Vec<(AccessDomainId, ObjectId, RecordId)> = evicted_record_keys
+                .iter()
+                .map(|&(oid, rid)| (domain_id, oid, rid))
+                .collect();
+            self.append_reconcile_index_delta_ops(&[], &removed, kv_ops)
+                .await?;
+        }
+
         Ok(())
     }
 
@@ -1333,19 +1485,17 @@ impl LocalNode {
         Ok(certified_replay_prefix_ids(&guard.users, records))
     }
 
-    /// Pure read-only dry-run applying `controls` against cloned control chains without
-    /// mutating `LocalNode` or `RawStorePort`, returning `user`'s resulting effective role.
+    /// Pure read-only dry-run applying `controls` against a minimal cloned slice of control
+    /// chains without mutating `LocalNode` or `RawStorePort`, returning `user`'s resulting
+    /// effective role.
     pub fn preview_domain_controls_effective_role(
         &self,
         domain: AccessDomainId,
         controls: &[DomainControlRecordV1],
         user: UserId,
     ) -> Result<Option<Role>, NodeError> {
-        let (users, mut domains) = {
-            let guard = self.lock_inner()?;
-            let _ = guard.unlocked()?;
-            (guard.users.clone(), guard.domains.clone())
-        };
+        let (users, mut domains) =
+            self.clone_minimal_control_preview_slice(domain, None, &[user], &[], controls)?;
         let certified = certified_replay_prefix_ids(&users, controls);
         for dc in controls {
             let replay = certified.contains(&dc.control_id());
@@ -1370,11 +1520,17 @@ impl LocalNode {
         member_user_controls: &[UserControlRecordV1],
         domain_controls: &[DomainControlRecordV1],
     ) -> Result<BTreeSet<DomainControlId>, NodeError> {
-        let (mut users, mut domains) = {
-            let guard = self.lock_inner()?;
-            let _ = guard.unlocked()?;
-            (guard.users.clone(), guard.domains.clone())
-        };
+        let mut extra_users = vec![claimer, expected_grant.issuer.user];
+        if let GrantAudience::Targeted(target_user) = expected_grant.audience {
+            extra_users.push(target_user);
+        }
+        let (mut users, mut domains) = self.clone_minimal_control_preview_slice(
+            domain,
+            None,
+            &extra_users,
+            member_user_controls,
+            domain_controls,
+        )?;
         for uc in member_user_controls {
             let _res = users.entry(uc.user).or_default().apply(uc.clone());
         }
@@ -1400,6 +1556,109 @@ impl LocalNode {
             return Err(NodeError::Kernel(KernelError::Unauthorized));
         }
         Ok(certified)
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns isolated preview slices of UserControlState and DomainState"
+    )]
+    fn clone_minimal_control_preview_slice(
+        &self,
+        domain: AccessDomainId,
+        explicit_parent: Option<AccessDomainId>,
+        extra_users: &[UserId],
+        candidate_user_controls: &[UserControlRecordV1],
+        candidate_domain_controls: &[DomainControlRecordV1],
+    ) -> Result<
+        (
+            BTreeMap<UserId, replica_kernel::UserControlState>,
+            BTreeMap<AccessDomainId, DomainState>,
+        ),
+        NodeError,
+    > {
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let mut target_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
+        target_domains.insert(domain);
+        if let Some(pid) = explicit_parent {
+            target_domains.insert(pid);
+        }
+        if let Some(d) = guard.domains.get(&domain)
+            && let Some(pid) = d.genesis().parent_domain()
+        {
+            target_domains.insert(pid);
+        }
+        for dc in candidate_domain_controls {
+            target_domains.insert(dc.domain);
+            if let DomainControlOp::Genesis { spec, .. } = &dc.op
+                && let Some(pid) = spec.parent_domain()
+            {
+                target_domains.insert(pid);
+            }
+            if let Some(d) = guard.domains.get(&dc.domain)
+                && let Some(pid) = d.genesis().parent_domain()
+            {
+                target_domains.insert(pid);
+            }
+        }
+
+        let mut staged_domains: BTreeMap<AccessDomainId, DomainState> = BTreeMap::new();
+        let mut needed_users: BTreeSet<UserId> = extra_users.iter().copied().collect();
+        for dom_id in target_domains {
+            if let Some(d) = guard.domains.get(&dom_id) {
+                needed_users.insert(d.genesis().founder);
+                needed_users.insert(d.current_owner());
+                staged_domains.insert(dom_id, d.clone());
+            }
+        }
+        for uc in candidate_user_controls {
+            needed_users.insert(uc.user);
+        }
+        for dc in candidate_domain_controls {
+            needed_users.insert(dc.author.user);
+            if let Some(replica_kernel::KeyDistributionPayloadV1::Inline { shard, .. }) =
+                dc.key_distribution()
+            {
+                for entry in shard.entries() {
+                    needed_users.insert(entry.recipient.user);
+                }
+            }
+            match &dc.op {
+                DomainControlOp::Genesis {
+                    spec,
+                    initial_members,
+                } => {
+                    needed_users.insert(spec.founder);
+                    needed_users.extend(initial_members.keys().copied());
+                }
+                DomainControlOp::SetMemberRole { user, .. }
+                | DomainControlOp::RemoveMember { user }
+                | DomainControlOp::SetGroupMember { user, .. }
+                | DomainControlOp::AdmitByGrant { user, .. } => {
+                    needed_users.insert(*user);
+                }
+                DomainControlOp::TransferOwnership { new_owner } => {
+                    needed_users.insert(*new_owner);
+                }
+                DomainControlOp::GrantPhaseAccess { recipient, .. } => {
+                    needed_users.insert(recipient.user);
+                }
+                DomainControlOp::IssueJoinGrant { grant } => {
+                    needed_users.insert(grant.issuer.user);
+                    if let GrantAudience::Targeted(u) = grant.audience {
+                        needed_users.insert(u);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut staged_users: BTreeMap<UserId, replica_kernel::UserControlState> = BTreeMap::new();
+        for u in needed_users {
+            if let Some(st) = guard.users.get(&u) {
+                staged_users.insert(u, st.clone());
+            }
+        }
+        Ok((staged_users, staged_domains))
     }
 
     /// Pure read-only dry-run staging candidate controls to filter which `UserId`s are referenced
@@ -1529,6 +1788,21 @@ impl LocalNode {
         origin: AdmissionOrigin,
         fabric_ops_on_admit: Vec<FabricKvOp>,
     ) -> Result<AcceptOutcome, NodeError> {
+        let (outcome, _) = self
+            .admit_record_with_fabric_ops_and_refs(record, origin, fabric_ops_on_admit)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Admits a single record with optional atomic `FabricKvOp`s via group commit, returning
+    /// both the [`AcceptOutcome`] and (when admitted) its already-verified `retained_refs`
+    /// without a redundant disk read or second AEAD decryption.
+    pub async fn admit_record_with_fabric_ops_and_refs(
+        &self,
+        record: SignedRecordV1,
+        origin: AdmissionOrigin,
+        fabric_ops_on_admit: Vec<FabricKvOp>,
+    ) -> Result<(AcceptOutcome, Option<Vec<RetentionRef>>), NodeError> {
         let (tx, mut rx) = oneshot::channel();
         {
             let mut q = self
@@ -1585,7 +1859,9 @@ impl LocalNode {
                     });
                     replies.push(item.reply);
                 }
-                let batch_res = self.admit_entries_locked(entries, Vec::new()).await;
+                let batch_res = self
+                    .admit_entries_locked_with_refs(entries, Vec::new())
+                    .await;
                 match batch_res {
                     Ok(outcomes) => {
                         for (reply, outcome) in replies.into_iter().zip(outcomes) {
@@ -1906,7 +2182,7 @@ impl LocalNode {
         let dom_id = record.context.domain;
         let obj_id = record.context.object;
         let mut overlay = BatchOverlay::default();
-        let outcome = self
+        let (outcome, _) = self
             .stage_one_record(record, origin, &store_id, &master_key, &mut overlay)
             .await?;
 
@@ -1929,6 +2205,19 @@ impl LocalNode {
         entries: Vec<PreparedAdmitEntry>,
         batch_fabric_ops: Vec<FabricKvOp>,
     ) -> Result<Vec<AcceptOutcome>, NodeError> {
+        Ok(self
+            .admit_entries_locked_with_refs(entries, batch_fabric_ops)
+            .await?
+            .into_iter()
+            .map(|(outcome, _)| outcome)
+            .collect())
+    }
+
+    async fn admit_entries_locked_with_refs(
+        &self,
+        entries: Vec<PreparedAdmitEntry>,
+        batch_fabric_ops: Vec<FabricKvOp>,
+    ) -> Result<Vec<(AcceptOutcome, Option<Vec<RetentionRef>>)>, NodeError> {
         self.check_commit_healthy()?;
         let (store_id, master_key) = {
             let guard = self.lock_inner()?;
@@ -1947,7 +2236,7 @@ impl LocalNode {
         for entry in entries {
             let dom_id = entry.record.context.domain;
             let obj_id = entry.record.context.object;
-            let outcome = self
+            let (outcome, refs) = self
                 .stage_one_record(
                     entry.record,
                     entry.origin,
@@ -1956,7 +2245,7 @@ impl LocalNode {
                     &mut overlay,
                 )
                 .await?;
-            if matches!(outcome, AcceptOutcome::Admitted { .. }) {
+            if let AcceptOutcome::Admitted { .. } = &outcome {
                 sealed_reconcile_objects.insert((dom_id, obj_id));
                 overlay.kv_ops.extend(
                     entry
@@ -1965,7 +2254,7 @@ impl LocalNode {
                         .map(FabricKvOp::into_kv_op),
                 );
             }
-            outcomes.push(outcome);
+            outcomes.push((outcome, refs));
         }
 
         self.commit_overlay_locked(overlay, batch_fabric_ops, &store_id, &master_key)
@@ -1984,7 +2273,7 @@ impl LocalNode {
         store_id: &[u8; 32],
         master_key: &[u8; 32],
         overlay: &mut BatchOverlay,
-    ) -> Result<AcceptOutcome, NodeError> {
+    ) -> Result<(AcceptOutcome, Option<Vec<RetentionRef>>), NodeError> {
         let domain_id = record.context.domain;
         let object_id = record.context.object;
         let record_id = record.record_id();
@@ -2226,6 +2515,7 @@ impl LocalNode {
         };
 
         let outcome = plan.to_outcome();
+        let mut admitted_refs: Option<Vec<RetentionRef>> = None;
 
         // 4. Translate `AcceptPlan` into overlay mutations + KV write ops.
         match plan {
@@ -2461,6 +2751,7 @@ impl LocalNode {
                         .insert((domain_id, object_id, rem_scope, rem_rid), None);
                 }
                 if let Some(((add_scope, add_rid), refs)) = delta.active_refs_added {
+                    admitted_refs = Some(refs.as_slice().to_vec());
                     overlay
                         .active_refs
                         .insert((domain_id, object_id, add_scope, add_rid), Some(refs));
@@ -2492,11 +2783,14 @@ impl LocalNode {
                 overlay
                     .record_states
                     .insert(rid, (RecordAdmissionState::Admitted, Some(scope)));
+                overlay
+                    .admitted_for_reconcile
+                    .push((domain_id, object_id, rid));
                 overlay.mutated_state = true;
             }
         }
 
-        Ok(outcome)
+        Ok((outcome, admitted_refs))
     }
 
     async fn commit_overlay_locked(
@@ -2550,10 +2844,26 @@ impl LocalNode {
                 });
             }
         }
+        let mut barrier_chunks: Vec<BlobChunkId> = Vec::new();
+        let mut barrier_manifest_roots: Vec<ManifestBranchRef> = Vec::new();
+        let mut barrier_objects: Vec<(AccessDomainId, ObjectId)> = Vec::new();
         for ((dom, obj, scope, rid), refs_opt) in overlay.active_refs {
             let key = object_active_ref_key(dom, obj, scope, rid);
             match refs_opt {
                 Some(refs) => {
+                    for r in &refs {
+                        match r {
+                            RetentionRef::Blob(blob) => {
+                                barrier_chunks.extend(blob.chunk_ids());
+                                if let Some(root) = blob.tree_root() {
+                                    barrier_manifest_roots.push(root.clone());
+                                }
+                            }
+                            RetentionRef::Object { domain, object } => {
+                                barrier_objects.push((*domain, *object));
+                            }
+                        }
+                    }
                     let mut nonce = [0u8; 24];
                     self.env.fill_random(&mut nonce);
                     let sealed = seal_active_refs_row(
@@ -2607,12 +2917,32 @@ impl LocalNode {
             .await?;
         }
 
+        // Maintain persisted incremental range-fingerprint accumulators in the SAME ACID batch.
+        if !overlay.admitted_for_reconcile.is_empty() {
+            self.append_reconcile_index_delta_ops(
+                &overlay.admitted_for_reconcile,
+                &[],
+                &mut overlay.kv_ops,
+            )
+            .await?;
+        }
+
         if !overlay.kv_ops.is_empty() {
             self.persist_batch_durable(overlay.kv_ops).await?;
         }
 
         if overlay.mutated_state {
             let mut guard = self.lock_inner()?;
+            for (&(_, cid), &delta) in &overlay.blob_deltas {
+                if delta > 0 {
+                    barrier_chunks.push(cid);
+                }
+            }
+            guard.gc.record_write_barrier_chunks(barrier_chunks);
+            guard
+                .gc
+                .record_write_barrier_manifest_roots(barrier_manifest_roots);
+            guard.gc.record_write_barrier_objects(barrier_objects);
             for rid in overlay.pending_removes {
                 guard.clear_pending_dep(rid);
             }
@@ -2895,6 +3225,70 @@ impl LocalNode {
         }
         Ok(())
     }
+
+    async fn append_reconcile_index_delta_ops(
+        &self,
+        added: &[(AccessDomainId, ObjectId, RecordId)],
+        removed: &[(AccessDomainId, ObjectId, RecordId)],
+        kv_ops: &mut Vec<KvWriteOp>,
+    ) -> Result<(), NodeError> {
+        if added.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        let mut keys_set: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for &(dom, obj, rid) in added.iter().chain(removed.iter()) {
+            keys_set.insert(reconcile_domain_total_key(dom));
+            keys_set.insert(reconcile_bucket_key(dom, rid.as_bytes()[0]));
+            keys_set.insert(reconcile_object_key(dom, obj));
+        }
+        let keys: Vec<Vec<u8>> = keys_set.into_iter().collect();
+        let existing_vals = self.store.multi_get(NS_RECONCILE_INDEX, &keys).await?;
+        let mut accs: BTreeMap<Vec<u8>, (ReconcileAccumulator, bool)> = BTreeMap::new();
+        for (key, raw_opt) in keys.into_iter().zip(existing_vals) {
+            let (acc, existed) = match raw_opt {
+                Some(raw) => (decode_reconcile_accumulator(&raw)?, true),
+                None => (ReconcileAccumulator::ZERO, false),
+            };
+            accs.insert(key, (acc, existed));
+        }
+        for &(dom, obj, rid) in added {
+            for k in [
+                reconcile_domain_total_key(dom),
+                reconcile_bucket_key(dom, rid.as_bytes()[0]),
+                reconcile_object_key(dom, obj),
+            ] {
+                if let Some((acc, _)) = accs.get_mut(&k) {
+                    acc.add_id(rid);
+                }
+            }
+        }
+        for &(dom, obj, rid) in removed {
+            for k in [
+                reconcile_domain_total_key(dom),
+                reconcile_bucket_key(dom, rid.as_bytes()[0]),
+                reconcile_object_key(dom, obj),
+            ] {
+                if let Some((acc, _)) = accs.get_mut(&k) {
+                    acc.sub_id(rid);
+                }
+            }
+        }
+        for (key, (acc, existed)) in accs {
+            if acc.count() > 0 {
+                kv_ops.push(KvWriteOp::Put {
+                    ns: NS_RECONCILE_INDEX,
+                    key,
+                    value: encode_reconcile_accumulator(acc),
+                });
+            } else if existed {
+                kv_ops.push(KvWriteOp::Delete {
+                    ns: NS_RECONCILE_INDEX,
+                    key,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 struct ScopeOriginEntry {
@@ -2913,6 +3307,7 @@ struct BatchOverlay {
     tree_roots_by_chunk: BTreeMap<(AccessDomainId, BlobChunkId), ManifestBranchRef>,
     record_metas: BTreeMap<(AccessDomainId, ObjectId, RecordId), RecordMetaV1>,
     record_states: BTreeMap<RecordId, (RecordAdmissionState, Option<RefScope>)>,
+    admitted_for_reconcile: Vec<(AccessDomainId, ObjectId, RecordId)>,
     blob_deltas: BTreeMap<(AccessDomainId, BlobChunkId), i64>,
     pending_inserts: BTreeMap<RecordId, StoredPendingDepV1>,
     pending_removes: BTreeSet<RecordId>,

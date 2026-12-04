@@ -15,7 +15,7 @@ use std::fs::File;
 use std::fs::OpenOptions;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -120,13 +120,27 @@ fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
 }
 
 enum BlobBacking {
-    Disk(FsBlobStore),
-    Memory(Mutex<BTreeMap<BlobChunkId, Bytes>>),
+    Disk(Arc<FsBlobStore>),
+    Memory(Arc<Mutex<BTreeMap<BlobChunkId, Bytes>>>),
+}
+
+async fn run_blocking_io<T, F>(f: F) -> Result<T, HalError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HalError> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle
+            .spawn_blocking(f)
+            .await
+            .map_err(|e| HalError::Store(format!("blocking storage task failed: {e}")))?,
+        Err(_) => f(),
+    }
 }
 
 /// Domain-agnostic Native SQLite WAL transactional KV + content-addressed filesystem Blob store.
 pub struct SqliteRawStore {
-    inner: Mutex<SqliteInner>,
+    inner: Arc<Mutex<Option<SqliteInner>>>,
     blobs: BlobBacking,
 }
 
@@ -177,7 +191,7 @@ impl SqliteRawStore {
         #[cfg(not(unix))]
         let wal_dir_synced = wal_path.exists();
         Ok(Self {
-            inner: Mutex::new(SqliteInner {
+            inner: Arc::new(Mutex::new(Some(SqliteInner {
                 conn,
                 backing: SqliteBacking::DurableDisk {
                     wal_path,
@@ -189,8 +203,8 @@ impl SqliteRawStore {
                     force_next_wal_sync: false,
                     _lock: lock,
                 },
-            }),
-            blobs: BlobBacking::Disk(blobs),
+            }))),
+            blobs: BlobBacking::Disk(Arc::new(blobs)),
         })
     }
 
@@ -199,12 +213,45 @@ impl SqliteRawStore {
         let mut conn = Connection::open_in_memory().map_err(map_sql_err)?;
         configure_connection(&mut conn, false)?;
         Ok(Self {
-            inner: Mutex::new(SqliteInner {
+            inner: Arc::new(Mutex::new(Some(SqliteInner {
                 conn,
                 backing: SqliteBacking::InMemory,
-            }),
-            blobs: BlobBacking::Memory(Mutex::new(BTreeMap::new())),
+            }))),
+            blobs: BlobBacking::Memory(Arc::new(Mutex::new(BTreeMap::new()))),
         })
+    }
+
+    /// Synchronously closes the SQLite connection and releases the exclusive directory writer
+    /// lock. Any in-flight blocking I/O finishes cleanly before the lock is released; subsequent
+    /// operations return [`HalError::Closed`].
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            drop(guard.take());
+        }
+    }
+
+    /// Asynchronously closes the SQLite connection and releases the exclusive directory writer
+    /// lock on a blocking worker thread so the async executor never stalls while waiting for an
+    /// in-flight transaction to complete.
+    pub async fn close_async(&self) {
+        let inner = Arc::clone(&self.inner);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort shutdown close; lock poison or join failure cannot propagate"
+        )]
+        let _ = run_blocking_io(move || {
+            if let Ok(mut guard) = inner.lock() {
+                drop(guard.take());
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+impl Drop for SqliteRawStore {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -410,167 +457,186 @@ fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 
 impl RawStorePort for SqliteRawStore {
     fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>> {
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if ops.is_empty() {
                 return Ok(());
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let tx = guard
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql_err)?;
-            {
-                let mut put_stmt = None;
-                let mut del_stmt = None;
-                for op in ops {
-                    match op {
-                        KvWriteOp::Put { ns, key, value } => {
-                            let stmt = match put_stmt.as_mut() {
-                                Some(s) => s,
-                                None => {
-                                    let s = tx
-                                        .prepare(
-                                            "INSERT INTO kv_store (ns_kind, ns_bucket, key, value)
-                                             VALUES (?1, ?2, ?3, ?4)
-                                             ON CONFLICT(ns_kind, ns_bucket, key) DO UPDATE SET value = excluded.value",
-                                        )
-                                        .map_err(map_sql_err)?;
-                                    put_stmt.insert(s)
-                                }
-                            };
-                            let (k, b) = ns_parts(ns);
-                            stmt.execute(params![k, b, key, value.as_ref()])
-                                .map_err(map_sql_err)?;
-                        }
-                        KvWriteOp::Delete { ns, key } => {
-                            let stmt = match del_stmt.as_mut() {
-                                Some(s) => s,
-                                None => {
-                                    let s = tx
-                                        .prepare(
-                                            "DELETE FROM kv_store WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key = ?3",
-                                        )
-                                        .map_err(map_sql_err)?;
-                                    del_stmt.insert(s)
-                                }
-                            };
-                            let (k, b) = ns_parts(ns);
-                            stmt.execute(params![k, b, key]).map_err(map_sql_err)?;
+            run_blocking_io(move || {
+                let mut lock_guard = inner
+                    .lock()
+                    .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+                let Some(guard) = lock_guard.as_mut() else {
+                    return Err(HalError::Closed);
+                };
+                let tx = guard
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sql_err)?;
+                {
+                    let mut put_stmt = None;
+                    let mut del_stmt = None;
+                    for op in ops {
+                        match op {
+                            KvWriteOp::Put { ns, key, value } => {
+                                let stmt = match put_stmt.as_mut() {
+                                    Some(s) => s,
+                                    None => {
+                                        let s = tx
+                                            .prepare(
+                                                "INSERT INTO kv_store (ns_kind, ns_bucket, key, value)
+                                                 VALUES (?1, ?2, ?3, ?4)
+                                                 ON CONFLICT(ns_kind, ns_bucket, key) DO UPDATE SET value = excluded.value",
+                                            )
+                                            .map_err(map_sql_err)?;
+                                        put_stmt.insert(s)
+                                    }
+                                };
+                                let (k, b) = ns_parts(ns);
+                                stmt.execute(params![k, b, key, value.as_ref()])
+                                    .map_err(map_sql_err)?;
+                            }
+                            KvWriteOp::Delete { ns, key } => {
+                                let stmt = match del_stmt.as_mut() {
+                                    Some(s) => s,
+                                    None => {
+                                        let s = tx
+                                            .prepare(
+                                                "DELETE FROM kv_store WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key = ?3",
+                                            )
+                                            .map_err(map_sql_err)?;
+                                        del_stmt.insert(s)
+                                    }
+                                };
+                                let (k, b) = ns_parts(ns);
+                                stmt.execute(params![k, b, key]).map_err(map_sql_err)?;
+                            }
                         }
                     }
                 }
-            }
-            if let Err(err) = tx.commit() {
-                if let SqliteBacking::DurableDisk {
-                    force_next_wal_sync,
-                    ..
-                } = &mut guard.backing
-                {
-                    *force_next_wal_sync = true;
+                if let Err(err) = tx.commit() {
+                    if let SqliteBacking::DurableDisk {
+                        force_next_wal_sync,
+                        ..
+                    } = &mut guard.backing
+                    {
+                        *force_next_wal_sync = true;
+                    }
+                    return Err(map_sql_err(err));
                 }
-                return Err(map_sql_err(err));
-            }
-            Ok(())
+                Ok(())
+            })
+            .await
         })
     }
 
     fn flush_durable(&self) -> HalFuture<'_, Result<(), HalError>> {
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            if let SqliteBacking::DurableDisk {
-                wal_path,
-                dir_path,
-                #[cfg(unix)]
-                synced_wal_identity,
-                #[cfg(not(unix))]
-                wal_dir_synced,
-                force_next_wal_sync,
-                ..
-            } = &mut guard.backing
-            {
-                // Every SQLite transaction already runs with verified `PRAGMA synchronous=FULL`
-                // and `PRAGMA fullfsync=ON`, so SQLite fsyncs committed WAL frames inside
-                // `tx.commit()`. Only sync the parent directory and WAL explicitly when a new
-                // `-wal` file inode appears or after a write error, avoiding redundant fsync(dir)
-                // barriers on every single commit.
-                match std::fs::metadata(&*wal_path) {
-                    Ok(meta) => {
-                        #[cfg(not(unix))]
-                        let _ = meta;
-                        #[cfg(unix)]
-                        let needs_dir_and_wal_sync = {
-                            let id = file_identity(&meta);
-                            *force_next_wal_sync || *synced_wal_identity != Some(id)
-                        };
-                        #[cfg(not(unix))]
-                        let needs_dir_and_wal_sync = *force_next_wal_sync || !*wal_dir_synced;
+            run_blocking_io(move || {
+                let mut lock_guard = inner
+                    .lock()
+                    .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+                let Some(guard) = lock_guard.as_mut() else {
+                    return Err(HalError::Closed);
+                };
+                if let SqliteBacking::DurableDisk {
+                    wal_path,
+                    dir_path,
+                    #[cfg(unix)]
+                    synced_wal_identity,
+                    #[cfg(not(unix))]
+                    wal_dir_synced,
+                    force_next_wal_sync,
+                    ..
+                } = &mut guard.backing
+                {
+                    // Every SQLite transaction already runs with verified `PRAGMA synchronous=FULL`
+                    // and `PRAGMA fullfsync=ON`, so SQLite fsyncs committed WAL frames inside
+                    // `tx.commit()`. Only sync the parent directory and WAL explicitly when a new
+                    // `-wal` file inode appears or after a write error, avoiding redundant fsync(dir)
+                    // barriers on every single commit.
+                    match std::fs::metadata(&*wal_path) {
+                        Ok(meta) => {
+                            #[cfg(not(unix))]
+                            let _ = meta;
+                            #[cfg(unix)]
+                            let needs_dir_and_wal_sync = {
+                                let id = file_identity(&meta);
+                                *force_next_wal_sync || *synced_wal_identity != Some(id)
+                            };
+                            #[cfg(not(unix))]
+                            let needs_dir_and_wal_sync = *force_next_wal_sync || !*wal_dir_synced;
 
-                        if needs_dir_and_wal_sync {
-                            let wal_file = File::open(&*wal_path)
-                                .map_err(|e| HalError::Store(format!("open wal for fsync: {e}")))?;
-                            wal_file
-                                .sync_all()
-                                .map_err(|e| HalError::Store(format!("fsync wal: {e}")))?;
-                            sync_parent_dir(dir_path)?;
+                            if needs_dir_and_wal_sync {
+                                let wal_file = File::open(&*wal_path).map_err(|e| {
+                                    HalError::Store(format!("open wal for fsync: {e}"))
+                                })?;
+                                wal_file
+                                    .sync_all()
+                                    .map_err(|e| HalError::Store(format!("fsync wal: {e}")))?;
+                                sync_parent_dir(dir_path)?;
+                                #[cfg(unix)]
+                                {
+                                    *synced_wal_identity = Some(file_identity(&meta));
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    *wal_dir_synced = true;
+                                }
+                                *force_next_wal_sync = false;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if *force_next_wal_sync {
+                                sync_parent_dir(dir_path)?;
+                                *force_next_wal_sync = false;
+                            }
                             #[cfg(unix)]
                             {
-                                *synced_wal_identity = Some(file_identity(&meta));
+                                *synced_wal_identity = None;
                             }
                             #[cfg(not(unix))]
                             {
-                                *wal_dir_synced = true;
+                                *wal_dir_synced = false;
                             }
-                            *force_next_wal_sync = false;
                         }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if *force_next_wal_sync {
-                            sync_parent_dir(dir_path)?;
-                            *force_next_wal_sync = false;
+                        Err(e) => {
+                            return Err(HalError::Store(format!("stat wal for fsync: {e}")));
                         }
-                        #[cfg(unix)]
-                        {
-                            *synced_wal_identity = None;
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            *wal_dir_synced = false;
-                        }
-                    }
-                    Err(e) => {
-                        return Err(HalError::Store(format!("stat wal for fsync: {e}")));
                     }
                 }
-            }
-            Ok(())
+                Ok(())
+            })
+            .await
         })
     }
 
     fn get(&self, ns: KvNamespace, key: &[u8]) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        let inner = Arc::clone(&self.inner);
         let key_owned = key.to_vec();
         Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let (k, b) = ns_parts(ns);
-            let mut stmt = guard
-                .conn
-                .prepare(
-                    "SELECT value FROM kv_store WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key = ?3",
-                )
-                .map_err(map_sql_err)?;
-            let val: Option<Vec<u8>> = stmt
-                .query_row(params![k, b, key_owned], |row| row.get(0))
-                .optional()
-                .map_err(map_sql_err)?;
-            Ok(val.map(Bytes::from))
+            run_blocking_io(move || {
+                let lock_guard = inner
+                    .lock()
+                    .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+                let Some(guard) = lock_guard.as_ref() else {
+                    return Err(HalError::Closed);
+                };
+                let (k, b) = ns_parts(ns);
+                let mut stmt = guard
+                    .conn
+                    .prepare(
+                        "SELECT value FROM kv_store WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key = ?3",
+                    )
+                    .map_err(map_sql_err)?;
+                let val: Option<Vec<u8>> = stmt
+                    .query_row(params![k, b, key_owned], |row| row.get(0))
+                    .optional()
+                    .map_err(map_sql_err)?;
+                Ok(val.map(Bytes::from))
+            })
+            .await
         })
     }
 
@@ -579,37 +645,43 @@ impl RawStorePort for SqliteRawStore {
         ns: KvNamespace,
         keys: &[Vec<u8>],
     ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>> {
+        let inner = Arc::clone(&self.inner);
         let keys_owned = keys.to_vec();
         Box::pin(async move {
             if keys_owned.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let tx = guard
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Deferred)
-                .map_err(map_sql_err)?;
-            let (k, b) = ns_parts(ns);
-            let mut out = Vec::with_capacity(keys_owned.len());
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT value FROM kv_store WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key = ?3",
-                    )
+            run_blocking_io(move || {
+                let mut lock_guard = inner
+                    .lock()
+                    .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+                let Some(guard) = lock_guard.as_mut() else {
+                    return Err(HalError::Closed);
+                };
+                let tx = guard
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
                     .map_err(map_sql_err)?;
-                for key in keys_owned {
-                    let val: Option<Vec<u8>> = stmt
-                        .query_row(params![k, b, key], |row| row.get(0))
-                        .optional()
+                let (k, b) = ns_parts(ns);
+                let mut out = Vec::with_capacity(keys_owned.len());
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT value FROM kv_store WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key = ?3",
+                        )
                         .map_err(map_sql_err)?;
-                    out.push(val.map(Bytes::from));
+                    for key in keys_owned {
+                        let val: Option<Vec<u8>> = stmt
+                            .query_row(params![k, b, key], |row| row.get(0))
+                            .optional()
+                            .map_err(map_sql_err)?;
+                        out.push(val.map(Bytes::from));
+                    }
                 }
-            }
-            tx.commit().map_err(map_sql_err)?;
-            Ok(out)
+                tx.commit().map_err(map_sql_err)?;
+                Ok(out)
+            })
+            .await
         })
     }
 
@@ -621,187 +693,199 @@ impl RawStorePort for SqliteRawStore {
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
-            let fetch_limit = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let (k, b) = ns_parts(ns);
-            let upper = prefix_upper_bound(&range.prefix);
+            run_blocking_io(move || {
+                let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+                let fetch_limit = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+                let lock_guard = inner
+                    .lock()
+                    .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+                let Some(guard) = lock_guard.as_ref() else {
+                    return Err(HalError::Closed);
+                };
+                let (k, b) = ns_parts(ns);
+                let upper = prefix_upper_bound(&range.prefix);
 
-            let mut entries: Vec<(Vec<u8>, Bytes)> = Vec::new();
-            match direction {
-                ScanDirection::Forward => match (&cursor, &upper) {
-                    (Some(cur), Some(hi)) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
-                                   AND key >= ?3 AND key > ?4 AND key < ?5
-                                 ORDER BY key ASC LIMIT ?6",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, cur.0, hi, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                let mut entries: Vec<(Vec<u8>, Bytes)> = Vec::new();
+                match direction {
+                    ScanDirection::Forward => match (&cursor, &upper) {
+                        (Some(cur), Some(hi)) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                       AND key >= ?3 AND key > ?4 AND key < ?5
+                                     ORDER BY key ASC LIMIT ?6",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(
+                                    params![k, b, range.prefix, cur.0, hi, fetch_limit],
+                                    |row| {
+                                        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                    },
+                                )
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                    (Some(cur), None) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
-                                   AND key >= ?3 AND key > ?4
-                                 ORDER BY key ASC LIMIT ?5",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, cur.0, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                        (Some(cur), None) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                       AND key >= ?3 AND key > ?4
+                                     ORDER BY key ASC LIMIT ?5",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(params![k, b, range.prefix, cur.0, fetch_limit], |row| {
+                                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                })
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                    (None, Some(hi)) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
-                                   AND key >= ?3 AND key < ?4
-                                 ORDER BY key ASC LIMIT ?5",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, hi, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                        (None, Some(hi)) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                       AND key >= ?3 AND key < ?4
+                                     ORDER BY key ASC LIMIT ?5",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(params![k, b, range.prefix, hi, fetch_limit], |row| {
+                                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                })
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                    (None, None) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3
-                                 ORDER BY key ASC LIMIT ?4",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                        (None, None) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3
+                                     ORDER BY key ASC LIMIT ?4",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(params![k, b, range.prefix, fetch_limit], |row| {
+                                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                })
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                },
-                ScanDirection::Backward => match (&cursor, &upper) {
-                    (Some(cur), Some(hi)) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
-                                   AND key >= ?3 AND key < ?4 AND key < ?5
-                                 ORDER BY key DESC LIMIT ?6",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, cur.0, hi, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                    },
+                    ScanDirection::Backward => match (&cursor, &upper) {
+                        (Some(cur), Some(hi)) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                       AND key >= ?3 AND key < ?4 AND key < ?5
+                                     ORDER BY key DESC LIMIT ?6",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(
+                                    params![k, b, range.prefix, cur.0, hi, fetch_limit],
+                                    |row| {
+                                        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                    },
+                                )
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                    (Some(cur), None) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
-                                   AND key >= ?3 AND key < ?4
-                                 ORDER BY key DESC LIMIT ?5",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, cur.0, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                        (Some(cur), None) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                       AND key >= ?3 AND key < ?4
+                                     ORDER BY key DESC LIMIT ?5",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(params![k, b, range.prefix, cur.0, fetch_limit], |row| {
+                                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                })
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                    (None, Some(hi)) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
-                                   AND key >= ?3 AND key < ?4
-                                 ORDER BY key DESC LIMIT ?5",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, hi, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                        (None, Some(hi)) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                       AND key >= ?3 AND key < ?4
+                                     ORDER BY key DESC LIMIT ?5",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(params![k, b, range.prefix, hi, fetch_limit], |row| {
+                                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                })
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                    (None, None) => {
-                        let mut stmt = guard
-                            .conn
-                            .prepare(
-                                "SELECT key, value FROM kv_store
-                                 WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3
-                                 ORDER BY key DESC LIMIT ?4",
-                            )
-                            .map_err(map_sql_err)?;
-                        let rows = stmt
-                            .query_map(params![k, b, range.prefix, fetch_limit], |row| {
-                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .map_err(map_sql_err)?;
-                        for r in rows {
-                            let (rk, rv) = r.map_err(map_sql_err)?;
-                            entries.push((rk, Bytes::from(rv)));
+                        (None, None) => {
+                            let mut stmt = guard
+                                .conn
+                                .prepare(
+                                    "SELECT key, value FROM kv_store
+                                     WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3
+                                     ORDER BY key DESC LIMIT ?4",
+                                )
+                                .map_err(map_sql_err)?;
+                            let rows = stmt
+                                .query_map(params![k, b, range.prefix, fetch_limit], |row| {
+                                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                                })
+                                .map_err(map_sql_err)?;
+                            for r in rows {
+                                let (rk, rv) = r.map_err(map_sql_err)?;
+                                entries.push((rk, Bytes::from(rv)));
+                            }
                         }
-                    }
-                },
-            }
+                    },
+                }
 
-            let has_more = entries.len() > lim;
-            if has_more {
-                entries.truncate(lim);
-            }
-            Ok(KvPage::new(entries, has_more))
+                let has_more = entries.len() > lim;
+                if has_more {
+                    entries.truncate(lim);
+                }
+                Ok(KvPage::new(entries, has_more))
+            })
+            .await
         })
     }
 
@@ -811,47 +895,53 @@ impl RawStorePort for SqliteRawStore {
         start_inclusive: Vec<u8>,
         end_inclusive: Vec<u8>,
     ) -> HalFuture<'_, Result<u64, HalError>> {
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if start_inclusive > end_inclusive {
                 return Ok(0);
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let tx = guard
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql_err)?;
-            let deleted = {
-                let mut stmt = tx
-                    .prepare(
-                        "DELETE FROM kv_store
-                         WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3 AND key <= ?4",
-                    )
+            run_blocking_io(move || {
+                let mut lock_guard = inner
+                    .lock()
+                    .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+                let Some(guard) = lock_guard.as_mut() else {
+                    return Err(HalError::Closed);
+                };
+                let tx = guard
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql_err)?;
-                let (k, b) = ns_parts(ns);
-                stmt.execute(params![k, b, start_inclusive, end_inclusive])
-                    .map_err(map_sql_err)?
-            };
-            if let Err(err) = tx.commit() {
-                if let SqliteBacking::DurableDisk {
-                    force_next_wal_sync,
-                    ..
-                } = &mut guard.backing
-                {
-                    *force_next_wal_sync = true;
+                let deleted = {
+                    let mut stmt = tx
+                        .prepare(
+                            "DELETE FROM kv_store
+                             WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3 AND key <= ?4",
+                        )
+                        .map_err(map_sql_err)?;
+                    let (k, b) = ns_parts(ns);
+                    stmt.execute(params![k, b, start_inclusive, end_inclusive])
+                        .map_err(map_sql_err)?
+                };
+                if let Err(err) = tx.commit() {
+                    if let SqliteBacking::DurableDisk {
+                        force_next_wal_sync,
+                        ..
+                    } = &mut guard.backing
+                    {
+                        *force_next_wal_sync = true;
+                    }
+                    return Err(map_sql_err(err));
                 }
-                return Err(map_sql_err(err));
-            }
-            if deleted > 0 {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort incremental page reclamation after range deletion"
-                )]
-                let _ = guard.conn.execute_batch("PRAGMA incremental_vacuum(64);");
-            }
-            Ok(deleted as u64)
+                if deleted > 0 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort incremental page reclamation after range deletion"
+                    )]
+                    let _ = guard.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+                }
+                Ok(deleted as u64)
+            })
+            .await
         })
     }
 
@@ -868,7 +958,10 @@ impl RawStorePort for SqliteRawStore {
                 return Ok(());
             }
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.put_chunks(&chunks),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.put_chunks(&chunks)).await
+                }
                 BlobBacking::Memory(mem) => {
                     let mut guard = mem
                         .lock()
@@ -885,7 +978,10 @@ impl RawStorePort for SqliteRawStore {
     fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
         Box::pin(async move {
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.get_chunk(id),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.get_chunk(id)).await
+                }
                 BlobBacking::Memory(mem) => {
                     let guard = mem
                         .lock()
@@ -906,7 +1002,10 @@ impl RawStorePort for SqliteRawStore {
                 return Ok(BTreeSet::new());
             }
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.has_chunks(&ids_owned),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.has_chunks(&ids_owned)).await
+                }
                 BlobBacking::Memory(mem) => {
                     let guard = mem
                         .lock()
@@ -930,7 +1029,10 @@ impl RawStorePort for SqliteRawStore {
                 return Ok(BTreeMap::new());
             }
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.chunk_sizes(&ids_owned),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.chunk_sizes(&ids_owned)).await
+                }
                 BlobBacking::Memory(mem) => {
                     let guard = mem
                         .lock()
@@ -954,7 +1056,10 @@ impl RawStorePort for SqliteRawStore {
                 return Ok(());
             }
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.delete_chunks(&ids_owned),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.delete_chunks(&ids_owned)).await
+                }
                 BlobBacking::Memory(mem) => {
                     let mut guard = mem
                         .lock()
@@ -971,7 +1076,10 @@ impl RawStorePort for SqliteRawStore {
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
         Box::pin(async move {
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.list_all_ids(),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.list_all_ids()).await
+                }
                 BlobBacking::Memory(mem) => {
                     let guard = mem
                         .lock()
@@ -985,7 +1093,10 @@ impl RawStorePort for SqliteRawStore {
     fn list_blob_chunk_sizes(&self) -> HalFuture<'_, Result<Vec<(BlobChunkId, u64)>, HalError>> {
         Box::pin(async move {
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.list_all_sizes(),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.list_all_sizes()).await
+                }
                 BlobBacking::Memory(mem) => {
                     let guard = mem
                         .lock()
@@ -1006,7 +1117,10 @@ impl RawStorePort for SqliteRawStore {
     ) -> HalFuture<'_, Result<node_substrate::hal::BlobChunkPage, HalError>> {
         Box::pin(async move {
             match &self.blobs {
-                BlobBacking::Disk(fs) => fs.list_page(cursor, limit),
+                BlobBacking::Disk(fs) => {
+                    let fs = Arc::clone(fs);
+                    run_blocking_io(move || fs.list_page(cursor, limit)).await
+                }
                 BlobBacking::Memory(mem) => {
                     let guard = mem
                         .lock()
@@ -1044,39 +1158,58 @@ impl RawStorePort for SqliteRawStore {
     }
 
     fn checkpoint_storage(&self) -> HalFuture<'_, Result<(), HalError>> {
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            if matches!(guard.backing, SqliteBacking::DurableDisk { .. }) {
-                guard
-                    .conn
-                    .execute_batch(
-                        "PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(TRUNCATE);",
-                    )
-                    .map_err(map_sql_err)?;
-            }
-            Ok(())
+            run_blocking_io(move || {
+                let lock_guard = inner
+                    .lock()
+                    .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+                let Some(guard) = lock_guard.as_ref() else {
+                    return Err(HalError::Closed);
+                };
+                if matches!(guard.backing, SqliteBacking::DurableDisk { .. }) {
+                    guard
+                        .conn
+                        .execute_batch(
+                            "PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(TRUNCATE);",
+                        )
+                        .map_err(map_sql_err)?;
+                }
+                Ok(())
+            })
+            .await
         })
     }
 
     fn available_storage_bytes(&self) -> HalFuture<'_, Option<u64>> {
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             #[cfg(unix)]
             {
-                let dir = {
-                    let guard = self.inner.lock().ok()?;
-                    match &guard.backing {
-                        SqliteBacking::DurableDisk { dir_path, .. } => dir_path.clone(),
-                        SqliteBacking::InMemory => return None,
-                    }
-                };
-                let stat = rustix::fs::statvfs(&dir).ok()?;
-                Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+                run_blocking_io(move || {
+                    let dir = {
+                        let Ok(lock_guard) = inner.lock() else {
+                            return Ok(None);
+                        };
+                        let Some(guard) = lock_guard.as_ref() else {
+                            return Ok(None);
+                        };
+                        match &guard.backing {
+                            SqliteBacking::DurableDisk { dir_path, .. } => dir_path.clone(),
+                            SqliteBacking::InMemory => return Ok(None),
+                        }
+                    };
+                    Ok(rustix::fs::statvfs(&dir)
+                        .ok()
+                        .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize)))
+                })
+                .await
+                .ok()
+                .flatten()
             }
             #[cfg(not(unix))]
             {
+                let _ = inner;
                 None
             }
         })

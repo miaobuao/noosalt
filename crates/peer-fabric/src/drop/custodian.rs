@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
@@ -53,11 +53,12 @@ pub(crate) fn decode_seq_u64(bytes: &[u8]) -> Result<NonZeroU64, DecodeError> {
 
 // ==================== Drop Subsystem Runtime State ====================
 
-pub(crate) type ActiveQuotaPartition = (
-    Vec<((DropBucketId, NonZeroU64), RecordId)>,
-    u64,
-    BTreeMap<DropBucketId, (u64, usize)>,
-);
+/// Bounded in-memory cache of recently completed `RecipientDelivered` offline obligations so
+/// durable `FabricBucket::OfflineObl` rows are deleted on delivery without breaking same-session
+/// inspection of terminal delivery status.
+const MAX_DELIVERED_OFFLINE_OBLIGATION_CACHE: usize = 256;
+
+pub(crate) type DropEvictionList = Vec<((DropBucketId, NonZeroU64), RecordId)>;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum DropPutDecision {
@@ -100,6 +101,18 @@ pub(crate) struct CustodianState {
     pub quota: DropQuotaPolicy,
     /// Custodian stored metadata indexed strictly by `(mailbox_id, seq)`.
     pub stored_items: BTreeMap<(DropBucketId, NonZeroU64), DropStoredMeta>,
+    /// Incrementally maintained total active bytes across all stored items.
+    pub total_active_bytes: u64,
+    /// Incrementally maintained total active item count across all mailboxes.
+    pub total_active_count: usize,
+    /// Incrementally maintained per-mailbox `(bytes, count)` aggregates.
+    pub per_mailbox_stats: BTreeMap<DropBucketId, (u64, usize)>,
+    /// Monotonic expiry index `(deadline_mono_ms, mailbox_id, seq) -> pin_id` for O(k log N) sweeps.
+    pub expiry_index: BTreeMap<(u64, DropBucketId, NonZeroU64), RecordId>,
+    /// Reverse lookup `(mailbox_id, seq) -> deadline_mono_ms` for O(log N) expiry updates/removals.
+    pub item_expiry_deadline: BTreeMap<(DropBucketId, NonZeroU64), u64>,
+    /// Reverse lookup `(mailbox_id, pin_id) -> seq` for O(log N) idempotent duplicate detection.
+    pub bucket_pin_index: BTreeMap<(DropBucketId, RecordId), NonZeroU64>,
     /// Next sequence number per `mailbox_id` on custodian (starts at 1).
     pub next_seq: BTreeMap<DropBucketId, NonZeroU64>,
     /// Monotonic LRU access tick per mailbox (used for global LRU eviction in `BlindLru` mode).
@@ -116,6 +129,12 @@ impl Default for CustodianState {
             mode: BlindDropCustodianMode::Active,
             quota: DropQuotaPolicy::default(),
             stored_items: BTreeMap::new(),
+            total_active_bytes: 0,
+            total_active_count: 0,
+            per_mailbox_stats: BTreeMap::new(),
+            expiry_index: BTreeMap::new(),
+            item_expiry_deadline: BTreeMap::new(),
+            bucket_pin_index: BTreeMap::new(),
             next_seq: BTreeMap::new(),
             mailbox_lru_tick: BTreeMap::new(),
             lru_clock: 0,
@@ -126,42 +145,132 @@ impl Default for CustodianState {
 }
 
 impl CustodianState {
+    pub fn clear_indexed_items(&mut self) {
+        self.stored_items.clear();
+        self.total_active_bytes = 0;
+        self.total_active_count = 0;
+        self.per_mailbox_stats.clear();
+        self.expiry_index.clear();
+        self.item_expiry_deadline.clear();
+        self.bucket_pin_index.clear();
+        self.mailbox_lru_tick.clear();
+        self.lru_clock = 0;
+    }
+
+    pub fn insert_indexed_item(&mut self, meta: DropStoredMeta, deadline_mono_ms: u64) {
+        let key = (meta.bucket, meta.seq);
+        if self.stored_items.contains_key(&key) {
+            let _ = self.remove_indexed_item(meta.bucket, meta.seq);
+        }
+        self.total_active_bytes = self.total_active_bytes.saturating_add(meta.byte_len);
+        self.total_active_count = self.total_active_count.saturating_add(1);
+        let entry = self.per_mailbox_stats.entry(meta.bucket).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(meta.byte_len);
+        entry.1 = entry.1.saturating_add(1);
+        self.expiry_index
+            .insert((deadline_mono_ms, meta.bucket, meta.seq), meta.pin_id);
+        self.item_expiry_deadline.insert(key, deadline_mono_ms);
+        self.bucket_pin_index
+            .insert((meta.bucket, meta.pin_id), meta.seq);
+        self.stored_items.insert(key, meta);
+    }
+
+    pub fn remove_indexed_item(
+        &mut self,
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+    ) -> Option<DropStoredMeta> {
+        let key = (bucket, seq);
+        let meta = self.stored_items.remove(&key)?;
+        self.total_active_bytes = self.total_active_bytes.saturating_sub(meta.byte_len);
+        self.total_active_count = self.total_active_count.saturating_sub(1);
+        if let Some(entry) = self.per_mailbox_stats.get_mut(&bucket) {
+            entry.0 = entry.0.saturating_sub(meta.byte_len);
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                self.per_mailbox_stats.remove(&bucket);
+            }
+        }
+        if let Some(deadline) = self.item_expiry_deadline.remove(&key) {
+            self.expiry_index.remove(&(deadline, bucket, seq));
+        }
+        if self
+            .bucket_pin_index
+            .get(&(bucket, meta.pin_id))
+            .is_some_and(|&s| s == seq)
+        {
+            self.bucket_pin_index.remove(&(bucket, meta.pin_id));
+        }
+        self.prune_empty_mailbox_lru(bucket);
+        Some(meta)
+    }
+
+    pub fn update_item_expiry(
+        &mut self,
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+        new_deadline_mono_ms: u64,
+    ) {
+        let key = (bucket, seq);
+        let Some(pin_id) = self.stored_items.get(&key).map(|m| m.pin_id) else {
+            return;
+        };
+        if let Some(old_deadline) = self.item_expiry_deadline.insert(key, new_deadline_mono_ms) {
+            self.expiry_index.remove(&(old_deadline, bucket, seq));
+        }
+        self.expiry_index
+            .insert((new_deadline_mono_ms, bucket, seq), pin_id);
+    }
+
     pub fn touch_mailbox(&mut self, bucket: DropBucketId) {
         self.lru_clock = self.lru_clock.saturating_add(1);
         self.mailbox_lru_tick.insert(bucket, self.lru_clock);
     }
 
     pub fn prune_empty_mailbox_lru(&mut self, bucket: DropBucketId) {
-        let has_any = self
-            .stored_items
-            .range((bucket, NonZeroU64::MIN)..=(bucket, NonZeroU64::MAX))
-            .next()
-            .is_some();
-        if !has_any {
+        if !self.per_mailbox_stats.contains_key(&bucket) {
             self.mailbox_lru_tick.remove(&bucket);
         }
     }
 
-    /// Computes active bytes & per-mailbox `(bytes, count)` strictly over items whose substrate
-    /// `RetentionPin` is still active; collects expired `(bucket, seq, pin_id)` for safe eviction.
-    pub fn partition_expired_and_active(
+    /// Collects only items whose indexed monotonic expiry deadline is `<= now_mono` and whose
+    /// substrate `RetentionPin` is confirmed inactive (O(1) when none are expired).
+    pub fn collect_expired_items(
         &self,
+        now_mono: u64,
         node: &LocalNode,
-    ) -> Result<ActiveQuotaPartition, NodeError> {
+    ) -> Result<DropEvictionList, NodeError> {
+        let upper = (
+            now_mono,
+            DropBucketId::from_bytes([0xFF; 32]),
+            NonZeroU64::MAX,
+        );
         let mut expired = Vec::new();
-        let mut total_active: u64 = 0;
-        let mut per_mailbox: BTreeMap<DropBucketId, (u64, usize)> = BTreeMap::new();
-        for (&key, meta) in &self.stored_items {
-            if node.is_retention_pin_active(meta.pin_id)? {
-                total_active = total_active.saturating_add(meta.byte_len);
-                let entry = per_mailbox.entry(meta.bucket).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(meta.byte_len);
-                entry.1 = entry.1.saturating_add(1);
-            } else {
-                expired.push((key, meta.pin_id));
+        for (&(_deadline, bucket, seq), &pin_id) in self.expiry_index.range(..=upper) {
+            if !node.is_retention_pin_active(pin_id)? {
+                expired.push(((bucket, seq), pin_id));
             }
         }
-        Ok((expired, total_active, per_mailbox))
+        Ok(expired)
+    }
+
+    /// Computes live active bytes in O(1) when no items have crossed their expiry deadline,
+    /// subtracting only due-and-inactive items when present.
+    pub fn active_bytes_at(&self, now_mono: u64, node: &LocalNode) -> Result<u64, NodeError> {
+        let upper = (
+            now_mono,
+            DropBucketId::from_bytes([0xFF; 32]),
+            NonZeroU64::MAX,
+        );
+        let mut active = self.total_active_bytes;
+        for (&(_deadline, bucket, seq), &pin_id) in self.expiry_index.range(..=upper) {
+            if !node.is_retention_pin_active(pin_id)?
+                && let Some(meta) = self.stored_items.get(&(bucket, seq))
+            {
+                active = active.saturating_sub(meta.byte_len);
+            }
+        }
+        Ok(active)
     }
 
     pub fn find_active_pin_in_bucket(
@@ -169,9 +278,8 @@ impl CustodianState {
         bucket: DropBucketId,
         pin_id: RecordId,
     ) -> Option<DropStoredMeta> {
-        self.stored_items
-            .range((bucket, NonZeroU64::MIN)..=(bucket, NonZeroU64::MAX))
-            .find_map(|(_, meta)| (meta.pin_id == pin_id).then(|| meta.clone()))
+        let &seq = self.bucket_pin_index.get(&(bucket, pin_id))?;
+        self.stored_items.get(&(bucket, seq)).cloned()
     }
 
     /// Computes the bucket watermark strictly for items `seq > start_after` so heterogeneous TTL
@@ -217,19 +325,38 @@ impl CustodianState {
 
     /// Plans FIFO per-mailbox ring + global LRU evictions needed to admit an item of `incoming_len`
     /// into `target_bucket` under `(eff_total_limit, eff_mailbox_limit)`.
+    /// Runs in O(1) with zero map clones when already within quota limits.
     pub fn plan_lru_evictions(
         &self,
         target_bucket: DropBucketId,
         incoming_len: u64,
         eff_total_limit: u64,
         eff_mailbox_limit: u64,
-        mut total_active: u64,
-        mut per_mailbox: BTreeMap<DropBucketId, (u64, usize)>,
-    ) -> Option<Vec<((DropBucketId, NonZeroU64), RecordId)>> {
+    ) -> Option<DropEvictionList> {
         if incoming_len > eff_total_limit || incoming_len > eff_mailbox_limit {
             return None;
         }
-        let mut total_count: usize = per_mailbox.values().map(|(_, c)| *c).sum();
+        let (mb_bytes0, mb_count0) = self
+            .per_mailbox_stats
+            .get(&target_bucket)
+            .copied()
+            .unwrap_or((0, 0));
+        let mb_ok = mb_bytes0
+            .checked_add(incoming_len)
+            .is_some_and(|sum| sum <= eff_mailbox_limit)
+            && mb_count0 < super::MAX_DROP_ITEMS_PER_BUCKET;
+        let global_ok = self
+            .total_active_bytes
+            .checked_add(incoming_len)
+            .is_some_and(|sum| sum <= eff_total_limit)
+            && self.total_active_count < super::MAX_DROP_ITEMS_TOTAL;
+        if mb_ok && global_ok {
+            return Some(Vec::new());
+        }
+
+        let mut total_active = self.total_active_bytes;
+        let mut total_count = self.total_active_count;
+        let mut per_mailbox = self.per_mailbox_stats.clone();
         let mut evicted_keys: BTreeSet<(DropBucketId, NonZeroU64)> = BTreeSet::new();
         let mut evictions: Vec<((DropBucketId, NonZeroU64), RecordId)> = Vec::new();
 
@@ -325,17 +452,23 @@ impl CustodianState {
     }
 
     pub fn push_to_subscribers(&mut self, bucket: DropBucketId, frame: DropStreamFrame) {
+        let mut lagged_ids: Vec<u64> = Vec::new();
         if let Some(subs) = self.subscribers.get_mut(&bucket) {
             subs.retain(|s| match s.tx.try_send(frame.clone()) {
                 Ok(()) => true,
-                // Bounded backpressure: slow or closed subscribers are pruned cleanly (never OOM!).
+                // Bounded backpressure: slow or closed subscribers are evicted cleanly across
+                // ALL their subscribed buckets (never OOM, never partially-pruned stream!).
                 Err(mpsc::error::TrySendError::Closed(_) | mpsc::error::TrySendError::Full(_)) => {
+                    lagged_ids.push(s.id);
                     false
                 }
             });
             if subs.is_empty() {
                 self.subscribers.remove(&bucket);
             }
+        }
+        for id in lagged_ids {
+            self.unregister_subscriber(id);
         }
     }
 }
@@ -357,8 +490,12 @@ pub(crate) struct DropSubsystemState {
     pub pending_deps: BTreeMap<RecordId, DropPendingEntry>,
     /// Optional mapping from blind mailbox ID to local domain ID (for gap-triggered fallback `Sync`).
     pub bucket_domain_map: BTreeMap<DropBucketId, AccessDomainId>,
-    /// Sender durable `OfflineDeliveryObligation`s.
+    /// Sender durable `OfflineDeliveryObligation`s (non-terminal rows).
     pub offline_obligations: BTreeMap<RecordId, OfflineDeliveryObligation>,
+    /// Bounded in-memory cache of recently completed `RecipientDelivered` offline obligations
+    /// whose durable KV rows have already been deleted.
+    pub delivered_offline_obligations: BTreeMap<RecordId, OfflineDeliveryObligation>,
+    pub delivered_offline_order: VecDeque<RecordId>,
     /// Durable domains that observed a Drop cursor gap or custodian reboot and require fallback
     /// `Sync` (survives network partition + receiver crash/reboot until reconciled).
     pub pending_gap_sync_domains: BTreeSet<AccessDomainId>,
@@ -378,9 +515,34 @@ impl DropSubsystemState {
             pending_deps: BTreeMap::new(),
             bucket_domain_map: BTreeMap::new(),
             offline_obligations: BTreeMap::new(),
+            delivered_offline_obligations: BTreeMap::new(),
+            delivered_offline_order: VecDeque::new(),
             pending_gap_sync_domains: BTreeSet::new(),
             volunteers: super::VolunteerDirectoryState::default(),
         }
+    }
+
+    pub fn record_delivered_offline(&mut self, obl: OfflineDeliveryObligation) {
+        let id = obl.obligation_id;
+        self.offline_obligations.remove(&id);
+        if self.delivered_offline_obligations.insert(id, obl).is_none() {
+            while self.delivered_offline_obligations.len() > MAX_DELIVERED_OFFLINE_OBLIGATION_CACHE
+            {
+                let Some(evict) = self.delivered_offline_order.pop_front() else {
+                    break;
+                };
+                self.delivered_offline_obligations.remove(&evict);
+            }
+            self.delivered_offline_order.push_back(id);
+        }
+    }
+
+    pub fn prune_delivered_offline_for_domains(&mut self, domains: &BTreeSet<AccessDomainId>) {
+        self.delivered_offline_obligations.retain(|_, obl| {
+            !domains.contains(&obl.domain) && !domains.contains(&obl.parent_domain)
+        });
+        self.delivered_offline_order
+            .retain(|id| self.delivered_offline_obligations.contains_key(id));
     }
 }
 

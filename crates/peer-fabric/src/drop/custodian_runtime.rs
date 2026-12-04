@@ -43,8 +43,8 @@ impl crate::engine::FabricNode {
         let boot_epoch = self.current_boot_epoch()?;
         let boot_mono = self.node.env().monotonic_ms();
 
-        // 1. Recover custodian stored item metadata
-        let mut stored_items = BTreeMap::new();
+        // 1. Recover custodian stored item metadata + monotonic expiry deadlines
+        let mut stored_items: Vec<(DropStoredMeta, u64)> = Vec::new();
         let mut mailbox_lru_tick = BTreeMap::new();
         let mut lru_clock = 0u64;
         let mut cursor = None;
@@ -66,9 +66,15 @@ impl crate::engine::FabricNode {
                         )),
                     ))
                 })?;
+                let rem = self.node.retention_pin_remaining_ms(meta.pin_id)?;
+                let deadline_mono_ms = if rem == 0 {
+                    0
+                } else {
+                    boot_mono.saturating_add(rem)
+                };
                 lru_clock = lru_clock.saturating_add(1);
                 mailbox_lru_tick.insert(meta.bucket, lru_clock);
-                stored_items.insert((meta.bucket, meta.seq), meta);
+                stored_items.push((meta, deadline_mono_ms));
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -248,7 +254,13 @@ impl crate::engine::FabricNode {
                             partial_coverages: surviving,
                         };
                     }
-                    OfflineDeliveryState::RecipientDelivered => {}
+                    OfflineDeliveryState::RecipientDelivered => {
+                        reanchor_ops.push(FabricKvOp::Delete {
+                            bucket: FabricBucket::OfflineObl as u8,
+                            key: obl.obligation_id.as_bytes().to_vec(),
+                        });
+                        continue;
+                    }
                 }
                 if obl.state != prev_state {
                     reanchor_ops.push(FabricKvOp::Put {
@@ -301,7 +313,10 @@ impl crate::engine::FabricNode {
         {
             let mut drop_st = self.lock_drop()?;
             if let Some(custodian) = drop_st.custodian.as_mut() {
-                custodian.stored_items = stored_items;
+                custodian.clear_indexed_items();
+                for (meta, deadline_mono_ms) in stored_items {
+                    custodian.insert_indexed_item(meta, deadline_mono_ms);
+                }
                 custodian.next_seq = next_seq;
                 custodian.mailbox_lru_tick = mailbox_lru_tick;
                 custodian.lru_clock = lru_clock;
@@ -309,6 +324,8 @@ impl crate::engine::FabricNode {
             drop_st.cursors = cursors;
             drop_st.pending_deps = pending_deps;
             drop_st.offline_obligations = offline_obligations;
+            drop_st.delivered_offline_obligations.clear();
+            drop_st.delivered_offline_order.clear();
             drop_st.pending_gap_sync_domains = pending_gap_sync_domains;
         }
         let _ = self.drain_pending_dependencies().await?;
@@ -472,9 +489,9 @@ impl crate::engine::FabricNode {
             .lock()
             .map(|st| {
                 st.custodian.as_ref().map_or(0, |c| {
-                    c.stored_items
-                        .range((bucket, NonZeroU64::MIN)..=(bucket, NonZeroU64::MAX))
-                        .count()
+                    c.per_mailbox_stats
+                        .get(&bucket)
+                        .map_or(0, |&(_, count)| count)
                 })
             })
             .unwrap_or(0)
@@ -483,11 +500,12 @@ impl crate::engine::FabricNode {
     pub fn custodian_total_stored_count(&self) -> usize {
         self.drop
             .lock()
-            .map(|st| st.custodian.as_ref().map_or(0, |c| c.stored_items.len()))
+            .map(|st| st.custodian.as_ref().map_or(0, |c| c.total_active_count))
             .unwrap_or(0)
     }
 
     pub fn custodian_active_bytes(&self) -> Result<u64, crate::engine::FabricError> {
+        let now_mono = self.node.env().monotonic_ms();
         let st = self
             .drop
             .lock()
@@ -495,8 +513,7 @@ impl crate::engine::FabricNode {
         let Some(custodian) = st.custodian.as_ref() else {
             return Ok(0);
         };
-        let (_, total_active, _) = custodian.partition_expired_and_active(&self.node)?;
-        Ok(total_active)
+        Ok(custodian.active_bytes_at(now_mono, &self.node)?)
     }
 
     /// Sweeps ONLY expired custodian Drop metadata AND atomically releases their expired substrate
@@ -509,6 +526,7 @@ impl crate::engine::FabricNode {
     pub(super) async fn sweep_expired_drop_items_locked(
         &self,
     ) -> Result<usize, crate::engine::FabricError> {
+        let now_mono = self.node.env().monotonic_ms();
         let expired = {
             let st = self
                 .drop
@@ -517,8 +535,7 @@ impl crate::engine::FabricNode {
             let Some(custodian) = st.custodian.as_ref() else {
                 return Ok(0);
             };
-            let (exp, _, _) = custodian.partition_expired_and_active(&self.node)?;
-            exp
+            custodian.collect_expired_items(now_mono, &self.node)?
         };
         if expired.is_empty() {
             return Ok(0);
@@ -535,8 +552,7 @@ impl crate::engine::FabricNode {
             && let Some(custodian) = st.custodian.as_mut()
         {
             for ((bucket, seq), _) in expired {
-                custodian.stored_items.remove(&(bucket, seq));
-                custodian.prune_empty_mailbox_lru(bucket);
+                let _ = custodian.remove_indexed_item(bucket, seq);
             }
         }
         Ok(count)
@@ -606,7 +622,16 @@ impl crate::engine::FabricNode {
         // Sweep ONLY expired Drop items (and release their expired RetentionPins) FIRST!
         let _ = self.sweep_expired_drop_items_locked().await?;
 
-        let (mode, quota, existing_active, total_active, per_mailbox, seq) = {
+        let (
+            mode,
+            quota,
+            existing_active,
+            total_active,
+            total_count,
+            bucket_bytes,
+            bucket_count,
+            seq,
+        ) = {
             let st = self
                 .drop
                 .lock()
@@ -618,7 +643,11 @@ impl crate::engine::FabricNode {
                 return Ok(BlindDropPutResp::Rejected);
             }
             let existing = custodian.find_active_pin_in_bucket(bucket, pin_id);
-            let (_, total_act, per_mb) = custodian.partition_expired_and_active(&self.node)?;
+            let (mb_bytes, mb_count) = custodian
+                .per_mailbox_stats
+                .get(&bucket)
+                .copied()
+                .unwrap_or((0, 0));
             let next = custodian
                 .next_seq
                 .get(&bucket)
@@ -628,8 +657,10 @@ impl crate::engine::FabricNode {
                 custodian.mode,
                 custodian.quota,
                 existing,
-                total_act,
-                per_mb,
+                custodian.total_active_bytes,
+                custodian.total_active_count,
+                mb_bytes,
+                mb_count,
                 next,
             )
         };
@@ -653,9 +684,15 @@ impl crate::engine::FabricNode {
             let Some(receipt_ttl) = NonZeroU64::new(receipt.remaining_ttl_ms) else {
                 return Ok(BlindDropPutResp::Rejected);
             };
+            let renewed_deadline = self
+                .node
+                .env()
+                .monotonic_ms()
+                .saturating_add(receipt_ttl.get());
             if let Ok(mut st) = self.drop.lock()
                 && let Some(custodian) = st.custodian.as_mut()
             {
+                custodian.update_item_expiry(bucket, existing.seq, renewed_deadline);
                 custodian.touch_mailbox(bucket);
             }
             let dev = self.node.local_device()?;
@@ -674,7 +711,6 @@ impl crate::engine::FabricNode {
         }
 
         // First-write anti-spam PoW gate on empty mailboxes.
-        let (bucket_bytes, bucket_count) = per_mailbox.get(&bucket).copied().unwrap_or((0, 0));
         let pow_bits = quota.pow_difficulty_bits();
         if bucket_count == 0
             && pow_bits > 0
@@ -689,7 +725,6 @@ impl crate::engine::FabricNode {
         // StrictExplicit rejects fail-closed with QuotaExceeded without evicting active items.
         let available_disk = self.node.available_storage_bytes().await;
         let (eff_total_limit, eff_mailbox_limit) = quota.effective_limits(available_disk);
-        let total_count: usize = per_mailbox.values().map(|(_, c)| *c).sum();
 
         if quota.evicts_lru() {
             let evictions = {
@@ -704,8 +739,6 @@ impl crate::engine::FabricNode {
                     byte_len,
                     eff_total_limit,
                     eff_mailbox_limit,
-                    total_active,
-                    per_mailbox,
                 ) {
                     Some(ev) => ev,
                     None => return Ok(BlindDropPutResp::QuotaExceeded),
@@ -722,8 +755,7 @@ impl crate::engine::FabricNode {
                     && let Some(custodian) = st.custodian.as_mut()
                 {
                     for ((ev_bucket, ev_seq), _) in evictions {
-                        custodian.stored_items.remove(&(ev_bucket, ev_seq));
-                        custodian.prune_empty_mailbox_lru(ev_bucket);
+                        let _ = custodian.remove_indexed_item(ev_bucket, ev_seq);
                     }
                 }
             }
@@ -779,12 +811,17 @@ impl crate::engine::FabricNode {
         let Some(receipt_ttl) = NonZeroU64::new(receipt.remaining_ttl_ms) else {
             return Ok(BlindDropPutResp::Rejected);
         };
+        let item_deadline = self
+            .node
+            .env()
+            .monotonic_ms()
+            .saturating_add(receipt_ttl.get());
 
         // ONLY AFTER durable RetentionPinReceipt: update index, LRU tick, notify subscribers, sign ack!
         if let Ok(mut st) = self.drop.lock()
             && let Some(custodian) = st.custodian.as_mut()
         {
-            custodian.stored_items.insert((bucket, seq), meta);
+            custodian.insert_indexed_item(meta, item_deadline);
             custodian.next_seq.insert(bucket, next_seq_val);
             custodian.touch_mailbox(bucket);
             custodian.push_to_subscribers(

@@ -16,9 +16,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
+use tokio::sync::Mutex as AsyncMutex;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, LocalFree,
 };
@@ -28,9 +29,9 @@ use windows_sys::Win32::Security::Cryptography::{
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{generate_master_key, random_staging_suffix};
+use crate::{InstallationId, generate_master_key, random_staging_suffix, run_blocking_key_io};
 
-const ENTROPY_DOMAIN: &[u8] = b"spacekernel-dpapi-master-key-v1";
+const ENTROPY_DOMAIN_PREFIX: &[u8] = b"spacekernel-dpapi-master-key-v1:";
 const MAX_DPAPI_BLOB_BYTES: u64 = 16 * 1024;
 const KEY_FILE_NAME: &str = "master.key.dpapi";
 // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): never follow symlinks/junctions atomically on open.
@@ -116,26 +117,40 @@ impl Drop for DpapiBuffer {
     }
 }
 
+struct WindowsDpapiInner {
+    dir: PathBuf,
+    entropy: Vec<u8>,
+}
+
 /// Windows DPAPI-sealed installation master key adapter.
 pub struct WindowsDpapiKeyPort {
-    dir: PathBuf,
-    gate: Mutex<()>,
+    inner: Arc<WindowsDpapiInner>,
+    gate: AsyncMutex<()>,
 }
 
 impl WindowsDpapiKeyPort {
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, HalError> {
+    pub fn open(dir: impl AsRef<Path>, installation_id: InstallationId) -> Result<Self, HalError> {
         std::fs::create_dir_all(dir.as_ref())
             .map_err(|e| HalError::Key(format!("create dpapi dir: {e}")))?;
         let canonical = dir
             .as_ref()
             .canonicalize()
             .map_err(|e| HalError::Key(format!("canonicalize dpapi dir: {e}")))?;
+        let id_bytes = installation_id.as_str().as_bytes();
+        let mut entropy = Vec::with_capacity(ENTROPY_DOMAIN_PREFIX.len() + id_bytes.len());
+        entropy.extend_from_slice(ENTROPY_DOMAIN_PREFIX);
+        entropy.extend_from_slice(id_bytes);
         Ok(Self {
-            dir: canonical,
-            gate: Mutex::new(()),
+            inner: Arc::new(WindowsDpapiInner {
+                dir: canonical,
+                entropy,
+            }),
+            gate: AsyncMutex::new(()),
         })
     }
+}
 
+impl WindowsDpapiInner {
     fn key_path(&self) -> PathBuf {
         self.dir.join(KEY_FILE_NAME)
     }
@@ -171,7 +186,7 @@ impl WindowsDpapiKeyPort {
         if (sealed.len() as u64) > MAX_DPAPI_BLOB_BYTES {
             return Err(HalError::Key("DPAPI blob exceeded max bounded size".into()));
         }
-        let plain = dpapi_unprotect(&sealed)?;
+        let plain = dpapi_unprotect(&sealed, &self.entropy)?;
         let arr: [u8; 32] = plain
             .as_slice()
             .try_into()
@@ -241,7 +256,7 @@ fn wide_null_terminated(path: &Path) -> Vec<u16> {
     wide
 }
 
-fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
+fn dpapi_protect(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, HalError> {
     if plain.is_empty() {
         return Err(HalError::Key("empty DPAPI plaintext".into()));
     }
@@ -250,9 +265,9 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
         pbData: plain.as_ptr().cast_mut(),
     };
     let entropy = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ENTROPY_DOMAIN.len())
+        cbData: u32::try_from(entropy_bytes.len())
             .map_err(|_| HalError::Key("dpapi entropy len".into()))?,
-        pbData: ENTROPY_DOMAIN.as_ptr().cast_mut(),
+        pbData: entropy_bytes.as_ptr().cast_mut(),
     };
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
@@ -284,7 +299,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
     Ok(guard.as_slice().to_vec())
 }
 
-fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
+fn dpapi_unprotect(sealed: &[u8], entropy_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
     if sealed.is_empty() {
         return Err(HalError::Key("empty DPAPI sealed blob".into()));
     }
@@ -293,9 +308,9 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
         pbData: sealed.as_ptr().cast_mut(),
     };
     let entropy = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ENTROPY_DOMAIN.len())
+        cbData: u32::try_from(entropy_bytes.len())
             .map_err(|_| HalError::Key("dpapi entropy len".into()))?,
-        pbData: ENTROPY_DOMAIN.as_ptr().cast_mut(),
+        pbData: entropy_bytes.as_ptr().cast_mut(),
     };
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
@@ -334,36 +349,38 @@ impl KeyPort for WindowsDpapiKeyPort {
 
     fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
         Box::pin(async move {
-            let _guard = self
-                .gate
-                .lock()
-                .map_err(|_| HalError::Key("dpapi lock poisoned".into()))?;
-            if let Some(existing) = self.read_existing()? {
-                return Ok(existing);
-            }
-            let key = generate_master_key()?;
-            let sealed = dpapi_protect(&*key)?;
-            match self.try_publish_sealed(&sealed)? {
-                PublishOutcome::Published => Ok(key),
-                PublishOutcome::AlreadyExists => self.read_existing()?.ok_or_else(|| {
-                    HalError::Key("dpapi key file vanished during concurrent creation".into())
-                }),
-            }
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || {
+                if let Some(existing) = inner.read_existing()? {
+                    return Ok(existing);
+                }
+                let key = generate_master_key()?;
+                let sealed = dpapi_protect(&*key, &inner.entropy)?;
+                match inner.try_publish_sealed(&sealed)? {
+                    PublishOutcome::Published => Ok(key),
+                    PublishOutcome::AlreadyExists => inner.read_existing()?.ok_or_else(|| {
+                        HalError::Key("dpapi key file vanished during concurrent creation".into())
+                    }),
+                }
+            })
+            .await
         })
     }
 
     fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>> {
         Box::pin(async move {
-            let _guard = self
-                .gate
-                .lock()
-                .map_err(|_| HalError::Key("dpapi lock poisoned".into()))?;
-            match std::fs::remove_file(self.key_path()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(HalError::Key(format!("remove dpapi key: {e}"))),
-            }
-            Ok(())
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || {
+                match std::fs::remove_file(inner.key_path()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(HalError::Key(format!("remove dpapi key: {e}"))),
+                }
+                Ok(())
+            })
+            .await
         })
     }
 }

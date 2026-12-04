@@ -49,6 +49,12 @@ const STORE_BLOBS: &str = "blob_chunks";
 const STORE_BLOB_META: &str = "blob_meta";
 const STORE_REGISTRY: &str = "registry";
 const REGISTRY_KEY: &str = "accounts";
+/// Reserved `STORE_KV` metadata key recording the committed blob backend (`b"opfs"` vs `b"idb"`)
+/// so a namespace never silently flips between OPFS and IndexedDB across sessions.
+/// Prefixed with `"m:"` so it is strictly disjoint from `"k:"`, `"f:"`, and `"t:"` KV ranges.
+const META_BLOB_BACKEND_KEY: &str = "m:blob_backend_v1";
+const BLOB_BACKEND_OPFS: &[u8] = b"opfs";
+const BLOB_BACKEND_IDB: &[u8] = b"idb";
 
 struct DbCloseGuard(IdbDatabase);
 impl Drop for DbCloseGuard {
@@ -291,6 +297,99 @@ async fn request_persistent_storage_best_effort() {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+async fn read_raw_meta_key(db: &IdbDatabase, raw_key: &str) -> Result<Option<Vec<u8>>, HalError> {
+    let tx = db
+        .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
+        .map_err(|_| HalError::Store("idb readonly meta tx failed".into()))?;
+    let observed = ObservedTx::new(tx);
+    let store = observed
+        .tx()
+        .object_store(STORE_KV)
+        .map_err(|_| HalError::Store("kv_store missing".into()))?;
+    let (_g, req_fut) = observe_request(
+        store
+            .get(&JsValue::from_str(raw_key))
+            .map_err(|_| HalError::Store("meta get failed".into()))?,
+    );
+    let val = req_fut.await?;
+    observed.finish().await?;
+    if val.is_null() || val.is_undefined() {
+        return Ok(None);
+    }
+    let arr = val
+        .dyn_into::<Uint8Array>()
+        .map_err(|_| HalError::Corrupt("corrupt non-Uint8Array store metadata".into()))?;
+    Ok(Some(arr.to_vec()))
+}
+
+async fn write_raw_meta_key(db: &IdbDatabase, raw_key: &str, bytes: &[u8]) -> Result<(), HalError> {
+    let key_owned = raw_key.to_owned();
+    let val_owned = bytes.to_vec();
+    run_strict_write_tx_stores(db, &[STORE_KV], move |tx| {
+        let store = tx.object_store(STORE_KV)?;
+        let k = JsValue::from_str(&key_owned);
+        let v = Uint8Array::from(val_owned.as_slice());
+        let _req = store.put_with_key(&v.into(), &k)?;
+        Ok(())
+    })
+    .await
+}
+
+async fn idb_has_any_blobs(db: &IdbDatabase) -> Result<bool, HalError> {
+    let tx = db
+        .transaction_with_str_and_mode(STORE_BLOBS, IdbTransactionMode::Readonly)
+        .map_err(|_| HalError::Store("idb readonly blob count tx failed".into()))?;
+    let observed = ObservedTx::new(tx);
+    let store = observed
+        .tx()
+        .object_store(STORE_BLOBS)
+        .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
+    let (_g, count_fut) = observe_request(
+        store
+            .count()
+            .map_err(|_| HalError::Store("blob_chunks count failed".into()))?,
+    );
+    let count_val = count_fut.await?;
+    observed.finish().await?;
+    Ok(js_count_to_u64(&count_val)? > 0)
+}
+
+async fn open_consistent_blob_backing(
+    db: &IdbDatabase,
+    namespace: &str,
+) -> Result<WasmBlobBacking, HalError> {
+    match read_raw_meta_key(db, META_BLOB_BACKEND_KEY).await? {
+        Some(raw) if raw.as_slice() == BLOB_BACKEND_OPFS => {
+            let Some(opfs) = OpfsBlobStore::try_open(namespace).await? else {
+                return Err(HalError::Store(
+                    "OPFS blob store previously active for namespace is now unavailable; refusing split-brain IDB fallback".into(),
+                ));
+            };
+            Ok(WasmBlobBacking::Opfs(opfs))
+        }
+        Some(raw) if raw.as_slice() == BLOB_BACKEND_IDB => Ok(WasmBlobBacking::IdbFallback),
+        Some(_) => Err(HalError::Corrupt(
+            "corrupt blob backend marker in IDB store metadata".into(),
+        )),
+        None => {
+            if idb_has_any_blobs(db).await? {
+                write_raw_meta_key(db, META_BLOB_BACKEND_KEY, BLOB_BACKEND_IDB).await?;
+                return Ok(WasmBlobBacking::IdbFallback);
+            }
+            match OpfsBlobStore::try_open(namespace).await? {
+                Some(opfs) => {
+                    write_raw_meta_key(db, META_BLOB_BACKEND_KEY, BLOB_BACKEND_OPFS).await?;
+                    Ok(WasmBlobBacking::Opfs(opfs))
+                }
+                None => {
+                    write_raw_meta_key(db, META_BLOB_BACKEND_KEY, BLOB_BACKEND_IDB).await?;
+                    Ok(WasmBlobBacking::IdbFallback)
+                }
+            }
+        }
+    }
+}
+
 impl WasmIdbRawStore {
     /// Opens or creates the IndexedDB + OPFS store for `namespace` under an exclusive Web Lock
     /// without loading KV values or blob payloads into WASM linear memory.
@@ -299,10 +398,7 @@ impl WasmIdbRawStore {
         let lock = acquire_web_lock_with_microtask_retry(&lock_name).await?;
         let name = format!("{DB_PREFIX}{namespace}");
         let db = open_idb(&name).await?;
-        let blobs = match OpfsBlobStore::try_open(namespace).await? {
-            Some(opfs) => WasmBlobBacking::Opfs(opfs),
-            None => WasmBlobBacking::IdbFallback,
-        };
+        let blobs = open_consistent_blob_backing(&db, namespace).await?;
         let closed = Arc::new(AtomicBool::new(false));
         let db_for_vc = db.clone();
         let closed_for_vc = Arc::clone(&closed);
@@ -917,7 +1013,7 @@ fn observe_request(
 
 type RawIdbKvList = Vec<(String, Vec<u8>)>;
 
-fn observe_backward_cursor_request(
+fn observe_cursor_request(
     req: IdbRequest,
     fetch_limit: usize,
 ) -> (
@@ -1409,7 +1505,8 @@ impl RawStorePort for WasmIdbRawStore {
                     )
                     .map_err(|_| HalError::Store("idb scan_range key range failed".into()))?;
 
-                    let fetch_limit = limit.get().saturating_add(1);
+                    let max_items = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+                    let fetch_limit = max_items.saturating_add(1);
                     let tx = self
                         .db
                         .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
@@ -1419,48 +1516,32 @@ impl RawStorePort for WasmIdbRawStore {
                         .tx()
                         .object_store(STORE_KV)
                         .map_err(|_| HalError::Store("kv_store missing".into()))?;
-                    let range_js: &JsValue = key_range.as_ref();
-                    let (_g1, keys_fut) = observe_request(
-                        store
-                            .get_all_keys_with_key_and_limit(range_js, fetch_limit)
-                            .map_err(|_| {
-                                HalError::Store("kv scan_range get_all_keys failed".into())
-                            })?,
-                    );
-                    let (_g2, vals_fut) = observe_request(
-                        store
-                            .get_all_with_key_and_limit(range_js, fetch_limit)
-                            .map_err(|_| HalError::Store("kv scan_range get_all failed".into()))?,
-                    );
-                    let keys_val = keys_fut.await?;
-                    let vals_val = vals_fut.await?;
+                    let open_cursor_fn =
+                        Reflect::get(store.as_ref(), &JsValue::from_str("openCursor"))
+                            .and_then(|v| v.dyn_into::<Function>())
+                            .map_err(|_| HalError::Store("idb openCursor unavailable".into()))?;
+                    let req = open_cursor_fn
+                        .call2(
+                            store.as_ref(),
+                            key_range.as_ref(),
+                            &JsValue::from_str("next"),
+                        )
+                        .and_then(|v| v.dyn_into::<IdbRequest>())
+                        .map_err(|_| HalError::Store("idb openCursor(next) failed".into()))?;
+                    let (_g, rows_fut) = observe_cursor_request(req, fetch_limit);
+                    let raw_rows = rows_fut.await?;
                     observed.finish().await?;
 
-                    let keys = Array::from(&keys_val);
-                    let vals = Array::from(&vals_val);
-                    if keys.length() != vals.length() {
-                        return Err(HalError::Corrupt(
-                            "corrupt IDB kv_store key/value count mismatch".into(),
-                        ));
-                    }
-                    let max_items = limit.get();
-                    let has_more = keys.length() > max_items;
-                    let take_count = keys.length().min(max_items);
-                    let mut entries = Vec::new();
-                    for i in 0..take_count {
-                        let k_str = keys.get(i).as_string().ok_or_else(|| {
-                            HalError::Corrupt("corrupt non-string key in IDB kv_store".into())
-                        })?;
+                    let has_more = raw_rows.len() > max_items;
+                    let mut entries = Vec::with_capacity(raw_rows.len().min(max_items));
+                    for (k_str, val_vec) in raw_rows.into_iter().take(max_items) {
                         let (item_ns, key) = decode_kv_idb_key(&k_str)?;
                         if item_ns != ns || !key.starts_with(&range.prefix) {
                             return Err(HalError::Corrupt(
                                 "IDB scan_range returned out-of-range key".into(),
                             ));
                         }
-                        let arr = vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
-                            HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into())
-                        })?;
-                        entries.push((key, Bytes::from(arr.to_vec())));
+                        entries.push((key, Bytes::from(val_vec)));
                     }
                     Ok(KvPage::new(entries, has_more))
                 }
@@ -1514,7 +1595,7 @@ impl RawStorePort for WasmIdbRawStore {
                         )
                         .and_then(|v| v.dyn_into::<IdbRequest>())
                         .map_err(|_| HalError::Store("idb openCursor(prev) failed".into()))?;
-                    let (_g, rows_fut) = observe_backward_cursor_request(req, fetch_limit);
+                    let (_g, rows_fut) = observe_cursor_request(req, fetch_limit);
                     let raw_rows = rows_fut.await?;
                     observed.finish().await?;
 

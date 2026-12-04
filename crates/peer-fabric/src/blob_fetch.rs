@@ -1,12 +1,12 @@
 //! Content-addressed Blob chunk backfill, pipelined single-stream `BulkTransfer` fetching,
 //! and unified domain-E2EE `PeerQuery` / `PeerOffer` sparse discovery for on-demand range reads.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use bytes::Bytes;
 use node_substrate::{
     AccessDomainId, BlobChunkId, BlobRef, BlobSyncMode, CanonicalSet, EndpointId, KernelError,
-    NodeError, ObjectId,
+    NodeError, ObjectId, WireValue,
 };
 
 use crate::engine::{FETCH_CHUNKS_BATCH_SIZE, FabricError, FabricNode};
@@ -17,6 +17,9 @@ use crate::wire::{
 
 const ON_DEMAND_BLOB_FETCH_MAX_PEERS: usize = 16;
 const PEER_QUERY_WAIT_MS: u64 = 150;
+/// Number of concurrent `FetchChunks` requests kept in flight over the pipelined `BulkTransfer`
+/// stream so high-BDP transfers saturate link bandwidth instead of stalling on stop-and-wait RTTs.
+const FETCH_CHUNKS_PIPELINE_WINDOW: usize = 4;
 
 fn peer_blob_priority(storage_class: Option<StorageClass>) -> u8 {
     match storage_class {
@@ -29,25 +32,6 @@ fn peer_blob_priority(storage_class: Option<StorageClass>) -> u8 {
 }
 
 impl FabricNode {
-    pub(crate) async fn collect_blobs_for_domain(
-        &self,
-        domain: AccessDomainId,
-        scope_objects: Option<&CanonicalSet<ObjectId>>,
-    ) -> Result<(bool, BTreeSet<BlobChunkId>), FabricError> {
-        let missing = self
-            .node
-            .missing_blob_chunks_for_domain(domain, scope_objects)
-            .await?;
-        let Some(closure) = self
-            .node
-            .domain_live_blob_closure_async(domain, scope_objects)
-            .await?
-        else {
-            return Ok((false, BTreeSet::new()));
-        };
-        Ok((missing.is_empty(), closure))
-    }
-
     /// Fetches missing blob chunks layer-by-layer (up to `MAX_MANIFEST_DEPTH + 1` rounds for
     /// `BlobSyncMode::FullClosure`, or a single round of inline chunks + tree roots for
     /// `BlobSyncMode::SmallInlineAndRootsOnly`).
@@ -216,15 +200,15 @@ impl FabricNode {
         Ok(())
     }
 
-    /// Pipelines all `FetchChunks` batches over ONE `StreamOpenHeaderV1::BulkTransfer` stream on
-    /// the pooled authenticated `PeerSession` (zero per-batch handshake or stream setup overhead).
+    /// Pipelines windowed `FetchChunks` batches over ONE `StreamOpenHeaderV1::BulkTransfer` stream
+    /// on the pooled authenticated `PeerSession` and persists received chunks in guarded batches.
     pub(crate) async fn fetch_chunks_from_peer_counted(
         &self,
         peer: EndpointId,
         domain: AccessDomainId,
         chunk_ids: Vec<BlobChunkId>,
     ) -> Result<usize, FabricError> {
-        let mut remaining: Vec<BlobChunkId> = chunk_ids
+        let mut remaining: VecDeque<BlobChunkId> = chunk_ids
             .into_iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -237,37 +221,76 @@ impl FabricNode {
             .open_session_stream(peer, &StreamOpenHeaderV1::BulkTransfer)
             .await?;
         let mut total_received = 0usize;
-        while !remaining.is_empty() {
-            let batch_len = remaining.len().min(FETCH_CHUNKS_BATCH_SIZE);
-            let batch: Vec<BlobChunkId> = remaining.drain(..batch_len).collect();
-            let expected: BTreeSet<BlobChunkId> = batch.iter().copied().collect();
-            let req = PeerLinkReq::FetchChunks {
-                domain,
-                chunk_ids: batch,
+        let mut in_flight: VecDeque<BTreeSet<BlobChunkId>> =
+            VecDeque::with_capacity(FETCH_CHUNKS_PIPELINE_WINDOW);
+
+        while !remaining.is_empty() || !in_flight.is_empty() {
+            // Fill the pipelined request window ahead of draining responses.
+            while in_flight.len() < FETCH_CHUNKS_PIPELINE_WINDOW && !remaining.is_empty() {
+                let batch_len = remaining.len().min(FETCH_CHUNKS_BATCH_SIZE);
+                let mut batch = Vec::with_capacity(batch_len);
+                let mut expected = BTreeSet::new();
+                for _ in 0..batch_len {
+                    if let Some(cid) = remaining.pop_front() {
+                        expected.insert(cid);
+                        batch.push(cid);
+                    }
+                }
+                let req = PeerLinkReq::FetchChunks {
+                    domain,
+                    chunk_ids: batch,
+                };
+                if let Err(e) = self
+                    .send_frame_timed(stream.as_ref(), Bytes::from(req.to_canonical_bytes()))
+                    .await
+                {
+                    stream.close().await;
+                    return Err(e);
+                }
+                in_flight.push_back(expected);
+            }
+
+            let Some(expected) = in_flight.pop_front() else {
+                break;
             };
-            let resp = match self.stream_rpc(stream.as_ref(), &req).await {
-                Ok(r) => r,
+            let resp_bytes = match self.recv_frame_timed(stream.as_ref()).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    stream.close().await;
+                    return Err(FabricError::Transport("bulk transfer stream closed".into()));
+                }
                 Err(e) => {
                     stream.close().await;
                     return Err(e);
                 }
             };
+            let resp = match PeerLinkResp::from_canonical_bytes(&resp_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    stream.close().await;
+                    return Err(KernelError::from(e).into());
+                }
+            };
             let PeerLinkResp::FetchChunks { chunks } = resp else {
                 break;
             };
+
             let mut received: BTreeSet<BlobChunkId> = BTreeSet::new();
+            let mut valid_batch: Vec<(BlobChunkId, Bytes)> = Vec::with_capacity(chunks.len());
             for (id, raw) in chunks {
-                if !expected.contains(&id) {
+                if !expected.contains(&id) || !received.insert(id) {
                     continue;
                 }
-                self.node.put_raw_blob_chunk(id, Bytes::from(raw)).await?;
-                received.insert(id);
-                total_received = total_received.saturating_add(1);
+                valid_batch.push((id, Bytes::from(raw)));
+            }
+            if !valid_batch.is_empty() {
+                self.node.put_raw_blob_chunks_batch(valid_batch).await?;
+                total_received = total_received.saturating_add(received.len());
             }
             if !received.is_empty() && received.len() < expected.len() {
                 for id in expected {
                     if !received.contains(&id) {
-                        remaining.push(id);
+                        remaining.push_back(id);
                     }
                 }
             }

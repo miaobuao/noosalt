@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use node_substrate::{
     AccessDomainId, ContentHash, DeviceEndpointBeaconV1, DeviceIdentity, DeviceRef,
-    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, HpkeBox, KernelError,
-    KeyDistributionPayloadV1, KeyShardInclusionProofV1, NodeError, PhaseSecret,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, EndpointId, HpkeBox,
+    KernelError, KeyDistributionPayloadV1, KeyShardInclusionProofV1, NodeError, PhaseSecret,
     UserControlRecordV1, UserId, derive_parents_digest, domain_separated_hash, hpke_seal,
     open_grant_phase_access_envelope, open_key_distribution_shard,
     seal_grant_phase_access_envelope,
@@ -71,6 +71,15 @@ pub(crate) struct ExternalKeyFetchTask {
     pub(crate) commit: ContentHash,
     pub(crate) plan_root: ContentHash,
     pub(crate) shards_root: ContentHash,
+}
+
+/// Per-stream cached ordered user-control roster + prefix record counts for O(N + P log N)
+/// multi-page `SyncControls` responses without rebuilding the member set on every page.
+pub(crate) struct CachedControlSyncUsers {
+    pub(crate) domain: AccessDomainId,
+    pub(crate) peer_user: UserId,
+    pub(crate) users: Vec<UserId>,
+    pub(crate) prefix_counts: Vec<usize>,
 }
 
 impl FabricNode {
@@ -383,6 +392,7 @@ impl FabricNode {
         offered_domain_controls: Vec<DomainControlRecordV1>,
         offered_user_controls: Vec<UserControlRecordV1>,
         offered_endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
+        cached_uc_users: &mut Option<CachedControlSyncUsers>,
     ) -> Result<PeerLinkResp, FabricError> {
         let existing_summary = self.node.domain_sync_summary(domain)?;
         let is_same_user_device = self.node.local_user_opt() == Some(peer.user);
@@ -394,6 +404,7 @@ impl FabricNode {
 
         let local_dev_opt = self.node.local_device().ok();
         let mut controls_applied = false;
+        let mut ucs_applied = false;
         let mut secrets_updated = false;
         let mut offered_scoped_dcs = 0usize;
         let mut all_scoped_dcs_valid = true;
@@ -455,7 +466,9 @@ impl FabricNode {
                     })
                     .collect();
                 if !filtered_ucs.is_empty() {
-                    let _ = self.node.apply_user_controls_batch(filtered_ucs).await?;
+                    if self.node.apply_user_controls_batch(filtered_ucs).await? > 0 {
+                        ucs_applied = true;
+                    }
                     for dev in retired_candidates {
                         if !self.node.is_device_active(dev)? {
                             self.enforce_retired_device_teardown(dev).await;
@@ -613,6 +626,9 @@ impl FabricNode {
                     .await?;
             }
         }
+        if controls_applied || ucs_applied {
+            *cached_uc_users = None;
+        }
         if controls_applied || secrets_updated {
             if secrets_updated {
                 applied_domains.insert(domain);
@@ -676,12 +692,41 @@ impl FabricNode {
         )?;
 
         let u_off = usize::try_from(user_control_offset).unwrap_or(usize::MAX);
-        let (user_controls, has_more_user_controls) = self.node.domain_sync_user_controls_page(
-            domain,
-            &[peer.user],
-            u_off,
-            MAX_SYNC_CONTROL_PAGE_ITEMS,
-        )?;
+        let (user_controls, has_more_user_controls) = if !include_domain && !include_parent {
+            // Steady-state converged control head: exchange only local & peer user-control
+            // chains instead of streaming the entire domain roster on every sync.
+            self.node.domain_sync_user_controls_for_users(
+                domain,
+                &[peer.user],
+                u_off,
+                MAX_SYNC_CONTROL_PAGE_ITEMS,
+            )?
+        } else {
+            let needs_rebuild = match cached_uc_users.as_ref() {
+                Some(cache) => cache.domain != domain || cache.peer_user != peer.user,
+                None => true,
+            };
+            if needs_rebuild {
+                let (users, prefix_counts) = self
+                    .node
+                    .build_domain_sync_user_controls_index(domain, &[peer.user])?;
+                *cached_uc_users = Some(CachedControlSyncUsers {
+                    domain,
+                    peer_user: peer.user,
+                    users,
+                    prefix_counts,
+                });
+            }
+            match cached_uc_users.as_ref() {
+                Some(cache) => self.node.domain_sync_user_controls_page_indexed(
+                    &cache.users,
+                    &cache.prefix_counts,
+                    u_off,
+                    MAX_SYNC_CONTROL_PAGE_ITEMS,
+                )?,
+                None => (Vec::new(), false),
+            }
+        };
 
         let mut endpoint_beacons = if !user_controls.is_empty() {
             let mut page_users: BTreeSet<UserId> = user_controls.iter().map(|uc| uc.user).collect();
@@ -693,11 +738,20 @@ impl FabricNode {
             }
             self.node.endpoint_beacons_for_users(&page_users)?
         } else if user_control_offset == 0 {
-            self.node.domain_sync_endpoint_beacons(
-                domain,
-                &[peer.user],
-                MAX_SYNC_CONTROL_PAGE_ITEMS,
-            )?
+            if !include_domain && !include_parent {
+                let mut steady_users = BTreeSet::new();
+                if let Some(local_u) = self.node.local_user_opt() {
+                    steady_users.insert(local_u);
+                }
+                steady_users.insert(peer.user);
+                self.node.endpoint_beacons_for_users(&steady_users)?
+            } else {
+                self.node.domain_sync_endpoint_beacons(
+                    domain,
+                    &[peer.user],
+                    MAX_SYNC_CONTROL_PAGE_ITEMS,
+                )?
+            }
         } else {
             Vec::new()
         };
@@ -757,6 +811,7 @@ impl FabricNode {
     pub(crate) async fn sync_controls_with_peer(
         &self,
         stream: &dyn node_substrate::ByteStream,
+        peer_endpoint: EndpointId,
         verified: VerifiedFabricPeerLink,
         domain: AccessDomainId,
         local_aoi: &ObjectScope,
@@ -770,6 +825,21 @@ impl FabricNode {
             .as_ref()
             .and_then(|s| s.parent_tips.as_deref())
             .and_then(frontier_id_from_tips);
+        // After slim onboarding (e.g. invitation claim), local domain head may already match
+        // the peer while co-member UserControl chains are still missing. Request one full
+        // paginated pull per `(peer, domain, head)` to hydrate co-member UCRs, then stay O(1).
+        let needs_roster_uc_hydration = known_domain_head.is_some()
+            && self.node.domain_has_missing_member_user_controls(domain)?
+            && self.state.lock().ok().and_then(|st| {
+                st.full_uc_synced_head
+                    .get(&(peer_endpoint, domain))
+                    .copied()
+            }) != Some(known_domain_head);
+        let pull_known_domain_head = if needs_roster_uc_hydration {
+            None
+        } else {
+            known_domain_head
+        };
 
         // Pull first with lightweight self UCRs so steady-state & pull-only syncs across
         // 10,000-member Spaces never blindly push 10,000 already-known controls! If responder
@@ -810,7 +880,7 @@ impl FabricNode {
             let req = PeerLinkReq::SyncControls {
                 domain,
                 aoi: local_aoi.clone(),
-                known_domain_head,
+                known_domain_head: pull_known_domain_head,
                 known_parent_head,
                 domain_control_offset: d_pull_off,
                 user_control_offset: u_pull_off,
@@ -956,6 +1026,8 @@ impl FabricNode {
                 }
             }
 
+            let heads_diverged =
+                known_domain_head != remote_head_observed || !staged_domain_controls.is_empty();
             let mut delta_dcs = Vec::new();
             if known_domain_head != remote_head_observed {
                 if let Some(pid) = expected_parent_domain {
@@ -972,34 +1044,61 @@ impl FabricNode {
                 }
             }
             let mut delta_ucs = Vec::new();
-            let mut seen_delta_uc = BTreeSet::new();
-            for uc in self
-                .node
-                .domain_essential_bootstrap_user_controls(domain, &[])?
-                .into_iter()
-                .chain(self.node.domain_member_user_controls(domain)?)
-            {
-                let key = uc.record_hash();
-                if !remote_ucs.contains(&key) && seen_delta_uc.insert(key) {
-                    delta_ucs.push(uc);
-                }
-            }
             let mut delta_beacons = Vec::new();
-            for b in self.node.domain_sync_endpoint_beacons(
-                domain,
-                &[],
-                MAX_SYNC_CONTROL_PAGE_ITEMS.saturating_mul(MAX_CONTROL_SYNC_PAGES),
-            )? {
-                let key = DeviceRef {
-                    user: b.user,
-                    device: b.device,
-                };
-                let remote_has_same_or_newer = remote_beacons.get(&key).is_some_and(|rb| {
-                    rb.monotonic_seq > b.monotonic_seq
-                        || (rb.monotonic_seq == b.monotonic_seq && *rb == &b)
-                });
-                if !remote_has_same_or_newer {
-                    delta_beacons.push(b);
+            if heads_diverged {
+                let mut seen_delta_uc = BTreeSet::new();
+                for uc in self
+                    .node
+                    .domain_essential_bootstrap_user_controls(domain, &[])?
+                    .into_iter()
+                    .chain(self.node.domain_member_user_controls(domain)?)
+                {
+                    let key = uc.record_hash();
+                    if !remote_ucs.contains(&key) && seen_delta_uc.insert(key) {
+                        delta_ucs.push(uc);
+                    }
+                }
+                for b in self.node.domain_sync_endpoint_beacons(
+                    domain,
+                    &[],
+                    MAX_SYNC_CONTROL_PAGE_ITEMS.saturating_mul(MAX_CONTROL_SYNC_PAGES),
+                )? {
+                    let key = DeviceRef {
+                        user: b.user,
+                        device: b.device,
+                    };
+                    let remote_has_same_or_newer = remote_beacons.get(&key).is_some_and(|rb| {
+                        rb.monotonic_seq > b.monotonic_seq
+                            || (rb.monotonic_seq == b.monotonic_seq && *rb == &b)
+                    });
+                    if !remote_has_same_or_newer {
+                        delta_beacons.push(b);
+                    }
+                }
+            } else {
+                // Converged steady-state: first_pull already pushed the first page of self UCRs
+                // and self beacons; only push any remaining overflow beyond page 0.
+                if self_ucs.len() > MAX_SYNC_CONTROL_PAGE_ITEMS {
+                    for uc in self_ucs.iter().skip(MAX_SYNC_CONTROL_PAGE_ITEMS) {
+                        if !remote_ucs.contains(&uc.record_hash()) {
+                            delta_ucs.push(uc.clone());
+                        }
+                    }
+                }
+                if self_beacons.len() > MAX_SYNC_CONTROL_PAGE_ITEMS {
+                    for b in self_beacons.iter().skip(MAX_SYNC_CONTROL_PAGE_ITEMS) {
+                        let key = DeviceRef {
+                            user: b.user,
+                            device: b.device,
+                        };
+                        let remote_has_same_or_newer = remote_beacons.get(&key).is_some_and(|rb| {
+                            rb.monotonic_seq > b.monotonic_seq
+                                || (rb.monotonic_seq == b.monotonic_seq && *rb == b)
+                        });
+                        if !remote_has_same_or_newer {
+                            delta_beacons.push(b.clone());
+                        }
+                    }
                 }
             }
             let mut u_off = 0usize;
@@ -1409,6 +1508,10 @@ impl FabricNode {
                 self.post_domain_control_refresh(touched, benign_drain)
                     .await;
             }
+        }
+        if needs_roster_uc_hydration && let Ok(mut st) = self.state.lock() {
+            st.full_uc_synced_head
+                .insert((peer_endpoint, domain), remote_head_observed);
         }
         if controls_applied {
             self.prune_evicted_obligations(domain).await?;
