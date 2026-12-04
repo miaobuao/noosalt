@@ -210,7 +210,7 @@ export function AppDrawer(props: AppDrawerProps) {
       const { space, apps: rawApps, index } = entry;
       if (filter !== "all" && filter !== space.spaceHex) continue;
       if (!q) {
-        if (rawApps.length > 0 || props.spaces.length > 1) {
+        if (rawApps.length > 0) {
           out.push({ space, apps: rawApps, index });
         }
         continue;
