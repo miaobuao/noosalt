@@ -3919,7 +3919,9 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 name = "node-bootstrap"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
+ "blind-push",
  "bytes",
  "chacha20 0.10.2",
  "driver-iroh",
@@ -3937,7 +3939,9 @@ dependencies = [
  "space-os",
  "sys-apps",
  "tokio",
+ "url",
  "web-time",
+ "zeroize",
 ]
 
 [[package]]
@@ -5988,6 +5992,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "blind-push",
  "bytes",
  "getrandom 0.4.3",
  "hex",

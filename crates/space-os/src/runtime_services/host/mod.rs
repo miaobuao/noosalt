@@ -4,6 +4,7 @@ mod fs_ops;
 mod identity;
 mod lifecycle;
 mod mappers;
+mod push;
 mod spaces;
 
 use std::collections::BTreeMap;
@@ -15,7 +16,7 @@ use peer_fabric::{AccessDomainId, DeviceRef, FabricFacade, ObjectId, SpaceId};
 
 use crate::fs::SpaceFsBackend;
 use crate::runtime_services::accounts::AccountBinding;
-use crate::runtime_services::driver::{NetworkReconcileHook, ShutdownHook};
+use crate::runtime_services::driver::{NetworkReconcileHook, PushRuntimePort, ShutdownHook};
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::fs_watch::FsWatchRegistry;
 use crate::runtime_services::model::{
@@ -89,6 +90,14 @@ pub(crate) use lifecycle::open_node_with_binding;
 pub use lifecycle::{
     close_node, latest_cursor, list_domain_sync_progress, node_status, open_node, subscribe_events,
     trigger_sync, unlock_node,
+};
+pub use push::{
+    MAX_MUTED_DOMAINS, PUSH_PREFERENCES_LOCAL_KV_KEY, PUSH_PREFERENCES_SPACE_DIR,
+    PUSH_PREFERENCES_SPACE_PATH, ParsedPushAgentUri, PushPreferencesDoc,
+    collect_push_preview_ring_entries, parse_push_agent_uri, push_agent_public_status,
+    push_clear_custom_agent, push_get_client_status, push_issue_invite_uri, push_set_custom_agent,
+    push_set_muted_domain, push_set_preferences, push_trigger_sync,
+    push_update_device_subscription, validate_push_agent_rule_str, validate_push_vapid_subject,
 };
 pub use space_fs::{FsHandleMeta, parse_http_byte_range};
 pub use spaces::{
@@ -171,6 +180,7 @@ struct NodeEntry {
     fabric: Arc<dyn FabricFacade>,
     shutdown: Mutex<Option<ShutdownHook>>,
     reconcile_network: Option<NetworkReconcileHook>,
+    push_runtime: Option<Arc<dyn PushRuntimePort>>,
     fs_apps: Arc<ProcessManager>,
     service_bus: Arc<ServiceBusState>,
     streaming: Arc<StreamingSessionRegistry>,
@@ -246,6 +256,18 @@ pub(in crate::runtime_services) fn get_node(
         .get(&node_id)
         .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
     Ok(Arc::clone(&entry.fabric))
+}
+
+pub(in crate::runtime_services) fn get_node_push_runtime(
+    node_id: u64,
+) -> Result<Option<Arc<dyn PushRuntimePort>>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok(entry.push_runtime.as_ref().map(Arc::clone))
 }
 
 pub(in crate::runtime_services) fn get_node_staged_spaces(

@@ -24,10 +24,12 @@ use super::host;
 use super::model::{
     AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
     ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_BLIND_CACHE_MB,
-    MAX_CUSTOM_RELAY_URLS, MAX_NETWORK_URL_BYTES, MAX_SURFACE_PREF_ENTRIES,
-    MAX_SURFACE_PREF_KEY_BYTES, MAX_SURFACE_PREF_VALUE_BYTES, MIN_OFFLINE_SYNC_CACHE_MB,
-    MIN_OFFLINE_SYNC_PER_MAILBOX_MB, MIN_PER_SOURCE_FILE_CACHE_MB, NetworkPreferences,
-    NetworkPreferencesPatch, UiScalePct, is_valid_surface_pref_key,
+    MAX_CUSTOM_RELAY_URLS, MAX_NETWORK_URL_BYTES, MAX_PUSH_AGENT_ALLOWED_RULES,
+    MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT, MAX_PUSH_AGENT_RULE_BYTES,
+    MAX_PUSH_VAPID_SUBJECT_BYTES, MAX_SURFACE_PREF_ENTRIES, MAX_SURFACE_PREF_KEY_BYTES,
+    MAX_SURFACE_PREF_VALUE_BYTES, MIN_OFFLINE_SYNC_CACHE_MB, MIN_OFFLINE_SYNC_PER_MAILBOX_MB,
+    MIN_PER_SOURCE_FILE_CACHE_MB, MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT, NetworkPreferences,
+    NetworkPreferencesPatch, PushAgentModeKind, UiScalePct, is_valid_surface_pref_key,
     platform_can_assist_offline_sync,
 };
 
@@ -443,9 +445,45 @@ pub fn validate_network_preferences(
         )));
     }
 
+    let mut push_agent_allowed_rules = Vec::with_capacity(input.push_agent_allowed_rules.len());
+    let mut seen_push_rules = BTreeSet::new();
+    for raw_rule in input.push_agent_allowed_rules {
+        let trimmed = raw_rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canonical = host::validate_push_agent_rule_str(trimmed)?;
+        if seen_push_rules.insert(canonical.clone()) {
+            push_agent_allowed_rules.push(canonical);
+        }
+        if push_agent_allowed_rules.len() > MAX_PUSH_AGENT_ALLOWED_RULES {
+            return Err(ClientError::invalid_input(format!(
+                "too many push_agent_allowed_rules (max {MAX_PUSH_AGENT_ALLOWED_RULES})"
+            )));
+        }
+    }
+
+    let push_agent_max_mailboxes_per_client = input.push_agent_max_mailboxes_per_client;
+    if !(MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT..=MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT)
+        .contains(&push_agent_max_mailboxes_per_client)
+    {
+        return Err(ClientError::invalid_input(format!(
+            "push_agent_max_mailboxes_per_client must be between {MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT} and {MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT}"
+        )));
+    }
+    let push_agent_vapid_subject =
+        host::validate_push_vapid_subject(&input.push_agent_vapid_subject)?;
+
     let can_assist = platform_can_assist_offline_sync();
     let assist_offline_sync = can_assist && input.assist_offline_sync;
     let blind_custodian_whitelist_only = can_assist && input.blind_custodian_whitelist_only;
+    let push_agent_mode = if can_assist {
+        input.push_agent_mode
+    } else {
+        PushAgentModeKind::Off
+    };
+    let push_agent_allow_private_lan_targets =
+        push_agent_mode == PushAgentModeKind::Private && input.push_agent_allow_private_lan_targets;
 
     Ok(NetworkPreferences {
         use_official_relays: input.use_official_relays,
@@ -459,12 +497,39 @@ pub fn validate_network_preferences(
         blind_custodian_whitelist_only,
         auto_blind_file_max_mb: input.auto_blind_file_max_mb,
         blind_dedicated_only: input.blind_dedicated_only,
+        push_agent_mode,
+        push_agent_allowed_rules,
+        push_agent_max_mailboxes_per_client,
+        push_agent_allow_preview_forwarding: input.push_agent_allow_preview_forwarding,
+        push_agent_allow_private_lan_targets,
+        push_agent_vapid_subject,
+        android_foreground_sync_enabled: input.android_foreground_sync_enabled,
     })
+}
+
+impl WireValue for PushAgentModeKind {
+    fn encode(&self, encoder: &mut Encoder) {
+        let tag = match self {
+            Self::Off => 0,
+            Self::Private => 1,
+            Self::Public => 2,
+        };
+        encoder.unsigned(tag);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::Private),
+            2 => Ok(Self::Public),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
 }
 
 impl WireValue for NetworkPreferences {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(11);
+        encoder.array(18);
         encoder.boolean(self.use_official_relays);
         encoder.array(self.custom_relay_urls.len() as u64);
         for url in &self.custom_relay_urls {
@@ -479,10 +544,20 @@ impl WireValue for NetworkPreferences {
         encoder.boolean(self.blind_custodian_whitelist_only);
         encoder.unsigned(u64::from(self.auto_blind_file_max_mb));
         encoder.boolean(self.blind_dedicated_only);
+        self.push_agent_mode.encode(encoder);
+        encoder.array(self.push_agent_allowed_rules.len() as u64);
+        for rule in &self.push_agent_allowed_rules {
+            encoder.text(rule);
+        }
+        encoder.unsigned(u64::from(self.push_agent_max_mailboxes_per_client));
+        encoder.boolean(self.push_agent_allow_preview_forwarding);
+        encoder.boolean(self.push_agent_allow_private_lan_targets);
+        encoder.text(&self.push_agent_vapid_subject);
+        encoder.boolean(self.android_foreground_sync_enabled);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(11)?;
+        decoder.array(18)?;
         let use_official_relays = decoder.boolean()?;
         let url_len = decoder.bounded_array_len_max(MAX_CUSTOM_RELAY_URLS)?;
         let mut custom_relay_urls = Vec::with_capacity(url_len);
@@ -518,6 +593,35 @@ impl WireValue for NetworkPreferences {
         let auto_blind_file_max_mb =
             u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
         let blind_dedicated_only = decoder.boolean()?;
+        let push_agent_mode = PushAgentModeKind::decode(decoder)?;
+        let rule_len = decoder.bounded_array_len_max(MAX_PUSH_AGENT_ALLOWED_RULES)?;
+        let mut push_agent_allowed_rules = Vec::with_capacity(rule_len);
+        let mut seen_rules = BTreeSet::new();
+        for _ in 0..rule_len {
+            let raw_rule = decoder.text(MAX_PUSH_AGENT_RULE_BYTES)?;
+            let canonical = host::validate_push_agent_rule_str(&raw_rule)
+                .map_err(|_| DecodeError::InvalidValue)?;
+            if canonical != raw_rule || !seen_rules.insert(canonical.clone()) {
+                return Err(DecodeError::InvalidValue);
+            }
+            push_agent_allowed_rules.push(canonical);
+        }
+        let push_agent_max_mailboxes_per_client =
+            u16::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if !(MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT..=MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT)
+            .contains(&push_agent_max_mailboxes_per_client)
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        let push_agent_allow_preview_forwarding = decoder.boolean()?;
+        let push_agent_allow_private_lan_targets = decoder.boolean()?;
+        let push_agent_vapid_subject = decoder.text(MAX_PUSH_VAPID_SUBJECT_BYTES)?;
+        let validated_sub = host::validate_push_vapid_subject(&push_agent_vapid_subject)
+            .map_err(|_| DecodeError::InvalidValue)?;
+        if validated_sub != push_agent_vapid_subject {
+            return Err(DecodeError::InvalidValue);
+        }
+        let android_foreground_sync_enabled = decoder.boolean()?;
         Ok(Self {
             use_official_relays,
             custom_relay_urls,
@@ -530,6 +634,13 @@ impl WireValue for NetworkPreferences {
             blind_custodian_whitelist_only,
             auto_blind_file_max_mb,
             blind_dedicated_only,
+            push_agent_mode,
+            push_agent_allowed_rules,
+            push_agent_max_mailboxes_per_client,
+            push_agent_allow_preview_forwarding,
+            push_agent_allow_private_lan_targets,
+            push_agent_vapid_subject,
+            android_foreground_sync_enabled,
         })
     }
 }
@@ -1871,6 +1982,13 @@ mod tests {
                     blind_custodian_whitelist_only: true,
                     auto_blind_file_max_mb: 128,
                     blind_dedicated_only: true,
+                    push_agent_mode: PushAgentModeKind::Private,
+                    push_agent_allowed_rules: vec!["ntfy.example.com/up*".to_owned()],
+                    push_agent_max_mailboxes_per_client: 64,
+                    push_agent_allow_preview_forwarding: true,
+                    push_agent_allow_private_lan_targets: true,
+                    push_agent_vapid_subject: "mailto:ops@example.com".to_owned(),
+                    android_foreground_sync_enabled: false,
                 },
             },
         )

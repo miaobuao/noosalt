@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+blind-push = { workspace = true, default-features = false }
 bytes.workspace = true
 getrandom.workspace = true
 hex.workspace = true

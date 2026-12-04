@@ -29,6 +29,7 @@ export type KernelContract =
   | "kernel.domains.governance@1"
   | "kernel.pubsub@1"
   | "kernel.stream@1"
+  | "kernel.notifications.hint@1"
   | "kernel.pkg.read@1"
   | "kernel.pkg.manage@1"
   | "kernel.spaces.read@1"
@@ -1469,6 +1470,35 @@ export interface StreamServiceMethods {
   };
 }
 
+export type NotificationHintKind =
+  | "direct_message"
+  | "group_message"
+  | "mention"
+  | "invite_or_control";
+
+export interface NotificationHintInput {
+  domainId: string;
+  recipients: string[];
+  kind: NotificationHintKind;
+  spaceTitle: string;
+  channelTitle?: string;
+  senderLabel: string;
+  excerpt: string;
+  routeRef?: string;
+}
+
+export interface NotificationHintResult {
+  sentCount: number;
+  skippedSelf: boolean;
+}
+
+export interface NotificationsHintServiceMethods {
+  send_hint: {
+    params: NotificationHintInput;
+    result: NotificationHintResult;
+  };
+}
+
 export interface TypedServiceConnection<
   TMethods extends { [K in keyof TMethods]: { params?: unknown; result: unknown } },
   TEventData = Record<string, unknown>,
@@ -1498,6 +1528,11 @@ export type PubsubServiceConnection = TypedServiceConnection<
 export type StreamServiceConnection = TypedServiceConnection<
   StreamServiceMethods,
   StreamEvent
+>;
+
+export type NotificationsHintServiceConnection = TypedServiceConnection<
+  NotificationsHintServiceMethods,
+  Record<string, unknown>
 >;
 
 export interface SpaceKernelServiceConnection {
@@ -1713,6 +1748,11 @@ export interface SpaceKernelApi {
       versionRange?: string,
       opts?: CallOptions,
     ): Promise<StreamServiceConnection>;
+    (
+      serviceId: "kernel.notifications.hint@1",
+      versionRange?: string,
+      opts?: CallOptions,
+    ): Promise<NotificationsHintServiceConnection>;
     (
       serviceId: string,
       versionRange?: string,

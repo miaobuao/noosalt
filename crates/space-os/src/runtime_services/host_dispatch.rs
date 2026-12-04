@@ -24,8 +24,9 @@ use super::model::{
     BindingScopeKind, ClientLocale, ClientThemeMode, ClientUiScaleMode, FsLogMutationOpInfo,
     FsLogReadDirectionKind, FsWritePolicy, HandleResourceKindInfo, HostSpaceFsTarget,
     HttpSchemeKind, LaunchOriginKind, NetworkPreferencesPatch, OpenActionKind,
-    PermissionDecisionKind, PermissionTargetInput, SaveBindingSpec, ServiceFrameInput,
-    ServiceHandleAttachmentInput, ServiceTargetInput, SpaceBindingInfo, TargetKindInfo, UiScalePct,
+    PermissionDecisionKind, PermissionTargetInput, PushAgentModeKind, PushDeviceTargetInput,
+    SaveBindingSpec, ServiceFrameInput, ServiceHandleAttachmentInput, ServiceTargetInput,
+    SpaceBindingInfo, TargetKindInfo, UiScalePct,
 };
 
 #[derive(Debug)]
@@ -161,18 +162,34 @@ pub enum HostAdminOp {
     BlindListDedicatedNodes,
     BlindAddDedicatedNode,
     BlindRemoveDedicatedNode,
+    PushAgentPublicStatus,
+    PushIssueInviteUri,
+    PushGetClientStatus,
+    PushSetCustomAgent,
+    PushClearCustomAgent,
+    PushSetMutedDomain,
+    PushSetPreferences,
+    PushUpdateDeviceSubscription,
+    PushTriggerSync,
 }
 
 impl HostAdminOp {
     pub const fn remote_policy(self) -> RemoteCommandPolicy {
         match self {
-            // Host-local OS filesystem paths and direct node lifecycle are strictly blocked
-            // over remote transport.
+            // Host-local OS filesystem paths, direct node lifecycle, and sensitive push
+            // credential / subscription mutations are strictly blocked over remote transport.
             Self::OpenNode
             | Self::CloseNode
             | Self::CloseAccountsWorkspace
             | Self::ExportSpaceContent
-            | Self::ExportRecoveryCardFile => RemoteCommandPolicy::Denied,
+            | Self::ExportRecoveryCardFile
+            | Self::PushIssueInviteUri
+            | Self::PushSetCustomAgent
+            | Self::PushClearCustomAgent
+            | Self::PushSetMutedDomain
+            | Self::PushSetPreferences
+            | Self::PushUpdateDeviceSubscription
+            | Self::PushTriggerSync => RemoteCommandPolicy::Denied,
 
             // Workspace commands that open or reopen nodes must pin all operator-controlled
             // filesystem and network flags from server config.
@@ -254,7 +271,9 @@ impl HostAdminOp {
             | Self::BlindUpdateAccessTokenQuota
             | Self::BlindListDedicatedNodes
             | Self::BlindAddDedicatedNode
-            | Self::BlindRemoveDedicatedNode => RemoteCommandPolicy::Allowed,
+            | Self::BlindRemoveDedicatedNode
+            | Self::PushAgentPublicStatus
+            | Self::PushGetClientStatus => RemoteCommandPolicy::Allowed,
         }
     }
 }
@@ -442,6 +461,17 @@ impl HostCommand {
             "blind_remove_dedicated_node" => {
                 Some(Self::Admin(HostAdminOp::BlindRemoveDedicatedNode))
             }
+            "push_agent_public_status" => Some(Self::Admin(HostAdminOp::PushAgentPublicStatus)),
+            "push_issue_invite_uri" => Some(Self::Admin(HostAdminOp::PushIssueInviteUri)),
+            "push_get_client_status" => Some(Self::Admin(HostAdminOp::PushGetClientStatus)),
+            "push_set_custom_agent" => Some(Self::Admin(HostAdminOp::PushSetCustomAgent)),
+            "push_clear_custom_agent" => Some(Self::Admin(HostAdminOp::PushClearCustomAgent)),
+            "push_set_muted_domain" => Some(Self::Admin(HostAdminOp::PushSetMutedDomain)),
+            "push_set_preferences" => Some(Self::Admin(HostAdminOp::PushSetPreferences)),
+            "push_update_device_subscription" => {
+                Some(Self::Admin(HostAdminOp::PushUpdateDeviceSubscription))
+            }
+            "push_trigger_sync" => Some(Self::Admin(HostAdminOp::PushTriggerSync)),
 
             // ProcessSyscall: Mandatory `pid` / `callerPid` kernel-authorized calls
             "set_storage_quota" => Some(Self::Syscall(ProcessSyscall::SetStorageQuota)),
@@ -639,6 +669,63 @@ struct NetworkPreferencesInput {
     auto_blind_file_max_mb: Option<u32>,
     #[serde(default)]
     blind_dedicated_only: Option<bool>,
+    #[serde(default)]
+    push_agent_mode: Option<PushAgentModeKind>,
+    #[serde(default)]
+    push_agent_allowed_rules: Option<Vec<String>>,
+    #[serde(default)]
+    push_agent_max_mailboxes_per_client: Option<u16>,
+    #[serde(default)]
+    push_agent_allow_preview_forwarding: Option<bool>,
+    #[serde(default)]
+    push_agent_allow_private_lan_targets: Option<bool>,
+    #[serde(default)]
+    push_agent_vapid_subject: Option<String>,
+    #[serde(default)]
+    android_foreground_sync_enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PushIssueInviteUriParams {
+    node_id: u64,
+    label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PushSetCustomAgentParams {
+    node_id: u64,
+    #[serde(alias = "uri")]
+    agent_uri: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PushSetMutedDomainParams {
+    node_id: u64,
+    domain_id: String,
+    muted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PushSetPreferencesParams {
+    node_id: u64,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    preview_enabled: Option<bool>,
+    #[serde(default)]
+    include_personal_on_third_party: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PushUpdateDeviceSubscriptionParams {
+    node_id: u64,
+    #[serde(default)]
+    target: Option<PushDeviceTargetInput>,
 }
 
 #[derive(Deserialize)]
@@ -1582,6 +1669,13 @@ async fn dispatch_admin_accounts_node_and_spaces(
                     blind_custodian_whitelist_only: net.blind_custodian_whitelist_only,
                     auto_blind_file_max_mb: net.auto_blind_file_max_mb,
                     blind_dedicated_only: net.blind_dedicated_only,
+                    push_agent_mode: net.push_agent_mode,
+                    push_agent_allowed_rules: net.push_agent_allowed_rules,
+                    push_agent_max_mailboxes_per_client: net.push_agent_max_mailboxes_per_client,
+                    push_agent_allow_preview_forwarding: net.push_agent_allow_preview_forwarding,
+                    push_agent_allow_private_lan_targets: net.push_agent_allow_private_lan_targets,
+                    push_agent_vapid_subject: net.push_agent_vapid_subject,
+                    android_foreground_sync_enabled: net.android_foreground_sync_enabled,
                 },
                 None => NetworkPreferencesPatch::default(),
             };
@@ -2064,6 +2158,66 @@ async fn dispatch_admin_blind(
         HostAdminOp::BlindRemoveDedicatedNode => {
             let p: BlindRemoveDedicatedNodeParams = parse_params(params)?;
             let out = host::blind_remove_dedicated_node(p.node_id, p.endpoint_hex).await?;
+            HostDispatchResponse::json(out)
+        }
+        other => Box::pin(dispatch_admin_push(other, params)).await,
+    }
+}
+
+async fn dispatch_admin_push(
+    op: HostAdminOp,
+    params: Value,
+) -> Result<HostDispatchResponse, ClientError> {
+    match op {
+        HostAdminOp::PushAgentPublicStatus => {
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::push_agent_public_status(p.node_id).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushIssueInviteUri => {
+            let p: PushIssueInviteUriParams = parse_params(params)?;
+            let out = host::push_issue_invite_uri(p.node_id, p.label).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushGetClientStatus => {
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::push_get_client_status(p.node_id).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushSetCustomAgent => {
+            let p: PushSetCustomAgentParams = parse_params(params)?;
+            let out = host::push_set_custom_agent(p.node_id, p.agent_uri).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushClearCustomAgent => {
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::push_clear_custom_agent(p.node_id).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushSetMutedDomain => {
+            let p: PushSetMutedDomainParams = parse_params(params)?;
+            let out = host::push_set_muted_domain(p.node_id, p.domain_id, p.muted).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushSetPreferences => {
+            let p: PushSetPreferencesParams = parse_params(params)?;
+            let out = host::push_set_preferences(
+                p.node_id,
+                p.enabled,
+                p.preview_enabled,
+                p.include_personal_on_third_party,
+            )
+            .await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushUpdateDeviceSubscription => {
+            let p: PushUpdateDeviceSubscriptionParams = parse_params(params)?;
+            let out = host::push_update_device_subscription(p.node_id, p.target).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::PushTriggerSync => {
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::push_trigger_sync(p.node_id).await?;
             HostDispatchResponse::json(out)
         }
         _ => Err(ClientError::internal("unhandled host admin op")),

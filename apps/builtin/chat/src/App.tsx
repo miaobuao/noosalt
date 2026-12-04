@@ -34,6 +34,7 @@ import {
   spacekernel,
   type DomainsServiceConnection,
   type MemberInfo,
+  type NotificationsHintServiceConnection,
   type PubsubServiceConnection,
   type PubsubServiceEvent,
   type SpaceStatusSummary,
@@ -117,6 +118,7 @@ import {
   writeConversationReadReceipt,
 } from "./chatStore";
 import { createOnDemandAvatarHydrator } from "./avatarHydrator";
+import { emitChatNotificationHints } from "./chatNotifications";
 import { classifyChatFsWatchEvent } from "./chatWatch";
 import {
   MessageThread,
@@ -312,6 +314,7 @@ export function App() {
 
   let domainsConn: DomainsServiceConnection | null = null;
   let pubsubConn: PubsubServiceConnection | null = null;
+  let notificationsConn: NotificationsHintServiceConnection | null = null;
   const activeFsWatches = new Map<string, () => Promise<void>>();
   const activeTypingSubs = new Map<string, string>();
   let pubsubSyncQueue: Promise<void> = Promise.resolve();
@@ -2523,6 +2526,29 @@ export function App() {
     return Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
   }
 
+  function snapshotNotificationContextForConv(conv: ConversationSummary) {
+    const targetSpaceHex = conv.parentSpaceHex.trim().toLowerCase();
+    const currentActiveHex = activeSpaceHex().trim().toLowerCase();
+    const matchedSpaceMembers =
+      targetSpaceHex && currentActiveHex === targetSpaceHex
+        ? members().slice()
+        : [];
+    const parentSpaceTitle =
+      spaces().find(
+        (s) => s.spaceHex.trim().toLowerCase() === targetSpaceHex,
+      )?.name ??
+      (currentActiveHex === targetSpaceHex ? activeSpace()?.name : undefined) ??
+      "";
+    const self = selfHex();
+    return {
+      selfUserHex: self,
+      senderLabel: memberDisplay(self).fullLabel,
+      spaceMembers: matchedSpaceMembers,
+      spaceTitle: parentSpaceTitle,
+      previewLabels: previewTextLabels(),
+    };
+  }
+
   async function executeSend(
     conv: ConversationSummary,
     clientMessageId: string,
@@ -2534,6 +2560,7 @@ export function App() {
       restoreToComposerOnCancel?: boolean;
     },
   ) {
+    const notifCtx = snapshotNotificationContextForConv(conv);
     setSending(true);
     setInFlightMessageIds((prev) =>
       prev.includes(clientMessageId) ? prev : [...prev, clientMessageId],
@@ -2674,6 +2701,15 @@ export function App() {
       }));
       scrollToBottom(true);
       setErrorMsg(null);
+      void emitChatNotificationHints(
+        notificationsConn,
+        {
+          conv,
+          message,
+          ...notifCtx,
+        },
+        { signal: lifecycleAbort.signal },
+      );
     } catch (err) {
       if (disposed) return;
       const wasUserCancelled =
@@ -2903,6 +2939,7 @@ export function App() {
     if (!conv || !canSendInActive() || modal.kind !== "board" || modal.busy) {
       return;
     }
+    const notifCtx = snapshotNotificationContextForConv(conv);
     setCreateModal({ ...modal, busy: true });
     try {
       const boardId = generateBoardId();
@@ -2930,6 +2967,15 @@ export function App() {
       }));
       scrollToBottom(true);
       setErrorMsg(null);
+      void emitChatNotificationHints(
+        notificationsConn,
+        {
+          conv,
+          message,
+          ...notifCtx,
+        },
+        { signal: lifecycleAbort.signal },
+      );
       if (message.content.kind === "board") {
         openBoardModal(message.content);
       }
@@ -3079,24 +3125,32 @@ export function App() {
       .then(async () => {
         if (disposed) return;
         fsReady = true;
-        const [dConn, pConn, persisted, watermarks, spaceList] = await Promise.all([
-          spacekernel.connect(
-            "kernel.domains.children.manage@1",
-            "1",
-          ) as Promise<DomainsServiceConnection>,
-          spacekernel.connect("kernel.pubsub@1", "1") as unknown as Promise<PubsubServiceConnection>,
-          loadAllPersistedDrafts(spacekernel.fs).catch(() => ({
-            composerByConv: {},
-            failedDrafts: [],
-          })),
-          loadLocalReadWatermarks(spacekernel.fs).catch(
-            () => ({}) as Record<string, ReadWatermark>,
-          ),
-          spacekernel.spaces.list().catch(() => [] as SpaceStatusSummary[]),
-        ]);
+        const [dConn, pConn, nConn, persisted, watermarks, spaceList] =
+          await Promise.all([
+            spacekernel.connect(
+              "kernel.domains.children.manage@1",
+              "1",
+            ) as Promise<DomainsServiceConnection>,
+            spacekernel.connect(
+              "kernel.pubsub@1",
+              "1",
+            ) as unknown as Promise<PubsubServiceConnection>,
+            spacekernel
+              .connect("kernel.notifications.hint@1", "1")
+              .catch(() => null),
+            loadAllPersistedDrafts(spacekernel.fs).catch(() => ({
+              composerByConv: {},
+              failedDrafts: [],
+            })),
+            loadLocalReadWatermarks(spacekernel.fs).catch(
+              () => ({}) as Record<string, ReadWatermark>,
+            ),
+            spacekernel.spaces.list().catch(() => [] as SpaceStatusSummary[]),
+          ]);
         if (disposed) {
           dConn.close().catch(() => {});
           pConn.close().catch(() => {});
+          nConn?.close().catch(() => {});
           return;
         }
         setLocalReadWatermarks((prev) => ({ ...watermarks, ...prev }));
@@ -3129,6 +3183,7 @@ export function App() {
         }
         domainsConn = dConn;
         pubsubConn = pConn;
+        notificationsConn = nConn;
         offPubsubEvent = pConn.onEvent(handlePubsubEvent);
         await refreshAll(false);
       })
@@ -3165,8 +3220,10 @@ export function App() {
       offPubsubEvent?.();
       domainsConn?.close().catch(() => {});
       pubsubConn?.close().catch(() => {});
+      notificationsConn?.close().catch(() => {});
       domainsConn = null;
       pubsubConn = null;
+      notificationsConn = null;
     });
   });
 

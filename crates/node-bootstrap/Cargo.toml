@@ -10,7 +10,9 @@ default = []
 web-lazy-sys-apps = ["sys-apps/web-lazy-assets"]
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
+blind-push.workspace = true
 driver-iroh.workspace = true
 driver-keyhost.workspace = true
 driver-storage.workspace = true
@@ -21,7 +23,9 @@ node-substrate.workspace = true
 peer-fabric.workspace = true
 space-os.workspace = true
 sys-apps.workspace = true
+url.workspace = true
 web-time.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }

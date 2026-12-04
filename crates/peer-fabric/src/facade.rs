@@ -30,11 +30,12 @@ use crate::direct::{
     DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
 };
 use crate::drop::{
-    BlindAccessTokenInfo, BlindClientRoutingPolicy, BlindCustodianPolicy, BlindCustodianStats,
-    DropBucketId, IssuedBlindAccessToken, OfflineDeliveryState, UserDropPayloadV1,
+    BlindAccessTokenInfo, BlindAccessTokenScope, BlindClientRoutingPolicy, BlindCustodianPolicy,
+    BlindCustodianStats, DomainNotifyWatchEntry, DropBucketId, IssuedBlindAccessToken,
+    OfflineDeliveryState, UserDropPayloadV1,
 };
 use crate::engine::FabricError;
-use crate::wire::{EphemeralChannel, EphemeralPayload, EphemeralTarget, ObjectScope};
+use crate::wire::{DropTtlMs, EphemeralChannel, EphemeralPayload, EphemeralTarget, ObjectScope};
 
 pub type FabricFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -542,6 +543,22 @@ pub trait FabricDataPlane: Send + Sync {
     ) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Deposits a compact encrypted notification hint payload (`1..=MAX_BLIND_NOTIFY_HINT_BYTES`)
+    /// into `(domain, recipient)`'s per-recipient blind notification mailbox.
+    fn deposit_notify_hint_blind(
+        &self,
+        domain: AccessDomainId,
+        recipient: UserId,
+        sealed_hint_bytes: Vec<u8>,
+        ttl_ms: DropTtlMs,
+    ) -> FabricFuture<'_, Result<usize, FabricError>>;
+
+    /// Enumerates all active local domains' notification watch bundles sorted by
+    /// `(Reverse(activity_tick), domain)`.
+    fn list_active_domain_notify_watches(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<DomainNotifyWatchEntry>, FabricError>>;
 }
 
 /// Interactive identity, device pairing, recovery, and join-grant ceremony contract.
@@ -676,6 +693,12 @@ pub trait FabricStorageAdmin: Send + Sync {
         &self,
         label: String,
         quota_bytes: Option<u64>,
+    ) -> FabricFuture<'_, Result<IssuedBlindAccessToken, FabricError>>;
+    fn create_scoped_blind_access_token(
+        &self,
+        label: String,
+        quota_bytes: Option<u64>,
+        scope: BlindAccessTokenScope,
     ) -> FabricFuture<'_, Result<IssuedBlindAccessToken, FabricError>>;
     fn list_blind_access_tokens(
         &self,

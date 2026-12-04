@@ -112,6 +112,18 @@
             "id": "srv:connect",
             "arguments": {
               "contracts": [
+                "kernel.notifications.hint@1"
+              ]
+            },
+            "reason": {
+              "en": "Send encrypted notification hints to conversation recipients when you post a message",
+              "zh": "在你发送消息时向会话接收方发送端到端加密通知提示"
+            }
+          },
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
                 "kernel.portal.pick@1"
               ]
             }

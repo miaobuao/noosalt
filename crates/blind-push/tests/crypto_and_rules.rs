@@ -473,6 +473,31 @@ fn webpush_crypto_and_delivery_hardening_invariants() {
     assert!(dbg.contains("has_vapid_authorization: true"));
 }
 
+#[test]
+fn push_target_rule_parse_handles_host_port_segment_and_prefix_wildcards() {
+    let prefix_star = PushTargetRule::parse("ntfy.example.com/up*").expect("parse /up*");
+    assert_eq!(prefix_star.to_rule_string(), "ntfy.example.com/up*");
+    assert!(prefix_star.matches("ntfy.example.com", "/up1234567890", 443));
+    assert!(prefix_star.matches("ntfy.example.com", "/up/topic", 443));
+    assert!(!prefix_star.matches("ntfy.example.com", "/other", 443));
+    assert!(!prefix_star.matches("ntfy.example.com", "/up/../admin", 443));
+
+    let slash_star = PushTargetRule::parse("ntfy.example.com/up/*").expect("parse /up/*");
+    assert_eq!(slash_star.to_rule_string(), "ntfy.example.com/up");
+    assert!(slash_star.matches("ntfy.example.com", "/up/topic", 443));
+    assert!(!slash_star.matches("ntfy.example.com", "/upload", 443));
+
+    let with_port = PushTargetRule::parse("*.push.example.org:8443/v1").expect("parse port");
+    assert_eq!(with_port.to_rule_string(), "*.push.example.org:8443/v1");
+    assert!(with_port.matches("edge.push.example.org", "/v1/send", 8443));
+    assert!(!with_port.matches("edge.push.example.org", "/v1/send", 443));
+
+    assert!(PushTargetRule::parse("https://ntfy.example.com/up").is_err());
+    assert!(PushTargetRule::parse("ntfy.example.com/a*b/c").is_err());
+    assert!(PushTargetRule::parse("ntfy.example.com:0/up").is_err());
+    assert!(PushTargetRule::parse("127.0.0.1/up").is_err());
+}
+
 proptest! {
     #[test]
     fn fuzz_validate_push_target_url_never_panics_and_enforces_public_invariants(

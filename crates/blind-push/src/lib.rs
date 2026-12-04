@@ -72,8 +72,9 @@ pub use hint::decrypt_notify_hint_with_keys;
 
 #[cfg(feature = "runtime")]
 pub use client::{
-    CollectedPushWatches, DEFAULT_PUSH_CLIENT_RPC_TIMEOUT_MS, PushAgentCapabilities,
-    PushClientComponent, PushClientConfig, PushClientError, PushClientStatus,
+    ActivePushRegistration, CollectedPushWatches, DEFAULT_PUSH_CLIENT_RPC_TIMEOUT_MS,
+    PushAgentCapabilities, PushClientComponent, PushClientConfig, PushClientError,
+    PushClientStatus,
 };
 #[cfg(feature = "runtime")]
 pub use delivery::{

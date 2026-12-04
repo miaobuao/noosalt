@@ -220,6 +220,28 @@ struct SelectedPushAgent {
     is_custom: bool,
 }
 
+/// Snapshot of the single Push Agent endpoint this client currently holds an active registration on,
+/// preserving its reachability addresses and admission token so `Unregister` can still reach the
+/// previous agent after configuration switches, disable, or `dedicated_only` activation.
+#[derive(Clone)]
+pub struct ActivePushRegistration {
+    pub endpoint: EndpointId,
+    pub addrs: Vec<String>,
+    pub token: Option<BlindAccessTokenPair>,
+    pub is_custom: bool,
+}
+
+impl fmt::Debug for ActivePushRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActivePushRegistration")
+            .field("endpoint", &self.endpoint)
+            .field("addrs", &self.addrs)
+            .field("has_token", &self.token.is_some())
+            .field("is_custom", &self.is_custom)
+            .finish()
+    }
+}
+
 /// Collected notification watches and custodian hints prepared for one registration sync.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CollectedPushWatches {
@@ -241,6 +263,7 @@ pub struct PushClientComponent {
 struct PushClientInner {
     config: PushClientConfig,
     status: PushClientStatus,
+    active_registration: Option<ActivePushRegistration>,
 }
 
 impl PushClientComponent {
@@ -263,6 +286,7 @@ impl PushClientComponent {
             inner: Mutex::new(PushClientInner {
                 config,
                 status: initial_status,
+                active_registration: None,
             }),
             rpc_gate: AsyncGate::default(),
             rpc_timeout_ms: rpc_timeout_ms.max(1),
@@ -276,12 +300,54 @@ impl PushClientComponent {
             .unwrap_or_default()
     }
 
-    pub fn set_config(&self, config: PushClientConfig) {
+    pub fn active_registration(&self) -> Option<ActivePushRegistration> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.active_registration.clone())
+    }
+
+    fn set_active_registration(&self, reg: Option<ActivePushRegistration>) {
         if let Ok(mut g) = self.inner.lock() {
-            if !config.enabled {
+            g.active_registration = reg;
+        }
+    }
+
+    fn clear_active_registration_if(&self, agent_endpoint: EndpointId) {
+        if let Ok(mut g) = self.inner.lock()
+            && g.active_registration
+                .as_ref()
+                .is_some_and(|r| r.endpoint == agent_endpoint)
+        {
+            g.active_registration = None;
+        }
+    }
+
+    pub fn set_config(&self, config: PushClientConfig) {
+        self.update_config(|current| *current = config);
+    }
+
+    /// Atomically mutates [`PushClientConfig`] under the component lock so concurrent callers
+    /// (preference updates, device subscription changes, directory refreshes) never overwrite each
+    /// other's changes with stale read-modify-write snapshots.
+    pub fn update_config(&self, f: impl FnOnce(&mut PushClientConfig)) {
+        if let Ok(mut g) = self.inner.lock() {
+            f(&mut g.config);
+            if !g.config.enabled {
                 g.status = PushClientStatus::Disabled;
+            } else if g.config.delivery_target.is_none()
+                && matches!(g.status, PushClientStatus::Registered { .. })
+            {
+                g.status = PushClientStatus::Unconfigured;
             }
-            g.config = config;
+        }
+    }
+
+    /// Atomically updates discovered token-free public directory Push Agents without disturbing
+    /// custom agent configuration, muted domains, or delivery subscription state.
+    pub fn set_directory_agents(&self, agents: Vec<PublicPushAgentRecord>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.config.public_directory_agents = agents;
         }
     }
 
@@ -665,25 +731,249 @@ impl PushClientComponent {
         rpc_res
     }
 
+    /// Executes an authenticated `Unregister` RPC against an explicit Push Agent endpoint while
+    /// already holding `self.rpc_gate`, independent of `select_active_agent()`.
+    fn resolve_known_agent_creds(
+        config: &PushClientConfig,
+        agent_endpoint: EndpointId,
+    ) -> (Vec<String>, Option<BlindAccessTokenPair>) {
+        if let Some(ref custom) = config.custom_agent
+            && custom.agent.endpoint() == agent_endpoint
+        {
+            return (custom.agent.addrs().to_vec(), custom.token.clone());
+        }
+        if let Some(dir) = config
+            .public_directory_agents
+            .iter()
+            .find(|a| a.endpoint() == agent_endpoint)
+        {
+            return (dir.addrs().to_vec(), None);
+        }
+        (Vec::new(), None)
+    }
+
+    async fn clear_persisted_last_agent_locked(&self, agent_endpoint: EndpointId) {
+        if let Ok(mut persisted) = self.load_or_init_client_state().await
+            && persisted.last_agent_endpoint == Some(agent_endpoint)
+        {
+            persisted.last_agent_endpoint = None;
+            persisted.last_vapid_public_key = None;
+            persisted.last_lease_expires_at_wall_ms = 0;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort clearing of persisted last agent after unregister cleanup"
+            )]
+            let _ = save_push_client_state(self.fabric.local_node(), &persisted).await;
+        }
+    }
+
+    async fn unregister_target_locked(
+        &self,
+        agent_endpoint: EndpointId,
+        addrs: &[String],
+        token: Option<&BlindAccessTokenPair>,
+        update_status: bool,
+    ) -> Result<PushClientStatus, PushClientError> {
+        if !addrs.is_empty() {
+            self.fabric
+                .local_node()
+                .raw_net()
+                .add_peer_addrs(agent_endpoint, addrs.to_vec());
+        }
+
+        let mut persisted = self.load_or_init_client_state().await?;
+        let next_revision = persisted.revision.saturating_add(1).max(1);
+        persisted.revision = next_revision;
+        save_push_client_state(self.fabric.local_node(), &persisted).await?;
+
+        let resp = self
+            .send_unregister_rpc(
+                agent_endpoint,
+                token,
+                persisted.client_reg_id,
+                next_revision,
+            )
+            .await?;
+
+        match resp {
+            BlindPushRpcResp::Unregistered => {
+                self.clear_active_registration_if(agent_endpoint);
+                if persisted.last_agent_endpoint == Some(agent_endpoint) {
+                    persisted.last_agent_endpoint = None;
+                    persisted.last_vapid_public_key = None;
+                    persisted.last_lease_expires_at_wall_ms = 0;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort clearing of persisted last agent after Unregistered ack"
+                    )]
+                    let _ = save_push_client_state(self.fabric.local_node(), &persisted).await;
+                }
+                let status = if !self.config().enabled {
+                    PushClientStatus::Disabled
+                } else {
+                    PushClientStatus::Unregistered {
+                        agent_endpoint,
+                        revision: next_revision,
+                    }
+                };
+                if update_status {
+                    self.set_status(status.clone());
+                }
+                Ok(status)
+            }
+            BlindPushRpcResp::Rejected { reason } => {
+                if update_status {
+                    if !self.config().enabled {
+                        self.set_status(PushClientStatus::Disabled);
+                    } else {
+                        self.set_status(PushClientStatus::Rejected {
+                            agent_endpoint,
+                            reason,
+                        });
+                    }
+                }
+                Err(PushClientError::Rejected(reason))
+            }
+            _ => Err(PushClientError::Protocol(
+                "unexpected response variant for Unregister".into(),
+            )),
+        }
+    }
+
+    async fn unregister_previous_best_effort_locked(&self, prev: &ActivePushRegistration) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort unregister on agent transition/disable must not block switching or disabling"
+        )]
+        let _ = self
+            .unregister_target_locked(prev.endpoint, &prev.addrs, prev.token.as_ref(), false)
+            .await;
+        // Always forget the old active registration (both RAM and persisted endpoint) after
+        // attempting transition/disable cleanup so an unreachable or rejecting legacy agent never
+        // stalls subsequent syncs.
+        self.clear_active_registration_if(prev.endpoint);
+        self.clear_persisted_last_agent_locked(prev.endpoint).await;
+    }
+
+    async fn cleanup_prior_registration_locked(
+        &self,
+        config: &PushClientConfig,
+        prev_reg: Option<&ActivePushRegistration>,
+        keep_endpoint: Option<EndpointId>,
+    ) {
+        if let Some(prev) = prev_reg {
+            if Some(prev.endpoint) != keep_endpoint {
+                self.unregister_previous_best_effort_locked(prev).await;
+            }
+            return;
+        }
+        if let Ok(persisted) = self.load_or_init_client_state().await
+            && let Some(old_ep) = persisted.last_agent_endpoint
+            && Some(old_ep) != keep_endpoint
+        {
+            let (addrs, token) = Self::resolve_known_agent_creds(config, old_ep);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of prior persisted agent after restart, switch, or disable"
+            )]
+            let _ = self
+                .unregister_target_locked(old_ep, &addrs, token.as_ref(), false)
+                .await;
+            self.clear_active_registration_if(old_ep);
+            self.clear_persisted_last_agent_locked(old_ep).await;
+        }
+    }
+
+    /// Sends a 1-RTT authenticated `Unregister` RPC directly to an explicit Push Agent endpoint
+    /// without consulting `select_active_agent()` (serialized via `rpc_gate`).
+    pub async fn unregister_from_agent(
+        &self,
+        agent_endpoint: EndpointId,
+        addrs: &[String],
+        token: Option<&BlindAccessTokenPair>,
+    ) -> Result<PushClientStatus, PushClientError> {
+        let _gate = self.rpc_gate.lock().await;
+        self.unregister_target_locked(agent_endpoint, addrs, token, true)
+            .await
+    }
+
+    /// Best-effort unregisters the currently active tracked Push Agent (if any) without relying on
+    /// `select_active_agent()`, preserving `Disabled` status when push is disabled.
+    pub async fn unregister_active_if_registered(
+        &self,
+    ) -> Result<Option<PushClientStatus>, PushClientError> {
+        let _gate = self.rpc_gate.lock().await;
+        if let Some(prev) = self.active_registration() {
+            let res = self
+                .unregister_target_locked(prev.endpoint, &prev.addrs, prev.token.as_ref(), true)
+                .await;
+            self.clear_active_registration_if(prev.endpoint);
+            self.clear_persisted_last_agent_locked(prev.endpoint).await;
+            return res.map(Some);
+        }
+        // Fallback across cold restarts where `active_registration` in RAM is empty yet sealed
+        // client state still records a previously registered agent endpoint.
+        let persisted = self.load_or_init_client_state().await?;
+        let Some(last_ep) = persisted.last_agent_endpoint else {
+            if !self.config().enabled {
+                self.set_status(PushClientStatus::Disabled);
+            }
+            return Ok(None);
+        };
+        let cfg = self.config();
+        let (addrs, token) = Self::resolve_known_agent_creds(&cfg, last_ep);
+        let res = self
+            .unregister_target_locked(last_ep, &addrs, token.as_ref(), true)
+            .await;
+        self.clear_active_registration_if(last_ep);
+        self.clear_persisted_last_agent_locked(last_ep).await;
+        res.map(Some)
+    }
+
     /// Synchronizes this client's watch set and delivery subscription with the single active Push
     /// Agent over a 1-RTT challenge + PoW `Register` RPC (serialized via `rpc_gate`).
+    ///
+    /// Serves as the single `rpc_gate`-serialized reconciliation entrypoint: reads live
+    /// [`PushClientConfig`] inside the gate and automatically sends a best-effort `Unregister`
+    /// RPC to any previously registered Push Agent (in RAM or persisted across cold restarts) when
+    /// push is disabled, the delivery target is cleared, the active agent endpoint changes, or
+    /// `dedicated_only` / missing agent prevents registration.
     pub async fn sync_registration(&self) -> Result<PushClientStatus, PushClientError> {
         let _gate = self.rpc_gate.lock().await;
         let config = self.config();
+        let prev_reg = self.active_registration();
         if !config.enabled {
+            self.cleanup_prior_registration_locked(&config, prev_reg.as_ref(), None)
+                .await;
             self.set_status(PushClientStatus::Disabled);
             return Err(PushClientError::Disabled);
         }
-        let target = config
-            .delivery_target
-            .clone()
-            .ok_or(PushClientError::MissingDeliveryTarget)?;
+        let Some(target) = config.delivery_target.clone() else {
+            self.cleanup_prior_registration_locked(&config, prev_reg.as_ref(), None)
+                .await;
+            if matches!(self.status(), PushClientStatus::Registered { .. }) {
+                self.set_status(PushClientStatus::Unconfigured);
+            }
+            return Err(PushClientError::MissingDeliveryTarget);
+        };
         target
             .validate()
             .map_err(|e| PushClientError::Protocol(format!("invalid delivery target: {e:?}")))?;
 
-        let selected = self.select_active_agent(&config)?;
+        let selected = match self.select_active_agent(&config) {
+            Ok(sel) => sel,
+            Err(err) => {
+                let fail_closed_status = self.status();
+                self.cleanup_prior_registration_locked(&config, prev_reg.as_ref(), None)
+                    .await;
+                self.set_status(fail_closed_status);
+                return Err(err);
+            }
+        };
         let agent_endpoint = selected.record.endpoint();
+        self.cleanup_prior_registration_locked(&config, prev_reg.as_ref(), Some(agent_endpoint))
+            .await;
+
         let expected_vapid = *selected.record.vapid_public_key();
         if !selected.record.addrs().is_empty() {
             self.fabric
@@ -840,6 +1130,12 @@ impl PushClientComponent {
                     persisted.last_vapid_public_key = Some(vapid_public_key);
                     persisted.last_lease_expires_at_wall_ms = lease_expires_at_wall_ms;
                     save_push_client_state(self.fabric.local_node(), &persisted).await?;
+                    self.set_active_registration(Some(ActivePushRegistration {
+                        endpoint: agent_endpoint,
+                        addrs: selected.record.addrs().to_vec(),
+                        token: selected.token.clone(),
+                        is_custom: selected.is_custom,
+                    }));
 
                     let accepted_ids: Vec<DropBucketId> = accepted_mailbox_ids;
                     let status = PushClientStatus::Registered {
@@ -910,53 +1206,23 @@ impl PushClientComponent {
         rpc_res
     }
 
-    /// Sends a 1-RTT authenticated `Unregister` RPC to the active Push Agent and advances the
-    /// persisted monotonic `revision` (serialized via `rpc_gate`).
+    /// Sends a 1-RTT authenticated `Unregister` RPC to the currently active Push Agent and
+    /// advances the persisted monotonic `revision` (serialized via `rpc_gate`).
     pub async fn unregister(&self) -> Result<PushClientStatus, PushClientError> {
         let _gate = self.rpc_gate.lock().await;
+        if let Some(prev) = self.active_registration() {
+            return self
+                .unregister_target_locked(prev.endpoint, &prev.addrs, prev.token.as_ref(), true)
+                .await;
+        }
         let config = self.config();
         let selected = self.select_active_agent(&config)?;
-        let agent_endpoint = selected.record.endpoint();
-        if !selected.record.addrs().is_empty() {
-            self.fabric
-                .local_node()
-                .raw_net()
-                .add_peer_addrs(agent_endpoint, selected.record.addrs().to_vec());
-        }
-
-        let mut persisted = self.load_or_init_client_state().await?;
-        let next_revision = persisted.revision.saturating_add(1).max(1);
-        persisted.revision = next_revision;
-        save_push_client_state(self.fabric.local_node(), &persisted).await?;
-
-        let resp = self
-            .send_unregister_rpc(
-                agent_endpoint,
-                selected.token.as_ref(),
-                persisted.client_reg_id,
-                next_revision,
-            )
-            .await?;
-
-        match resp {
-            BlindPushRpcResp::Unregistered => {
-                let status = PushClientStatus::Unregistered {
-                    agent_endpoint,
-                    revision: next_revision,
-                };
-                self.set_status(status.clone());
-                Ok(status)
-            }
-            BlindPushRpcResp::Rejected { reason } => {
-                self.set_status(PushClientStatus::Rejected {
-                    agent_endpoint,
-                    reason,
-                });
-                Err(PushClientError::Rejected(reason))
-            }
-            _ => Err(PushClientError::Protocol(
-                "unexpected response variant for Unregister".into(),
-            )),
-        }
+        self.unregister_target_locked(
+            selected.record.endpoint(),
+            selected.record.addrs(),
+            selected.token.as_ref(),
+            true,
+        )
+        .await
     }
 }

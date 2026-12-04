@@ -10,6 +10,7 @@ use space_fs::{FsError, FsPath};
 use super::blind::flush_local_dedicated_nodes_to_personal_space_if_missing;
 use super::lifecycle::refresh_cross_space_mounts_and_prune;
 use super::mappers::{map_claimer_phase, map_grantable_role, map_role};
+use super::push::flush_local_push_preferences_to_personal_space_if_missing;
 use super::{
     StagedSpaceEntry, StagedSpaceRegistry, get_node, get_node_fs, get_node_staged_spaces,
     parse_id_hex, rand_32, run_on_runtime,
@@ -226,6 +227,7 @@ pub async fn commit_create_space(
         }
         if entry.space == SpaceId::personal(owner) {
             flush_local_dedicated_nodes_to_personal_space_if_missing(&fabric).await?;
+            flush_local_push_preferences_to_personal_space_if_missing(&fabric).await?;
         }
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         pm.notify_sys_topic(SysWatchTopic::Spaces);

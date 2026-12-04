@@ -10,6 +10,15 @@
 //! Thin Composition Root (`< 300 LoC`): wires peripheral drivers strictly
 //! upward through `L2 LocalNode -> L3 FabricNode -> L4 SpaceOs`. Zero business logic.
 
+mod push_runtime;
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
+use blind_push::{BlindPushAgentComponent, NativeHttpPushDelivery};
+use blind_push::{PushClientComponent, PushClientConfig, PushClientStatus};
 use driver_iroh::{
     IrohDriverConfig, IrohNetDriver, RelayPolicy, RelayUrl,
     default_volunteer_directory_url_from_env, fetch_directory_snapshot,
@@ -39,8 +48,19 @@ use space_os::{
     SpaceOs,
     runtime_services::{
         ClientError, NetworkPreferences, NetworkReconcileHook, OpenNodeRequest, OpenedPlatformNode,
-        PlatformRuntimeDriver, SysTree, build_blind_custodian_policy, register_platform_driver,
+        PlatformRuntimeDriver, PushRuntimePort, SysTree, build_blind_custodian_policy,
+        register_platform_driver,
     },
+};
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
+use self::push_runtime::build_push_agent_policy;
+use self::push_runtime::{
+    BootstrapPushRuntimePort, parse_directory_push_agents, should_use_directory_push_agents,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -429,6 +449,53 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
 
             let shared_network_prefs = Arc::new(RwLock::new(req.network.clone()));
             let shared_directory_relays = Arc::new(RwLock::new(initial_directory_relays));
+            let initial_directory_push_agents = cached_directory
+                .as_ref()
+                .map(|d| parse_directory_push_agents(&d.push_agents))
+                .unwrap_or_default();
+            let shared_directory_push_agents =
+                Arc::new(RwLock::new(initial_directory_push_agents.clone()));
+
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            ))]
+            let push_agent = {
+                let initial_push_policy = match build_push_agent_policy(&req.network) {
+                    Ok(policy) => policy,
+                    Err(err) => {
+                        node.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                match BlindPushAgentComponent::start(
+                    Arc::clone(&node.fabric),
+                    initial_push_policy,
+                    Arc::new(NativeHttpPushDelivery::new()),
+                )
+                .await
+                {
+                    Ok(agent) => agent,
+                    Err(e) => {
+                        node.shutdown().await;
+                        return Err(ClientError::internal(format!("start push agent: {e}")));
+                    }
+                }
+            };
+
+            let push_client = Arc::new(PushClientComponent::new(
+                Arc::clone(&node.fabric),
+                PushClientConfig {
+                    public_directory_agents: if should_use_directory_push_agents(&req.network) {
+                        initial_directory_push_agents
+                    } else {
+                        Vec::new()
+                    },
+                    ..PushClientConfig::default()
+                },
+            ));
+
             if should_ingest_directory_dht_seeds(&req.network)
                 && let Some(cached_dir) = cached_directory
             {
@@ -452,6 +519,8 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 let iroh_for_dir = node.iroh.as_ref().map(Arc::clone);
                 let net_prefs_for_dir = Arc::clone(&shared_network_prefs);
                 let dir_relays_state = Arc::clone(&shared_directory_relays);
+                let dir_push_agents_state = Arc::clone(&shared_directory_push_agents);
+                let push_client_for_dir = Arc::clone(&push_client);
                 #[cfg(not(target_arch = "wasm32"))]
                 let dir_cache_path = directory_cache_path.clone();
                 node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
@@ -477,10 +546,52 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                             if let Ok(mut guard) = dir_relays_state.write() {
                                 *guard = next_dir_relays.clone();
                             }
+                            let next_dir_push_agents =
+                                parse_directory_push_agents(&snapshot.push_agents);
+                            let effective_dir_push_agents = if !next_dir_push_agents.is_empty() {
+                                if let Ok(mut guard) = dir_push_agents_state.write() {
+                                    *guard = next_dir_push_agents.clone();
+                                }
+                                next_dir_push_agents
+                            } else {
+                                dir_push_agents_state
+                                    .read()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default()
+                            };
                             let current_net = net_prefs_for_dir
                                 .read()
                                 .map(|g| g.clone())
                                 .unwrap_or_default();
+                            let prev_dir_empty = push_client_for_dir
+                                .config()
+                                .public_directory_agents
+                                .is_empty();
+                            let allow_dir_agents = should_use_directory_push_agents(&current_net);
+                            let has_next_dir_agents =
+                                allow_dir_agents && !effective_dir_push_agents.is_empty();
+                            if allow_dir_agents {
+                                push_client_for_dir.set_directory_agents(effective_dir_push_agents);
+                            } else {
+                                push_client_for_dir.set_directory_agents(Vec::new());
+                            }
+                            let client_cfg = push_client_for_dir.config();
+                            if client_cfg.enabled
+                                && client_cfg.delivery_target.is_some()
+                                && client_cfg.custom_agent.is_none()
+                                && has_next_dir_agents
+                                && (prev_dir_empty
+                                    || matches!(
+                                        push_client_for_dir.status(),
+                                        PushClientStatus::Unconfigured
+                                    ))
+                            {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort cold-start push registration on directory discovery"
+                                )]
+                                let _ = push_client_for_dir.sync_registration().await;
+                            }
                             if let Some(ref iroh_drv) = iroh_for_dir
                                 && current_net.use_official_relays
                             {
@@ -508,6 +619,29 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                                     let _ =
                                         fabric_for_fetch.ingest_external_dht_cards(decoded).await;
                                 }
+                            }
+                        }
+                        // Periodic push lease renewal runs unconditionally (including custom agents
+                        // with `blind_dedicated_only` or during transient directory CDN outages).
+                        let client_cfg = push_client_for_dir.config();
+                        if client_cfg.enabled && client_cfg.delivery_target.is_some() {
+                            const LEASE_RENEW_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
+                            let now_wall_ms =
+                                fabric_for_fetch.local_node().env().wall_clock_ms();
+                            let lease_near_expiry = matches!(
+                                push_client_for_dir.status(),
+                                PushClientStatus::Registered {
+                                    lease_expires_at_wall_ms,
+                                    ..
+                                } if lease_expires_at_wall_ms.saturating_sub(now_wall_ms)
+                                    <= LEASE_RENEW_WINDOW_MS
+                            );
+                            if lease_near_expiry {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort background push lease renewal"
+                                )]
+                                let _ = push_client_for_dir.sync_registration().await;
                             }
                         }
                         sleep(Duration::from_secs(6 * 60 * 60)).await;
@@ -568,12 +702,67 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 let fabric_for_net = Arc::clone(&node.fabric);
                 let net_prefs_state = Arc::clone(&shared_network_prefs);
                 let dir_relays_state = Arc::clone(&shared_directory_relays);
+                let dir_push_agents_state = Arc::clone(&shared_directory_push_agents);
+                let push_client_for_net = Arc::clone(&push_client);
+                #[cfg(all(
+                    not(target_arch = "wasm32"),
+                    not(target_os = "android"),
+                    not(target_os = "ios")
+                ))]
+                let push_agent_for_net = Arc::clone(&push_agent);
                 Arc::new(move |next_net: NetworkPreferences| {
                     let drv = Arc::clone(&drv);
                     let fabric_for_net = Arc::clone(&fabric_for_net);
                     let net_prefs_state = Arc::clone(&net_prefs_state);
                     let dir_relays_state = Arc::clone(&dir_relays_state);
+                    let dir_push_agents_state = Arc::clone(&dir_push_agents_state);
+                    let push_client_for_net = Arc::clone(&push_client_for_net);
+                    #[cfg(all(
+                        not(target_arch = "wasm32"),
+                        not(target_os = "android"),
+                        not(target_os = "ios")
+                    ))]
+                    let push_agent_for_net = Arc::clone(&push_agent_for_net);
                     Box::pin(async move {
+                        let next_net = next_net.sanitize_for_platform();
+                        // Validate ALL inputs up front before mutating any live state so an
+                        // invalid policy or relay URL leaves existing runtime state untouched.
+                        #[cfg(all(
+                            not(target_arch = "wasm32"),
+                            not(target_os = "android"),
+                            not(target_os = "ios")
+                        ))]
+                        let next_push_policy = build_push_agent_policy(&next_net)?;
+
+                        let current_dir_relays = dir_relays_state
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let extra_relays = directory_extra_relays(&next_net, &current_dir_relays);
+                        let relay_policy =
+                            resolve_relay_policy_for_network(&next_net, &extra_relays)?;
+                        let urls = relay_policy
+                            .resolved_relay_urls()
+                            .map_err(herr("resolve relays"))?;
+
+                        // Apply validated relay & push-agent mutations before in-memory state.
+                        drv.reconcile_relays(&urls)
+                            .await
+                            .map_err(herr("reconcile relays"))?;
+                        #[cfg(all(
+                            not(target_arch = "wasm32"),
+                            not(target_os = "android"),
+                            not(target_os = "ios")
+                        ))]
+                        {
+                            push_agent_for_net
+                                .set_policy(next_push_policy)
+                                .await
+                                .map_err(|e| {
+                                    ClientError::internal(format!("reconcile push agent: {e}"))
+                                })?;
+                        }
+
                         if let Ok(mut guard) = net_prefs_state.write() {
                             *guard = next_net.clone();
                         }
@@ -583,31 +772,77 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                         next_routing.dedicated_only = next_net.blind_dedicated_only;
                         next_routing.auto_blind_file_max_mb = next_net.auto_blind_file_max_mb;
                         fabric_for_net.apply_blind_client_routing_policy(next_routing);
-                        let current_dir_relays = dir_relays_state
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        let extra_relays = directory_extra_relays(&next_net, &current_dir_relays);
-                        let policy = resolve_relay_policy_for_network(&next_net, &extra_relays)?;
-                        let urls = policy
-                            .resolved_relay_urls()
-                            .map_err(herr("resolve relays"))?;
-                        drv.reconcile_relays(&urls)
-                            .await
-                            .map_err(herr("reconcile relays"))?;
+
+                        let next_dir_push_agents = if should_use_directory_push_agents(&next_net) {
+                            dir_push_agents_state
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        push_client_for_net.set_directory_agents(next_dir_push_agents);
+                        if next_net.blind_dedicated_only {
+                            // `sync_registration()` runs serialized inside `rpc_gate`, cleaning up
+                            // any active or persisted public Directory registration and updating
+                            // status fail-closed to `BlockedByDedicatedOnly` when no custom agent
+                            // is configured.
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort serialized cleanup and status refresh when blind_dedicated_only is enabled"
+                            )]
+                            let _ = push_client_for_net.sync_registration().await;
+                        }
                         Ok(())
                     }) as FabricFuture<'static, Result<(), ClientError>>
                 }) as NetworkReconcileHook
             });
 
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            ))]
+            let push_runtime: Arc<dyn PushRuntimePort> =
+                Arc::new(BootstrapPushRuntimePort::new_native(
+                    Arc::clone(&node.fabric),
+                    Arc::clone(&push_agent),
+                    Arc::clone(&push_client),
+                    Arc::clone(&shared_directory_push_agents),
+                    Arc::clone(&shared_network_prefs),
+                ));
+            #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+            let push_runtime: Arc<dyn PushRuntimePort> =
+                Arc::new(BootstrapPushRuntimePort::new_client_only(
+                    Arc::clone(&node.fabric),
+                    Arc::clone(&push_client),
+                    Arc::clone(&shared_directory_push_agents),
+                    Arc::clone(&shared_network_prefs),
+                ));
+
             let fabric: Arc<dyn FabricFacade> = Arc::clone(&node.fabric) as Arc<dyn FabricFacade>;
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                not(target_os = "android"),
+                not(target_os = "ios")
+            ))]
+            let push_agent_for_shutdown = Arc::clone(&push_agent);
             let shutdown = Box::new(move || -> FabricFuture<'static, ()> {
-                Box::pin(async move { node.shutdown().await })
+                Box::pin(async move {
+                    #[cfg(all(
+                        not(target_arch = "wasm32"),
+                        not(target_os = "android"),
+                        not(target_os = "ios")
+                    ))]
+                    push_agent_for_shutdown.shutdown();
+                    node.shutdown().await
+                })
             });
             Ok(OpenedPlatformNode {
                 fabric,
                 shutdown,
                 reconcile_network,
+                push_runtime: Some(push_runtime),
             })
         })
     }
@@ -761,6 +996,381 @@ mod purge_tests {
             .expect("missing key file purge succeeds");
         assert!(!data_dir.exists(), "data_dir must be removed after purge");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn push_directory_guards_policy_mapping_and_uri_roundtrip() {
+        use crate::push_runtime::{
+            build_push_agent_policy, is_public_push_relay_url, sanitize_public_push_addrs,
+            should_use_directory_push_agents,
+        };
+        use blind_push::{
+            MAX_PUSH_ALLOWED_RULES, PrivatePushAgentInvite, PublicPushAgentRecord, PushAgentMode,
+        };
+        use peer_fabric::{BlindAccessTokenPair, EndpointId};
+        use space_os::runtime_services::host::parse_push_agent_uri;
+        use space_os::runtime_services::model::PushAgentModeKind;
+        use zeroize::Zeroizing;
+
+        // Default network preferences allow public directory Push Agent discovery.
+        let mut net = NetworkPreferences::default();
+        assert!(should_use_directory_push_agents(&net));
+        assert!(should_fetch_directory_snapshot(&net));
+
+        // Dedicated-only disables public directory Push Agents strictly.
+        net.blind_dedicated_only = true;
+        assert!(!should_use_directory_push_agents(&net));
+        net.use_official_relays = false;
+        assert!(!should_fetch_directory_snapshot(&net));
+
+        // build_push_agent_policy enforces Private-only LAN targets, prefix wildcards, and defaults.
+        let pub_net = NetworkPreferences {
+            push_agent_mode: PushAgentModeKind::Public,
+            push_agent_allow_private_lan_targets: true,
+            push_agent_max_mailboxes_per_client: 900,
+            push_agent_allowed_rules: vec!["ntfy.example.com/up*".to_owned()],
+            push_agent_vapid_subject: "mailto:ops@example.com".to_owned(),
+            ..NetworkPreferences::default()
+        };
+        let pub_pol = build_push_agent_policy(&pub_net).expect("valid public policy");
+        assert_eq!(pub_pol.mode, PushAgentMode::Public);
+        assert!(!pub_pol.allow_private_lan_targets);
+        assert_eq!(pub_pol.max_mailboxes_per_client, 512);
+        assert_eq!(pub_pol.allowed_rules.len(), 1);
+        assert_eq!(
+            pub_pol.allowed_rules[0].to_rule_string(),
+            "ntfy.example.com/up*"
+        );
+
+        let priv_net = NetworkPreferences {
+            push_agent_mode: PushAgentModeKind::Private,
+            push_agent_allow_private_lan_targets: true,
+            ..NetworkPreferences::default()
+        };
+        let priv_pol = build_push_agent_policy(&priv_net).expect("valid private policy");
+        assert_eq!(priv_pol.mode, PushAgentMode::Private);
+        assert!(priv_pol.allow_private_lan_targets);
+        assert!(
+            !priv_pol.allowed_rules.is_empty(),
+            "empty rules must fall back to built-in default public rules"
+        );
+
+        // Fail-closed policy parsing: invalid rules, excessive rules, or invalid VAPID subject MUST error!
+        let bad_rule_only = NetworkPreferences {
+            push_agent_mode: PushAgentModeKind::Private,
+            push_agent_allowed_rules: vec!["not a valid rule!".to_owned()],
+            ..NetworkPreferences::default()
+        };
+        assert!(
+            build_push_agent_policy(&bad_rule_only).is_err(),
+            "invalid push_agent_allowed_rules MUST fail closed instead of falling back to defaults"
+        );
+        let mixed_bad_rule = NetworkPreferences {
+            push_agent_mode: PushAgentModeKind::Private,
+            push_agent_allowed_rules: vec![
+                "ntfy.example.com/up*".to_owned(),
+                "bad rule!".to_owned(),
+            ],
+            ..NetworkPreferences::default()
+        };
+        assert!(
+            build_push_agent_policy(&mixed_bad_rule).is_err(),
+            "partial invalid push_agent_allowed_rules MUST fail closed instead of silently dropping"
+        );
+        let too_many_rules = NetworkPreferences {
+            push_agent_mode: PushAgentModeKind::Private,
+            push_agent_allowed_rules: (0..=MAX_PUSH_ALLOWED_RULES)
+                .map(|i| format!("push-{i}.example.com/up*"))
+                .collect(),
+            ..NetworkPreferences::default()
+        };
+        assert!(
+            build_push_agent_policy(&too_many_rules).is_err(),
+            "exceeding MAX_PUSH_ALLOWED_RULES MUST fail closed"
+        );
+        let bad_vapid = NetworkPreferences {
+            push_agent_mode: PushAgentModeKind::Private,
+            push_agent_vapid_subject: "http://insecure.example.com".to_owned(),
+            ..NetworkPreferences::default()
+        };
+        assert!(
+            build_push_agent_policy(&bad_vapid).is_err(),
+            "invalid push_agent_vapid_subject MUST fail closed instead of falling back to default"
+        );
+
+        // Public relay URL & address sanitization strictly rejects private/LAN/localhost/reserved targets.
+        for rejected in [
+            "https://localhost:8443/",
+            "http://127.0.0.1:8080/",
+            "https://192.168.1.50/relay",
+            "https://10.0.0.5/",
+            "https://172.16.0.10/",
+            "https://169.254.169.254/",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://[fd00::1]/",
+            "https://[::ffff:192.168.1.1]/",
+            "https://nas.local/",
+            "https://relay.internal/",
+            "https://router.home.arpa/",
+            "https://intranet/",
+            "https://user:pass@relay.example.org/",
+            "https://relay.example.org/?token=1",
+            "https://relay.example.org/#frag",
+            "ftp://relay.example.org/",
+        ] {
+            assert!(
+                !is_public_push_relay_url(rejected),
+                "expected non-public/invalid push relay URL to be rejected: {rejected}"
+            );
+        }
+        for accepted in [
+            "https://relay.example.org/",
+            "https://relay.example.org:8443/path",
+            "http://1.1.1.1:8080/",
+        ] {
+            assert!(
+                is_public_push_relay_url(accepted),
+                "expected public push relay URL to be accepted: {accepted}"
+            );
+        }
+        assert!(
+            sanitize_public_push_addrs(&[
+                "https://localhost:8443/".to_owned(),
+                "http://127.0.0.1:8080/".to_owned(),
+                "https://192.168.1.50/relay".to_owned(),
+                "https://[::ffff:10.0.0.1]/".to_owned(),
+                "https://nas.local/".to_owned(),
+                "192.168.1.2:4433".to_owned(),
+                "10.0.0.2:4433".to_owned(),
+            ])
+            .is_empty(),
+            "private/LAN relay URLs and private LAN socket addrs MUST be filtered out"
+        );
+        assert_eq!(
+            sanitize_public_push_addrs(&[
+                "127.0.0.1:4433".to_owned(),
+                "https://192.168.1.50/relay".to_owned(),
+                "https://relay.example.org/".to_owned(),
+                "1.1.1.1:4433".to_owned(),
+            ]),
+            vec![
+                "https://relay.example.org/".to_owned(),
+                "1.1.1.1:4433".to_owned(),
+            ]
+        );
+
+        // Cross-crate URI canonical round-trip: blind_push -> space_os::host::parse_push_agent_uri.
+        let p256_g: [u8; 65] = [
+            0x04, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
+            0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39,
+            0x45, 0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e,
+            0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e,
+            0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ];
+        let ep = EndpointId::from_bytes([0x55; 32]);
+        let public_rec = PublicPushAgentRecord::new(
+            ep,
+            vec!["203.0.114.9:4433".to_owned()],
+            p256_g,
+            Some("Community Agent".to_owned()),
+        )
+        .expect("public record");
+        let parsed_pub =
+            parse_push_agent_uri(&public_rec.to_public_uri()).expect("space-os parses public URI");
+        assert_eq!(parsed_pub.endpoint, ep);
+        assert_eq!(parsed_pub.label.as_deref(), Some("Community Agent"));
+        assert!(!parsed_pub.has_token);
+
+        let invite = PrivatePushAgentInvite {
+            agent: public_rec,
+            token: Some(BlindAccessTokenPair {
+                token_id: [0x11; 16],
+                token_secret: Zeroizing::new([0x22; 32]),
+            }),
+        };
+        let parsed_inv =
+            parse_push_agent_uri(&invite.to_invite_uri()).expect("space-os parses invite URI");
+        assert_eq!(parsed_inv.endpoint, ep);
+        assert!(parsed_inv.has_token);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_mounts_push_runtime_reconciles_mode_and_issues_invite() {
+        use space_os::runtime_services::OpenNodeRequest;
+        use space_os::runtime_services::model::{PushAgentModeKind, PushClientRuntimeConfig};
+
+        let base = std::env::temp_dir().join(format!(
+            "sk-push-boot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let data_dir = base.join("acct");
+        let key_file = base.join("master.key");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+
+        // Invalid initial push policy MUST fail closed AND shut down the opened node cleanly
+        // so reopening the exact same data_dir immediately afterwards succeeds!
+        let bad_boot_net = NetworkPreferences {
+            use_official_relays: false,
+            enable_lan_discovery: false,
+            blind_dedicated_only: true,
+            push_agent_mode: PushAgentModeKind::Private,
+            push_agent_allowed_rules: vec!["not a valid rule!".to_owned()],
+            ..NetworkPreferences::default()
+        };
+        assert!(
+            BootstrapPlatformDriver
+                .open_node(OpenNodeRequest {
+                    data_dir: data_dir.to_string_lossy().into_owned(),
+                    root_dir: None,
+                    key_file: Some(key_file.to_string_lossy().into_owned()),
+                    bind_addr: Some("127.0.0.1:0".to_owned()),
+                    no_relay: true,
+                    network: bad_boot_net,
+                })
+                .await
+                .is_err(),
+            "open_node with invalid push_agent_allowed_rules MUST fail closed"
+        );
+
+        let net = NetworkPreferences {
+            use_official_relays: false,
+            enable_lan_discovery: false,
+            blind_dedicated_only: true,
+            ..NetworkPreferences::default()
+        };
+
+        let opened = BootstrapPlatformDriver
+            .open_node(OpenNodeRequest {
+                data_dir: data_dir.to_string_lossy().into_owned(),
+                root_dir: None,
+                key_file: Some(key_file.to_string_lossy().into_owned()),
+                bind_addr: Some("127.0.0.1:0".to_owned()),
+                no_relay: true,
+                network: net.clone(),
+            })
+            .await
+            .expect("open_node succeeds cleanly after failed startup shutdown");
+
+        let push = opened
+            .push_runtime
+            .as_ref()
+            .expect("bootstrap must attach push_runtime");
+        let init_status = push
+            .agent_public_status()
+            .await
+            .expect("initial push agent status");
+        assert_eq!(init_status.mode, PushAgentModeKind::Off);
+        assert!(init_status.platform_supported);
+
+        // Initialize node identity so sealed VAPID key & PushAgent access tokens can be issued.
+        let user = node_substrate::UserIdentity::from_seed([0x33; 32]);
+        let boot = opened
+            .fabric
+            .initialize_identity(user, [0x44; 32])
+            .await
+            .expect("initialize identity");
+        let personal_domain = peer_fabric::SpaceId::personal(boot.user).default_domain();
+        let os = space_os::SpaceOs::new(std::sync::Arc::clone(&opened.fabric)
+            as std::sync::Arc<dyn peer_fabric::FabricDataPlane>);
+        let _ = os
+            .create_space(
+                personal_domain,
+                "/space",
+                std::collections::BTreeMap::new(),
+                [0x42; 32],
+            )
+            .await
+            .expect("create personal space");
+        push.on_node_unlocked().await.expect("on_node_unlocked");
+
+        // Reconcile network preferences live to Private Push Agent mode.
+        let mut private_net = net.clone();
+        private_net.push_agent_mode = PushAgentModeKind::Private;
+        private_net.push_agent_allowed_rules = vec!["ntfy.example.com/up*".to_owned()];
+        private_net.push_agent_vapid_subject = "mailto:ops@example.com".to_owned();
+        let reconcile = opened
+            .reconcile_network
+            .as_ref()
+            .expect("reconcile_network hook");
+        reconcile(private_net.clone())
+            .await
+            .expect("reconcile to Private");
+
+        let priv_status = push
+            .agent_public_status()
+            .await
+            .expect("private agent status");
+        assert_eq!(priv_status.mode, PushAgentModeKind::Private);
+        assert!(
+            priv_status.vapid_public_key_hex.is_some(),
+            "VAPID public key must be generated in Private mode"
+        );
+        assert_eq!(
+            priv_status.allowed_rules,
+            vec!["ntfy.example.com/up*".to_owned()]
+        );
+
+        // Validate-before-mutate: invalid push rule or invalid VAPID subject during reconcile MUST
+        // fail cleanly and leave the prior live Private policy completely untouched!
+        let mut bad_rule_reconcile = private_net.clone();
+        bad_rule_reconcile.push_agent_mode = PushAgentModeKind::Public;
+        bad_rule_reconcile.push_agent_allowed_rules = vec!["bad rule!".to_owned()];
+        assert!(
+            reconcile(bad_rule_reconcile).await.is_err(),
+            "reconcile with invalid push rule MUST fail closed"
+        );
+        let mut bad_vapid_reconcile = private_net.clone();
+        bad_vapid_reconcile.push_agent_mode = PushAgentModeKind::Off;
+        bad_vapid_reconcile.push_agent_vapid_subject = "http://insecure.example.com".to_owned();
+        assert!(
+            reconcile(bad_vapid_reconcile).await.is_err(),
+            "reconcile with invalid VAPID subject MUST fail closed"
+        );
+        let still_priv_status = push
+            .agent_public_status()
+            .await
+            .expect("status after rejected reconciles");
+        assert_eq!(still_priv_status.mode, PushAgentModeKind::Private);
+        assert_eq!(
+            still_priv_status.allowed_rules,
+            vec!["ntfy.example.com/up*".to_owned()]
+        );
+
+        let issued = push
+            .issue_private_invite_uri("Phone".to_owned())
+            .await
+            .expect("issue push-invite:// URI");
+        assert!(issued.invite_uri.starts_with("push-invite://v1/"));
+        let parsed = space_os::runtime_services::host::parse_push_agent_uri(&issued.invite_uri)
+            .expect("issued invite must parse canonically");
+        assert!(parsed.has_token);
+
+        // Apply enabled+preview config and verify Rust-only preview key ring populates.
+        push.apply_client_preferences(PushClientRuntimeConfig {
+            enabled: true,
+            preview_enabled: true,
+            custom_agent_uri: Some(issued.invite_uri),
+            muted_domains: Default::default(),
+            include_personal_on_third_party: false,
+        })
+        .await
+        .expect("apply_client_preferences");
+        let ring = push
+            .collect_preview_ring_entries()
+            .await
+            .expect("collect_preview_ring_entries");
+        assert!(
+            !ring.is_empty(),
+            "preview ring should include Personal Space when using same-account Push Agent"
+        );
+
+        // Shut down cleanly.
+        (opened.shutdown)().await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }

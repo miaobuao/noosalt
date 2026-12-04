@@ -186,6 +186,7 @@ fn projector_and_preferences_wire_malleability_fuzz() {
             blind_custodian_whitelist_only: false,
             auto_blind_file_max_mb: 64,
             blind_dedicated_only: false,
+            ..space_os::runtime_services::NetworkPreferences::default()
         },
     };
     mutate_and_check_canonical(&prefs, &mut rng);

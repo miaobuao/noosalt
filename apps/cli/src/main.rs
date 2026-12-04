@@ -35,9 +35,11 @@ mod native {
     use std::process::ExitCode;
 
     use space_os::runtime_services::model::{
-        AccountNodeState, MAX_BLIND_CACHE_MB, MIN_OFFLINE_SYNC_CACHE_MB,
-        MIN_OFFLINE_SYNC_PER_MAILBOX_MB, MIN_PER_SOURCE_FILE_CACHE_MB, NetworkPreferencesPatch,
-        NodeIdentityState,
+        AccountNodeState, MAX_BLIND_CACHE_MB, MAX_PUSH_AGENT_ALLOWED_RULES,
+        MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT, MIN_OFFLINE_SYNC_CACHE_MB,
+        MIN_OFFLINE_SYNC_PER_MAILBOX_MB, MIN_PER_SOURCE_FILE_CACHE_MB,
+        MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT, NetworkPreferencesPatch, NodeIdentityState,
+        PushAgentModeKind,
     };
     use space_os::runtime_services::{accounts, host};
 
@@ -78,6 +80,12 @@ mod native {
         add_dedicated_blind: Vec<String>,
         create_blind_token: Vec<CreateBlindTokenSpec>,
         print_blind_uri: bool,
+        push_agent_mode: Option<PushAgentModeKind>,
+        push_agent_rules: Vec<String>,
+        push_agent_max_mailboxes: Option<u16>,
+        push_agent_vapid_subject: Option<String>,
+        push_agent_allow_private_lan: Option<bool>,
+        print_push_uri: bool,
         show_help: bool,
     }
 
@@ -154,6 +162,18 @@ OPTIONS:
   --create-blind-token <LABEL[:QUOTA_MB]>
                            Issue a whitelist Access Token and print its blind://v1/... URI on boot
   --print-blind-uri        Print this node's shareable same-account blind://v1/... URI on boot
+  --push-agent-mode <off|private|public>
+                           Blind Push Agent operating mode (default: off)
+  --push-agent-rule <RULE> Allow outbound Web Push / UnifiedPush target rule (repeatable, e.g. 'ntfy.example.com/up*')
+  --push-agent-max-mailboxes <N>
+                           Maximum watched mailboxes per push client (1..=512, default: 128)
+  --push-agent-vapid-subject <URI>
+                           VAPID operator contact URI (mailto:... or https://...)
+  --push-agent-allow-private-lan
+                           Permit private/LAN UnifiedPush endpoints (private mode only)
+  --no-push-agent-allow-private-lan
+                           Forbid private/LAN UnifiedPush endpoints
+  --print-push-uri         Print this node's token-free push-agent://v1/... URI and VAPID public key on boot
   -h, --help               Show this help message"
         ));
     }
@@ -233,6 +253,12 @@ OPTIONS:
         let mut add_dedicated_blind: Vec<String> = Vec::new();
         let mut create_blind_token: Vec<CreateBlindTokenSpec> = Vec::new();
         let mut print_blind_uri = false;
+        let mut push_agent_mode: Option<PushAgentModeKind> = None;
+        let mut push_agent_rules: Vec<String> = Vec::new();
+        let mut push_agent_max_mailboxes: Option<u16> = None;
+        let mut push_agent_vapid_subject: Option<String> = None;
+        let mut push_agent_allow_private_lan: Option<bool> = None;
+        let mut print_push_uri = false;
         let mut show_help = false;
 
         while let Some(arg) = iter.next() {
@@ -382,6 +408,66 @@ OPTIONS:
                     create_blind_token.push(parse_create_blind_token_spec(&val)?);
                 }
                 "--print-blind-uri" => print_blind_uri = true,
+                "--push-agent-mode" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--push-agent-mode requires one of: off, private, public".to_owned()
+                    })?;
+                    let parsed = PushAgentModeKind::parse(&val).ok_or_else(|| {
+                        format!(
+                            "invalid --push-agent-mode '{val}' (expected off, private, or public)"
+                        )
+                    })?;
+                    push_agent_mode = Some(parsed);
+                }
+                "--push-agent-rule" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--push-agent-rule requires a target rule".to_owned())?;
+                    let canonical = host::validate_push_agent_rule_str(&val)
+                        .map_err(|e| format!("invalid --push-agent-rule '{val}': {}", e.message))?;
+                    if !push_agent_rules
+                        .iter()
+                        .any(|existing| existing == &canonical)
+                    {
+                        if push_agent_rules.len() >= MAX_PUSH_AGENT_ALLOWED_RULES {
+                            return Err(format!(
+                                "too many --push-agent-rule entries (max {MAX_PUSH_AGENT_ALLOWED_RULES})"
+                            ));
+                        }
+                        push_agent_rules.push(canonical);
+                    }
+                }
+                "--push-agent-max-mailboxes" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--push-agent-max-mailboxes requires an integer between 1 and 512"
+                            .to_owned()
+                    })?;
+                    let parsed = val
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid --push-agent-max-mailboxes value '{val}'"))?;
+                    if !(MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT
+                        ..=MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT)
+                        .contains(&parsed)
+                    {
+                        return Err(format!(
+                            "--push-agent-max-mailboxes must be between {MIN_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT} and {MAX_PUSH_AGENT_MAX_MAILBOXES_PER_CLIENT}"
+                        ));
+                    }
+                    push_agent_max_mailboxes = Some(parsed);
+                }
+                "--push-agent-vapid-subject" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--push-agent-vapid-subject requires a mailto:... or https://... URI"
+                            .to_owned()
+                    })?;
+                    let canonical = host::validate_push_vapid_subject(&val).map_err(|e| {
+                        format!("invalid --push-agent-vapid-subject '{val}': {}", e.message)
+                    })?;
+                    push_agent_vapid_subject = Some(canonical);
+                }
+                "--push-agent-allow-private-lan" => push_agent_allow_private_lan = Some(true),
+                "--no-push-agent-allow-private-lan" => push_agent_allow_private_lan = Some(false),
+                "--print-push-uri" => print_push_uri = true,
                 other => return Err(format!("unknown argument '{other}'")),
             }
         }
@@ -391,6 +477,17 @@ OPTIONS:
         }
         if use_os_keychain && key_file.is_some() {
             return Err("cannot specify both --key-file and --use-os-keychain".to_owned());
+        }
+        if push_agent_allow_private_lan == Some(true)
+            && matches!(
+                push_agent_mode,
+                Some(PushAgentModeKind::Public) | Some(PushAgentModeKind::Off)
+            )
+        {
+            return Err(
+                "--push-agent-allow-private-lan is only permitted with --push-agent-mode private"
+                    .to_owned(),
+            );
         }
 
         Ok(CliArgs {
@@ -418,6 +515,12 @@ OPTIONS:
             add_dedicated_blind,
             create_blind_token,
             print_blind_uri,
+            push_agent_mode,
+            push_agent_rules,
+            push_agent_max_mailboxes,
+            push_agent_vapid_subject,
+            push_agent_allow_private_lan,
+            print_push_uri,
             show_help,
         })
     }
@@ -522,51 +625,87 @@ OPTIONS:
         }
     }
 
-    async fn run_async(args: CliArgs) -> Result<(), String> {
-        std::fs::create_dir_all(&args.data_dir)
-            .map_err(|e| format!("create data directory '{}': {e}", args.data_dir.display()))?;
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))]
+    fn apply_push_agent_cli_overrides(args: &CliArgs, patch: &mut NetworkPreferencesPatch) {
+        patch.push_agent_mode = args.push_agent_mode;
+        if !args.push_agent_rules.is_empty() {
+            patch.push_agent_allowed_rules = Some(args.push_agent_rules.clone());
+        }
+        patch.push_agent_max_mailboxes_per_client = args.push_agent_max_mailboxes;
+        patch.push_agent_vapid_subject = args.push_agent_vapid_subject.clone();
+        patch.push_agent_allow_private_lan_targets = args.push_agent_allow_private_lan;
+    }
 
-        let data_dir_str = args.data_dir.to_string_lossy().into_owned();
-        let key_file_str = if args.use_os_keychain {
-            None
-        } else {
-            let kf = args
-                .key_file
-                .clone()
-                .unwrap_or_else(|| args.data_dir.join("master.key"));
-            Some(kf.to_string_lossy().into_owned())
-        };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn apply_push_agent_cli_overrides(_args: &CliArgs, _patch: &mut NetworkPreferencesPatch) {}
 
-        node_bootstrap::ensure_platform_driver_registered();
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))]
+    async fn print_push_agent_uri(active_node_id: u64) -> Result<(), String> {
+        let push_status = host::push_agent_public_status(active_node_id)
+            .await
+            .map_err(|e| format!("read push agent status ({:?}): {}", e.code, e.message))?;
+        if !push_status.platform_supported {
+            return Err("Push Agent hosting is not supported on this platform".to_owned());
+        }
+        if push_status.mode == PushAgentModeKind::Off {
+            return Err(
+                "Push Agent is disabled (mode=off); pass --push-agent-mode private or --push-agent-mode public before using --print-push-uri"
+                    .to_owned(),
+            );
+        }
+        let uri = push_status.public_uri.ok_or_else(|| {
+            "Push Agent public URI is not available yet (ensure node identity is unlocked and reachable)".to_owned()
+        })?;
+        let vapid_hex = push_status.vapid_public_key_hex.ok_or_else(|| {
+            "Push Agent VAPID public key is not available yet (ensure node identity is unlocked)"
+                .to_owned()
+        })?;
+        write_stdout(&format!(
+            "Push Agent Public URI (token-free, mode={}): {uri}",
+            push_status.mode.as_str()
+        ));
+        write_stdout(&format!("Push Agent VAPID Public Key (hex): {vapid_hex}"));
+        Ok(())
+    }
 
-        // Apply any CLI blind custodian network overrides BEFORE opening account nodes so
-        // whitelist-only, dedicated-only, and volunteering flags take effect on tick zero.
-        let network_overrides = NetworkPreferencesPatch {
-            assist_offline_sync: args.assist_offline_sync,
-            offline_sync_cache_mb: args.offline_sync_cache_mb,
-            offline_sync_per_mailbox_mb: args.offline_sync_per_mailbox_mb,
-            blind_file_cache_mb: args.blind_file_cache_mb,
-            per_source_file_cache_mb: args.per_source_file_cache_mb,
-            blind_custodian_whitelist_only: args.blind_custodian_whitelist_only,
-            auto_blind_file_max_mb: args.auto_blind_file_max_mb,
-            blind_dedicated_only: args.blind_dedicated_only,
-            ..NetworkPreferencesPatch::default()
-        };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    async fn print_push_agent_uri(_active_node_id: u64) -> Result<(), String> {
+        Err("Push Agent hosting is not supported on mobile platforms".to_owned())
+    }
 
-        // Boot the workspace immediately so syncing stays alive 24/7 even with zero browsers open.
-        let workspace = accounts::open_accounts_workspace_with_network_overrides(
-            data_dir_str.clone(),
-            key_file_str.clone(),
-            args.bind_addr.clone(),
-            args.no_relay,
-            network_overrides,
-        )
-        .await
-        .map_err(|e| format!("open workspace ({:?}): {}", e.code, e.message))?;
+    fn validate_effective_push_agent_flags(
+        args: &CliArgs,
+        effective_mode: PushAgentModeKind,
+    ) -> Result<(), String> {
+        if args.push_agent_allow_private_lan == Some(true)
+            && effective_mode != PushAgentModeKind::Private
+        {
+            return Err(format!(
+                "--push-agent-allow-private-lan requires effective Push Agent mode 'private' (current mode is '{}'); pass --push-agent-mode private",
+                effective_mode.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    async fn execute_cli_startup_actions(
+        args: &CliArgs,
+        workspace: &space_os::runtime_services::model::AccountsWorkspace,
+    ) -> Result<(), String> {
+        validate_effective_push_agent_flags(args, workspace.preferences.network.push_agent_mode)?;
 
         if !args.add_dedicated_blind.is_empty()
             || !args.create_blind_token.is_empty()
             || args.print_blind_uri
+            || args.print_push_uri
         {
             let active_node_id = workspace
                 .accounts
@@ -577,11 +716,13 @@ OPTIONS:
                     AccountNodeState::Closed | AccountNodeState::Failed { .. } => None,
                 })
                 .ok_or_else(|| {
-                    "active account node is not open; cannot execute blind custodian CLI actions"
-                        .to_owned()
+                    "active account node is not open; cannot execute CLI node actions".to_owned()
                 })?;
 
-            if !args.add_dedicated_blind.is_empty() || !args.create_blind_token.is_empty() {
+            if !args.add_dedicated_blind.is_empty()
+                || !args.create_blind_token.is_empty()
+                || args.print_push_uri
+            {
                 let status = host::node_status(active_node_id)
                     .await
                     .map_err(|e| format!("read node status ({:?}): {}", e.code, e.message))?;
@@ -594,7 +735,7 @@ OPTIONS:
                     }
                     NodeIdentityState::Uninitialized => {
                         return Err(
-                            "active node identity is not initialized yet; initialize or recover an account first before using --add-dedicated-blind or --create-blind-token"
+                            "active node identity is not initialized yet; initialize or recover an account first before using --add-dedicated-blind, --create-blind-token, or --print-push-uri"
                                 .to_owned(),
                         );
                     }
@@ -652,77 +793,134 @@ OPTIONS:
                     blind_status.self_connection_uri
                 ));
             }
+
+            if args.print_push_uri {
+                print_push_agent_uri(active_node_id).await?;
+            }
         }
+        Ok(())
+    }
 
-        write_stdout(&format!(
-            "Workspace ready: {} ({} account slot(s))",
-            workspace.root_dir,
-            workspace.accounts.len()
-        ));
+    async fn run_async(args: CliArgs) -> Result<(), String> {
+        std::fs::create_dir_all(&args.data_dir)
+            .map_err(|e| format!("create data directory '{}': {e}", args.data_dir.display()))?;
 
-        let server_handle = if args.no_web {
-            write_stdout("HTTP console disabled (--no-web); background sync running.");
+        let data_dir_str = args.data_dir.to_string_lossy().into_owned();
+        let key_file_str = if args.use_os_keychain {
             None
         } else {
-            let listen_addr = resolve_listen_addr(&args);
-            let (secret, generated) = resolve_secret(&args)?;
-            let web_dir = detect_web_dir(args.web_dir.clone());
-            let handle = start_server(ServerConfig {
-                listen_addr,
-                data_dir: data_dir_str.clone(),
-                key_file: key_file_str.clone(),
-                bind_addr: args.bind_addr.clone(),
-                no_relay: args.no_relay,
-                trust_proxy: args.trust_proxy,
-                web_dir: web_dir.clone(),
-                secret: secret.clone(),
-            })
-            .await?;
-
-            let bound = handle.local_addr();
-            if bound.ip().is_unspecified() {
-                write_stdout(&format!(
-                    "Web console listening on LAN: http://0.0.0.0:{} (local: http://127.0.0.1:{})",
-                    bound.port(),
-                    bound.port()
-                ));
-                write_stderr(
-                    "Notice: --lan exposes HTTP on your local network. Use only on a trusted LAN or behind a TLS reverse proxy / VPN.",
-                );
-            } else {
-                write_stdout(&format!("Web console listening on: http://{bound}"));
-            }
-            if let Some(dir) = web_dir {
-                write_stdout(&format!("Serving Web UI override from: {}", dir.display()));
-            } else if has_embedded_web_assets() {
-                write_stdout("Serving embedded single-binary Web UI bundle.");
-            } else {
-                write_stderr(
-                    "Warning: no embedded or local apps/host/dist found; run `mise run build-web` or pass --web-dir <PATH>.",
-                );
-            }
-            if generated {
-                write_stdout(&format!("Session access secret (generated): {secret}"));
-            } else {
-                write_stdout("Session access secret: configured via CLI flag/file.");
-            }
-            Some(handle)
+            let kf = args
+                .key_file
+                .clone()
+                .unwrap_or_else(|| args.data_dir.join("master.key"));
+            Some(kf.to_string_lossy().into_owned())
         };
 
-        write_stdout("CLI host running (press Ctrl+C to stop)...");
-        wait_for_shutdown_signal().await;
-        write_stdout("Shutting down CLI host...");
+        node_bootstrap::ensure_platform_driver_registered();
 
-        if let Some(handle) = server_handle {
-            handle.shutdown().await;
+        // Apply any CLI blind custodian & Push Agent network overrides BEFORE opening account
+        // nodes so whitelist-only, dedicated-only, volunteering, and Push Agent policy flags take
+        // effect on tick zero.
+        let mut network_overrides = NetworkPreferencesPatch {
+            assist_offline_sync: args.assist_offline_sync,
+            offline_sync_cache_mb: args.offline_sync_cache_mb,
+            offline_sync_per_mailbox_mb: args.offline_sync_per_mailbox_mb,
+            blind_file_cache_mb: args.blind_file_cache_mb,
+            per_source_file_cache_mb: args.per_source_file_cache_mb,
+            blind_custodian_whitelist_only: args.blind_custodian_whitelist_only,
+            auto_blind_file_max_mb: args.auto_blind_file_max_mb,
+            blind_dedicated_only: args.blind_dedicated_only,
+            ..NetworkPreferencesPatch::default()
+        };
+        apply_push_agent_cli_overrides(&args, &mut network_overrides);
+
+        // Boot the workspace immediately so syncing stays alive 24/7 even with zero browsers open.
+        let workspace = accounts::open_accounts_workspace_with_network_overrides(
+            data_dir_str.clone(),
+            key_file_str.clone(),
+            args.bind_addr.clone(),
+            args.no_relay,
+            network_overrides,
+        )
+        .await
+        .map_err(|e| format!("open workspace ({:?}): {}", e.code, e.message))?;
+
+        let run_result: Result<(), String> = async {
+            execute_cli_startup_actions(&args, &workspace).await?;
+
+            write_stdout(&format!(
+                "Workspace ready: {} ({} account slot(s))",
+                workspace.root_dir,
+                workspace.accounts.len()
+            ));
+
+            let server_handle = if args.no_web {
+                write_stdout("HTTP console disabled (--no-web); background sync running.");
+                None
+            } else {
+                let listen_addr = resolve_listen_addr(&args);
+                let (secret, generated) = resolve_secret(&args)?;
+                let web_dir = detect_web_dir(args.web_dir.clone());
+                let handle = start_server(ServerConfig {
+                    listen_addr,
+                    data_dir: data_dir_str.clone(),
+                    key_file: key_file_str.clone(),
+                    bind_addr: args.bind_addr.clone(),
+                    no_relay: args.no_relay,
+                    trust_proxy: args.trust_proxy,
+                    web_dir: web_dir.clone(),
+                    secret: secret.clone(),
+                })
+                .await?;
+
+                let bound = handle.local_addr();
+                if bound.ip().is_unspecified() {
+                    write_stdout(&format!(
+                        "Web console listening on LAN: http://0.0.0.0:{} (local: http://127.0.0.1:{})",
+                        bound.port(),
+                        bound.port()
+                    ));
+                    write_stderr(
+                        "Notice: --lan exposes HTTP on your local network. Use only on a trusted LAN or behind a TLS reverse proxy / VPN.",
+                    );
+                } else {
+                    write_stdout(&format!("Web console listening on: http://{bound}"));
+                }
+                if let Some(dir) = web_dir {
+                    write_stdout(&format!("Serving Web UI override from: {}", dir.display()));
+                } else if has_embedded_web_assets() {
+                    write_stdout("Serving embedded single-binary Web UI bundle.");
+                } else {
+                    write_stderr(
+                        "Warning: no embedded or local apps/host/dist found; run `mise run build-web` or pass --web-dir <PATH>.",
+                    );
+                }
+                if generated {
+                    write_stdout(&format!("Session access secret (generated): {secret}"));
+                } else {
+                    write_stdout("Session access secret: configured via CLI flag/file.");
+                }
+                Some(handle)
+            };
+
+            write_stdout("CLI host running (press Ctrl+C to stop)...");
+            wait_for_shutdown_signal().await;
+            write_stdout("Shutting down CLI host...");
+
+            if let Some(handle) = server_handle {
+                handle.shutdown().await;
+            }
+            Ok(())
         }
+        .await;
+
         if let Err(err) = accounts::close_accounts_workspace(data_dir_str).await {
             write_stderr(&format!(
                 "Warning: close workspace ({:?}): {}",
                 err.code, err.message
             ));
         }
-        Ok(())
+        run_result
     }
 
     async fn wait_for_shutdown_signal() {
@@ -928,6 +1126,126 @@ OPTIONS:
             ])
             .expect("valid repeatable --add-dedicated-blind");
             assert_eq!(parsed.add_dedicated_blind, vec![uri_a, uri_b]);
+        }
+
+        #[test]
+        fn parses_push_agent_flags_and_enforces_invariants() {
+            let parsed = parse_cli_args(vec![
+                "--push-agent-mode".to_owned(),
+                "private".to_owned(),
+                "--push-agent-rule".to_owned(),
+                "ntfy.example.com/up*".to_owned(),
+                "--push-agent-rule".to_owned(),
+                "*.push.services.mozilla.com".to_owned(),
+                "--push-agent-rule".to_owned(),
+                "ntfy.example.com/up*".to_owned(),
+                "--push-agent-max-mailboxes".to_owned(),
+                "256".to_owned(),
+                "--push-agent-vapid-subject".to_owned(),
+                "mailto:ops@example.com".to_owned(),
+                "--push-agent-allow-private-lan".to_owned(),
+                "--print-push-uri".to_owned(),
+            ])
+            .expect("valid private push agent flags");
+            assert_eq!(parsed.push_agent_mode, Some(PushAgentModeKind::Private));
+            assert_eq!(
+                parsed.push_agent_rules,
+                vec![
+                    "ntfy.example.com/up*".to_owned(),
+                    "*.push.services.mozilla.com".to_owned(),
+                ]
+            );
+            assert_eq!(parsed.push_agent_max_mailboxes, Some(256));
+            assert_eq!(
+                parsed.push_agent_vapid_subject.as_deref(),
+                Some("mailto:ops@example.com")
+            );
+            assert_eq!(parsed.push_agent_allow_private_lan, Some(true));
+            assert!(parsed.print_push_uri);
+
+            let public_parsed = parse_cli_args(vec![
+                "--push-agent-mode".to_owned(),
+                "public".to_owned(),
+                "--push-agent-vapid-subject".to_owned(),
+                "https://push.example.org/contact".to_owned(),
+            ])
+            .expect("valid public push agent flags");
+            assert_eq!(
+                public_parsed.push_agent_mode,
+                Some(PushAgentModeKind::Public)
+            );
+            assert_eq!(public_parsed.push_agent_allow_private_lan, None);
+
+            // Private LAN targets are forbidden in public and off modes.
+            assert!(
+                parse_cli_args(vec![
+                    "--push-agent-mode".to_owned(),
+                    "public".to_owned(),
+                    "--push-agent-allow-private-lan".to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--push-agent-mode".to_owned(),
+                    "off".to_owned(),
+                    "--push-agent-allow-private-lan".to_owned(),
+                ])
+                .is_err()
+            );
+
+            // Invalid mode, rules, mailbox bounds, and VAPID subject are rejected.
+            assert!(
+                parse_cli_args(vec!["--push-agent-mode".to_owned(), "hybrid".to_owned()]).is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--push-agent-max-mailboxes".to_owned(),
+                    "0".to_owned()
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--push-agent-max-mailboxes".to_owned(),
+                    "513".to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--push-agent-vapid-subject".to_owned(),
+                    "http://insecure.example.com".to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--push-agent-rule".to_owned(),
+                    "not a valid rule!".to_owned(),
+                ])
+                .is_err()
+            );
+
+            // Effective-mode guard rejects --push-agent-allow-private-lan whenever persisted/effective
+            // mode is not Private (e.g. omitted --push-agent-mode on an Off or Public workspace).
+            let lan_only = parse_cli_args(vec!["--push-agent-allow-private-lan".to_owned()])
+                .expect(
+                    "standalone --push-agent-allow-private-lan parses for effective-mode check",
+                );
+            assert!(
+                validate_effective_push_agent_flags(&lan_only, PushAgentModeKind::Off).is_err()
+            );
+            assert!(
+                validate_effective_push_agent_flags(&lan_only, PushAgentModeKind::Public).is_err()
+            );
+            assert!(
+                validate_effective_push_agent_flags(&lan_only, PushAgentModeKind::Private).is_ok()
+            );
+            assert!(
+                validate_effective_push_agent_flags(&public_parsed, PushAgentModeKind::Public)
+                    .is_ok()
+            );
         }
     }
 }

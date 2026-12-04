@@ -5,6 +5,7 @@ use peer_fabric::FabricDataPlane;
 use serde_json::{Map, Value};
 
 use super::domains_builtin::handle_domains_call;
+use super::notifications_builtin::handle_notifications_hint_call;
 use super::pubsub_builtin::handle_pubsub_call;
 use super::stream_builtin::handle_stream_call;
 use super::wire::{
@@ -818,6 +819,16 @@ pub async fn srv_call_with_handles(
                         &method,
                         &params_json,
                         binary_payload,
+                    )
+                    .await
+                }
+                ServiceKind::NotificationsHint => {
+                    handle_notifications_hint_call(
+                        fabric.as_ref(),
+                        &pm,
+                        &conn,
+                        &method,
+                        &params_json,
                     )
                     .await
                 }

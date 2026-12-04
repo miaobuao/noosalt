@@ -18,6 +18,7 @@ export * from "./crdtBundle.ts";
 export * from "./hostAssets.ts";
 export * from "./avatarLoader.ts";
 export * from "./memberProfiles.ts";
+export * from "./notifications.ts";
 export * from "./spaceMeta.ts";
 export {
   SPACEKERNEL_FRAME_MIME,
@@ -76,6 +77,8 @@ export const CAP_SRV_DOMAINS_GOVERNANCE =
   "srv:connect:kernel.domains.governance@1" as const;
 export const CAP_SRV_PUBSUB = "srv:connect:kernel.pubsub@1" as const;
 export const CAP_SRV_STREAM = "srv:connect:kernel.stream@1" as const;
+export const CAP_SRV_NOTIFICATIONS_HINT =
+  "srv:connect:kernel.notifications.hint@1" as const;
 export const CAP_SRV_PORTAL_OPEN = "srv:connect:kernel.portal.open@1" as const;
 export const CAP_SRV_PORTAL_PICK = "srv:connect:kernel.portal.pick@1" as const;
 export const CAP_SRV_PORTAL_SECURITY_SPACE =

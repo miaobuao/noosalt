@@ -197,6 +197,10 @@ export function describeCapability(
       "Create and manage Space sub-channels",
       "创建与管理空间下的子频道",
     ],
+    "srv:connect:kernel.notifications.hint@1": [
+      "Send encrypted push notification alerts for active spaces",
+      "向已授权空间成员发送端到端加密消息提醒",
+    ],
     "srv:connect:kernel.portal.security.space@1": [
       "Trigger Space creation, join, or removal dialogs",
       "触发创建、加入或移除空间操作",
