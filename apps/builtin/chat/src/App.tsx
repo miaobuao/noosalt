@@ -60,6 +60,7 @@ import {
   applyMentionSelection,
   buildMessageReplyRef,
   computeConversationActivitySummary,
+  conversationDomainHex,
   detectActiveMentionQuery,
   extractMentionedUserHexes,
   filterConversationsByQuery,
@@ -143,8 +144,10 @@ import {
   MAX_PENDING_ATTACHMENTS,
   NO_DRAFT_ATTACHMENT,
   commitOutgoingSendIntent,
+  conversationDraftKey,
   deleteComposerDraft,
   deleteFailedDraft,
+  failedDraftMatchesConversation,
   hasDraftContent,
   loadAllPersistedDrafts,
   normalizeDraftAttachments,
@@ -526,9 +529,9 @@ export function App() {
     return conversations().find((c) => c.conversationId === id) || null;
   });
   const activeDraft = createMemo<ConversationDraft>(() => {
-    const id = activeId();
-    if (!id) return EMPTY_CONVERSATION_DRAFT;
-    return draftsByConv()[id] ?? EMPTY_CONVERSATION_DRAFT;
+    const conv = activeConv();
+    if (!conv) return EMPTY_CONVERSATION_DRAFT;
+    return draftsByConv()[conversationDraftKey(conv)] ?? EMPTY_CONVERSATION_DRAFT;
   });
   const activeEditing = createMemo(() => {
     const e = editingState();
@@ -771,12 +774,13 @@ export function App() {
     return `${activeSpaceHex().trim().toLowerCase()}:${conv.conversationId}`;
   });
   const activeFailedDrafts = createMemo(() => {
-    const id = activeId();
-    if (!id) return [];
+    const conv = activeConv();
+    if (!conv) return [];
     const inflight = inFlightMessageIds();
     return failedDrafts().filter(
       (d) =>
-        d.conversationId === id && !inflight.includes(d.clientMessageId),
+        failedDraftMatchesConversation(d, conv) &&
+        !inflight.includes(d.clientMessageId),
     );
   });
   const activeTypingUsers = createMemo(() => {
@@ -813,11 +817,11 @@ export function App() {
     return Math.max(0, Math.min(len - 1, raw));
   });
 
-  function conversationHasDraft(conversationId: string): boolean {
-    if (hasDraftContent(draftsByConv()[conversationId])) {
+  function conversationHasDraft(conv: ConversationSummary): boolean {
+    if (hasDraftContent(draftsByConv()[conversationDraftKey(conv)])) {
       return true;
     }
-    return failedDrafts().some((d) => d.conversationId === conversationId);
+    return failedDrafts().some((d) => failedDraftMatchesConversation(d, conv));
   }
 
   function enqueueFsOp(key: string, op: () => Promise<void>): Promise<void> {
@@ -1103,7 +1107,7 @@ export function App() {
     if (committedOwnIds.size > 0) {
       const staleIntents = failedDrafts().filter(
         (d) =>
-          d.conversationId === conversationId &&
+          failedDraftMatchesConversation(d, conv) &&
           committedOwnIds.has(d.clientMessageId),
       );
       if (staleIntents.length > 0) {
@@ -1530,7 +1534,7 @@ export function App() {
       return;
     }
     setConversationDraft(
-      conv.conversationId,
+      conversationDraftKey(conv),
       (prev) => ({ ...prev, text: nextValue }),
       nextValue.length === 0,
     );
@@ -1557,10 +1561,11 @@ export function App() {
       match,
       candidate.insertLabel,
     );
-    let set = explicitMentionHexesByConv.get(conv.conversationId);
+    const mentionKey = conversationDraftKey(conv);
+    let set = explicitMentionHexesByConv.get(mentionKey);
     if (!set) {
       set = new Set<string>();
-      explicitMentionHexesByConv.set(conv.conversationId, set);
+      explicitMentionHexesByConv.set(mentionKey, set);
     }
     set.add(candidate.userHex);
     handleComposerInput(nextText, nextCursor);
@@ -1579,7 +1584,7 @@ export function App() {
     setEditingState(null);
     const ref = buildMessageReplyRef(msg, previewTextLabels());
     setConversationDraft(
-      conv.conversationId,
+      conversationDraftKey(conv),
       (prev) => ({ ...prev, replyTo: ref }),
       true,
     );
@@ -1590,7 +1595,7 @@ export function App() {
     const conv = activeConv();
     if (!conv) return;
     setConversationDraft(
-      conv.conversationId,
+      conversationDraftKey(conv),
       (prev) => ({ ...prev, replyTo: null }),
       true,
     );
@@ -1717,10 +1722,11 @@ export function App() {
       if (editingState()?.message.messageId === targetId) {
         setEditingState(null);
       }
-      const curDraft = draftsByConv()[convId];
+      const draftKey = conversationDraftKey(pending.conv);
+      const curDraft = draftsByConv()[draftKey];
       if (curDraft?.replyTo?.messageId === targetId) {
         setConversationDraft(
-          convId,
+          draftKey,
           (prev) => ({ ...prev, replyTo: null }),
           true,
         );
@@ -1785,9 +1791,10 @@ export function App() {
   }
 
   async function selectConversation(convId: string) {
+    const prevConv = activeConv();
     const prevId = activeId();
     if (prevId && prevId !== convId) {
-      flushComposerDraft(prevId);
+      flushComposerDraft(prevConv ? conversationDraftKey(prevConv) : null);
       cancelVoiceRecording();
       setEditingState(null);
     }
@@ -2034,7 +2041,7 @@ export function App() {
     )
       .then((loaded) => {
         if (disposed) return;
-        appendPendingAttachmentFiles(conv.conversationId, loaded);
+        appendPendingAttachmentFiles(conversationDraftKey(conv), loaded);
       })
       .catch(() => {});
   }
@@ -2082,7 +2089,7 @@ export function App() {
     )
       .then((loaded) => {
         if (disposed) return;
-        appendPendingAttachmentFiles(conv.conversationId, loaded);
+        appendPendingAttachmentFiles(conversationDraftKey(conv), loaded);
       })
       .catch(() => {});
   }
@@ -2105,7 +2112,7 @@ export function App() {
         loaded.push({ name: item.displayName, bytes });
       }
       if (loaded.length > 0) {
-        appendPendingAttachmentFiles(conv.conversationId, loaded);
+        appendPendingAttachmentFiles(conversationDraftKey(conv), loaded);
       }
     } catch (err) {
       setErrorMsg(errText(err, dict().actionFailed));
@@ -2116,7 +2123,7 @@ export function App() {
     const conv = activeConv();
     if (!conv) return;
     setConversationDraft(
-      conv.conversationId,
+      conversationDraftKey(conv),
       (prev) => {
         const list = normalizeDraftAttachments(prev);
         const next = list.filter((_, i) => i !== index);
@@ -2410,7 +2417,7 @@ export function App() {
         { signal: sendAbort.signal },
       );
       if (disposed) return;
-      explicitMentionHexesByConv.delete(conv.conversationId);
+      explicitMentionHexesByConv.delete(conversationDraftKey(conv));
       setFailedDrafts((prev) =>
         prev.filter((d) => d.clientMessageId !== clientMessageId),
       );
@@ -2444,7 +2451,7 @@ export function App() {
           file,
         }));
         setConversationDraft(
-          conv.conversationId,
+          conversationDraftKey(conv),
           () => ({
             text: body,
             attachment: draftAtts[0] ?? NO_DRAFT_ATTACHMENT,
@@ -2464,6 +2471,7 @@ export function App() {
         file,
       }));
       const failedRecord: FailedOutgoingDraft = {
+        domainHex: conversationDomainHex(conv),
         conversationId: conv.conversationId,
         clientMessageId,
         body,
@@ -2499,7 +2507,8 @@ export function App() {
       await submitEditMessage();
       return;
     }
-    const draft = draftsByConv()[conv.conversationId] ?? EMPTY_CONVERSATION_DRAFT;
+    const draftKey = conversationDraftKey(conv);
+    const draft = draftsByConv()[draftKey] ?? EMPTY_CONVERSATION_DRAFT;
     const allAtts = normalizeDraftAttachments(draft);
     const firstCorrupt = allAtts.find(
       (a): a is Extract<DraftAttachment, { kind: "corrupt" }> =>
@@ -2519,19 +2528,20 @@ export function App() {
     if (!body && readyFiles.length === 0) return;
 
     const clientMessageId = generateClientMessageId();
-    const existingTimer = draftDebounceTimers.get(conv.conversationId);
+    const existingTimer = draftDebounceTimers.get(draftKey);
     if (existingTimer) {
       clearTimeout(existingTimer);
-      draftDebounceTimers.delete(conv.conversationId);
+      draftDebounceTimers.delete(draftKey);
     }
     const replyTo = draft.replyTo ?? null;
-    const explicitSet = explicitMentionHexesByConv.get(conv.conversationId);
+    const explicitSet = explicitMentionHexesByConv.get(draftKey);
     const mentions = extractMentionedUserHexes(
       body,
       members(),
       explicitSet ? Array.from(explicitSet) : undefined,
     );
     const outgoingIntent: FailedOutgoingDraft = {
+      domainHex: conversationDomainHex(conv),
       conversationId: conv.conversationId,
       clientMessageId,
       body,
@@ -2547,10 +2557,10 @@ export function App() {
     setInFlightMessageIds((prev) =>
       prev.includes(clientMessageId) ? prev : [...prev, clientMessageId],
     );
-    locallyTouchedDrafts.add(conv.conversationId);
+    locallyTouchedDrafts.add(draftKey);
     locallyTouchedFailedIds.add(clientMessageId);
     try {
-      await enqueueFsOp(`c:${conv.conversationId}`, () =>
+      await enqueueFsOp(`c:${draftKey}`, () =>
         enqueueFsOp(`f:${clientMessageId}`, () =>
           commitOutgoingSendIntent(spacekernel.fs, outgoingIntent),
         ),
@@ -2565,9 +2575,9 @@ export function App() {
     }
 
     setDraftsByConv((prev) => {
-      if (!(conv.conversationId in prev)) return prev;
+      if (!(draftKey in prev)) return prev;
       const copy = { ...prev };
-      delete copy[conv.conversationId];
+      delete copy[draftKey];
       return copy;
     });
     await executeSend(conv, clientMessageId, body, readyFiles, {
@@ -2587,8 +2597,8 @@ export function App() {
       setErrorMsg(dict().draftAttachmentCorrupt(firstCorrupt.name));
       return;
     }
-    const conv = conversations().find(
-      (c) => c.conversationId === draft.conversationId,
+    const conv = conversations().find((c) =>
+      failedDraftMatchesConversation(draft, c),
     );
     if (!conv || sending()) return;
     const readyFiles = allAtts
@@ -2923,6 +2933,7 @@ export function App() {
 
   function switchChatSpace(spaceHex: string) {
     if (spaceHex.toLowerCase() === activeSpaceHex().toLowerCase()) return;
+    flushAllPendingComposerDrafts();
     cancelVoiceRecording();
     cancelActiveUpload();
     setOpenPickerMsgId(null);
@@ -3075,7 +3086,7 @@ export function App() {
                     const act = () => activityByConv()[conv.conversationId];
                     const hasDraft = () =>
                       activeId() !== conv.conversationId &&
-                      conversationHasDraft(conv.conversationId);
+                      conversationHasDraft(conv);
                     const unread = () =>
                       activeId() === conv.conversationId
                         ? 0
@@ -3172,7 +3183,7 @@ export function App() {
                     const act = () => activityByConv()[conv.conversationId];
                     const hasDraft = () =>
                       activeId() !== conv.conversationId &&
-                      conversationHasDraft(conv.conversationId);
+                      conversationHasDraft(conv);
                     const unread = () =>
                       activeId() === conv.conversationId
                         ? 0
@@ -3292,7 +3303,7 @@ export function App() {
                     const act = () => activityByConv()[conv.conversationId];
                     const hasDraft = () =>
                       activeId() !== conv.conversationId &&
-                      conversationHasDraft(conv.conversationId);
+                      conversationHasDraft(conv);
                     const unread = () =>
                       activeId() === conv.conversationId
                         ? 0
@@ -3454,7 +3465,13 @@ export function App() {
                   >
                     <SearchIcon size={15} />
                   </button>
-                  <Show when={conv().kind === "Dm" && otherMembers().length > 1}>
+                  <Show
+                    when={
+                      conv().kind === "Dm" &&
+                      canManageActiveSpace() &&
+                      otherMembers().length > 1
+                    }
+                  >
                     <button
                       type="button"
                       class="ns-btn ns-btn-tonal"

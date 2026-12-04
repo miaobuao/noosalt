@@ -86,8 +86,10 @@ import {
   DRAFTS_DIR,
   MAX_PENDING_ATTACHMENTS,
   commitOutgoingSendIntent,
+  conversationDraftKey,
   deleteComposerDraft,
   deleteFailedDraft,
+  failedDraftMatchesConversation,
   hasDraftContent,
   loadAllPersistedDrafts,
   normalizeDraftAttachments,
@@ -2757,4 +2759,39 @@ test("multi-attachment draftStore queue and streamUploadAttachment progress + Ab
     (err) => err && err.code === "Cancelled",
   );
   assert.equal(abortedSessions, 1);
+});
+
+test("draftStore isolates composer drafts and failed outgoing drafts across Spaces sharing channel:general", async () => {
+  const fs = createMemoryChatFs();
+  const spaceA = { parentSpaceHex: "aaaa1111bbbb2222", conversationId: "channel:general" };
+  const spaceB = { parentSpaceHex: "cccc3333dddd4444", conversationId: "channel:general" };
+  const keyA = conversationDraftKey(spaceA);
+  const keyB = conversationDraftKey(spaceB);
+  assert.notEqual(keyA, keyB);
+
+  await saveComposerDraft(fs, keyA, {
+    text: "confidential space A draft",
+    attachment: { kind: "ready", file: { name: "secret.txt", bytes: new Uint8Array([1, 2, 3]) } },
+  });
+  await saveComposerDraft(fs, keyB, {
+    text: "public space B draft",
+    attachment: { kind: "none" },
+  });
+
+  await commitOutgoingSendIntent(fs, {
+    domainHex: spaceA.parentSpaceHex,
+    conversationId: spaceA.conversationId,
+    clientMessageId: "m_space_a_failed",
+    body: "failed in space A",
+    attachment: { kind: "none" },
+    errorMessage: "offline",
+  });
+
+  const reloaded = await loadAllPersistedDrafts(fs);
+  assert.equal(reloaded.composerByConv[keyA], undefined);
+  assert.equal(reloaded.composerByConv[keyB]?.text, "public space B draft");
+  assert.equal(reloaded.failedDrafts.length, 1);
+  assert.equal(reloaded.failedDrafts[0]?.domainHex, spaceA.parentSpaceHex);
+  assert.equal(failedDraftMatchesConversation(reloaded.failedDrafts[0], spaceA), true);
+  assert.equal(failedDraftMatchesConversation(reloaded.failedDrafts[0], spaceB), false);
 });
