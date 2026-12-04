@@ -524,6 +524,10 @@ export function HistoryList(props: HistoryListProps) {
                                     : entry.kind === "remove"
                                       ? "text-rose-600 dark:text-rose-400 font-bold"
                                       : "text-ui-muted/50";
+                                const inlineMarkCls =
+                                  entry.kind === "add"
+                                    ? "rounded-[3px] bg-emerald-500/28 px-[1px] text-ui-ink"
+                                    : "rounded-[3px] bg-rose-500/28 px-[1px] text-ui-ink";
                                 return (
                                   <div class={`flex items-baseline gap-2 px-3 py-px ${rowBg}`}>
                                     <span class="w-9 shrink-0 text-right text-[0.6875rem] tabular-nums opacity-60 select-none">
@@ -535,8 +539,25 @@ export function HistoryList(props: HistoryListProps) {
                                     <span class={`w-3 shrink-0 select-none ${prefixCls}`}>
                                       {prefix}
                                     </span>
-                                    <span class="min-w-0 flex-1 whitespace-pre-wrap break-all">
-                                      {entry.text}
+                                    <span class="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                                      <Show when={entry.segments} fallback={entry.text}>
+                                        {(segs) => (
+                                          <For each={segs()}>
+                                            {(seg) =>
+                                              seg.changed ? (
+                                                <mark
+                                                  data-testid="diff-inline-highlight"
+                                                  class={inlineMarkCls}
+                                                >
+                                                  {seg.text}
+                                                </mark>
+                                              ) : (
+                                                seg.text
+                                              )
+                                            }
+                                          </For>
+                                        )}
+                                      </Show>
                                     </span>
                                   </div>
                                 );

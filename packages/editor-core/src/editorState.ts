@@ -10,6 +10,8 @@ export type EditorBanner =
   | { kind: "save-error"; message: string }
   | { kind: "remote-updated" }
   | { kind: "remote-conflict" }
+  | { kind: "multi-tip-conflict"; tipCount: number }
+  | { kind: "auto-merged" }
   | { kind: "remote-removed" };
 
 export type EditorOverlay = "none" | "find" | "replace" | "goto" | "prefs";

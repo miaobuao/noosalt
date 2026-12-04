@@ -30,6 +30,7 @@ function defaultWorkspaceAliases() {
     ),
     "@spacekernel/board/solid": path.join(packagesDir, "board/src/solid/index.ts"),
     "@spacekernel/board": path.join(packagesDir, "board/src/index.ts"),
+    "@spacekernel/editor-core/diff": path.join(packagesDir, "editor-core/src/diff.ts"),
     "@spacekernel/editor-core": path.join(packagesDir, "editor-core/src/index.ts"),
     "@spacekernel/sdk": path.join(packagesDir, "sdk/src/index.ts"),
     "@spacekernel/sdk-solid": path.join(packagesDir, "sdk-solid/src/index.ts"),

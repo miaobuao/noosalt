@@ -1,5 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
+  ConflictMergeView,
   EMPTY_SEARCH_STATS,
   FileTooLargeError,
   FindReplaceBar,
@@ -7,12 +8,16 @@ import {
   HistoryList,
   LARGE_FILE_THRESHOLD_BYTES,
   MAX_EDITABLE_BYTES,
+  commitEditorMergeSession,
   decodeDocumentBytes,
   encodeDocumentText,
   formatByteSize,
+  prepareLocalConflictMerge,
+  prepareMultiTipMerge,
   readFileBytesStreamed,
   type DocumentLoadState,
   type EditorBanner,
+  type EditorMergeSession,
   type EditorOverlay,
   type EolStyle,
   type FindQueryState,
@@ -91,6 +96,9 @@ export function App() {
   const [confirmReloadOpen, setConfirmReloadOpen] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [versions, setVersions] = createSignal<FileVersion[]>([]);
+  const [mergeSession, setMergeSession] = createSignal<EditorMergeSession | null>(null);
+  const [mergeSaving, setMergeSaving] = createSignal(false);
+  const [mergeError, setMergeError] = createSignal<string | null>(null);
 
   const [prefs, setPrefs] = createSignal<MarkdownPrefs>(defaultMarkdownPrefs());
   const [narrowPane, setNarrowPane] = createSignal(
@@ -220,7 +228,10 @@ export function App() {
   );
 
   const isEditorVisible = createMemo(
-    () => activeTab() === "editor" && docState().kind === "ready",
+    () =>
+      activeTab() === "editor" &&
+      docState().kind === "ready" &&
+      mergeSession() === null,
   );
 
   const effectiveOutlineOpen = createMemo(() => {
@@ -240,7 +251,13 @@ export function App() {
   }
 
   const canSave = createMemo(() => {
-    if (!sdkReady() || !canWrite() || docState().kind !== "ready" || saving()) {
+    if (
+      !sdkReady() ||
+      !canWrite() ||
+      docState().kind !== "ready" ||
+      saving() ||
+      mergeSession() !== null
+    ) {
       return false;
     }
     return target() ? isDirty() : true;
@@ -420,6 +437,8 @@ export function App() {
 
       const decoded = decodeDocumentBytes(bytes);
       setBanner(null);
+      setMergeSession(null);
+      setMergeError(null);
       setLoadedVersionHex(versionHex);
       setByteLength(decoded.byteLength);
 
@@ -454,6 +473,17 @@ export function App() {
 
       if (activeTab() === "history") {
         await loadHistory().catch(() => {});
+      }
+      if (decoded.kind !== "binary") {
+        void spacekernel.fs.versions
+          .tips(nextTarget.path)
+          .then((tips) => {
+            if (seq !== openSeq) return;
+            if (tips.length >= 2 && banner() === null) {
+              setBanner({ kind: "multi-tip-conflict", tipCount: tips.length });
+            }
+          })
+          .catch(() => {});
       }
     } catch (err) {
       if (seq !== openSeq || abortController.signal.aborted) return;
@@ -536,6 +566,167 @@ export function App() {
     }
   }
 
+  async function finalizeCommittedText(
+    curPath: string,
+    text: string,
+    eol: EolStyle,
+    byteLen: number,
+    nextVer: string | null,
+    bannerAfter: EditorBanner | null,
+  ) {
+    setSavedText(text);
+    setSavedEol(eol);
+    setByteLength(byteLen);
+    setIsDirty(false);
+    setDocState({ kind: "ready" });
+    refreshDerivedMetadata(text);
+    if (controller) {
+      controller.loadDocument(text, { preserveScroll: true });
+    } else {
+      pendingInitialDoc = text;
+    }
+    if (nextVer) {
+      setLoadedVersionHex(nextVer);
+    } else {
+      const st = await spacekernel.fs.stat(curPath).catch(() => null);
+      if (st?.kind === "File" && st.versionHex) {
+        setLoadedVersionHex(st.versionHex);
+      }
+    }
+    setMergeSession(null);
+    setMergeError(null);
+    setBanner(bannerAfter);
+    if (activeTab() === "history") {
+      await loadHistory().catch(() => {});
+    }
+  }
+
+  async function openLocalConflictMerge(oursTextOverride?: string) {
+    const curTarget = target();
+    if (!curTarget || !curTarget.path || !canWrite()) return;
+    const oursText = oursTextOverride ?? currentEditorText();
+    const nextEol = currentEol();
+    try {
+      const session = await prepareLocalConflictMerge(
+        spacekernel.fs,
+        curTarget.path,
+        {
+          baseText: savedText(),
+          baseVersionHex: loadedVersionHex(),
+          oursText,
+        },
+      );
+      if (session.mergeResult.clean) {
+        const mergedText = session.mergeResult.mergedText;
+        const mergedBytes = encodeDocumentText(mergedText, nextEol, hasBom());
+        const nextVer = await commitEditorMergeSession(
+          spacekernel.fs,
+          curTarget.path,
+          session,
+          mergedBytes,
+        );
+        await finalizeCommittedText(
+          curTarget.path,
+          mergedText,
+          nextEol,
+          mergedBytes.byteLength,
+          nextVer,
+          { kind: "auto-merged" },
+        );
+        return;
+      }
+      setMergeError(null);
+      setMergeSession(session);
+      setActiveTab("editor");
+      setOverlay("none");
+      setBanner(null);
+    } catch (err) {
+      if (isSpaceKernelError(err, "Conflict")) {
+        setBanner({ kind: "remote-conflict" });
+      } else {
+        setBanner({
+          kind: "save-error",
+          message: localizeError(err, locale(), dict().saveFailed),
+        });
+      }
+    }
+  }
+
+  async function openMultiTipConflictMerge() {
+    const curTarget = target();
+    if (!curTarget || !curTarget.path || !canWrite()) return;
+    const nextEol = currentEol();
+    setSaving(true);
+    try {
+      const session = await prepareMultiTipMerge(spacekernel.fs, curTarget.path);
+      if (!session) {
+        setBanner(null);
+        return;
+      }
+      if (session.mergeResult.clean) {
+        const mergedText = session.mergeResult.mergedText;
+        const mergedBytes = encodeDocumentText(mergedText, nextEol, hasBom());
+        const nextVer = await commitEditorMergeSession(
+          spacekernel.fs,
+          curTarget.path,
+          session,
+          mergedBytes,
+        );
+        await finalizeCommittedText(
+          curTarget.path,
+          mergedText,
+          nextEol,
+          mergedBytes.byteLength,
+          nextVer,
+          { kind: "auto-merged" },
+        );
+        return;
+      }
+      setMergeError(null);
+      setMergeSession(session);
+      setActiveTab("editor");
+      setOverlay("none");
+      setBanner(null);
+    } catch (err) {
+      setBanner({
+        kind: "save-error",
+        message: localizeError(err, locale(), dict().saveFailed),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function applyResolvedMerge(mergedText: string) {
+    const curTarget = target();
+    const session = mergeSession();
+    if (!curTarget || !curTarget.path || !session || !canWrite()) return;
+    setMergeSaving(true);
+    setMergeError(null);
+    try {
+      const nextEol = currentEol();
+      const mergedBytes = encodeDocumentText(mergedText, nextEol, hasBom());
+      const nextVer = await commitEditorMergeSession(
+        spacekernel.fs,
+        curTarget.path,
+        session,
+        mergedBytes,
+      );
+      await finalizeCommittedText(
+        curTarget.path,
+        mergedText,
+        nextEol,
+        mergedBytes.byteLength,
+        nextVer,
+        null,
+      );
+    } catch (err) {
+      setMergeError(localizeError(err, locale(), dict().saveFailed));
+    } finally {
+      setMergeSaving(false);
+    }
+  }
+
   async function saveCurrentFile() {
     if (!canWrite() || docState().kind !== "ready" || saving()) return;
     const curTarget = target();
@@ -547,8 +738,8 @@ export function App() {
 
     setSaving(true);
     setBanner(null);
+    const nextText = controller ? controller.getText() : "";
     try {
-      const nextText = controller ? controller.getText() : "";
       const nextEol = currentEol();
       const nextBytes = encodeDocumentText(nextText, nextEol, hasBom());
       const nextVer = await spacekernel.fs.versions.writeCas(
@@ -574,7 +765,7 @@ export function App() {
       }
     } catch (err) {
       if (isSpaceKernelError(err, "Conflict")) {
-        setBanner({ kind: "remote-conflict" });
+        await openLocalConflictMerge(nextText);
       } else {
         setBanner({
           kind: "save-error",
@@ -777,7 +968,7 @@ export function App() {
   });
 
   const showStatusCard = () => {
-    if (activeTab() !== "editor") return false;
+    if (activeTab() !== "editor" || mergeSession() !== null) return false;
     const k = docState().kind;
     return k === "loading" || k === "syncing" || k === "error" || k === "too-large";
   };
@@ -792,6 +983,10 @@ export function App() {
         return dict().remoteConflict;
       case "remote-updated":
         return dict().remoteUpdated;
+      case "multi-tip-conflict":
+        return dict().multiTipConflict(b.tipCount);
+      case "auto-merged":
+        return dict().autoMerged;
       case "remote-removed":
         return dict().remoteRemoved;
     }
@@ -803,6 +998,7 @@ export function App() {
       b !== null &&
       (b.kind === "save-error" ||
         b.kind === "remote-conflict" ||
+        b.kind === "multi-tip-conflict" ||
         b.kind === "remote-removed")
     );
   };
@@ -969,6 +1165,53 @@ export function App() {
           {bannerText()}
         </span>
         <div class="inline-flex shrink-0 items-center gap-1">
+          <Show
+            when={
+              canWrite() &&
+              (banner()?.kind === "remote-conflict" ||
+                banner()?.kind === "remote-updated")
+            }
+          >
+            <NsButton
+              variant="tonal"
+              size="sm"
+              data-testid="banner-merge-btn"
+              class="min-h-7"
+              disabled={saving()}
+              onClick={() => {
+                void openLocalConflictMerge();
+              }}
+            >
+              {dict().mergeChanges}
+            </NsButton>
+          </Show>
+          <Show
+            when={canWrite() && banner()?.kind === "multi-tip-conflict"}
+          >
+            <NsButton
+              variant="tonal"
+              size="sm"
+              data-testid="banner-merge-tips-btn"
+              class="min-h-7"
+              disabled={saving()}
+              onClick={() => {
+                void openMultiTipConflictMerge();
+              }}
+            >
+              {dict().mergeVersions}
+            </NsButton>
+          </Show>
+          <Show when={banner()?.kind === "auto-merged"}>
+            <NsButton
+              variant="text"
+              size="sm"
+              data-testid="banner-dismiss-btn"
+              class="min-h-7"
+              onClick={() => setBanner(null)}
+            >
+              {dict().dismiss}
+            </NsButton>
+          </Show>
           <Show
             when={
               canWrite() &&
@@ -1189,6 +1432,26 @@ export function App() {
               </Show>
             </div>
           </div>
+
+          <ConflictMergeView
+            visible={activeTab() === "editor" && mergeSession() !== null}
+            mergeResult={mergeSession()?.mergeResult ?? null}
+            oursLabel={mergeSession()?.oursLabel}
+            theirsLabel={mergeSession()?.theirsLabel}
+            baseVersionHex={mergeSession()?.baseVersionHex}
+            saving={mergeSaving()}
+            error={mergeError()}
+            dict={dict()}
+            onApplyMerged={applyResolvedMerge}
+            onCancel={() => {
+              const mode = mergeSession()?.mode;
+              setMergeSession(null);
+              setMergeError(null);
+              if (mode === "local-vs-remote") {
+                setBanner({ kind: "remote-conflict" });
+              }
+            }}
+          />
 
           <HistoryList
             versions={versions()}

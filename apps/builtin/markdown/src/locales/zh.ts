@@ -118,6 +118,34 @@ export const markdownZh: MarkdownDict = {
   historyCancelBtn: "取消",
   historyRestoreFailed: "恢复历史版本失败。",
 
+  // Three-way merge & conflict resolution
+  autoMerged: "已自动合并远端更改并保存。",
+  multiTipConflict: (count: number) =>
+    `此文件存在 ${count} 个并发修改产生的冲突版本。`,
+  mergeChanges: "合并更改",
+  mergeVersions: "合并冲突版本",
+  dismiss: "知道了",
+  mergeTitle: "解决冲突更改",
+  mergeSubtitle: (conflicts: number, resolved: number) =>
+    `已解决 ${resolved}/${conflicts}`,
+  mergeBaseTag: (shortHex: string) => `基准 #${shortHex}`,
+  mergeOursLabel: "我的修改",
+  mergeTheirsLabel: "远端版本",
+  mergeAcceptAllOurs: "全部保留我的",
+  mergeAcceptAllTheirs: "全部采用远端",
+  mergeKeepOurs: "保留我的",
+  mergeKeepTheirs: "采用远端",
+  mergeKeepBoth: "保留双方",
+  mergeEditCustom: "手动编辑",
+  mergeConflictIndex: (index: number) => `冲突 #${index}`,
+  mergeResolvedTag: "已选择",
+  mergePendingTag: "待处理",
+  mergeEmptyBlock: "（空）",
+  mergeSaveAction: "保存合并结果",
+  mergeSaving: "保存中…",
+  mergeCancel: "取消",
+  mergeFoldedContext: (count: number) => `⋯ 已折叠 ${count} 行未变动内容 ⋯`,
+
   // Preferences
   prefsFontSize: "字体大小",
   prefsDecreaseFont: "减小字号",

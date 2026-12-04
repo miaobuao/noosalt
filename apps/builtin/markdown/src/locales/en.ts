@@ -120,6 +120,34 @@ export const markdownEn = {
   historyCancelBtn: "Cancel",
   historyRestoreFailed: "Unable to restore version.",
 
+  // Three-way merge & conflict resolution
+  autoMerged: "Merged remote changes automatically and saved.",
+  multiTipConflict: (count: number) =>
+    `This file has ${count} conflicting versions from concurrent edits.`,
+  mergeChanges: "Merge Changes",
+  mergeVersions: "Merge Versions",
+  dismiss: "Dismiss",
+  mergeTitle: "Resolve Conflicting Changes",
+  mergeSubtitle: (conflicts: number, resolved: number) =>
+    `${resolved}/${conflicts} resolved`,
+  mergeBaseTag: (shortHex: string) => `Base #${shortHex}`,
+  mergeOursLabel: "Your Changes",
+  mergeTheirsLabel: "Remote Version",
+  mergeAcceptAllOurs: "Accept All Mine",
+  mergeAcceptAllTheirs: "Accept All Remote",
+  mergeKeepOurs: "Keep Mine",
+  mergeKeepTheirs: "Keep Remote",
+  mergeKeepBoth: "Keep Both",
+  mergeEditCustom: "Edit",
+  mergeConflictIndex: (index: number) => `Conflict #${index}`,
+  mergeResolvedTag: "Resolved",
+  mergePendingTag: "Pending",
+  mergeEmptyBlock: "(empty)",
+  mergeSaveAction: "Save Merged Result",
+  mergeSaving: "Saving…",
+  mergeCancel: "Cancel",
+  mergeFoldedContext: (count: number) => `⋯ ${count} unchanged lines ⋯`,
+
   // Preferences
   prefsFontSize: "Font Size",
   prefsDecreaseFont: "Decrease font size",

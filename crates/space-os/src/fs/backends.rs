@@ -2372,6 +2372,11 @@ impl FsBackend for SpaceFsBackend {
                     author_device_hex: hex::encode(v.author_device.as_bytes()),
                     total_length: v.total_length(),
                     parent_count: v.parent_count,
+                    parent_version_hexes: v
+                        .parents
+                        .iter()
+                        .map(|p| hex::encode(p.as_bytes()))
+                        .collect(),
                 })
                 .collect())
         })
@@ -3126,6 +3131,11 @@ impl FsBackend for SpaceResourceBackend {
                     author_device_hex: hex::encode(v.author_device.as_bytes()),
                     total_length: v.total_length(),
                     parent_count: v.parent_count,
+                    parent_version_hexes: v
+                        .parents
+                        .iter()
+                        .map(|p| hex::encode(p.as_bytes()))
+                        .collect(),
                 })
                 .collect())
         })

@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { localizeError, spacekernel } from "@spacekernel/sdk";
+import { localizeError, spacekernel, type FileVersion } from "@spacekernel/sdk";
+import type { ThreeWayMergeResult } from "@spacekernel/editor-core/diff";
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AlertTriangleIcon,
@@ -12,8 +13,9 @@ import {
   cn,
 } from "@spacekernel/ui";
 import {
+  computeConflictThreeWayMerge,
   computeLineDiff,
-  loadConflictTips,
+  loadConflictBundle,
   resolveKeepVersion,
   resolveManualMergeText,
   resolveSaveBoth,
@@ -47,6 +49,8 @@ function buildMergeSeed(left: ConflictTipDetail | null, right: ConflictTipDetail
 export function FileConflictModal(props: FileConflictModalProps) {
   const locale = useLocale();
   const [tips, setTips] = createSignal<ConflictTipDetail[]>([]);
+  const [history, setHistory] = createSignal<FileVersion[]>([]);
+  const [autoMerge, setAutoMerge] = createSignal<ThreeWayMergeResult | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -60,6 +64,8 @@ export function FileConflictModal(props: FileConflictModalProps) {
     const t = props.target;
     if (!t) {
       setTips([]);
+      setHistory([]);
+      setAutoMerge(null);
       setError(null);
       setTab("diff");
       setMergeDirty(false);
@@ -72,12 +78,14 @@ export function FileConflictModal(props: FileConflictModalProps) {
     setRightIdx(1);
     setTab("diff");
     setMergeDirty(false);
+    setAutoMerge(null);
 
-    loadConflictTips(spacekernel.fs, t.fullPath)
-      .then((loaded) => {
+    loadConflictBundle(spacekernel.fs, t.fullPath)
+      .then((bundle) => {
         if (cancelled) return;
-        setTips(loaded);
-        setMergedText(buildMergeSeed(loaded[0] ?? null, loaded[1] ?? null));
+        setTips(bundle.tips);
+        setHistory(bundle.history);
+        setMergedText(buildMergeSeed(bundle.tips[0] ?? null, bundle.tips[1] ?? null));
       })
       .catch((err) => {
         if (cancelled) return;
@@ -106,11 +114,37 @@ export function FileConflictModal(props: FileConflictModalProps) {
   );
 
   createEffect(() => {
+    const t = props.target;
     const l = leftTip();
     const r = rightTip();
-    if (!mergeDirty()) {
-      setMergedText(buildMergeSeed(l, r));
+    const hist = history();
+    if (!t || !l || !r || l.text === null || r.text === null) {
+      setAutoMerge(null);
+      if (!mergeDirty()) {
+        setMergedText(buildMergeSeed(l, r));
+      }
+      return;
     }
+    let cancelled = false;
+    void computeConflictThreeWayMerge(spacekernel.fs, t.fullPath, l, r, hist)
+      .then((computed) => {
+        if (cancelled) return;
+        const result = computed?.result ?? null;
+        setAutoMerge(result);
+        if (!mergeDirty()) {
+          setMergedText(result ? result.mergedText : buildMergeSeed(l, r));
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAutoMerge(null);
+        if (!mergeDirty()) {
+          setMergedText(buildMergeSeed(l, r));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   });
 
   const diffRows = createMemo(() => {
@@ -325,6 +359,37 @@ export function FileConflictModal(props: FileConflictModalProps) {
                               />
                             }
                           >
+                            <Show when={autoMerge()?.clean}>
+                              <div
+                                data-testid="conflict-automerge-banner"
+                                class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+                              >
+                                <span>{props.dict.conflictAutoMergeReady}</span>
+                                <Show when={props.canWrite}>
+                                  <NsButton
+                                    variant="primary"
+                                    size="sm"
+                                    disabled={busy()}
+                                    data-testid="conflict-automerge-btn"
+                                    onClick={() => {
+                                      const res = autoMerge();
+                                      if (!res) return;
+                                      void runResolution(() =>
+                                        resolveManualMergeText(
+                                          spacekernel.fs,
+                                          t().fullPath,
+                                          allHexes(),
+                                          res.mergedText,
+                                        ),
+                                      );
+                                    }}
+                                  >
+                                    <MergeIcon size={13} class="mr-1" />
+                                    {props.dict.conflictAutoMergeAction}
+                                  </NsButton>
+                                </Show>
+                              </div>
+                            </Show>
                             <div class="overflow-hidden rounded-xl border border-ui-border bg-ui-surface-low font-mono text-[0.75rem] leading-[1.6]">
                               <For each={diffRows()}>
                                 {(row) => (
@@ -341,7 +406,28 @@ export function FileConflictModal(props: FileConflictModalProps) {
                                     <span class="mr-2 inline-block w-3 select-none opacity-65">
                                       {row.kind === "removed" ? "-" : row.kind === "added" ? "+" : " "}
                                     </span>
-                                    {row.text}
+                                    <Show when={row.segments} fallback={row.text}>
+                                      {(segs) => (
+                                        <For each={segs()}>
+                                          {(seg) =>
+                                            seg.changed ? (
+                                              <mark
+                                                class={cn(
+                                                  "rounded-[3px] px-[1px] text-current",
+                                                  row.kind === "removed"
+                                                    ? "bg-red-500/28"
+                                                    : "bg-emerald-500/28",
+                                                )}
+                                              >
+                                                {seg.text}
+                                              </mark>
+                                            ) : (
+                                              seg.text
+                                            )
+                                          }
+                                        </For>
+                                      )}
+                                    </Show>
                                   </div>
                                 )}
                               </For>

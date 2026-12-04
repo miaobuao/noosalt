@@ -1010,6 +1010,7 @@ export interface FileVersion {
   authorDeviceHex: string;
   totalLength: number;
   parentCount: number;
+  parentVersionHexes?: string[];
 }
 
 export interface BindingEntry {

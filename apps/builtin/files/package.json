@@ -110,6 +110,7 @@
     ]
   },
   "dependencies": {
+    "@spacekernel/editor-core": "workspace:*",
     "@spacekernel/media-viewer": "workspace:*",
     "@spacekernel/sdk": "workspace:*",
     "@spacekernel/sdk-solid": "workspace:*",

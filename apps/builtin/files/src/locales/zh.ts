@@ -104,6 +104,8 @@ export const filesZh: FilesDict = {
   conflictSaveBoth: "保留双份",
   conflictEditMerge: "编辑合并",
   conflictSaveMerged: "保存合并结果",
+  conflictAutoMergeReady: "改动互不重叠，可直接一键自动合并。",
+  conflictAutoMergeAction: "一键自动合并",
   conflictBinaryPreview: (sizeText: string) => `二进制文件（${sizeText}），暂不支持行级对比。`,
   conflictDiffTab: "差异对比",
   conflictMergeTab: "手动合并",

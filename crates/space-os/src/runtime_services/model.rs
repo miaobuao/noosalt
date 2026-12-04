@@ -253,6 +253,7 @@ pub struct FileVersionInfo {
     pub author_device_hex: String,
     pub total_length: u64,
     pub parent_count: u64,
+    pub parent_version_hexes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

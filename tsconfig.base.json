@@ -22,6 +22,7 @@
       "@spacekernel/board/adapters/spacekernel": ["./packages/board/src/adapters/spacekernel.ts"],
       "@spacekernel/board/solid": ["./packages/board/src/solid/index.ts"],
       "@spacekernel/editor-core": ["./packages/editor-core/src/index.ts"],
+      "@spacekernel/editor-core/diff": ["./packages/editor-core/src/diff.ts"],
       "@spacekernel/media-viewer": ["./packages/media-viewer/src/index.ts"],
       "@spacekernel/media-viewer/solid": ["./packages/media-viewer/src/solid/index.ts"],
       "@spacekernel/sdk": ["./packages/sdk/src/index.ts"],

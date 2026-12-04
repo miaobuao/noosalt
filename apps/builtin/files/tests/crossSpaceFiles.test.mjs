@@ -386,11 +386,22 @@ test("fileConflict inspects 2 tips, computes line diff, and resolves via Keep / 
   const details = await loadConflictTips(fs, path);
   assert.equal(details.length, 2);
   const diff = computeLineDiff(details[0].text, details[1].text);
-  assert.deepEqual(diff, [
-    { kind: "same", text: "line 1" },
-    { kind: "removed", text: "from device A" },
-    { kind: "added", text: "from device B" },
-    { kind: "same", text: "line 3" },
+  assert.deepEqual(
+    diff.map(({ kind, text }) => ({ kind, text })),
+    [
+      { kind: "same", text: "line 1" },
+      { kind: "removed", text: "from device A" },
+      { kind: "added", text: "from device B" },
+      { kind: "same", text: "line 3" },
+    ],
+  );
+  assert.deepEqual(diff[1].segments, [
+    { text: "from device ", changed: false },
+    { text: "A", changed: true },
+  ]);
+  assert.deepEqual(diff[2].segments, [
+    { text: "from device ", changed: false },
+    { text: "B", changed: true },
   ]);
 
   // Save Both with 3 tips preserves EVERY non-primary tip (V2 and V3) without data loss!
