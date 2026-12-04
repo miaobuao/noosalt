@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
 
 use peer_fabric::{
     ApproverPairingStateSnapshot, DomainSyncPhase, FabricDataPlane, FabricEvent, FabricFacade,
@@ -11,6 +13,7 @@ use space_fs::{
     FsBackend, FsBackendWatchEvent, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk,
     FsSegment, FsStat, FsWatchCallback, FsWatchGuard, ScopedFuture, clamp_byte_range,
 };
+use web_time::Instant;
 
 use crate::fs::{LocalFsBackend, map_fabric_err};
 use crate::runtime_services::accounts::{AccountBinding, read_account_summary};
@@ -23,6 +26,16 @@ use crate::runtime_services::package::{PackageSummary, list_installed_packages};
 use crate::runtime_services::storage::compute_storage_overview;
 use crate::runtime_services::sys_tree::SysTree;
 
+/// Cooldown window coalescing high-frequency `RecordAccepted` notifications on `/sys/storage`
+/// (leading + trailing edge) so chat/file sync bursts never trigger full storage scan storms.
+const STORAGE_RECORD_NOTIFY_COOLDOWN_MS: u64 = 2_000;
+/// Short revision-stamped snapshot coalescing window for `/sys/{spaces,node,devices,packages}`
+/// so multiple apps waking simultaneously share one computed JSON snapshot.
+const SYS_SNAPSHOT_TTL_MS: u64 = 150;
+/// Revision-stamped snapshot coalescing window for `/sys/storage` (invalidated immediately on
+/// any explicit storage mutation or record write).
+const SYS_STORAGE_SNAPSHOT_TTL_MS: u64 = 1_000;
+
 /// Closed set of watchable synthetic views under `/sys`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum SysWatchTopic {
@@ -34,6 +47,27 @@ pub enum SysWatchTopic {
 }
 
 impl SysWatchTopic {
+    const COUNT: usize = 5;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Spaces => 0,
+            Self::Node => 1,
+            Self::Devices => 2,
+            Self::Storage => 3,
+            Self::Packages => 4,
+        }
+    }
+
+    const fn snapshot_ttl(self) -> Duration {
+        match self {
+            Self::Storage => Duration::from_millis(SYS_STORAGE_SNAPSHOT_TTL_MS),
+            Self::Spaces | Self::Node | Self::Devices | Self::Packages => {
+                Duration::from_millis(SYS_SNAPSHOT_TTL_MS)
+            }
+        }
+    }
+
     /// Relative path inside the `/sys` mount for this synthetic entry.
     pub const fn rel_path(self) -> &'static str {
         match self {
@@ -109,18 +143,210 @@ impl FsWatchGuard for SysWatchGuard {
     }
 }
 
-/// Backend-internal watch notification hub shared by all [`SysNamespaceBackend`] instances on a
-/// node. Each watcher enforces live process capabilities at delivery time and self-unregisters on
-/// `Drop` with zero background polling tasks.
 #[derive(Default)]
+struct StorageNotifyThrottle {
+    last_sent: Option<Instant>,
+    pending_trailing: bool,
+}
+
+#[derive(Clone)]
+struct CachedTopicSnapshot {
+    revision: u64,
+    captured_at: Instant,
+    bytes: Arc<Vec<u8>>,
+}
+
+type InFlightResult = Result<Arc<Vec<u8>>, FsError>;
+type InFlightMap =
+    Mutex<BTreeMap<(SysWatchTopic, u64), tokio::sync::watch::Receiver<Option<InFlightResult>>>>;
+
+struct InFlightLeaderGuard {
+    key: (SysWatchTopic, u64),
+    in_flight: Arc<InFlightMap>,
+}
+
+impl Drop for InFlightLeaderGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn deliver_topic_to_subscribers(
+    subscribers: &Mutex<BTreeMap<u64, SysWatchSubscriber>>,
+    topic: SysWatchTopic,
+) {
+    let Ok(rel_path) = FsPath::parse(topic.rel_path()) else {
+        return;
+    };
+    let callbacks: Vec<FsWatchCallback> = match subscribers.lock() {
+        Ok(guard) => guard
+            .values()
+            .filter(|sub| {
+                sub.filter.is_none_or(|f| f == topic)
+                    && sub
+                        .caps
+                        .read()
+                        .ok()
+                        .is_some_and(|caps| topic.is_readable_with(&caps))
+            })
+            .map(|sub| Arc::clone(&sub.on_event))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    for cb in callbacks {
+        cb(FsBackendWatchEvent {
+            rel_path: rel_path.clone(),
+            lagged: false,
+        });
+    }
+}
+
+/// Backend-internal watch notification hub and shared singleflight snapshot cache used by all
+/// [`SysNamespaceBackend`] instances on a node.
+///
+/// Enforces live process capabilities at delivery time, self-unregisters on `Drop`, throttles
+/// high-frequency `RecordAccepted -> /sys/storage` notifications with leading+trailing coalescing,
+/// and coalesces concurrent multi-app `/sys/*` reads at the same revision.
 pub(crate) struct SysWatchHub {
     next_id: AtomicU64,
     subscribers: Arc<Mutex<BTreeMap<u64, SysWatchSubscriber>>>,
+    topic_revisions: Arc<[AtomicU64; SysWatchTopic::COUNT]>,
+    snapshot_cache: Arc<Mutex<BTreeMap<SysWatchTopic, CachedTopicSnapshot>>>,
+    in_flight: Arc<InFlightMap>,
+    storage_throttle: Arc<Mutex<StorageNotifyThrottle>>,
+    storage_record_cooldown: Duration,
+}
+
+impl Default for SysWatchHub {
+    fn default() -> Self {
+        Self::with_storage_cooldown(Duration::from_millis(STORAGE_RECORD_NOTIFY_COOLDOWN_MS))
+    }
 }
 
 impl SysWatchHub {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_storage_cooldown(storage_record_cooldown: Duration) -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            subscribers: Arc::new(Mutex::new(BTreeMap::new())),
+            topic_revisions: Arc::new(std::array::from_fn(|_| AtomicU64::new(1))),
+            snapshot_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            in_flight: Arc::new(Mutex::new(BTreeMap::new())),
+            storage_throttle: Arc::new(Mutex::new(StorageNotifyThrottle::default())),
+            storage_record_cooldown,
+        }
+    }
+
+    fn topic_revision(&self, topic: SysWatchTopic) -> u64 {
+        self.topic_revisions[topic.index()].load(Ordering::Acquire)
+    }
+
+    fn invalidate_cache(&self, topic: SysWatchTopic) {
+        self.topic_revisions[topic.index()].fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut cache) = self.snapshot_cache.lock() {
+            cache.remove(&topic);
+        }
+    }
+
+    fn has_subscribers_for(&self, topic: SysWatchTopic) -> bool {
+        self.subscribers.lock().ok().is_some_and(|guard| {
+            guard.values().any(|sub| {
+                sub.filter.is_none_or(|f| f == topic)
+                    && sub
+                        .caps
+                        .read()
+                        .ok()
+                        .is_some_and(|caps| topic.is_readable_with(&caps))
+            })
+        })
+    }
+
+    /// Returns cached or in-flight bytes for `topic` at the current revision, or runs `render`
+    /// once as the singleflight leader and shares the resulting bytes with concurrent callers.
+    async fn get_or_render<F, Fut>(
+        &self,
+        topic: SysWatchTopic,
+        render: F,
+    ) -> Result<Arc<Vec<u8>>, FsError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, FsError>>,
+    {
+        loop {
+            let revision = self.topic_revision(topic);
+            let ttl = topic.snapshot_ttl();
+            if let Ok(cache) = self.snapshot_cache.lock()
+                && let Some(entry) = cache.get(&topic)
+                && entry.revision == revision
+                && entry.captured_at.elapsed() <= ttl
+            {
+                return Ok(Arc::clone(&entry.bytes));
+            }
+
+            let key = (topic, revision);
+            enum Role {
+                Follower(tokio::sync::watch::Receiver<Option<InFlightResult>>),
+                Leader(tokio::sync::watch::Sender<Option<InFlightResult>>),
+            }
+            let role = {
+                let mut map = self
+                    .in_flight
+                    .lock()
+                    .map_err(|_| FsError::Backend("sys snapshot lock poisoned".into()))?;
+                if let Some(rx) = map.get(&key) {
+                    Role::Follower(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    map.insert(key, rx);
+                    Role::Leader(tx)
+                }
+            };
+
+            match role {
+                Role::Follower(mut rx) => {
+                    loop {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res;
+                        }
+                        if rx.changed().await.is_err() {
+                            // Leader was dropped/cancelled mid-flight; retry cleanly.
+                            break;
+                        }
+                    }
+                }
+                Role::Leader(tx) => {
+                    let _guard = InFlightLeaderGuard {
+                        key,
+                        in_flight: Arc::clone(&self.in_flight),
+                    };
+                    let computed = render().await.map(Arc::new);
+                    if let Ok(ref bytes) = computed
+                        && self.topic_revision(topic) == revision
+                        && let Ok(mut cache) = self.snapshot_cache.lock()
+                    {
+                        cache.insert(
+                            topic,
+                            CachedTopicSnapshot {
+                                revision,
+                                captured_at: Instant::now(),
+                                bytes: Arc::clone(bytes),
+                            },
+                        );
+                    }
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "having zero concurrent followers waiting on singleflight is normal"
+                    )]
+                    let _ = tx.send(Some(computed.clone()));
+                    return computed;
+                }
+            }
+        }
     }
 
     fn subscribe(
@@ -151,29 +377,106 @@ impl SysWatchHub {
     }
 
     pub(crate) fn notify(&self, topic: SysWatchTopic) {
-        let Ok(rel_path) = FsPath::parse(topic.rel_path()) else {
+        self.invalidate_cache(topic);
+        if topic == SysWatchTopic::Storage
+            && let Ok(mut state) = self.storage_throttle.lock()
+        {
+            state.last_sent = Some(Instant::now());
+            state.pending_trailing = false;
+        }
+        deliver_topic_to_subscribers(&self.subscribers, topic);
+    }
+
+    fn notify_storage_record_accepted(&self) {
+        // Always invalidate cached snapshots immediately so direct reads never return stale data.
+        self.invalidate_cache(SysWatchTopic::Storage);
+        self.invalidate_cache(SysWatchTopic::Spaces);
+        self.invalidate_cache(SysWatchTopic::Node);
+
+        if !self.has_subscribers_for(SysWatchTopic::Storage) {
             return;
+        }
+
+        enum ThrottleAction {
+            DeliverNow,
+            ScheduleTrailing(Duration),
+            Coalesced,
+        }
+
+        let action = {
+            let Ok(mut state) = self.storage_throttle.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            match state.last_sent {
+                None => {
+                    state.last_sent = Some(now);
+                    state.pending_trailing = false;
+                    ThrottleAction::DeliverNow
+                }
+                Some(last) => {
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed >= self.storage_record_cooldown {
+                        state.last_sent = Some(now);
+                        state.pending_trailing = false;
+                        ThrottleAction::DeliverNow
+                    } else if !state.pending_trailing {
+                        state.pending_trailing = true;
+                        ThrottleAction::ScheduleTrailing(
+                            self.storage_record_cooldown.saturating_sub(elapsed),
+                        )
+                    } else {
+                        ThrottleAction::Coalesced
+                    }
+                }
+            }
         };
-        let callbacks: Vec<FsWatchCallback> = match self.subscribers.lock() {
-            Ok(guard) => guard
-                .values()
-                .filter(|sub| {
-                    sub.filter.is_none_or(|f| f == topic)
-                        && sub
-                            .caps
-                            .read()
-                            .ok()
-                            .is_some_and(|caps| topic.is_readable_with(&caps))
-                })
-                .map(|sub| Arc::clone(&sub.on_event))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        for cb in callbacks {
-            cb(FsBackendWatchEvent {
-                rel_path: rel_path.clone(),
-                lagged: false,
-            });
+
+        match action {
+            ThrottleAction::DeliverNow => {
+                deliver_topic_to_subscribers(&self.subscribers, SysWatchTopic::Storage);
+            }
+            ThrottleAction::ScheduleTrailing(delay) => {
+                let subscribers_weak = Arc::downgrade(&self.subscribers);
+                let throttle = Arc::clone(&self.storage_throttle);
+                let revisions = Arc::clone(&self.topic_revisions);
+                let cache = Arc::clone(&self.snapshot_cache);
+                let flush_fut = async move {
+                    n0_future::time::sleep(delay).await;
+                    let should_deliver = match throttle.lock() {
+                        Ok(mut state) => {
+                            if state.pending_trailing {
+                                state.pending_trailing = false;
+                                state.last_sent = Some(Instant::now());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Err(_) => false,
+                    };
+                    if should_deliver && let Some(subscribers) = subscribers_weak.upgrade() {
+                        revisions[SysWatchTopic::Storage.index()].fetch_add(1, Ordering::AcqRel);
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.remove(&SysWatchTopic::Storage);
+                        }
+                        deliver_topic_to_subscribers(&subscribers, SysWatchTopic::Storage);
+                    }
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(flush_fut);
+                    } else if let Ok(mut state) = self.storage_throttle.lock() {
+                        state.pending_trailing = false;
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    n0_future::task::spawn(flush_fut);
+                }
+            }
+            ThrottleAction::Coalesced => {}
         }
     }
 
@@ -200,7 +503,7 @@ impl SysWatchHub {
                 self.notify(SysWatchTopic::Devices);
             }
             FabricEvent::RecordAccepted { .. } => {
-                self.notify(SysWatchTopic::Storage);
+                self.notify_storage_record_accepted();
             }
             _ => {}
         }
@@ -496,14 +799,22 @@ impl SysNamespaceBackend {
 
         let (node_online, connected_peers, active_device_count, progress_map) =
             if let Some(rt) = &self.sys_runtime {
-                let status = rt.fabric.status().await.ok();
+                let status_fut = rt.fabric.status();
+                let devices_fut = rt.fabric.list_devices();
+                let progress_futs = domains.iter().copied().map(|domain| {
+                    let fabric = Arc::clone(&rt.fabric);
+                    async move { (domain, fabric.sync_progress(domain).await) }
+                });
+                let ((status_res, devices_res), progress_results) = n0_future::future::zip(
+                    n0_future::future::zip(status_fut, devices_fut),
+                    n0_future::join_all(progress_futs),
+                )
+                .await;
+                let status = status_res.ok();
                 let connected = status.as_ref().map(|s| s.connected_peers).unwrap_or(0);
                 let relay_connected = status.as_ref().is_some_and(|s| s.relay_connected);
                 let node_online = connected > 0 || relay_connected;
-                let active_devices = rt
-                    .fabric
-                    .list_devices()
-                    .await
+                let active_devices = devices_res
                     .ok()
                     .map(|list| {
                         list.into_iter()
@@ -512,8 +823,8 @@ impl SysNamespaceBackend {
                     })
                     .unwrap_or(1);
                 let mut prog_map = BTreeMap::new();
-                for &domain in &domains {
-                    if let Ok(p) = rt.fabric.sync_progress(domain).await {
+                for (domain, res) in progress_results {
+                    if let Ok(p) = res {
                         prog_map.insert(
                             domain,
                             DomainSyncProgressInfo {
@@ -534,9 +845,15 @@ impl SysNamespaceBackend {
                 (false, 0, 1, BTreeMap::new())
             };
 
+        let info_results = n0_future::join_all(domains.iter().copied().map(|domain| {
+            let fabric = Arc::clone(&self.fabric);
+            async move { (domain, fabric.domain_info(domain).await) }
+        }))
+        .await;
+
         let mut spaces = Vec::new();
-        for domain in domains {
-            let Ok(Some(info)) = self.fabric.domain_info(domain).await else {
+        for (domain, info_res) in info_results {
+            let Ok(Some(info)) = info_res else {
                 continue;
             };
             if !is_space_visible(local_user, staged, &info) {
@@ -597,20 +914,23 @@ impl SysNamespaceBackend {
         };
 
         let domains = self.fabric.list_domains().await.unwrap_or_default();
-        let mut sync_progress = Vec::with_capacity(domains.len());
-        for domain in domains {
-            if let Ok(p) = rt.fabric.sync_progress(domain).await {
-                sync_progress.push(DomainSyncProgressInfo {
-                    domain_hex: hex::encode(p.domain.as_bytes()),
-                    phase: map_phase(p.phase),
-                    meta_done: p.meta.done(),
-                    meta_total: p.meta.total(),
-                    files_done: p.files.done(),
-                    files_total: p.files.total(),
-                    bytes_done: p.bytes.done(),
-                    bytes_total: p.bytes.total(),
-                });
-            }
+        let progress_results = n0_future::join_all(domains.into_iter().map(|domain| {
+            let fabric = Arc::clone(&rt.fabric);
+            async move { fabric.sync_progress(domain).await }
+        }))
+        .await;
+        let mut sync_progress = Vec::with_capacity(progress_results.len());
+        for p in progress_results.into_iter().flatten() {
+            sync_progress.push(DomainSyncProgressInfo {
+                domain_hex: hex::encode(p.domain.as_bytes()),
+                phase: map_phase(p.phase),
+                meta_done: p.meta.done(),
+                meta_total: p.meta.total(),
+                files_done: p.files.done(),
+                files_total: p.files.total(),
+                bytes_done: p.bytes.done(),
+                bytes_total: p.bytes.total(),
+            });
         }
         let has_active_sync = sync_progress.iter().any(|p| is_active_sync_phase(p.phase));
         let (online, syncing, connectivity_state) = compute_node_connectivity(
@@ -713,17 +1033,21 @@ impl SysNamespaceBackend {
         .map_err(|e| FsError::Backend(format!("encode /sys/packages: {e}")))
     }
 
-    async fn render_topic(&self, topic: SysWatchTopic) -> Result<Vec<u8>, FsError> {
+    async fn render_topic(&self, topic: SysWatchTopic) -> Result<Arc<Vec<u8>>, FsError> {
         if !self.can_read_topic(topic) {
             return Err(FsError::NotFound);
         }
-        match topic {
-            SysWatchTopic::Spaces => self.render_spaces_json().await,
-            SysWatchTopic::Node => self.render_node_json().await,
-            SysWatchTopic::Devices => self.render_devices_json().await,
-            SysWatchTopic::Storage => self.render_storage_json().await,
-            SysWatchTopic::Packages => self.render_packages_json().await,
-        }
+        self.watch_hub
+            .get_or_render(topic, || async move {
+                match topic {
+                    SysWatchTopic::Spaces => self.render_spaces_json().await,
+                    SysWatchTopic::Node => self.render_node_json().await,
+                    SysWatchTopic::Devices => self.render_devices_json().await,
+                    SysWatchTopic::Storage => self.render_storage_json().await,
+                    SysWatchTopic::Packages => self.render_packages_json().await,
+                }
+            })
+            .await
     }
 
     fn classify_relative(path: &FsPath) -> SysPathKind {
@@ -862,7 +1186,9 @@ impl FsBackend for SysNamespaceBackend {
                     }
                     self.static_sys.read(path).await
                 }
-                SysPathKind::Topic(topic) => self.render_topic(topic).await,
+                SysPathKind::Topic(topic) => {
+                    self.render_topic(topic).await.map(|arc| (*arc).clone())
+                }
                 SysPathKind::Unknown => Err(FsError::NotFound),
             }
         })
@@ -1397,5 +1723,148 @@ mod tests {
             .expect("/dev/mounts watch must fire on namespace bind");
         assert_eq!(mount_ev.watch_id, w_mounts.watch_id);
         assert_eq!(mount_ev.path, "/dev/mounts");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn storage_record_notifications_coalesce_leading_and_trailing_while_explicit_is_immediate()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hub = Arc::new(SysWatchHub::with_storage_cooldown(Duration::from_millis(
+            60,
+        )));
+        let caps = Arc::new(RwLock::new(BTreeSet::from([
+            GrantedCapability::kernel_srv(KernelContract::HostNode),
+        ])));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let _guard = hub
+            .subscribe(
+                Some(SysWatchTopic::Storage),
+                Arc::clone(&caps),
+                Arc::new(move |_| {
+                    hits_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .expect("subscribe storage");
+
+        let ev = FabricEvent::RecordAccepted {
+            domain: peer_fabric::AccessDomainId::from_bytes([0x01; 32]),
+            object: peer_fabric::ObjectId::from_bytes([0x02; 32]),
+            record_id: peer_fabric::RecordId::from_bytes([0x03; 32]),
+        };
+
+        // Burst of 50 RecordAccepted events fires only 1 leading edge synchronously.
+        for _ in 0..50 {
+            hub.notify_fabric_event(&ev);
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "burst must coalesce to one immediate leading notification"
+        );
+
+        // After the cooldown window elapses, exactly 1 trailing notification fires.
+        n0_future::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "coalesced burst must emit one trailing notification after cooldown"
+        );
+
+        // Inside the new cooldown window (only ~40ms since the trailing flush), another burst
+        // arms a trailing timer without firing immediately; explicit `notify(Storage)` fires
+        // immediately and cancels the pending trailing timer so no duplicate fires afterwards.
+        hub.notify_fabric_event(&ev);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "event within cooldown after trailing flush must stay throttled"
+        );
+        hub.notify(SysWatchTopic::Storage);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "explicit storage mutation must deliver immediately"
+        );
+        n0_future::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "explicit notify must cancel any pending trailing timer"
+        );
+
+        // Once the cooldown window has elapsed, a fresh RecordAccepted fires immediately again.
+        hub.notify_fabric_event(&ev);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "event after full cooldown must fire leading edge immediately"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sys_snapshot_singleflight_coalesces_concurrent_reads_and_invalidates_on_notify() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hub = Arc::new(SysWatchHub::new());
+        let renders = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Notify::new());
+
+        // Launch 5 concurrent callers at revision 1; only ONE render should execute.
+        let mut futs = Vec::new();
+        for _ in 0..5 {
+            let hub = Arc::clone(&hub);
+            let renders = Arc::clone(&renders);
+            let barrier = Arc::clone(&barrier);
+            futs.push(async move {
+                hub.get_or_render(SysWatchTopic::Spaces, || {
+                    let renders = Arc::clone(&renders);
+                    let barrier = Arc::clone(&barrier);
+                    async move {
+                        let n = renders.fetch_add(1, Ordering::SeqCst) + 1;
+                        barrier.notified().await;
+                        Ok(format!("rev-{n}").into_bytes())
+                    }
+                })
+                .await
+                .expect("render")
+            });
+        }
+
+        let release = async {
+            n0_future::time::sleep(Duration::from_millis(20)).await;
+            barrier.notify_waiters();
+        };
+        let (results, ()) = n0_future::future::zip(n0_future::join_all(futs), release).await;
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        for bytes in results {
+            assert_eq!(bytes.as_slice(), b"rev-1");
+        }
+
+        // Immediate follow-up read within TTL reuses cached bytes without re-rendering.
+        let cached = hub
+            .get_or_render(SysWatchTopic::Spaces, || async {
+                renders.fetch_add(1, Ordering::SeqCst);
+                Ok(b"should-not-run".to_vec())
+            })
+            .await
+            .expect("cached");
+        assert_eq!(cached.as_slice(), b"rev-1");
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+
+        // Notifying Spaces bumps revision and forces immediate fresh render with 0ms staleness.
+        hub.notify(SysWatchTopic::Spaces);
+        let fresh = hub
+            .get_or_render(SysWatchTopic::Spaces, || async {
+                renders.fetch_add(1, Ordering::SeqCst);
+                Ok(b"rev-2".to_vec())
+            })
+            .await
+            .expect("fresh");
+        assert_eq!(fresh.as_slice(), b"rev-2");
+        assert_eq!(renders.load(Ordering::SeqCst), 2);
     }
 }
