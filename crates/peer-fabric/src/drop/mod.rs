@@ -9,44 +9,50 @@
 //! - First-write BLAKE3 PoW on empty mailboxes, 16 MiB per-mailbox FIFO ring eviction, bounded
 //!   global LRU cache eviction (or strict non-evicting commitment quota), monotonic retention pins,
 //!   and `Off | Active | Draining` custodian lifecycle.
-//! - Deadlock-free equal-peer HRW custodian selection over Gossip/PEX-discovered volunteers and
-//!   optional replaceable seeds, long-lived challenge-authenticated `BlindDrop::Subscribe` push
-//!   streams with RAII cleanup, and durable receiver cursors coupled with
-//!   `Admitted | PendingDependency | DeterministicallyRejected`.
+//! - Equal-peer Blind Kademlia DHT (`DhtPing` / `DhtFindNode`) with S/Kademlia 16-bit static PoW,
+//!   `/24` & `/48` subnet anti-eclipse enforcement, strict server vs client-only role separation,
+//!   long-lived challenge-authenticated `BlindDrop::Subscribe` push streams with RAII cleanup, and
+//!   durable receiver cursors coupled with `Admitted | PendingDependency | DeterministicallyRejected`.
 
 mod bucket;
 mod client_runtime;
 mod custodian;
 mod custodian_runtime;
+mod dht;
 mod envelope;
 mod obligations;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
-mod volunteers;
 mod wire;
 
 use std::num::NonZeroU32;
 
 pub use bucket::{
-    BlindMailboxKeys, DropBucketId, DropCandidate, compute_blind_pow_hash, derive_blind_mailbox_id,
+    BlindMailboxKeys, DropBucketId, compute_blind_pow_hash, derive_blind_mailbox_id,
     derive_domain_blind_mailbox, derive_domain_drop_bucket, derive_invite_claim_mailbox_reader,
     derive_invite_claim_mailbox_writer, derive_user_blind_mailbox, derive_user_drop_bucket,
-    select_blind_drop_custodians, select_drop_custodians, solve_first_write_pow,
-    verify_first_write_pow,
+    solve_first_write_pow, verify_first_write_pow,
 };
 pub use custodian::{DropPutDecision, verify_drop_put_ack};
 pub(crate) use custodian::{
     DropSubsystemState, decode_seq_u64, drop_cursor_kv_key, drop_item_kv_key, drop_seq_kv_key,
     encode_seq_u64, expired_item_delete_ops,
 };
+pub(crate) use dht::DhtSubsystemState;
+pub use dht::{
+    BlindDhtNodeCardV1, ClientDhtCache, DEFAULT_DHT_ID_POW_BITS, DHT_ALPHA,
+    DHT_DEFAULT_REPLICATION_K, DHT_K, DhtContact, DhtFindNodeReq, DhtFindNodeResp, DhtIngestAction,
+    DhtNodeId, DhtPingReq, DhtPingResp, KademliaRoutingTable, MAX_CLIENT_DHT_CACHE,
+    MAX_CONTACTS_PER_SUBNET_GLOBAL, MAX_CONTACTS_PER_SUBNET_PER_BUCKET, MAX_DHT_CARD_ADDR_BYTES,
+    MAX_DHT_CARD_ADDRS, MAX_DHT_CARD_BYTES, MAX_LOOKUP_QUERIES, MAX_LOOKUP_ROUNDS,
+    MAX_UNVERIFIED_CLIENT_DHT_CACHE, MAX_UNVERIFIED_SUBNET_PER_BUCKET, PURPOSE_BLIND_DHT_CARD_SIG,
+    PURPOSE_BLIND_DHT_ID_POW, PURPOSE_BLIND_DHT_NODE_ID, PersistedDhtContactV1,
+    compute_dht_id_pow_hash, derive_dht_node_id, effective_contact_subnet, solve_dht_id_pow,
+    verify_dht_id_pow,
+};
 pub use envelope::{
     BlindCipherEnvelopeV1, BlindPayloadV1, DropEnvelopeV1, DropUserEnvelopeV1,
     MAX_OFFLINE_INVITE_PAGES, OfflineInviteAdmissionV1, OfflineInviteClaimV1, UserDropPayloadV1,
-};
-pub(crate) use volunteers::VolunteerDirectoryState;
-pub use volunteers::{
-    BlindVolunteerCardV1, BlindVolunteerGossipV1, DEFAULT_VOLUNTEER_POW_BITS, MAX_KNOWN_VOLUNTEERS,
-    MAX_PEX_CARDS, blind_volunteer_topic_id, solve_volunteer_pow, verify_volunteer_pow,
 };
 pub use wire::{
     BlindDropCustodianMode, BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind,
@@ -66,7 +72,7 @@ pub const MAX_DROP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const DEFAULT_DROP_DISK_FLOOR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default per-mailbox FIFO ring cap (16 MiB).
 pub const DEFAULT_BLIND_MAILBOX_MAX_BYTES: u64 = 16 * 1024 * 1024;
-/// Default global BlindDrop volunteer LRU cache cap (512 MiB).
+/// Default global BlindDrop custodian LRU cache cap (512 MiB).
 pub const DEFAULT_BLIND_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Default first-write BLAKE3 PoW difficulty on empty mailboxes (12 leading zero bits).
 pub const DEFAULT_BLIND_POW_DIFFICULTY_BITS: u8 = 12;
@@ -106,7 +112,6 @@ const PURPOSE_BLIND_ENVELOPE_SIG: &[u8] = b"spacekernel/blind-envelope-sig/v1";
 const PURPOSE_BLIND_SUB_AUTH: &[u8] = b"spacekernel/blind-sub-auth/v1";
 const PURPOSE_BLIND_POW: &[u8] = b"spacekernel/blind-pow/v1";
 const PURPOSE_DROP_PIN_ID: &[u8] = b"spacekernel/drop-pin/v1";
-const PURPOSE_DROP_HRW: &[u8] = b"spacekernel/drop-hrw/v1";
 const PURPOSE_DROP_USER_SIG: &[u8] = b"spacekernel/drop-user-sig/v1";
 const PURPOSE_DROP_USER_SLOT_INFO: &[u8] = b"spacekernel/drop-user-slot-info/v1";
 const PURPOSE_DROP_USER_SLOT_AAD: &[u8] = b"spacekernel/drop-user-slot-aad/v1";

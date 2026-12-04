@@ -8,8 +8,8 @@ use node_substrate::{
 };
 
 use super::{
-    BlindMailboxKeys, CustodianCoverage, DropBucketId, DropCandidate, DropEnvelopeV1,
-    DropPutDecision, OfflineDeliveryObligation, OfflineDeliveryState, select_drop_custodians,
+    BlindMailboxKeys, CustodianCoverage, DHT_DEFAULT_REPLICATION_K, DropBucketId, DropEnvelopeV1,
+    DropPutDecision, OfflineDeliveryObligation, OfflineDeliveryState,
 };
 use crate::engine::FabricBucket;
 use crate::wire::{
@@ -70,18 +70,19 @@ impl crate::engine::FabricNode {
         })
     }
 
-    /// Selects up to `k` deadlock-free HRW custodians (excluding `self` & `Ephemeral`) and delivers
-    /// `envelope` via `Drop(Put)`, merging verified `DurableAckV1`s with any existing active partial
-    /// coverages and transitioning `Pending | DeliveryWindowExpired -> CustodianCovered` ONLY when
-    /// `>= required_custodians` unique active custodians cover the obligation (with atomic re-read merge
-    /// preventing lost updates against concurrent `RecipientDelivered`).
+    /// Delivers `envelope` via `Drop(Put)` to `custodians` (excluding `self`; if empty, discovers
+    /// XOR-closest active custodians via the Blind Kademlia DHT), merging verified `DurableAckV1`s
+    /// with any existing active partial coverages and transitioning `Pending | DeliveryWindowExpired
+    /// -> CustodianCovered` ONLY when `>= required_custodians` unique active custodians cover the
+    /// obligation (with atomic re-read merge preventing lost updates against concurrent
+    /// `RecipientDelivered`).
     pub async fn fulfill_offline_obligation_via_drop(
         &self,
         obligation_id: RecordId,
         keys: &BlindMailboxKeys,
         envelope: DropEnvelopeV1,
         ttl_ms: DropTtlMs,
-        candidates: &[DropCandidate],
+        custodians: &[EndpointId],
     ) -> Result<OfflineDeliveryState, crate::engine::FabricError> {
         let initial = self.offline_obligation(obligation_id).ok_or_else(|| {
             crate::engine::FabricError::Transport("unknown offline obligation".into())
@@ -94,26 +95,36 @@ impl crate::engine::FabricNode {
         }
 
         let k = usize::from(initial.required_custodians.get());
-        let selected = select_drop_custodians(
-            initial.bucket,
-            self.endpoint_id(),
-            candidates,
-            candidates.len(),
-        );
+        let self_ep = self.endpoint_id();
+        let selected: Vec<EndpointId> = if custodians.is_empty() {
+            self.discover_blind_drop_custodians_async(
+                initial.bucket,
+                k.max(DHT_DEFAULT_REPLICATION_K),
+            )
+            .await
+        } else {
+            let mut dedup = Vec::with_capacity(custodians.len());
+            for &ep in custodians {
+                if ep != self_ep && !dedup.contains(&ep) {
+                    dedup.push(ep);
+                }
+            }
+            dedup
+        };
         let boot_epoch = self.current_boot_epoch()?;
         let mut newly_acquired: BTreeMap<EndpointId, CustodianCoverage> = BTreeMap::new();
-        for cand in selected {
+        for custodian_ep in selected {
             if let Ok(DropPutDecision::Accepted { ack, .. }) = self
-                .drop_put(cand.endpoint, keys, envelope.clone(), ttl_ms)
+                .drop_put(custodian_ep, keys, envelope.clone(), ttl_ms)
                 .await
             {
                 let mono_now = self.node.env().monotonic_ms();
                 // Clamp sender-side trusted TTL to requested bound & MAX_DROP_TTL_MS!
                 let effective_ttl = ack.ttl_ms().min(ttl_ms.as_non_zero());
                 newly_acquired.insert(
-                    cand.endpoint,
+                    custodian_ep,
                     CustodianCoverage {
-                        custodian: cand.endpoint,
+                        custodian: custodian_ep,
                         remaining_ttl_ms: effective_ttl,
                         ack: *ack,
                         anchor_boot_epoch: boot_epoch,

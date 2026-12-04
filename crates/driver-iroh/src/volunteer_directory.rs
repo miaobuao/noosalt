@@ -1,9 +1,9 @@
 //! HTTP client and wire validation for the optional equal-peer BlindDrop Volunteer & Relay Directory.
 //!
 //! Security & privacy invariants:
-//! - Clients NEVER trust the directory for BlindDrop authority: every volunteer item is a raw
-//!   canonical CBOR `BlindVolunteerCardV1` verified by the caller via Ed25519 + BLAKE3 PoW + pinned
-//!   `volunteer_vk`.
+//! - Clients NEVER trust the directory for BlindDrop authority: every bootstrap seed is a raw
+//!   canonical CBOR `BlindDhtNodeCardV1` verified by the caller via Ed25519 + S/Kademlia BLAKE3 PoW
+//!   + TOFU-pinned `card_vk`.
 //! - Relays fetched from the directory are validated (`https://`, or loopback `http://` in tests),
 //!   cached on disk for offline resilience (native), and only merged when `use_official_relays` is
 //!   enabled by the user.
@@ -32,7 +32,7 @@ pub const MAX_DIRECTORY_SNAPSHOT_RELAYS: usize = 32;
 pub const MAX_VOLUNTEER_CARD_CBOR_BYTES: usize = 4096;
 
 /// Parsed directory snapshot containing validated operator-managed relay URLs and raw canonical
-/// `BlindVolunteerCardV1` CBOR payloads.
+/// `BlindDhtNodeCardV1` CBOR payloads.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectorySnapshot {
     pub relays: Vec<RelayUrl>,
@@ -130,7 +130,7 @@ struct HeartbeatReqWire {
 }
 
 /// Parses a `GET /v1/volunteers.json` snapshot payload into validated relay URLs and raw canonical
-/// `BlindVolunteerCardV1` CBOR card bytes.
+/// `BlindDhtNodeCardV1` CBOR card bytes.
 pub fn parse_directory_snapshot_json(raw: &str) -> Result<DirectorySnapshot, String> {
     if raw.len() > MAX_VOLUNTEER_SNAPSHOT_BYTES {
         return Err("volunteer snapshot exceeds byte cap".into());
@@ -289,7 +289,7 @@ pub async fn fetch_directory_snapshot(
     Ok((text, parsed))
 }
 
-/// Fetches raw canonical `BlindVolunteerCardV1` CBOR payloads from `GET <base>/v1/volunteers.json`.
+/// Fetches raw canonical `BlindDhtNodeCardV1` CBOR payloads from `GET <base>/v1/volunteers.json`.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn fetch_volunteer_cards_cbor(base_url: &str) -> Result<Vec<Vec<u8>>, String> {
     fetch_directory_snapshot(base_url)
@@ -328,7 +328,7 @@ pub fn write_cached_directory_snapshot(
     Ok(())
 }
 
-/// Posts a signed canonical `BlindVolunteerCardV1` CBOR payload to `POST <base>/v1/heartbeat`.
+/// Posts a signed canonical `BlindDhtNodeCardV1` CBOR payload to `POST <base>/v1/heartbeat`.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn post_volunteer_heartbeat_cbor(base_url: &str, card_cbor: &[u8]) -> Result<(), String> {
     if card_cbor.is_empty() || card_cbor.len() > MAX_VOLUNTEER_CARD_CBOR_BYTES {

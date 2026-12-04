@@ -31,7 +31,7 @@ use node_substrate::{
     hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
 };
 use peer_fabric::{
-    BlindDropCustodianMode, BlindVolunteerCardV1, FABRIC_ALPNS, FabricDataPlane, FabricFacade,
+    BlindDhtNodeCardV1, BlindDropCustodianMode, FABRIC_ALPNS, FabricDataPlane, FabricFacade,
     FabricFuture, FabricNode, PeerCaps, ProtocolFlags, StorageClass, WireValue,
 };
 use space_os::{
@@ -121,9 +121,35 @@ impl BootstrappedNode {
 fn herr(ctx: &str) -> impl FnOnce(HalError) -> ClientError + '_ {
     move |e| ClientError::from_hal(ctx, &e)
 }
+#[derive(Clone, Copy)]
+struct BootDropPolicy {
+    initial_mode: BlindDropCustodianMode,
+    assist_policy: Option<(bool, u32)>,
+}
+
+impl BootDropPolicy {
+    fn default_for_class(storage_class: StorageClass) -> Self {
+        let initial_mode = if storage_class == StorageClass::Ephemeral
+            || cfg!(any(
+                target_arch = "wasm32",
+                target_os = "android",
+                target_os = "ios"
+            )) {
+            BlindDropCustodianMode::Off
+        } else {
+            BlindDropCustodianMode::Active
+        };
+        Self {
+            initial_mode,
+            assist_policy: None,
+        }
+    }
+}
+
 async fn boot_core(
     device: Option<DeviceIdentity>,
     storage_class: StorageClass,
+    drop_policy: BootDropPolicy,
     transport: BootstrapNet,
     store: Arc<dyn RawStorePort>,
     kp: Arc<dyn KeyPort>,
@@ -141,9 +167,13 @@ async fn boot_core(
     }
     .map_err(|e| ClientError::from_node("open local node", &e))?;
     let caps = PeerCaps::new(storage_class, max_frame, ProtocolFlags::V1);
-    let fabric = FabricNode::boot(Arc::clone(&local), caps)
-        .await
-        .map_err(|e| ClientError::from_fabric("boot fabric", &e))?;
+    let fabric =
+        FabricNode::boot_with_drop_mode(Arc::clone(&local), caps, drop_policy.initial_mode)
+            .await
+            .map_err(|e| ClientError::from_fabric("boot fabric", &e))?;
+    if let Some((assist_offline_sync, cache_mb)) = drop_policy.assist_policy {
+        fabric.apply_blind_drop_assist_policy(assist_offline_sync, cache_mb);
+    }
     let bg_tasks = fabric.spawn_background_tasks();
     let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
     Ok(BootstrappedNode {
@@ -162,10 +192,20 @@ async fn boot_iroh(
     cfg: IrohDriverConfig,
     device: Option<DeviceIdentity>,
     class: StorageClass,
+    drop_policy: BootDropPolicy,
 ) -> Result<BootstrappedNode, BootstrapError> {
     let iroh = IrohNetDriver::bind(cfg).await.map_err(herr("iroh"))?;
     let env: Arc<dyn EnvPort> = Arc::new(SystemEnv::default());
-    boot_core(device, class, BootstrapNet::Iroh(iroh), store, kp, env).await
+    boot_core(
+        device,
+        class,
+        drop_policy,
+        BootstrapNet::Iroh(iroh),
+        store,
+        kp,
+        env,
+    )
+    .await
 }
 pub async fn boot_with_ports(
     device: DeviceIdentity,
@@ -175,7 +215,16 @@ pub async fn boot_with_ports(
     key_port: Arc<dyn KeyPort>,
     env: Arc<dyn EnvPort>,
 ) -> Result<BootstrappedNode, BootstrapError> {
-    boot_core(Some(device), storage_class, transport, store, key_port, env).await
+    boot_core(
+        Some(device),
+        storage_class,
+        BootDropPolicy::default_for_class(storage_class),
+        transport,
+        store,
+        key_port,
+        env,
+    )
+    .await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -186,7 +235,16 @@ pub async fn boot_native(
     let sqlite = Arc::new(st::SqliteRawStore::open(&cfg.data_dir).map_err(herr("store"))?);
     let store: Arc<dyn RawStorePort> = Arc::clone(&sqlite) as Arc<dyn RawStorePort>;
     let kp = kh::open_native_key_port(&cfg.data_dir, cfg.key_mode).map_err(herr("keyhost"))?;
-    let mut node = boot_iroh(store, kp, cfg.iroh, Some(cfg.device), cfg.storage_class).await?;
+    let drop_policy = BootDropPolicy::default_for_class(cfg.storage_class);
+    let mut node = boot_iroh(
+        store,
+        kp,
+        cfg.iroh,
+        Some(cfg.device),
+        cfg.storage_class,
+        drop_policy,
+    )
+    .await?;
     node.sqlite = Some(sqlite);
     Ok(node)
 }
@@ -306,16 +364,31 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 seed,
             )
             .map_err(|e| ClientError::invalid_input(e.to_string()))?;
-            let cls = if cfg!(any(
+            let is_client_only_platform = cfg!(any(
                 target_arch = "wasm32",
                 target_os = "android",
                 target_os = "ios"
-            )) {
+            ));
+            let cls = if is_client_only_platform {
                 StorageClass::Intermittent
             } else {
                 StorageClass::Durable
             };
-            let mut node = boot_iroh(store, kp, cfg, None, cls).await?;
+            // Resolve BlindDrop custodian & DHT server mode BEFORE boot_dht_subsystem() and
+            // spawn_background_tasks() so client-only platforms & opt-out desktops never open an
+            // Active server window and preserve their persisted ClientDhtCache across reboots.
+            let drop_policy = BootDropPolicy {
+                initial_mode: if is_client_only_platform || !req.network.assist_offline_sync {
+                    BlindDropCustodianMode::Off
+                } else {
+                    BlindDropCustodianMode::Active
+                },
+                assist_policy: (!is_client_only_platform).then_some((
+                    req.network.assist_offline_sync,
+                    req.network.offline_sync_cache_mb,
+                )),
+            };
+            let mut node = boot_iroh(store, kp, cfg, None, cls, drop_policy).await?;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 node.sqlite = sqlite_store;
@@ -323,29 +396,14 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
 
             let shared_network_prefs = Arc::new(RwLock::new(req.network.clone()));
             let shared_directory_relays = Arc::new(RwLock::new(initial_directory_relays));
-
-            // Enforce platform BlindDrop custodian policy.
-            if cfg!(any(
-                target_arch = "wasm32",
-                target_os = "android",
-                target_os = "ios"
-            )) {
-                node.fabric
-                    .set_blind_drop_custodian_mode(BlindDropCustodianMode::Off);
-            } else {
-                node.fabric.apply_blind_drop_assist_policy(
-                    req.network.assist_offline_sync,
-                    req.network.offline_sync_cache_mb,
-                );
-            }
             if let Some(cached_dir) = cached_directory {
-                let decoded: Vec<BlindVolunteerCardV1> = cached_dir
+                let decoded: Vec<BlindDhtNodeCardV1> = cached_dir
                     .volunteer_cards_cbor
                     .into_iter()
-                    .filter_map(|raw| BlindVolunteerCardV1::from_canonical_bytes(&raw).ok())
+                    .filter_map(|raw| BlindDhtNodeCardV1::from_canonical_bytes(&raw).ok())
                     .collect();
                 if !decoded.is_empty() {
-                    let _ = node.fabric.ingest_external_volunteer_cards(decoded).await;
+                    let _ = node.fabric.ingest_external_dht_cards(decoded).await;
                 }
             }
 
@@ -398,24 +456,22 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                                 }
                             }
 
-                            let decoded: Vec<BlindVolunteerCardV1> = snapshot
+                            let decoded: Vec<BlindDhtNodeCardV1> = snapshot
                                 .volunteer_cards_cbor
                                 .into_iter()
                                 .filter_map(|raw| {
-                                    BlindVolunteerCardV1::from_canonical_bytes(&raw).ok()
+                                    BlindDhtNodeCardV1::from_canonical_bytes(&raw).ok()
                                 })
                                 .collect();
                             if !decoded.is_empty() {
-                                let _ = fabric_for_fetch
-                                    .ingest_external_volunteer_cards(decoded)
-                                    .await;
+                                let _ = fabric_for_fetch.ingest_external_dht_cards(decoded).await;
                             }
                         }
                         sleep(Duration::from_secs(6 * 60 * 60)).await;
                     }
                 })));
 
-                // 2. Opt-in volunteer heartbeat strictly for Desktop & CLI (NEVER Mobile/Web).
+                // 2. Opt-in custodian directory heartbeat strictly for Desktop & CLI (NEVER Mobile/Web).
                 #[cfg(not(target_arch = "wasm32"))]
                 if !cfg!(any(target_os = "android", target_os = "ios")) {
                     let hb_url = dir_url;
@@ -425,11 +481,11 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                         let mut first_tick = true;
                         loop {
                             if let Some(card) =
-                                fabric_for_hb.build_local_volunteer_card(!first_tick).await
+                                fabric_for_hb.build_local_dht_card(!first_tick).await
                             {
                                 let cbor = card.to_canonical_bytes();
                                 if post_volunteer_heartbeat_cbor(&hb_url, &cbor).await.is_err() {
-                                    // Best-effort heartbeat; Gossip/PEX remains the primary overlay.
+                                    // Best-effort heartbeat; Blind Kademlia DHT remains the primary overlay.
                                 }
                             }
                             first_tick = false;

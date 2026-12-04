@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 pub use replica_kernel::{
-    BlobChunkId, EndpointId, STORAGE_VERSION_V1, StorageGateAction, StorageGateError,
-    StorageVersionDecision, TopicId, check_storage_version, decode_storage_version,
-    encode_storage_version, evaluate_numeric_storage_gate, evaluate_storage_gate, is_non_public_ip,
-    is_non_public_ipv4, is_non_public_ipv6,
+    BlobChunkId, CanonicalSubnetPrefix, EndpointId, STORAGE_VERSION_V1, StorageGateAction,
+    StorageGateError, StorageVersionDecision, TopicId, check_storage_version,
+    decode_storage_version, encode_storage_version, evaluate_numeric_storage_gate,
+    evaluate_storage_gate, extract_public_ip_from_addrs, extract_public_ip_from_socket_addr,
+    is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6, normalize_ip,
 };
 use zeroize::Zeroizing;
 
@@ -99,6 +100,12 @@ pub trait RawConnection: Send + Sync {
     fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>>;
     fn close(&self) -> HalFuture<'_, ()>;
     fn is_closed(&self) -> bool;
+
+    /// Returns the observed direct remote socket IP for this connection when available
+    /// (`None` for relay-only connections, Web/WASM, or unspecified in-memory links).
+    fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

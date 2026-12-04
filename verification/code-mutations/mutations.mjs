@@ -3641,28 +3641,15 @@ const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
     ],
   },
   {
-    id: 'blind-volunteer-card-pow-bypass',
+    id: 'blind-dht-card-pow-bypass',
     layer: 'peer-fabric',
-    invariant: 'BlindVolunteerCardV1::verify MUST enforce BLAKE3 PoW on volunteer cards to block Sybil directory flooding',
-    file: 'crates/peer-fabric/src/drop/volunteers.rs',
-    before: `        if !verify_volunteer_pow(
-            self.endpoint,
-            self.volunteer_vk,
-            self.seq,
-            self.pow_nonce,
-            DEFAULT_VOLUNTEER_POW_BITS,
-        ) {
+    invariant:
+      'BlindDhtNodeCardV1::verify MUST enforce 16-bit S/Kademlia static BLAKE3 PoW bound to EndpointId',
+    file: 'crates/peer-fabric/src/drop/dht.rs',
+    before: `        if !verify_dht_id_pow(self.endpoint, self.dht_pow_nonce, DEFAULT_DHT_ID_POW_BITS) {
             return false;
         }`,
-    after: `        if false
-            && !verify_volunteer_pow(
-                self.endpoint,
-                self.volunteer_vk,
-                self.seq,
-                self.pow_nonce,
-                DEFAULT_VOLUNTEER_POW_BITS,
-            )
-        {
+    after: `        if false && !verify_dht_id_pow(self.endpoint, self.dht_pow_nonce, DEFAULT_DHT_ID_POW_BITS) {
             return false;
         }`,
     cargoArgs: [
@@ -3672,19 +3659,28 @@ const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
       '--locked',
       '--test',
       'blind_drop_and_offline_invite',
-      'equal_peer_gossip_pex_volunteer_discovery_persistence_offline_sync_and_anti_griefing',
+      'blind_kademlia_dht_discovery_persistence_offline_sync_and_anti_griefing',
     ],
   },
   {
-    id: 'blind-volunteer-vk-pinning-bypass',
+    id: 'blind-dht-vk-pinning-bypass',
     layer: 'peer-fabric',
-    invariant: 'VolunteerDirectoryState::ingest_card MUST pin volunteer_vk per endpoint to reject forged third-party Draining griefing cards',
-    file: 'crates/peer-fabric/src/drop/volunteers.rs',
-    before: `            if existing.card.volunteer_vk != card.volunteer_vk && !stale {
-                return VolunteerIngestAction::Ignored;
+    invariant:
+      'KademliaRoutingTable::ingest_card MUST pin card_vk per endpoint to reject forged third-party Draining griefing cards',
+    file: 'crates/peer-fabric/src/drop/dht.rs',
+    before: `        if pinned.card_vk != card.card_vk {
+            // Unverified cards (e.g., bootstrap directory seeds) MUST NEVER override any pin.
+            // A transport-authenticated live RPC (QUIC proved conn.peer() == card.endpoint)
+            // supersedes an unverified seed pin; overriding a live-verified pin requires staleness.
+            if !is_live_rpc || (pinned.verified_live && !stale) {
+                return false;
             }`,
-    after: `            if false && existing.card.volunteer_vk != card.volunteer_vk && !stale {
-                return VolunteerIngestAction::Ignored;
+    after: `        if pinned.card_vk != card.card_vk {
+            // Unverified cards (e.g., bootstrap directory seeds) MUST NEVER override any pin.
+            // A transport-authenticated live RPC (QUIC proved conn.peer() == card.endpoint)
+            // supersedes an unverified seed pin; overriding a live-verified pin requires staleness.
+            if false && (!is_live_rpc || (pinned.verified_live && !stale)) {
+                return false;
             }`,
     cargoArgs: [
       'test',
@@ -3693,7 +3689,85 @@ const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
       '--locked',
       '--test',
       'blind_drop_and_offline_invite',
-      'equal_peer_gossip_pex_volunteer_discovery_persistence_offline_sync_and_anti_griefing',
+      'blind_kademlia_dht_discovery_persistence_offline_sync_and_anti_griefing',
+    ],
+  },
+  {
+    id: 'blind-dht-subnet-eclipse-cap-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'KademliaRoutingTable MUST enforce per-bucket /24 IPv4 and /48 IPv6 subnet anti-eclipse caps',
+    file: 'crates/peer-fabric/src/drop/dht.rs',
+    before: `        if in_bucket >= MAX_CONTACTS_PER_SUBNET_PER_BUCKET
+            || in_global >= MAX_CONTACTS_PER_SUBNET_GLOBAL
+        {
+            return true;
+        }`,
+    after: `        if false
+            && (in_bucket >= MAX_CONTACTS_PER_SUBNET_PER_BUCKET
+                || in_global >= MAX_CONTACTS_PER_SUBNET_GLOBAL)
+        {
+            return true;
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'blind_kademlia_dht_subnet_eclipse_caps_over_memory_hal',
+    ],
+  },
+  {
+    id: 'blind-dht-client-only-routing-exclusion-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'KademliaRoutingTable::ingest_card MUST exclude non-Active / client-only nodes from routing table k-buckets',
+    file: 'crates/peer-fabric/src/drop/dht.rs',
+    before: `        if card.mode != BlindDropCustodianMode::Active
+            || card.storage_class == StorageClass::Ephemeral
+        {
+            return self.handle_inactive_card(card, is_live_rpc, now_mono_ms);
+        }`,
+    after: `        if false
+            && (card.mode != BlindDropCustodianMode::Active
+                || card.storage_class == StorageClass::Ephemeral)
+        {
+            return self.handle_inactive_card(card, is_live_rpc, now_mono_ms);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'blind_kademlia_dht_strict_client_only_role_separation',
+    ],
+  },
+  {
+    id: 'blind-dht-spoofed-addr-unverified-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'KademliaRoutingTable::exceeds_subnet_caps MUST count contacts without transport-observed public IP toward MAX_UNVERIFIED_SUBNET_PER_BUCKET regardless of spoofed card.addrs',
+    file: 'crates/peer-fabric/src/drop/dht.rs',
+    before: `        if observed_subnet.is_none() && self.exceeds_unverified_bucket_cap(bucket_idx, exclude) {
+            return true;
+        }`,
+    after: `        if observed_subnet.or(advertised_subnet).is_none()
+            && self.exceeds_unverified_bucket_cap(bucket_idx, exclude)
+        {
+            return true;
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_drop_and_offline_invite',
+      'blind_kademlia_dht_spoofed_addrs_unverified_cap_and_referral_poisoning_blocked',
     ],
   },
 ];

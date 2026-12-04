@@ -1,10 +1,8 @@
-use std::collections::BTreeSet;
 use std::fmt;
 
 use node_substrate::{
-    AccessDomainId, CeremonySecret, DecodeError, Decoder, Ed25519PublicKey, Encoder, EndpointId,
-    InvitationId, PhaseSecret, RecordId, SigningKeyPair, SymmetricKey, UserId, WireValue,
-    domain_separated_hash,
+    AccessDomainId, CeremonySecret, DecodeError, Decoder, Ed25519PublicKey, Encoder, InvitationId,
+    PhaseSecret, RecordId, SigningKeyPair, SymmetricKey, UserId, WireValue, domain_separated_hash,
 };
 use zeroize::Zeroizing;
 
@@ -12,9 +10,8 @@ use super::{
     PURPOSE_BLIND_DOMAIN_AEAD, PURPOSE_BLIND_DOMAIN_READ, PURPOSE_BLIND_DOMAIN_WRITE,
     PURPOSE_BLIND_INVITE_CLAIM_AEAD, PURPOSE_BLIND_INVITE_CLAIM_WRITE, PURPOSE_BLIND_MAILBOX_ID,
     PURPOSE_BLIND_POW, PURPOSE_BLIND_USER_AEAD, PURPOSE_BLIND_USER_READ, PURPOSE_BLIND_USER_WRITE,
-    PURPOSE_DROP_HRW, PURPOSE_DROP_PIN_ID,
+    PURPOSE_DROP_PIN_ID,
 };
-use crate::wire::StorageClass;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DropBucketId([u8; 32]);
@@ -274,7 +271,7 @@ pub fn compute_blind_pow_hash(
     )
 }
 
-fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
+pub(super) fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
     let mut total = 0u32;
     for &byte in hash {
         if byte == 0 {
@@ -323,85 +320,4 @@ pub fn solve_first_write_pow(
         }
         nonce = nonce.wrapping_add(1);
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DropCandidate {
-    pub endpoint: EndpointId,
-    pub storage_class: StorageClass,
-    pub is_in_audience: bool,
-}
-
-/// Deadlock-free HRW custodian selection:
-/// Filters out `self_endpoint` and `StorageClass::Ephemeral`, then sorts ascending by
-/// `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)` and selects up to `k` candidates.
-pub fn select_drop_custodians(
-    bucket: DropBucketId,
-    self_endpoint: EndpointId,
-    candidates: &[DropCandidate],
-    k: usize,
-) -> Vec<DropCandidate> {
-    if k == 0 {
-        return Vec::new();
-    }
-    type RankedCandidate = (
-        (bool, std::cmp::Reverse<StorageClass>, [u8; 32]),
-        DropCandidate,
-    );
-    let mut ranked: Vec<RankedCandidate> = candidates
-        .iter()
-        .copied()
-        .filter(|c| c.endpoint != self_endpoint && c.storage_class != StorageClass::Ephemeral)
-        .map(|c| {
-            let hrw = domain_separated_hash(
-                PURPOSE_DROP_HRW,
-                &[bucket.as_bytes(), c.endpoint.as_bytes()],
-            );
-            (
-                (c.is_in_audience, std::cmp::Reverse(c.storage_class), hrw),
-                c,
-            )
-        })
-        .collect();
-    ranked.sort_by_key(|(key, _)| *key);
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (_, cand) in ranked {
-        if seen.insert(cand.endpoint) {
-            out.push(cand);
-            if out.len() == k {
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// Equal-peer BlindDrop HRW custodian selection:
-/// Merges optional configured seed endpoints (`stable_anchors`, treated as `StorageClass::AlwaysOn`
-/// on equal footing with all other peers) and discovered volunteer peers, excludes `self_endpoint`
-/// and `StorageClass::Ephemeral`, deduplicates by endpoint keeping highest `StorageClass`, and
-/// ranks purely by `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)`.
-pub fn select_blind_drop_custodians(
-    mailbox_id: DropBucketId,
-    self_endpoint: EndpointId,
-    stable_anchors: &[EndpointId],
-    volunteer_peers: &[DropCandidate],
-    k: usize,
-) -> Vec<DropCandidate> {
-    if k == 0 {
-        return Vec::new();
-    }
-    let mut combined = Vec::with_capacity(stable_anchors.len() + volunteer_peers.len());
-    for &endpoint in stable_anchors {
-        if endpoint != self_endpoint {
-            combined.push(DropCandidate {
-                endpoint,
-                storage_class: StorageClass::AlwaysOn,
-                is_in_audience: false,
-            });
-        }
-    }
-    combined.extend(volunteer_peers.iter().copied());
-    select_drop_custodians(mailbox_id, self_endpoint, &combined, k)
 }

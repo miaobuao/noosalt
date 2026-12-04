@@ -290,6 +290,10 @@ impl RawConnection for InMemoryRawConnection {
     fn is_closed(&self) -> bool {
         self.shared.is_closed()
     }
+
+    fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        self.hub.endpoint_ip(self.peer)
+    }
 }
 
 // ==================== In-Memory Raw Network Hub ====================
@@ -321,6 +325,8 @@ struct HubState {
     /// Counters for assertions (e.g. verifying zero redundant Sync streams!).
     streams_opened: BTreeMap<(EndpointId, EndpointId), u64>,
     gossip_dropped_count: u64,
+    /// Simulated observed remote IP per endpoint for subnet diversity and eclipse tests.
+    endpoint_ips: BTreeMap<EndpointId, std::net::IpAddr>,
 }
 
 #[derive(Clone, Default)]
@@ -414,6 +420,21 @@ impl InMemoryNetHub {
             .map(|st| st.streams_opened.get(&(from, to)).copied().unwrap_or(0))
             .unwrap_or(0)
     }
+
+    /// Assigns a simulated remote IP address to `endpoint` for subnet diversity testing.
+    pub fn set_endpoint_ip(&self, endpoint: EndpointId, ip: std::net::IpAddr) {
+        if let Ok(mut st) = self.state.lock() {
+            st.endpoint_ips.insert(endpoint, ip);
+        }
+    }
+
+    /// Returns the simulated remote IP address assigned to `endpoint`, if any.
+    pub fn endpoint_ip(&self, endpoint: EndpointId) -> Option<std::net::IpAddr> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.endpoint_ips.get(&endpoint).copied())
+    }
 }
 
 pub struct InMemoryRawNet {
@@ -441,6 +462,13 @@ impl RawNetPort for InMemoryRawNet {
 
     fn max_mesh_frame_bytes(&self) -> usize {
         self.max_frame_bytes
+    }
+
+    fn local_addrs(&self) -> Vec<String> {
+        match self.hub.endpoint_ip(self.endpoint) {
+            Some(ip) => vec![std::net::SocketAddr::new(ip, 4433).to_string()],
+            None => Vec::new(),
+        }
     }
 
     fn join_topic(

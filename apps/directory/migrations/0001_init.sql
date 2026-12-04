@@ -1,10 +1,11 @@
--- Equal-peer BlindDrop volunteer directory schema (D1 / SQLite).
--- Stores ONLY self-signed BlindVolunteerCardV1 records and salted subnet hashes.
--- Never stores raw IP addresses, Space IDs, or User IDs.
+-- Equal-peer BlindDrop DHT seed directory schema (D1 / SQLite).
+-- Stores ONLY self-signed BlindDhtNodeCardV1 records, derived S/Kademlia DHT node IDs,
+-- and salted subnet hashes. Never stores raw IP addresses, Space IDs, or User IDs.
 
 CREATE TABLE IF NOT EXISTS volunteers (
   endpoint_hex TEXT PRIMARY KEY NOT NULL,
-  volunteer_vk_hex TEXT NOT NULL,
+  dht_node_id_hex TEXT NOT NULL,
+  card_vk_hex TEXT NOT NULL,
   storage_class INTEGER NOT NULL,
   mode INTEGER NOT NULL,
   seq TEXT NOT NULL,
@@ -21,11 +22,14 @@ CREATE INDEX IF NOT EXISTS idx_volunteers_active_rank
 CREATE INDEX IF NOT EXISTS idx_volunteers_subnet
   ON volunteers (subnet_hash, last_seen_ms);
 
--- Support fast bidirectional volunteer key pinning lookups across active and tombstone records.
-CREATE INDEX IF NOT EXISTS idx_volunteers_vk
-  ON volunteers (volunteer_vk_hex, last_seen_ms);
+-- Support fast bidirectional card verifying-key pinning lookups across active and tombstone records.
+CREATE INDEX IF NOT EXISTS idx_volunteers_card_vk
+  ON volunteers (card_vk_hex, last_seen_ms);
 
--- Operator-managed Iroh Relay endpoints served alongside active volunteers.
+CREATE INDEX IF NOT EXISTS idx_volunteers_dht_node_id
+  ON volunteers (dht_node_id_hex, last_seen_ms);
+
+-- Operator-managed Iroh Relay endpoints served alongside active DHT seed nodes.
 -- Managed directly via `wrangler d1 execute` or the Cloudflare D1 console.
 CREATE TABLE IF NOT EXISTS relays (
   url TEXT PRIMARY KEY NOT NULL,

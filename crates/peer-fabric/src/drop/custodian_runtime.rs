@@ -329,7 +329,7 @@ impl crate::engine::FabricNode {
             drop_st.pending_gap_sync_domains = pending_gap_sync_domains;
         }
         let _ = self.drain_pending_dependencies().await?;
-        self.boot_volunteer_directory().await?;
+        self.boot_dht_subsystem().await?;
         Ok(())
     }
 
@@ -384,6 +384,7 @@ impl crate::engine::FabricNode {
             reason = "watch channel may have no active subscribers"
         )]
         let _ = self.blind_drop_mode_tx.send(effective);
+        self.on_dht_mode_changed(effective);
     }
 
     /// Applies desktop/CLI single-toggle network preference (`assist_offline_sync`, `cache_mb`):
@@ -396,7 +397,6 @@ impl crate::engine::FabricNode {
         }
         let clamped_mb = cache_mb.clamp(64, 8192);
         let next_mode = if let Ok(mut st) = self.drop.lock() {
-            st.volunteers.announce_enabled = assist_offline_sync;
             if let Some(custodian) = st.custodian.as_mut() {
                 custodian.quota = DropQuotaPolicy::blind_lru_with_cache_mb(clamped_mb);
                 let mode = if assist_offline_sync {
@@ -419,12 +419,7 @@ impl crate::engine::FabricNode {
             reason = "watch channel may have no active subscribers"
         )]
         let _ = self.blind_drop_mode_tx.send(next_mode);
-        if let Some(fabric) = self.weak_self().upgrade() {
-            drop(n0_future::task::spawn(async move {
-                fabric.reconcile_volunteer_mesh().await;
-                fabric.maybe_broadcast_local_volunteer_card(true).await;
-            }));
-        }
+        self.on_dht_mode_changed(next_mode);
     }
 
     pub fn blind_drop_custodian_mode(&self) -> BlindDropCustodianMode {
@@ -450,6 +445,7 @@ impl crate::engine::FabricNode {
         let local_ep = self.endpoint_id();
         if let Ok(mut st) = self.drop.lock() {
             st.blind_anchors = anchors.into_iter().filter(|&ep| ep != local_ep).collect();
+            st.dht.mailbox_custodians_cache.clear();
         }
     }
 

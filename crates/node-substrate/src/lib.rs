@@ -32,12 +32,13 @@ pub use gc::{
     RetentionPinReceipt, RetentionPinRequest, StorageReclaimReport, merge_retention_pin_ttl,
 };
 pub use hal::{
-    AlpnId, ByteStream, EnvPort, HalError, HalFuture, KeyHostSecurityTier, KeyPort, KeyRange,
-    KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawConnection, RawNetPort, RawStorePort,
-    STORAGE_VERSION_V1, ScanDirection, StorageGateAction, StorageGateError, StorageVersionDecision,
-    check_storage_version, decode_storage_version, encode_storage_version,
-    evaluate_numeric_storage_gate, evaluate_storage_gate, is_non_public_ip, is_non_public_ipv4,
-    is_non_public_ipv6, storage_gate_error_to_hal,
+    AlpnId, ByteStream, CanonicalSubnetPrefix, EnvPort, HalError, HalFuture, KeyHostSecurityTier,
+    KeyPort, KeyRange, KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawConnection,
+    RawNetPort, RawStorePort, STORAGE_VERSION_V1, ScanDirection, StorageGateAction,
+    StorageGateError, StorageVersionDecision, check_storage_version, decode_storage_version,
+    encode_storage_version, evaluate_numeric_storage_gate, evaluate_storage_gate,
+    extract_public_ip_from_addrs, extract_public_ip_from_socket_addr, is_non_public_ip,
+    is_non_public_ipv4, is_non_public_ipv6, normalize_ip, storage_gate_error_to_hal,
 };
 pub use lifecycle::{LocalNode, NodeError, NodeLifecycleStatus};
 pub use local_kv::{FabricKv, FabricKvOp};
