@@ -1209,6 +1209,39 @@ export function useAgentState() {
     }
   };
 
+  const attachSpaceFolderToActiveWorkspace = async (): Promise<void> => {
+    const folder = await pickSpaceFolderForWorkspace();
+    if (!folder || folder.kind !== "space") return;
+    const k = kernel();
+    if (!k) return;
+    const wsSvc = k.require(TOKENS.workspace);
+    const active = activeWorkspace();
+    const existingWs = !active.isScratch
+      ? wsSvc.getWorkspace(active.workspaceId)
+      : null;
+    if (existingWs) {
+      const alreadyAttached = existingWs.folders.some(
+        (f) => f.kind === "space" && f.handleId === folder.handleId,
+      );
+      if (!alreadyAttached) {
+        await wsSvc.updateWorkspace(existingWs.id, {
+          folders: [...existingWs.folders, folder],
+          primaryFolderId: existingWs.primaryFolderId ?? folder.id,
+        });
+        setWorkspaces(wsSvc.listWorkspaces());
+      }
+      await scanMountedFilesAndInstructions(k);
+      return;
+    }
+    const created = await wsSvc.createWorkspace({
+      name: folder.label || folder.handleId,
+      folders: [folder],
+      primaryFolderId: folder.id,
+    });
+    setWorkspaces(wsSvc.listWorkspaces());
+    await moveThreadToWorkspace(currentThread().id, created.id);
+  };
+
   const remountWorkspaceFolder = async (
     folder: Extract<WorkspaceFolderRef, { kind: "space" }>,
   ): Promise<boolean> => {
@@ -3013,6 +3046,7 @@ export function useAgentState() {
     openPromoteThreadModal,
     closeWorkspaceModal,
     pickSpaceFolderForWorkspace,
+    attachSpaceFolderToActiveWorkspace,
     remountWorkspaceFolder,
     remountMissingWorkspaceFolders,
     submitWorkspaceModal,

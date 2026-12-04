@@ -451,3 +451,32 @@ test("createBashTool always scopes shell.exec allowedRoots away from config secr
   assert.ok(Array.isArray(captured?.opts?.allowedRoots));
   assert.deepEqual(captured.opts.allowedRoots, rootsWithHome);
 });
+
+test("space-app-dev SKILL.md teaches valid /spaces/<hex>/data paths instead of broken /data or /space paths", async () => {
+  const fsMod = await import("node:fs");
+  const skillPath = new URL(
+    "../public/.agents/skills/space-app-dev/SKILL.md",
+    import.meta.url,
+  );
+  const content = fsMod.readFileSync(skillPath, "utf8");
+  assert.equal(
+    content.includes('const DATA_PATH = "/data/tasks.json"'),
+    false,
+    "SKILL.md must not hardcode invalid root /data/tasks.json path",
+  );
+  assert.equal(
+    content.includes("/space/apps/"),
+    false,
+    "SKILL.md must not reference nonexistent /space/apps/ path",
+  );
+  assert.equal(
+    content.includes("api.fs.mounts()"),
+    true,
+    "SKILL.md should resolve Space mount path dynamically via api.fs.mounts()",
+  );
+  assert.equal(
+    content.includes("/spaces/<spaceHex>/data/apps/"),
+    true,
+    "SKILL.md should instruct publishing to /spaces/<spaceHex>/data/apps/<app-id>",
+  );
+});

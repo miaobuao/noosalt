@@ -151,7 +151,7 @@ function resolvedEndpointPreview(apiKind: LlmApiKind, rawBaseUrl: string): strin
     case "open_ai_responses":
       return `${base}/responses`;
     case "anthropic_messages":
-      return `${base}/v1/messages`;
+      return base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
     case "google_generative_ai":
       return `${base}/models/{model}:streamGenerateContent`;
     case "open_ai_completions":
@@ -913,7 +913,7 @@ export function AgentSettingsView(props: AgentSettingsViewProps) {
           <aside class="flex w-[13rem] shrink-0 flex-col border-r border-ag-rim bg-ag-well max-[640px]:w-full max-[640px]:flex-row-reverse max-[640px]:items-center max-[640px]:gap-1.5 max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-2 max-[640px]:py-1.5">
             <div class="flex shrink-0 items-center justify-between pt-2.5 pr-2 pb-1 pl-3 max-[640px]:p-0">
               <span class="text-[0.6563rem] font-bold tracking-[0.05em] text-ui-muted uppercase max-[640px]:hidden">
-                Providers
+                {props.isZh() ? "模型提供商" : "Providers"}
               </span>
               <button
                 type="button"

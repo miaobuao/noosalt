@@ -117,7 +117,7 @@ export function ChatFeed(props: { state: AgentStateContext }) {
                 type="button"
                 class="inline-flex cursor-pointer items-center gap-[5px] rounded-ui-pill border border-ui-primary/35 bg-ui-primary/10 px-3 py-[5px] font-[inherit] text-[0.75rem] font-semibold text-ui-primary transition hover:bg-ui-primary/16"
                 data-testid="welcome-attach-space-btn"
-                onClick={() => void s().pickSpaceFolderForWorkspace()}
+                onClick={() => void s().attachSpaceFolderToActiveWorkspace()}
               >
                 <span>{t().workspaceAddMountAction}</span>
                 <ArrowRightIcon size={12} />
