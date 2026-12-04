@@ -1,4 +1,5 @@
 mod apps;
+mod blind;
 mod fs_ops;
 mod identity;
 mod lifecycle;
@@ -17,7 +18,9 @@ use crate::runtime_services::accounts::AccountBinding;
 use crate::runtime_services::driver::{NetworkReconcileHook, ShutdownHook};
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::fs_watch::FsWatchRegistry;
-use crate::runtime_services::model::{NetworkPreferences, WatchBatch};
+use crate::runtime_services::model::{
+    NetworkPreferences, WatchBatch, build_blind_custodian_policy,
+};
 use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,6 +57,14 @@ pub use apps::{
     proc_kill_by_pid, proc_report_surface_crashed, proc_session_snapshot_json, proc_spawn_instance,
     proc_spawn_service_unit, proc_spawn_workbench, srv_set_contract_binding_by_host,
     sys_commit_open, sys_resolve_open,
+};
+pub use blind::{
+    DEDICATED_BLIND_NODES_LOCAL_KV_KEY, DEDICATED_BLIND_NODES_SPACE_DIR,
+    DEDICATED_BLIND_NODES_SPACE_PATH, DedicatedBlindNodesDoc, MAX_DEDICATED_BLIND_NODES,
+    blind_add_dedicated_node, blind_create_access_token, blind_custodian_status,
+    blind_list_access_tokens, blind_list_dedicated_nodes, blind_remove_dedicated_node,
+    blind_revoke_access_token, blind_update_access_token_quota, validate_blind_quota_mb,
+    validate_blind_token_label, validate_dedicated_blind_uri,
 };
 pub use fs_ops::{
     fs_abort_write, fs_append_log, fs_begin_write, fs_close, fs_commit_write, fs_create_log,
@@ -314,12 +325,13 @@ pub(crate) async fn reconcile_network_for_root(
     root_key: &str,
     prefs: &NetworkPreferences,
 ) -> Result<(), ClientError> {
-    let (hooks, pms): (Vec<NetworkReconcileHook>, Vec<Arc<ProcessManager>>) = {
+    let (hooks, fallback_fabrics, pms) = {
         let guard = nodes_map()
             .lock()
             .map_err(|_| ClientError::internal("node registry poisoned"))?;
-        let mut h = Vec::new();
-        let mut p = Vec::new();
+        let mut h: Vec<NetworkReconcileHook> = Vec::new();
+        let mut f: Vec<Arc<dyn FabricFacade>> = Vec::new();
+        let mut p: Vec<Arc<ProcessManager>> = Vec::new();
         for entry in guard.values() {
             let matches = entry
                 .account_binding
@@ -328,15 +340,34 @@ pub(crate) async fn reconcile_network_for_root(
             if matches {
                 if let Some(hook) = entry.reconcile_network.as_ref() {
                     h.push(Arc::clone(hook));
+                } else {
+                    f.push(Arc::clone(&entry.fabric));
                 }
                 p.push(Arc::clone(&entry.fs_apps));
             }
         }
-        (h, p)
+        (h, f, p)
     };
     for hook in hooks {
         if hook(prefs.clone()).await.is_err() {
             // Live relay reconcile is best-effort (e.g. DirectOnly nodes ignore relay updates).
+        }
+    }
+    let custodian_policy = build_blind_custodian_policy(prefs);
+    for fabric in fallback_fabrics {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort fallback custodian policy update when driver has no reconcile hook"
+        )]
+        let _ = fabric.apply_blind_custodian_policy(custodian_policy).await;
+        if let Ok(mut routing) = fabric.blind_client_routing_policy().await {
+            routing.dedicated_only = prefs.blind_dedicated_only;
+            routing.auto_blind_file_max_mb = prefs.auto_blind_file_max_mb;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort fallback routing policy update when driver has no reconcile hook"
+            )]
+            let _ = fabric.apply_blind_client_routing_policy(routing).await;
         }
     }
     for pm in pms {

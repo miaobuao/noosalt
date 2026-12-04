@@ -31,14 +31,15 @@ use node_substrate::{
     hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
 };
 use peer_fabric::{
-    BlindDhtNodeCardV1, BlindDropCustodianMode, FABRIC_ALPNS, FabricDataPlane, FabricFacade,
-    FabricFuture, FabricNode, PeerCaps, ProtocolFlags, StorageClass, WireValue,
+    BlindClientRoutingPolicy, BlindCustodianAccessPolicy, BlindCustodianPolicy, BlindDhtNodeCardV1,
+    BlindDropCustodianMode, FABRIC_ALPNS, FabricDataPlane, FabricFacade, FabricFuture, FabricNode,
+    PeerCaps, ProtocolFlags, StorageClass, WireValue,
 };
 use space_os::{
     SpaceOs,
     runtime_services::{
         ClientError, NetworkPreferences, NetworkReconcileHook, OpenNodeRequest, OpenedPlatformNode,
-        PlatformRuntimeDriver, SysTree, register_platform_driver,
+        PlatformRuntimeDriver, SysTree, build_blind_custodian_policy, register_platform_driver,
     },
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -121,10 +122,11 @@ impl BootstrappedNode {
 fn herr(ctx: &str) -> impl FnOnce(HalError) -> ClientError + '_ {
     move |e| ClientError::from_hal(ctx, &e)
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct BootDropPolicy {
     initial_mode: BlindDropCustodianMode,
-    assist_policy: Option<(bool, u32)>,
+    custodian_policy: Option<BlindCustodianPolicy>,
+    client_routing_policy: Option<BlindClientRoutingPolicy>,
 }
 
 impl BootDropPolicy {
@@ -141,7 +143,8 @@ impl BootDropPolicy {
         };
         Self {
             initial_mode,
-            assist_policy: None,
+            custodian_policy: None,
+            client_routing_policy: None,
         }
     }
 }
@@ -171,8 +174,11 @@ async fn boot_core(
         FabricNode::boot_with_drop_mode(Arc::clone(&local), caps, drop_policy.initial_mode)
             .await
             .map_err(|e| ClientError::from_fabric("boot fabric", &e))?;
-    if let Some((assist_offline_sync, cache_mb)) = drop_policy.assist_policy {
-        fabric.apply_blind_drop_assist_policy(assist_offline_sync, cache_mb);
+    if let Some(custodian_policy) = drop_policy.custodian_policy {
+        fabric.apply_blind_custodian_policy(custodian_policy);
+    }
+    if let Some(routing_policy) = drop_policy.client_routing_policy {
+        fabric.apply_blind_client_routing_policy(routing_policy);
     }
     let bg_tasks = fabric.spawn_background_tasks();
     let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
@@ -260,6 +266,25 @@ impl space_os::runtime_services::SysAssetFetcher for WebFetcher {
     ) -> space_os::runtime_services::SysAssetFuture<'a> {
         Box::pin(sys_apps::fetch_lazy_asset(r, p))
     }
+}
+
+fn should_ingest_directory_dht_seeds(network: &NetworkPreferences) -> bool {
+    !network.blind_dedicated_only
+}
+
+fn should_fetch_directory_snapshot(network: &NetworkPreferences) -> bool {
+    network.use_official_relays || !network.blind_dedicated_only
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn should_post_directory_heartbeat(
+    network: &NetworkPreferences,
+    policy: &BlindCustodianPolicy,
+) -> bool {
+    network.assist_offline_sync
+        && !network.blind_custodian_whitelist_only
+        && policy.enabled
+        && policy.access_policy == BlindCustodianAccessPolicy::Public
 }
 
 fn directory_extra_relays(
@@ -375,18 +400,26 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 StorageClass::Durable
             };
             // Resolve BlindDrop custodian & DHT server mode BEFORE boot_dht_subsystem() and
-            // spawn_background_tasks() so client-only platforms & opt-out desktops never open an
-            // Active server window and preserve their persisted ClientDhtCache across reboots.
+            // spawn_background_tasks() so client-only platforms, opt-out desktops, and
+            // whitelist-only custodians never open a public DHT server window and preserve
+            // their persisted ClientDhtCache across reboots.
+            let custodian_policy = build_blind_custodian_policy(&req.network);
+            let initial_mode = if is_client_only_platform
+                || !custodian_policy.enabled
+                || custodian_policy.access_policy == BlindCustodianAccessPolicy::WhitelistOnly
+            {
+                BlindDropCustodianMode::Off
+            } else {
+                BlindDropCustodianMode::Active
+            };
             let drop_policy = BootDropPolicy {
-                initial_mode: if is_client_only_platform || !req.network.assist_offline_sync {
-                    BlindDropCustodianMode::Off
-                } else {
-                    BlindDropCustodianMode::Active
-                },
-                assist_policy: (!is_client_only_platform).then_some((
-                    req.network.assist_offline_sync,
-                    req.network.offline_sync_cache_mb,
-                )),
+                initial_mode,
+                custodian_policy: Some(custodian_policy),
+                client_routing_policy: Some(BlindClientRoutingPolicy {
+                    dedicated_nodes: Vec::new(),
+                    dedicated_only: req.network.blind_dedicated_only,
+                    auto_blind_file_max_mb: req.network.auto_blind_file_max_mb,
+                }),
             };
             let mut node = boot_iroh(store, kp, cfg, None, cls, drop_policy).await?;
             #[cfg(not(target_arch = "wasm32"))]
@@ -396,7 +429,9 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
 
             let shared_network_prefs = Arc::new(RwLock::new(req.network.clone()));
             let shared_directory_relays = Arc::new(RwLock::new(initial_directory_relays));
-            if let Some(cached_dir) = cached_directory {
+            if should_ingest_directory_dht_seeds(&req.network)
+                && let Some(cached_dir) = cached_directory
+            {
                 let decoded: Vec<BlindDhtNodeCardV1> = cached_dir
                     .volunteer_cards_cbor
                     .into_iter()
@@ -421,7 +456,13 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 let dir_cache_path = directory_cache_path.clone();
                 node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
                     loop {
-                        if let Ok((raw_json, snapshot)) = fetch_directory_snapshot(&fetch_url).await
+                        let pre_fetch_net = net_prefs_for_dir
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        if should_fetch_directory_snapshot(&pre_fetch_net)
+                            && let Ok((raw_json, snapshot)) =
+                                fetch_directory_snapshot(&fetch_url).await
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             if let Some(ref p) = dir_cache_path
@@ -436,52 +477,63 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                             if let Ok(mut guard) = dir_relays_state.write() {
                                 *guard = next_dir_relays.clone();
                             }
-                            if let Some(ref iroh_drv) = iroh_for_dir {
-                                let current_net = net_prefs_for_dir
-                                    .read()
-                                    .map(|g| g.clone())
-                                    .unwrap_or_default();
-                                if current_net.use_official_relays {
-                                    let extra_relays =
-                                        directory_extra_relays(&current_net, &next_dir_relays);
-                                    if let Ok(policy) = resolve_relay_policy_for_network(
-                                        &current_net,
-                                        &extra_relays,
-                                    ) && let Ok(urls) = policy.resolved_relay_urls()
-                                        && !urls.is_empty()
-                                        && iroh_drv.reconcile_relays(&urls).await.is_err()
-                                    {
-                                        // Keep existing active relays on transient reconcile error.
-                                    }
+                            let current_net = net_prefs_for_dir
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            if let Some(ref iroh_drv) = iroh_for_dir
+                                && current_net.use_official_relays
+                            {
+                                let extra_relays =
+                                    directory_extra_relays(&current_net, &next_dir_relays);
+                                if let Ok(policy) =
+                                    resolve_relay_policy_for_network(&current_net, &extra_relays)
+                                    && let Ok(urls) = policy.resolved_relay_urls()
+                                    && !urls.is_empty()
+                                    && iroh_drv.reconcile_relays(&urls).await.is_err()
+                                {
+                                    // Keep existing active relays on transient reconcile error.
                                 }
                             }
 
-                            let decoded: Vec<BlindDhtNodeCardV1> = snapshot
-                                .volunteer_cards_cbor
-                                .into_iter()
-                                .filter_map(|raw| {
-                                    BlindDhtNodeCardV1::from_canonical_bytes(&raw).ok()
-                                })
-                                .collect();
-                            if !decoded.is_empty() {
-                                let _ = fabric_for_fetch.ingest_external_dht_cards(decoded).await;
+                            if should_ingest_directory_dht_seeds(&current_net) {
+                                let decoded: Vec<BlindDhtNodeCardV1> = snapshot
+                                    .volunteer_cards_cbor
+                                    .into_iter()
+                                    .filter_map(|raw| {
+                                        BlindDhtNodeCardV1::from_canonical_bytes(&raw).ok()
+                                    })
+                                    .collect();
+                                if !decoded.is_empty() {
+                                    let _ =
+                                        fabric_for_fetch.ingest_external_dht_cards(decoded).await;
+                                }
                             }
                         }
                         sleep(Duration::from_secs(6 * 60 * 60)).await;
                     }
                 })));
 
-                // 2. Opt-in custodian directory heartbeat strictly for Desktop & CLI (NEVER Mobile/Web).
+                // 2. Opt-in custodian directory heartbeat strictly for Desktop & CLI (NEVER Mobile/Web,
+                //    NEVER when assist_offline_sync is disabled or blind_custodian_whitelist_only is enabled).
                 #[cfg(not(target_arch = "wasm32"))]
                 if !cfg!(any(target_os = "android", target_os = "ios")) {
                     let hb_url = dir_url;
                     let fabric_for_hb = Arc::clone(&node.fabric);
+                    let net_prefs_for_hb = Arc::clone(&shared_network_prefs);
                     node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
                         let mut mode_rx = fabric_for_hb.subscribe_blind_drop_mode();
                         let mut first_tick = true;
                         loop {
-                            if let Some(card) =
-                                fabric_for_hb.build_local_dht_card(!first_tick).await
+                            let current_net = net_prefs_for_hb
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let live_policy = fabric_for_hb.blind_custodian_policy();
+                            if should_post_directory_heartbeat(&current_net, &live_policy)
+                                && let Some(card) =
+                                    fabric_for_hb.build_local_dht_card(!first_tick).await
+                                && card.mode == BlindDropCustodianMode::Active
                             {
                                 let cbor = card.to_canonical_bytes();
                                 if post_volunteer_heartbeat_cbor(&hb_url, &cbor).await.is_err() {
@@ -525,19 +577,12 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                         if let Ok(mut guard) = net_prefs_state.write() {
                             *guard = next_net.clone();
                         }
-                        if cfg!(any(
-                            target_arch = "wasm32",
-                            target_os = "android",
-                            target_os = "ios"
-                        )) {
-                            fabric_for_net
-                                .set_blind_drop_custodian_mode(BlindDropCustodianMode::Off);
-                        } else {
-                            fabric_for_net.apply_blind_drop_assist_policy(
-                                next_net.assist_offline_sync,
-                                next_net.offline_sync_cache_mb,
-                            );
-                        }
+                        fabric_for_net
+                            .apply_blind_custodian_policy(build_blind_custodian_policy(&next_net));
+                        let mut next_routing = fabric_for_net.blind_client_routing_policy();
+                        next_routing.dedicated_only = next_net.blind_dedicated_only;
+                        next_routing.auto_blind_file_max_mb = next_net.auto_blind_file_max_mb;
+                        fabric_for_net.apply_blind_client_routing_policy(next_routing);
                         let current_dir_relays = dir_relays_state
                             .read()
                             .map(|g| g.clone())
@@ -629,9 +674,49 @@ pub fn embedded_sys_apps_available() -> bool {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod purge_tests {
-    use space_os::runtime_services::PlatformRuntimeDriver;
+    use space_os::runtime_services::{
+        NetworkPreferences, PlatformRuntimeDriver, build_blind_custodian_policy,
+    };
 
-    use super::BootstrapPlatformDriver;
+    use super::{
+        BootstrapPlatformDriver, should_fetch_directory_snapshot,
+        should_ingest_directory_dht_seeds, should_post_directory_heartbeat,
+    };
+
+    #[test]
+    fn directory_guards_enforce_whitelist_only_and_dedicated_only() {
+        let mut net = NetworkPreferences::default();
+        assert!(!should_post_directory_heartbeat(
+            &net,
+            &build_blind_custodian_policy(&net)
+        ));
+        assert!(should_ingest_directory_dht_seeds(&net));
+        assert!(should_fetch_directory_snapshot(&net));
+
+        // Public custodian posts heartbeats.
+        net.assist_offline_sync = true;
+        assert!(should_post_directory_heartbeat(
+            &net,
+            &build_blind_custodian_policy(&net)
+        ));
+
+        // Whitelist-only custodian NEVER posts heartbeats to the public directory.
+        net.blind_custodian_whitelist_only = true;
+        assert!(!should_post_directory_heartbeat(
+            &net,
+            &build_blind_custodian_policy(&net)
+        ));
+
+        // Dedicated-only clients NEVER ingest public directory DHT seeds,
+        // yet still fetch directory relays when use_official_relays is enabled.
+        net.blind_dedicated_only = true;
+        assert!(!should_ingest_directory_dht_seeds(&net));
+        assert!(should_fetch_directory_snapshot(&net));
+
+        // Dedicated-only + official relays disabled skips directory snapshot fetch altogether.
+        net.use_official_relays = false;
+        assert!(!should_fetch_directory_snapshot(&net));
+    }
 
     #[tokio::test]
     async fn purge_account_storage_propagates_key_wipe_failure_without_destroying_data_dir() {

@@ -47,7 +47,7 @@ pub use driver::{
     platform_driver, register_platform_driver,
 };
 pub use error::{ClientError, ClientErrorCode};
-pub use model::NetworkPreferences;
+pub use model::{NetworkPreferences, build_blind_custodian_policy};
 pub use sys_tree::{LazySysBackend, SysAssetFetcher, SysAssetFuture, SysAssetMeta, SysTree};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

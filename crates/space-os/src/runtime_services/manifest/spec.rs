@@ -9,7 +9,7 @@ use super::{
     CONTRACT_BUILDER_STATIC, FsGrant, FsMountMode, GrantedCapability, HttpHostPattern, IoGrant,
     LocalizedText, MediaDeviceScope, SpaceMountGrant, SrvGrant,
 };
-use crate::fs::SchemaVersionV1;
+use crate::fs::{SchemaVersionV1, is_kernel_reserved_path};
 
 fn default_builder_contract() -> String {
     CONTRACT_BUILDER_STATIC.to_owned()
@@ -307,6 +307,12 @@ impl CapabilityGrantSpec {
         match &self.kind {
             CapabilityKind::FsMount(args) => {
                 let path = FsPath::parse(&args.path)?;
+                if is_kernel_reserved_path(&path) {
+                    return Err(FsError::InvalidInput(format!(
+                        "capability '{CAP_FS_MOUNT}' cannot target kernel-reserved path '{}'",
+                        path.as_str()
+                    )));
+                }
                 Ok(vec![GrantedCapability::Fs(FsGrant::Space(
                     SpaceMountGrant {
                         path,

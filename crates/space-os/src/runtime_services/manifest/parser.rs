@@ -4,15 +4,15 @@ use serde::Deserialize;
 use space_fs::{FsError, FsPath};
 
 use super::{
-    AppBuildSpec, AppManifest, CAP_IO_HTTP, CAP_SRV_CONNECT, CapabilityGrantSpec, CapabilityKind,
-    CapabilityTier, ContractId, DEFAULT_SERVICE_IDLE_TIMEOUT_SECS, FileHandlerSpec,
+    AppBuildSpec, AppManifest, CAP_FS_MOUNT, CAP_IO_HTTP, CAP_SRV_CONNECT, CapabilityGrantSpec,
+    CapabilityKind, CapabilityTier, ContractId, DEFAULT_SERVICE_IDLE_TIMEOUT_SECS, FileHandlerSpec,
     GrantedCapability, LaunchType, LocalizedText, MAX_ONESHOT_DURATION_SECS,
     MAX_SERVICE_IDLE_TIMEOUT_SECS, MIN_TIMER_TRIGGER_INTERVAL_SECS, ServiceSpec, SrvGrant,
     SurfaceRole, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
     validate_and_normalize_localized_text, validate_capability_invariants,
     validate_http_host_pattern, validate_package_id, validate_semver,
 };
-use crate::fs::SchemaVersionV1;
+use crate::fs::{SchemaVersionV1, is_kernel_reserved_path};
 
 #[derive(Deserialize)]
 struct RawPackageJson {
@@ -189,6 +189,12 @@ fn validate_and_normalize_capability(
     match &mut cap.kind {
         CapabilityKind::FsMount(args) => {
             let parsed = FsPath::parse(&args.path)?;
+            if is_kernel_reserved_path(&parsed) {
+                return Err(FsError::InvalidInput(format!(
+                    "unit '{unit_id}' capability '{CAP_FS_MOUNT}' cannot target kernel-reserved path '{}'",
+                    parsed.as_str()
+                )));
+            }
             args.path = parsed.as_str().to_owned();
         }
         CapabilityKind::FsLocal => {}

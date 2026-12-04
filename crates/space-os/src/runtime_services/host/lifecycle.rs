@@ -4,6 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use peer_fabric::{DeviceRef, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId};
 
+use super::blind::{
+    hydrate_dedicated_blind_nodes_on_ready, sync_dedicated_blind_nodes_from_personal_space,
+};
 use super::mappers::{map_key_security_tier, map_sync_phase};
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
@@ -87,6 +90,7 @@ pub(crate) async fn open_node_with_binding(
     run_on_runtime(async move {
         let driver = platform_driver()?;
         let data_dir_for_sys = data_dir.clone();
+        let routing_override = (network.blind_dedicated_only, network.auto_blind_file_max_mb);
         let opened = driver
             .open_node(OpenNodeRequest {
                 data_dir,
@@ -99,6 +103,12 @@ pub(crate) async fn open_node_with_binding(
             .await?;
         let sys = driver.shared_sys_tree()?;
         let fabric = opened.fabric;
+        if let Err(err) =
+            hydrate_dedicated_blind_nodes_on_ready(&fabric, Some(routing_override)).await
+        {
+            (opened.shutdown)().await;
+            return Err(err);
+        }
         let staged_spaces = Arc::new(StagedSpaceRegistry::default());
         sweep_unmaterialized_spaces(&fabric, &staged_spaces).await;
         let id = NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed);
@@ -246,11 +256,7 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             key_security_tier: map_key_security_tier(status.key_security_tier),
             has_sealed_root: status.has_sealed_root,
             recovery_backup_exported_at_ms: status.recovery_backup_exported_at_ms,
-            can_assist_offline_sync: cfg!(all(
-                not(target_arch = "wasm32"),
-                not(target_os = "android"),
-                not(target_os = "ios")
-            )),
+            can_assist_offline_sync: platform_can_assist_offline_sync(),
         })
     })
     .await
@@ -292,6 +298,7 @@ pub async fn unlock_node(node_id: u64) -> Result<(), ClientError> {
             .unlock()
             .await
             .map_err(|e| ClientError::from_fabric("unlock node", &e))?;
+        hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
         sweep_unmaterialized_spaces(&fabric, &staged_spaces).await;
         if let Ok((_, pm)) = get_node_fs(node_id) {
             #[expect(
@@ -696,6 +703,16 @@ fn spawn_node_event_pump(
                             Err(_) => break,
                         }
                     }
+                    if let Ok(local_user) = fabric.local_user().await
+                        && fs_trigger_domains
+                            .contains(&SpaceId::personal(local_user).default_domain())
+                    {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort background dedicated blind nodes sync on personal domain updates; VersionTooNew/Corrupt errors leave local state untouched"
+                        )]
+                        let _ = sync_dedicated_blind_nodes_from_personal_space(&fabric).await;
+                    }
                     for domain in fs_trigger_domains {
                         if let Ok(Some(info)) = fabric.domain_info(domain).await
                             && info.parent_domain.is_none()
@@ -732,6 +749,11 @@ fn spawn_node_event_pump(
                             Some(streaming.as_ref()),
                         )
                         .await;
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort background dedicated blind nodes sync after lagged fabric events"
+                        )]
+                        let _ = sync_dedicated_blind_nodes_from_personal_space(&fabric).await;
                         pm.notify_space_watches_lagged();
                         fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
                     }
@@ -761,6 +783,11 @@ fn spawn_node_event_pump(
                         Some(streaming.as_ref()),
                     )
                     .await;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort background dedicated blind nodes sync after lagged fabric events"
+                    )]
+                    let _ = sync_dedicated_blind_nodes_from_personal_space(&fabric).await;
                     pm.notify_space_watches_lagged();
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     publish_batch(WatchBatch {

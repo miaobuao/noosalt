@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use space_fs::{FsError, FsPath};
 
 use super::{CAP_FS_LOCAL, CAP_FS_MOUNT, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_IO_SHELL, CAP_SRV_CONNECT};
+use crate::fs::is_kernel_reserved_path;
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
 const MAX_CONTRACT_ID_LEN: usize = 128;
@@ -685,7 +686,7 @@ impl GrantedCapability {
             let (mode_raw, path_raw) = rest.split_once(':')?;
             let mode = FsMountMode::parse(mode_raw)?;
             let path = FsPath::parse(path_raw).ok()?;
-            if path.as_str() != path_raw {
+            if path.as_str() != path_raw || is_kernel_reserved_path(&path) {
                 return None;
             }
             return Some(Self::Fs(FsGrant::Space(SpaceMountGrant { path, mode })));
@@ -790,6 +791,14 @@ pub fn capability_tier(key: &str) -> Option<CapabilityTier> {
 pub fn validate_capability_invariants(grants: &BTreeSet<GrantedCapability>) -> Result<(), FsError> {
     let mut flags = CapabilitySecurityFlags::NONE;
     for grant in grants {
+        if let GrantedCapability::Fs(FsGrant::Space(m)) = grant
+            && is_kernel_reserved_path(&m.path)
+        {
+            return Err(FsError::InvalidInput(format!(
+                "capability '{CAP_FS_MOUNT}' cannot target kernel-reserved path '{}'",
+                m.path.as_str()
+            )));
+        }
         flags = flags.union(grant.security_flags());
     }
 

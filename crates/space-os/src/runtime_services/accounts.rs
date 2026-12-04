@@ -23,9 +23,12 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
-    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_CUSTOM_RELAY_URLS,
-    MAX_NETWORK_URL_BYTES, MAX_SURFACE_PREF_ENTRIES, MAX_SURFACE_PREF_KEY_BYTES,
-    MAX_SURFACE_PREF_VALUE_BYTES, NetworkPreferences, UiScalePct, is_valid_surface_pref_key,
+    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_BLIND_CACHE_MB,
+    MAX_CUSTOM_RELAY_URLS, MAX_NETWORK_URL_BYTES, MAX_SURFACE_PREF_ENTRIES,
+    MAX_SURFACE_PREF_KEY_BYTES, MAX_SURFACE_PREF_VALUE_BYTES, MIN_OFFLINE_SYNC_CACHE_MB,
+    MIN_OFFLINE_SYNC_PER_MAILBOX_MB, MIN_PER_SOURCE_FILE_CACHE_MB, NetworkPreferences,
+    NetworkPreferencesPatch, UiScalePct, is_valid_surface_pref_key,
+    platform_can_assist_offline_sync,
 };
 
 const ACCOUNT_ID_BYTES: usize = 16;
@@ -150,7 +153,9 @@ impl AccountRegistryV1 {
     }
 
     fn preferences(&self) -> ClientPreferences {
-        self.preferences.clone()
+        let mut prefs = self.preferences.clone();
+        prefs.network = prefs.network.normalized_for_current_platform();
+        prefs
     }
 
     fn set_preferences(&mut self, preferences: ClientPreferences) -> bool {
@@ -381,7 +386,7 @@ fn is_valid_relay_url_str(raw: &str) -> bool {
     !host_port.is_empty() && !host_port.starts_with(':')
 }
 
-pub(crate) fn validate_network_preferences(
+pub fn validate_network_preferences(
     input: NetworkPreferences,
 ) -> Result<NetworkPreferences, ClientError> {
     let mut custom_relay_urls = Vec::with_capacity(input.custom_relay_urls.len());
@@ -414,24 +419,33 @@ pub(crate) fn validate_network_preferences(
     }
 
     let offline_sync_cache_mb = input.offline_sync_cache_mb;
-    if !(super::model::MIN_OFFLINE_SYNC_CACHE_MB..=super::model::MAX_OFFLINE_SYNC_CACHE_MB)
-        .contains(&offline_sync_cache_mb)
-    {
+    if !(MIN_OFFLINE_SYNC_CACHE_MB..=MAX_BLIND_CACHE_MB).contains(&offline_sync_cache_mb) {
         return Err(ClientError::invalid_input(format!(
-            "offline_sync_cache_mb must be between {} and {}",
-            super::model::MIN_OFFLINE_SYNC_CACHE_MB,
-            super::model::MAX_OFFLINE_SYNC_CACHE_MB
+            "offline_sync_cache_mb must be between {MIN_OFFLINE_SYNC_CACHE_MB} and {MAX_BLIND_CACHE_MB}"
         )));
     }
-    let assist_offline_sync = if cfg!(all(
-        not(target_arch = "wasm32"),
-        not(target_os = "android"),
-        not(target_os = "ios")
-    )) {
-        input.assist_offline_sync
-    } else {
-        false
-    };
+    let offline_sync_per_mailbox_mb = input.offline_sync_per_mailbox_mb;
+    if offline_sync_per_mailbox_mb < MIN_OFFLINE_SYNC_PER_MAILBOX_MB {
+        return Err(ClientError::invalid_input(format!(
+            "offline_sync_per_mailbox_mb must be at least {MIN_OFFLINE_SYNC_PER_MAILBOX_MB}"
+        )));
+    }
+    let blind_file_cache_mb = input.blind_file_cache_mb;
+    if blind_file_cache_mb > MAX_BLIND_CACHE_MB {
+        return Err(ClientError::invalid_input(format!(
+            "blind_file_cache_mb must be at most {MAX_BLIND_CACHE_MB}"
+        )));
+    }
+    let per_source_file_cache_mb = input.per_source_file_cache_mb;
+    if per_source_file_cache_mb < MIN_PER_SOURCE_FILE_CACHE_MB {
+        return Err(ClientError::invalid_input(format!(
+            "per_source_file_cache_mb must be at least {MIN_PER_SOURCE_FILE_CACHE_MB}"
+        )));
+    }
+
+    let can_assist = platform_can_assist_offline_sync();
+    let assist_offline_sync = can_assist && input.assist_offline_sync;
+    let blind_custodian_whitelist_only = can_assist && input.blind_custodian_whitelist_only;
 
     Ok(NetworkPreferences {
         use_official_relays: input.use_official_relays,
@@ -439,12 +453,18 @@ pub(crate) fn validate_network_preferences(
         enable_lan_discovery: input.enable_lan_discovery,
         assist_offline_sync,
         offline_sync_cache_mb,
+        offline_sync_per_mailbox_mb,
+        blind_file_cache_mb,
+        per_source_file_cache_mb,
+        blind_custodian_whitelist_only,
+        auto_blind_file_max_mb: input.auto_blind_file_max_mb,
+        blind_dedicated_only: input.blind_dedicated_only,
     })
 }
 
 impl WireValue for NetworkPreferences {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(5);
+        encoder.array(11);
         encoder.boolean(self.use_official_relays);
         encoder.array(self.custom_relay_urls.len() as u64);
         for url in &self.custom_relay_urls {
@@ -452,11 +472,17 @@ impl WireValue for NetworkPreferences {
         }
         encoder.boolean(self.enable_lan_discovery);
         encoder.boolean(self.assist_offline_sync);
-        encoder.unsigned(u64::from(self.offline_sync_cache_mb));
+        encoder.unsigned(self.offline_sync_cache_mb);
+        encoder.unsigned(u64::from(self.offline_sync_per_mailbox_mb));
+        encoder.unsigned(self.blind_file_cache_mb);
+        encoder.unsigned(u64::from(self.per_source_file_cache_mb));
+        encoder.boolean(self.blind_custodian_whitelist_only);
+        encoder.unsigned(u64::from(self.auto_blind_file_max_mb));
+        encoder.boolean(self.blind_dedicated_only);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(5)?;
+        decoder.array(11)?;
         let use_official_relays = decoder.boolean()?;
         let url_len = decoder.bounded_array_len_max(MAX_CUSTOM_RELAY_URLS)?;
         let mut custom_relay_urls = Vec::with_capacity(url_len);
@@ -470,19 +496,40 @@ impl WireValue for NetworkPreferences {
         }
         let enable_lan_discovery = decoder.boolean()?;
         let assist_offline_sync = decoder.boolean()?;
-        let offline_sync_cache_mb =
-            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        if !(super::model::MIN_OFFLINE_SYNC_CACHE_MB..=super::model::MAX_OFFLINE_SYNC_CACHE_MB)
-            .contains(&offline_sync_cache_mb)
-        {
+        let offline_sync_cache_mb = decoder.unsigned()?;
+        if !(MIN_OFFLINE_SYNC_CACHE_MB..=MAX_BLIND_CACHE_MB).contains(&offline_sync_cache_mb) {
             return Err(DecodeError::InvalidValue);
         }
+        let offline_sync_per_mailbox_mb =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if offline_sync_per_mailbox_mb < MIN_OFFLINE_SYNC_PER_MAILBOX_MB {
+            return Err(DecodeError::InvalidValue);
+        }
+        let blind_file_cache_mb = decoder.unsigned()?;
+        if blind_file_cache_mb > MAX_BLIND_CACHE_MB {
+            return Err(DecodeError::InvalidValue);
+        }
+        let per_source_file_cache_mb =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        if per_source_file_cache_mb < MIN_PER_SOURCE_FILE_CACHE_MB {
+            return Err(DecodeError::InvalidValue);
+        }
+        let blind_custodian_whitelist_only = decoder.boolean()?;
+        let auto_blind_file_max_mb =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let blind_dedicated_only = decoder.boolean()?;
         Ok(Self {
             use_official_relays,
             custom_relay_urls,
             enable_lan_discovery,
             assist_offline_sync,
             offline_sync_cache_mb,
+            offline_sync_per_mailbox_mb,
+            blind_file_cache_mb,
+            per_source_file_cache_mb,
+            blind_custodian_whitelist_only,
+            auto_blind_file_max_mb,
+            blind_dedicated_only,
         })
     }
 }
@@ -1136,11 +1183,56 @@ pub async fn open_accounts_workspace(
     bind_addr: Option<String>,
     no_relay: bool,
 ) -> Result<AccountsWorkspace, ClientError> {
+    open_accounts_workspace_with_network_overrides(
+        root_dir,
+        key_file,
+        bind_addr,
+        no_relay,
+        NetworkPreferencesPatch::default(),
+    )
+    .await
+}
+
+/// Opens the accounts workspace after atomically applying and persisting any pre-boot
+/// [`NetworkPreferencesPatch`] overrides BEFORE any account node starts.
+///
+/// Ensures CLI flags such as `--blind-whitelist-only`, `--blind-dedicated-only`, and
+/// `--no-assist-offline-sync` govern node boot from tick zero with zero transient window.
+pub async fn open_accounts_workspace_with_network_overrides(
+    root_dir: String,
+    key_file: Option<String>,
+    bind_addr: Option<String>,
+    no_relay: bool,
+    network_overrides: NetworkPreferencesPatch,
+) -> Result<AccountsWorkspace, ClientError> {
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
-        with_root_lock(&root_key, async move {
-            let mut reg = load_or_create_registry(&root).await?;
+        let (workspace, reconcile_network) = with_root_lock(&root_key, async move {
+            let (mut reg, overrides_changed) = update_registry(&root, move |current| {
+                let mut dirty = false;
+                let mut reg = match current {
+                    Some(existing) => existing,
+                    None => {
+                        dirty = true;
+                        initial_registry()?
+                    }
+                };
+                let mut overridden = false;
+                if !network_overrides.is_empty() {
+                    let mut next_prefs = reg.preferences();
+                    next_prefs.network = validate_network_preferences(
+                        network_overrides.apply_to(next_prefs.network),
+                    )?;
+                    if reg.set_preferences(next_prefs) {
+                        dirty = true;
+                        overridden = true;
+                    }
+                }
+                let to_write = dirty.then(|| reg.clone());
+                Ok((to_write, (reg, overridden)))
+            })
+            .await?;
             let initial_reg = reg.clone();
 
             let mut sessions = Vec::with_capacity(reg.accounts().len());
@@ -1267,14 +1359,23 @@ pub async fn open_accounts_workspace(
                 .await?;
             }
 
-            Ok(AccountsWorkspace {
-                root_dir: root.dir_str,
-                active_account_id: reg.active_account_id().to_hex(),
-                accounts: sessions,
-                preferences: reg.preferences(),
-            })
+            let final_prefs = reg.preferences();
+            let reconcile = overrides_changed.then(|| final_prefs.network.clone());
+            Ok((
+                AccountsWorkspace {
+                    root_dir: root.dir_str,
+                    active_account_id: reg.active_account_id().to_hex(),
+                    accounts: sessions,
+                    preferences: final_prefs,
+                },
+                reconcile,
+            ))
         })
-        .await
+        .await?;
+        if let Some(net) = reconcile_network {
+            host::reconcile_network_for_root(&root_key, &net).await?;
+        }
+        Ok(workspace)
     })
     .await
 }
@@ -1575,6 +1676,53 @@ pub async fn update_client_preferences(
     .await
 }
 
+/// Atomically updates client preferences by merging a partial [`NetworkPreferencesPatch`] onto
+/// the currently persisted [`NetworkPreferences`] under the workspace root lock, so omitted
+/// optional fields (such as blind custodian privacy flags) are strictly preserved.
+pub async fn update_client_preferences_with_network_patch(
+    root_dir: String,
+    theme_mode: ClientThemeMode,
+    locale: ClientLocale,
+    ui_scale_mode: ClientUiScaleMode,
+    ui_scale_pct: UiScalePct,
+    surface_prefs: BTreeMap<String, String>,
+    network_patch: NetworkPreferencesPatch,
+) -> Result<ClientPreferences, ClientError> {
+    host::run_on_runtime(async move {
+        let root = resolve_root(&root_dir)?;
+        let root_key = root.key.clone();
+        let (saved, network_changed) = with_root_lock(&root_key, async move {
+            update_registry(&root, move |current| {
+                let mut reg =
+                    current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
+                let existing_network = reg.preferences().network;
+                let merged_network =
+                    validate_network_preferences(network_patch.clone().apply_to(existing_network))?;
+                let next_prefs = ClientPreferences {
+                    theme_mode,
+                    locale,
+                    ui_scale_mode,
+                    ui_scale_pct,
+                    surface_prefs: surface_prefs.clone(),
+                    network: merged_network,
+                };
+                let net_changed = reg.preferences().network != next_prefs.network;
+                if !reg.set_preferences(next_prefs.clone()) {
+                    return Ok((None, (next_prefs, false)));
+                }
+                Ok((Some(reg), (next_prefs, net_changed)))
+            })
+            .await
+        })
+        .await?;
+        if network_changed {
+            host::reconcile_network_for_root(&root_key, &saved.network).await?;
+        }
+        Ok(saved)
+    })
+    .await
+}
+
 pub async fn close_accounts_workspace(root_dir: String) -> Result<(), ClientError> {
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
@@ -1717,6 +1865,12 @@ mod tests {
                     enable_lan_discovery: false,
                     assist_offline_sync: true,
                     offline_sync_cache_mb: 1024,
+                    offline_sync_per_mailbox_mb: 32,
+                    blind_file_cache_mb: 1_048_576,
+                    per_source_file_cache_mb: 128,
+                    blind_custodian_whitelist_only: true,
+                    auto_blind_file_max_mb: 128,
+                    blind_dedicated_only: true,
                 },
             },
         )

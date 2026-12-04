@@ -34,12 +34,23 @@ mod native {
     use std::path::PathBuf;
     use std::process::ExitCode;
 
-    use space_os::runtime_services::accounts;
+    use space_os::runtime_services::model::{
+        AccountNodeState, MAX_BLIND_CACHE_MB, MIN_OFFLINE_SYNC_CACHE_MB,
+        MIN_OFFLINE_SYNC_PER_MAILBOX_MB, MIN_PER_SOURCE_FILE_CACHE_MB, NetworkPreferencesPatch,
+        NodeIdentityState,
+    };
+    use space_os::runtime_services::{accounts, host};
 
     use crate::auth::{MIN_EXPLICIT_SECRET_LEN, generate_ephemeral_secret};
     use crate::server::{ServerConfig, has_embedded_web_assets, start_server};
 
     const DEFAULT_PORT: u16 = 8787;
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct CreateBlindTokenSpec {
+        label: String,
+        quota_mb: Option<u64>,
+    }
 
     #[derive(Debug, Eq, PartialEq)]
     struct CliArgs {
@@ -57,7 +68,16 @@ mod native {
         no_web: bool,
         trust_proxy: bool,
         assist_offline_sync: Option<bool>,
-        offline_sync_cache_mb: Option<u32>,
+        offline_sync_cache_mb: Option<u64>,
+        offline_sync_per_mailbox_mb: Option<u32>,
+        blind_file_cache_mb: Option<u64>,
+        per_source_file_cache_mb: Option<u32>,
+        blind_custodian_whitelist_only: Option<bool>,
+        auto_blind_file_max_mb: Option<u32>,
+        blind_dedicated_only: Option<bool>,
+        add_dedicated_blind: Vec<String>,
+        create_blind_token: Vec<CreateBlindTokenSpec>,
+        print_blind_uri: bool,
         show_help: bool,
     }
 
@@ -112,8 +132,28 @@ OPTIONS:
   --no-web                 Run background sync workspace without starting HTTP server
   --trust-proxy            Trust X-Forwarded-Proto / Forwarded HTTPS headers from a reverse proxy
   --assist-offline-sync    Volunteer encrypted cache capacity to assist offline network sync
+  --no-assist-offline-sync Disable offline sync blind custodian volunteering
   --offline-sync-cache-mb <MB>
-                           Maximum offline sync assist cache in MiB (64..=8192, default: 512)
+                           Message mailbox pool capacity in MiB (>= 64, default: 512)
+  --offline-sync-per-mailbox-mb <MB>
+                           Per-mailbox FIFO ring cap in MiB (>= 1, default: 16)
+  --blind-file-cache-mb <MB>
+                           File chunk pool capacity in MiB (>= 0; 0 disables file hosting, default: 2048)
+  --per-source-file-cache-mb <MB>
+                           Per-source fair-share file chunk cap in MiB (>= 8, default: 64)
+  --blind-whitelist-only   Stay off public DHT; serve only same-account devices and Access Tokens
+  --no-blind-whitelist-only
+                           Allow public Blind DHT participation when volunteering
+  --auto-blind-file-max-mb <MB>
+                           Auto background blind file push ceiling in MiB (>= 0; 0 = manual only, default: 64)
+  --blind-dedicated-only   Route outbound blind traffic strictly to configured dedicated nodes
+  --no-blind-dedicated-only
+                           Allow public Blind DHT fallback alongside dedicated nodes
+  --add-dedicated-blind <URI>
+                           Add a dedicated blind custodian URI (blind://v1/...) on boot (repeatable)
+  --create-blind-token <LABEL[:QUOTA_MB]>
+                           Issue a whitelist Access Token and print its blind://v1/... URI on boot
+  --print-blind-uri        Print this node's shareable same-account blind://v1/... URI on boot
   -h, --help               Show this help message"
         ));
     }
@@ -149,6 +189,24 @@ OPTIONS:
         PathBuf::from("space-cli-data")
     }
 
+    fn parse_create_blind_token_spec(raw: &str) -> Result<CreateBlindTokenSpec, String> {
+        let (raw_label, quota_mb) = match raw.rsplit_once(':') {
+            Some((lbl, quota_str)) => {
+                let parsed_quota = quota_str
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid quota MiB in --create-blind-token '{raw}'"))?;
+                let _ = host::validate_blind_quota_mb(Some(parsed_quota))
+                    .map_err(|e| format!("invalid --create-blind-token '{raw}': {}", e.message))?;
+                (lbl, Some(parsed_quota))
+            }
+            None => (raw, None),
+        };
+        let label = host::validate_blind_token_label(raw_label)
+            .map_err(|e| format!("invalid --create-blind-token '{raw}': {}", e.message))?;
+        Ok(CreateBlindTokenSpec { label, quota_mb })
+    }
+
     fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs, String> {
         let mut iter = args.into_iter();
         let mut data_dir: Option<PathBuf> = None;
@@ -165,7 +223,16 @@ OPTIONS:
         let mut no_web = false;
         let mut trust_proxy = false;
         let mut assist_offline_sync: Option<bool> = None;
-        let mut offline_sync_cache_mb: Option<u32> = None;
+        let mut offline_sync_cache_mb: Option<u64> = None;
+        let mut offline_sync_per_mailbox_mb: Option<u32> = None;
+        let mut blind_file_cache_mb: Option<u64> = None;
+        let mut per_source_file_cache_mb: Option<u32> = None;
+        let mut blind_custodian_whitelist_only: Option<bool> = None;
+        let mut auto_blind_file_max_mb: Option<u32> = None;
+        let mut blind_dedicated_only: Option<bool> = None;
+        let mut add_dedicated_blind: Vec<String> = Vec::new();
+        let mut create_blind_token: Vec<CreateBlindTokenSpec> = Vec::new();
+        let mut print_blind_uri = false;
         let mut show_help = false;
 
         while let Some(arg) = iter.next() {
@@ -236,15 +303,85 @@ OPTIONS:
                         .next()
                         .ok_or_else(|| "--offline-sync-cache-mb requires a MiB value".to_owned())?;
                     let parsed = val
-                        .parse::<u32>()
+                        .parse::<u64>()
                         .map_err(|_| format!("invalid --offline-sync-cache-mb value '{val}'"))?;
-                    if !(64..=8192).contains(&parsed) {
-                        return Err(
-                            "--offline-sync-cache-mb must be between 64 and 8192".to_owned()
-                        );
+                    if !(MIN_OFFLINE_SYNC_CACHE_MB..=MAX_BLIND_CACHE_MB).contains(&parsed) {
+                        return Err(format!(
+                            "--offline-sync-cache-mb must be between {MIN_OFFLINE_SYNC_CACHE_MB} and {MAX_BLIND_CACHE_MB}"
+                        ));
                     }
                     offline_sync_cache_mb = Some(parsed);
                 }
+                "--offline-sync-per-mailbox-mb" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--offline-sync-per-mailbox-mb requires a MiB value".to_owned()
+                    })?;
+                    let parsed = val.parse::<u32>().map_err(|_| {
+                        format!("invalid --offline-sync-per-mailbox-mb value '{val}'")
+                    })?;
+                    if parsed < MIN_OFFLINE_SYNC_PER_MAILBOX_MB {
+                        return Err(format!(
+                            "--offline-sync-per-mailbox-mb must be at least {MIN_OFFLINE_SYNC_PER_MAILBOX_MB}"
+                        ));
+                    }
+                    offline_sync_per_mailbox_mb = Some(parsed);
+                }
+                "--blind-file-cache-mb" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "--blind-file-cache-mb requires a MiB value".to_owned())?;
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --blind-file-cache-mb value '{val}'"))?;
+                    if parsed > MAX_BLIND_CACHE_MB {
+                        return Err(format!(
+                            "--blind-file-cache-mb must be at most {MAX_BLIND_CACHE_MB}"
+                        ));
+                    }
+                    blind_file_cache_mb = Some(parsed);
+                }
+                "--per-source-file-cache-mb" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--per-source-file-cache-mb requires a MiB value".to_owned()
+                    })?;
+                    let parsed = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid --per-source-file-cache-mb value '{val}'"))?;
+                    if parsed < MIN_PER_SOURCE_FILE_CACHE_MB {
+                        return Err(format!(
+                            "--per-source-file-cache-mb must be at least {MIN_PER_SOURCE_FILE_CACHE_MB}"
+                        ));
+                    }
+                    per_source_file_cache_mb = Some(parsed);
+                }
+                "--blind-whitelist-only" => blind_custodian_whitelist_only = Some(true),
+                "--no-blind-whitelist-only" => blind_custodian_whitelist_only = Some(false),
+                "--auto-blind-file-max-mb" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--auto-blind-file-max-mb requires a MiB value".to_owned()
+                    })?;
+                    let parsed = val
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid --auto-blind-file-max-mb value '{val}'"))?;
+                    auto_blind_file_max_mb = Some(parsed);
+                }
+                "--blind-dedicated-only" => blind_dedicated_only = Some(true),
+                "--no-blind-dedicated-only" => blind_dedicated_only = Some(false),
+                "--add-dedicated-blind" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--add-dedicated-blind requires a blind://v1/... URI".to_owned()
+                    })?;
+                    let _ = host::validate_dedicated_blind_uri(&val)
+                        .map_err(|e| format!("invalid --add-dedicated-blind URI: {}", e.message))?;
+                    add_dedicated_blind.push(val);
+                }
+                "--create-blind-token" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "--create-blind-token requires LABEL[:QUOTA_MB]".to_owned()
+                    })?;
+                    create_blind_token.push(parse_create_blind_token_spec(&val)?);
+                }
+                "--print-blind-uri" => print_blind_uri = true,
                 other => return Err(format!("unknown argument '{other}'")),
             }
         }
@@ -272,6 +409,15 @@ OPTIONS:
             trust_proxy,
             assist_offline_sync,
             offline_sync_cache_mb,
+            offline_sync_per_mailbox_mb,
+            blind_file_cache_mb,
+            per_source_file_cache_mb,
+            blind_custodian_whitelist_only,
+            auto_blind_file_max_mb,
+            blind_dedicated_only,
+            add_dedicated_blind,
+            create_blind_token,
+            print_blind_uri,
             show_help,
         })
     }
@@ -393,30 +539,119 @@ OPTIONS:
 
         node_bootstrap::ensure_platform_driver_registered();
 
+        // Apply any CLI blind custodian network overrides BEFORE opening account nodes so
+        // whitelist-only, dedicated-only, and volunteering flags take effect on tick zero.
+        let network_overrides = NetworkPreferencesPatch {
+            assist_offline_sync: args.assist_offline_sync,
+            offline_sync_cache_mb: args.offline_sync_cache_mb,
+            offline_sync_per_mailbox_mb: args.offline_sync_per_mailbox_mb,
+            blind_file_cache_mb: args.blind_file_cache_mb,
+            per_source_file_cache_mb: args.per_source_file_cache_mb,
+            blind_custodian_whitelist_only: args.blind_custodian_whitelist_only,
+            auto_blind_file_max_mb: args.auto_blind_file_max_mb,
+            blind_dedicated_only: args.blind_dedicated_only,
+            ..NetworkPreferencesPatch::default()
+        };
+
         // Boot the workspace immediately so syncing stays alive 24/7 even with zero browsers open.
-        let mut workspace = accounts::open_accounts_workspace(
+        let workspace = accounts::open_accounts_workspace_with_network_overrides(
             data_dir_str.clone(),
             key_file_str.clone(),
             args.bind_addr.clone(),
             args.no_relay,
+            network_overrides,
         )
         .await
         .map_err(|e| format!("open workspace ({:?}): {}", e.code, e.message))?;
 
-        if args.assist_offline_sync.is_some() || args.offline_sync_cache_mb.is_some() {
-            let mut next_prefs = workspace.preferences.clone();
-            if let Some(enabled) = args.assist_offline_sync {
-                next_prefs.network.assist_offline_sync = enabled;
+        if !args.add_dedicated_blind.is_empty()
+            || !args.create_blind_token.is_empty()
+            || args.print_blind_uri
+        {
+            let active_node_id = workspace
+                .accounts
+                .iter()
+                .find(|acct| acct.account_id == workspace.active_account_id)
+                .and_then(|acct| match acct.node_state {
+                    AccountNodeState::Open { node_id } => Some(node_id),
+                    AccountNodeState::Closed | AccountNodeState::Failed { .. } => None,
+                })
+                .ok_or_else(|| {
+                    "active account node is not open; cannot execute blind custodian CLI actions"
+                        .to_owned()
+                })?;
+
+            if !args.add_dedicated_blind.is_empty() || !args.create_blind_token.is_empty() {
+                let status = host::node_status(active_node_id)
+                    .await
+                    .map_err(|e| format!("read node status ({:?}): {}", e.code, e.message))?;
+                match status.identity {
+                    NodeIdentityState::Unlocked { .. } => {}
+                    NodeIdentityState::Locked => {
+                        host::unlock_node(active_node_id).await.map_err(|e| {
+                            format!("unlock active node ({:?}): {}", e.code, e.message)
+                        })?;
+                    }
+                    NodeIdentityState::Uninitialized => {
+                        return Err(
+                            "active node identity is not initialized yet; initialize or recover an account first before using --add-dedicated-blind or --create-blind-token"
+                                .to_owned(),
+                        );
+                    }
+                }
             }
-            if let Some(cache_mb) = args.offline_sync_cache_mb {
-                next_prefs.network.offline_sync_cache_mb = cache_mb;
+
+            for uri in &args.add_dedicated_blind {
+                let view = host::blind_add_dedicated_node(active_node_id, uri.clone())
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "add dedicated blind custodian ({:?}): {}",
+                            e.code, e.message
+                        )
+                    })?;
+                write_stdout(&format!(
+                    "Dedicated blind custodian configured ({} total configured).",
+                    view.nodes.len()
+                ));
             }
-            let updated = accounts::update_client_preferences(data_dir_str.clone(), next_prefs)
+
+            for spec in &args.create_blind_token {
+                let issued = host::blind_create_access_token(
+                    active_node_id,
+                    spec.label.clone(),
+                    spec.quota_mb,
+                )
                 .await
                 .map_err(|e| {
-                    format!("apply offline sync CLI flags ({:?}): {}", e.code, e.message)
+                    format!(
+                        "create blind access token '{}' ({:?}): {}",
+                        spec.label, e.code, e.message
+                    )
                 })?;
-            workspace.preferences = updated;
+                let quota_desc = match issued.quota_mb {
+                    Some(mb) => format!("{mb} MiB"),
+                    None => "unlimited".to_owned(),
+                };
+                write_stdout(&format!(
+                    "Blind Access Token created [label='{}', id={}, quota={}]:",
+                    issued.label, issued.token_id_hex, quota_desc
+                ));
+                write_stdout(&format!("  {}", issued.connection_uri));
+            }
+
+            if args.print_blind_uri {
+                let blind_status =
+                    host::blind_custodian_status(active_node_id)
+                        .await
+                        .map_err(|e| {
+                            format!("read blind custodian status ({:?}): {}", e.code, e.message)
+                        })?;
+                write_stdout(&format!(
+                    "Blind Custodian Self URI (same-account): {}",
+                    blind_status.self_connection_uri
+                ));
+            }
         }
 
         write_stdout(&format!(
@@ -558,15 +793,141 @@ OPTIONS:
             let assist = parse_cli_args(vec![
                 "--assist-offline-sync".to_owned(),
                 "--offline-sync-cache-mb".to_owned(),
-                "1024".to_owned(),
+                "1048576".to_owned(),
+                "--offline-sync-per-mailbox-mb".to_owned(),
+                "32".to_owned(),
+                "--blind-file-cache-mb".to_owned(),
+                "2097152".to_owned(),
+                "--per-source-file-cache-mb".to_owned(),
+                "128".to_owned(),
+                "--blind-whitelist-only".to_owned(),
+                "--auto-blind-file-max-mb".to_owned(),
+                "0".to_owned(),
+                "--blind-dedicated-only".to_owned(),
+                "--create-blind-token".to_owned(),
+                "Home NAS:4096".to_owned(),
+                "--create-blind-token".to_owned(),
+                "Family Phone".to_owned(),
+                "--print-blind-uri".to_owned(),
             ])
             .expect("assist args");
             assert_eq!(assist.assist_offline_sync, Some(true));
-            assert_eq!(assist.offline_sync_cache_mb, Some(1024));
+            assert_eq!(assist.offline_sync_cache_mb, Some(1_048_576));
+            assert_eq!(assist.offline_sync_per_mailbox_mb, Some(32));
+            assert_eq!(assist.blind_file_cache_mb, Some(2_097_152));
+            assert_eq!(assist.per_source_file_cache_mb, Some(128));
+            assert_eq!(assist.blind_custodian_whitelist_only, Some(true));
+            assert_eq!(assist.auto_blind_file_max_mb, Some(0));
+            assert_eq!(assist.blind_dedicated_only, Some(true));
+            assert!(assist.print_blind_uri);
+            assert_eq!(
+                assist.create_blind_token,
+                vec![
+                    CreateBlindTokenSpec {
+                        label: "Home NAS".to_owned(),
+                        quota_mb: Some(4096),
+                    },
+                    CreateBlindTokenSpec {
+                        label: "Family Phone".to_owned(),
+                        quota_mb: None,
+                    },
+                ]
+            );
+
+            // Toggle negations & message-only file cache (0 MiB)
+            let toggles = parse_cli_args(vec![
+                "--no-assist-offline-sync".to_owned(),
+                "--blind-file-cache-mb".to_owned(),
+                "0".to_owned(),
+                "--no-blind-whitelist-only".to_owned(),
+                "--no-blind-dedicated-only".to_owned(),
+            ])
+            .expect("toggle args");
+            assert_eq!(toggles.assist_offline_sync, Some(false));
+            assert_eq!(toggles.blind_file_cache_mb, Some(0));
+            assert_eq!(toggles.blind_custodian_whitelist_only, Some(false));
+            assert_eq!(toggles.blind_dedicated_only, Some(false));
+
+            // Boundary rejections
             assert!(
-                parse_cli_args(vec!["--offline-sync-cache-mb".to_owned(), "32".to_owned(),])
+                parse_cli_args(vec!["--offline-sync-cache-mb".to_owned(), "32".to_owned()])
                     .is_err()
             );
+            assert!(
+                parse_cli_args(vec![
+                    "--offline-sync-cache-mb".to_owned(),
+                    (MAX_BLIND_CACHE_MB + 1).to_string(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--offline-sync-per-mailbox-mb".to_owned(),
+                    "0".to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--blind-file-cache-mb".to_owned(),
+                    (MAX_BLIND_CACHE_MB + 1).to_string(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--per-source-file-cache-mb".to_owned(),
+                    "4".to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--add-dedicated-blind".to_owned(),
+                    "not-a-valid-uri".to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec![
+                    "--create-blind-token".to_owned(),
+                    "Bad:notanumber".to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_cli_args(vec!["--create-blind-token".to_owned(), ":512".to_owned()]).is_err()
+            );
+        }
+
+        #[test]
+        fn parses_repeatable_add_dedicated_blind_uri_flag() {
+            let uri_a = space_os::DedicatedBlindNodeConfig {
+                endpoint: space_os::EndpointId::from_bytes([0x11; 32]),
+                addrs: vec!["203.0.114.10:4433".to_owned()],
+                token: None,
+                label: Some("Home NAS".to_owned()),
+            }
+            .to_connection_uri();
+            let uri_b = space_os::DedicatedBlindNodeConfig {
+                endpoint: space_os::EndpointId::from_bytes([0x22; 32]),
+                addrs: vec!["https://relay.example.org/".to_owned()],
+                token: Some(space_os::BlindAccessTokenPair {
+                    token_id: [0x33; 16],
+                    token_secret: zeroize::Zeroizing::new([0x44; 32]),
+                }),
+                label: Some("Office VPS".to_owned()),
+            }
+            .to_connection_uri();
+
+            let parsed = parse_cli_args(vec![
+                "--add-dedicated-blind".to_owned(),
+                uri_a.clone(),
+                "--add-dedicated-blind".to_owned(),
+                uri_b.clone(),
+            ])
+            .expect("valid repeatable --add-dedicated-blind");
+            assert_eq!(parsed.add_dedicated_blind, vec![uri_a, uri_b]);
         }
     }
 }

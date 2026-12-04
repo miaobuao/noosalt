@@ -180,6 +180,12 @@ fn projector_and_preferences_wire_malleability_fuzz() {
             enable_lan_discovery: true,
             assist_offline_sync: false,
             offline_sync_cache_mb: 512,
+            offline_sync_per_mailbox_mb: 16,
+            blind_file_cache_mb: 2048,
+            per_source_file_cache_mb: 64,
+            blind_custodian_whitelist_only: false,
+            auto_blind_file_max_mb: 64,
+            blind_dedicated_only: false,
         },
     };
     mutate_and_check_canonical(&prefs, &mut rng);
