@@ -134,11 +134,15 @@ class CodeLangBadgeWidget extends WidgetType {
 }
 
 /**
- * Safely render simple inline markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`)
+ * Safely render simple inline markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`)
  * into DOM nodes without ever touching `innerHTML`.
  */
-function appendSafeInlineCell(container: HTMLElement, raw: string): void {
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*)/g;
+function appendSafeInlineCell(
+  container: HTMLElement,
+  raw: string,
+  onOpenLink?: (url: string) => void,
+): void {
+  const tokenRe = /(`[^`]+`|\[[^\]\n]+\]\([^\s)\n]+\)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*)/g;
   let lastIndex = 0;
   let match = tokenRe.exec(raw);
   while (match !== null) {
@@ -153,6 +157,31 @@ function appendSafeInlineCell(container: HTMLElement, raw: string): void {
       el.className = "cm-md-code";
       el.textContent = token.slice(1, -1);
       container.appendChild(el);
+    } else if (token.startsWith("[") && token.endsWith(")")) {
+      const sep = token.indexOf("](");
+      const label = sep > 1 ? token.slice(1, sep) : "";
+      const url = sep > 1 ? token.slice(sep + 2, -1).trim() : "";
+      if (label && url && (isExternalHref(url) || url.startsWith("#"))) {
+        const el = document.createElement("span");
+        el.className = "cm-md-link cm-md-link-clickable";
+        el.setAttribute("role", "link");
+        el.setAttribute("tabindex", "0");
+        el.title = url;
+        el.textContent = label;
+        const activate = (ev: Event) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onOpenLink?.(url);
+        };
+        el.addEventListener("mousedown", (ev) => ev.stopPropagation());
+        el.addEventListener("click", activate);
+        el.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") activate(ev);
+        });
+        container.appendChild(el);
+      } else {
+        container.appendChild(document.createTextNode(token));
+      }
     } else if (token.startsWith("**") && token.endsWith("**")) {
       const el = document.createElement("strong");
       el.textContent = token.slice(2, -2);
@@ -183,6 +212,7 @@ class TableWidget extends WidgetType {
     readonly tableFrom: number,
     readonly readingOnly: boolean,
     readonly clickHint: string,
+    readonly onOpenLink?: (url: string) => void,
   ) {
     super();
   }
@@ -217,7 +247,7 @@ class TableWidget extends WidgetType {
     this.parsed.headers.forEach((cell, i) => {
       const th = document.createElement("th");
       th.style.textAlign = this.parsed.alignments[i] ?? "left";
-      appendSafeInlineCell(th, cell);
+      appendSafeInlineCell(th, cell, this.onOpenLink);
       headRow.appendChild(th);
     });
     thead.appendChild(headRow);
@@ -230,7 +260,7 @@ class TableWidget extends WidgetType {
         row.forEach((cell, i) => {
           const td = document.createElement("td");
           td.style.textAlign = this.parsed.alignments[i] ?? "left";
-          appendSafeInlineCell(td, cell);
+          appendSafeInlineCell(td, cell, this.onOpenLink);
           tr.appendChild(td);
         });
         tbody.appendChild(tr);
@@ -577,6 +607,7 @@ function buildLiveDecorations(
                   from,
                   opts.readingOnly,
                   opts.clickToEditTableHint,
+                  opts.onOpenLink,
                 ),
                 block: true,
               }).range(from, to),

@@ -18,6 +18,10 @@ export const markdownZh: MarkdownDict = {
   reloadConfirmTitle: "放弃本地未保存更改并重新加载？",
   reloadConfirmBody: "重新加载将用最新同步版本覆盖本地未保存的编辑内容。如需保留，可先点击“另存副本”。",
   reloadConfirmAction: "覆盖并加载",
+  switchConfirmTitle: "放弃未保存更改并打开其他文件？",
+  switchConfirmBody: (name: string) =>
+    `打开「${name}」将丢弃当前文档中尚未保存的编辑内容。`,
+  switchConfirmAction: "放弃并打开",
   retry: "重试",
   unsaved: "有未保存更改",
   readOnly: "只读",

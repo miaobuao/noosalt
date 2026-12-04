@@ -17,6 +17,10 @@ export const markdownEn = {
   reloadConfirmBody:
     "Reloading will replace your unsaved local edits with the latest synced version. You can save a copy first if you want to keep both.",
   reloadConfirmAction: "Discard & Reload",
+  switchConfirmTitle: "Discard unsaved edits and open another file?",
+  switchConfirmBody: (name: string) =>
+    `Opening "${name}" will discard your unsaved edits in the current document.`,
+  switchConfirmAction: "Discard & Open",
   retry: "Retry",
   unsaved: "Unsaved changes",
   readOnly: "Read-only",
