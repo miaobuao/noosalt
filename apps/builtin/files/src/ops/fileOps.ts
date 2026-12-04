@@ -758,3 +758,35 @@ export function canDropInternalPathsOntoDir(
 ): boolean {
   return validateInternalDrop(sourcePaths, targetDir).valid;
 }
+
+export function isDeleteSelectionShortcut(ev: {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+}): boolean {
+  if (ev.key === "Delete") {
+    return !ev.metaKey && !ev.ctrlKey && !ev.altKey;
+  }
+  if (ev.key === "Backspace") {
+    return Boolean(ev.metaKey) && !ev.ctrlKey && !ev.altKey;
+  }
+  return false;
+}
+
+export function allocateDuplicateCopyName(
+  name: string,
+  existingNames: ReadonlySet<string>,
+): string {
+  const dotIdx = name.lastIndexOf(".");
+  const hasExt = dotIdx > 0 && dotIdx < name.length - 1;
+  const stem = hasExt ? name.slice(0, dotIdx) : name;
+  const ext = hasExt ? name.slice(dotIdx) : "";
+  const first = `${stem} (copy)${ext}`;
+  if (!existingNames.has(first)) return first;
+  for (let n = 2; n < 10_000; n += 1) {
+    const candidate = `${stem} (copy ${n})${ext}`;
+    if (!existingNames.has(candidate)) return candidate;
+  }
+  return `${stem} (copy ${Date.now()})${ext}`;
+}

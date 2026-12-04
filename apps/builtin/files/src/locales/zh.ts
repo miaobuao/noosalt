@@ -147,6 +147,25 @@ export const filesZh: FilesDict = {
     if (failed > 0) parts.push(`失败 ${failed}`);
     return parts.join(" · ");
   },
+  exportScanning: "正在扫描导出内容…",
+  exportingTitle: (done: number, total: number) => `正在导出 ${done} / ${total}`,
+  exportDoneTitle: (files: number, dirs: number) => {
+    if (files > 0 && dirs > 0) {
+      return `已导出 ${files} 个文件（${dirs} 个文件夹）`;
+    }
+    if (files > 0) {
+      return `已导出 ${files} 个文件`;
+    }
+    return `已导出 ${dirs} 个文件夹`;
+  },
+  exportCancelledTitle: (done: number, total: number) =>
+    `已取消导出（${done}/${total}）`,
+  exportFinishedWithIssues: (done: number, failed: number, skipped: number) => {
+    const parts = [`已导出 ${done}`];
+    if (skipped > 0) parts.push(`跳过 ${skipped}`);
+    if (failed > 0) parts.push(`失败 ${failed}`);
+    return parts.join(" · ");
+  },
   uploadExpand: "展开任务详情",
   uploadCollapse: "收起任务详情",
   uploadTaskQueued: "等待中",

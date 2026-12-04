@@ -71,11 +71,13 @@ import {
   EMPTY_SELECTION,
   INTERNAL_DRAG_MIME,
   RemoveError,
+  allocateDuplicateCopyName,
   applySelectionClick,
   baseNameFsPath,
   canDropInternalPathsOntoDir,
   compareDirEntries,
   hasInternalFilesDrag,
+  isDeleteSelectionShortcut,
   isProtectedRemovePath,
   joinFsPaths,
   moveSelectionByArrow,
@@ -1127,7 +1129,17 @@ export function App() {
       for (let i = 0; i < items.length; i++) {
         if (ac.signal.aborted) break;
         const item = items[i]!;
-        const destPath = joinFsPaths(targetDir, item.name);
+        let targetName: string | undefined;
+        let destPath = joinFsPaths(targetDir, item.name);
+
+        if (mode === "copy" && destPath === item.sourcePath) {
+          const existingEntries = await spacekernel.fs
+            .readdir(targetDir, { signal: ac.signal })
+            .catch(() => [] as FsDirEntry[]);
+          const existingNames = new Set(existingEntries.map((e) => e.name));
+          targetName = allocateDuplicateCopyName(item.name, existingNames);
+          destPath = joinFsPaths(targetDir, targetName);
+        }
 
         let destExists = false;
         try {
@@ -1146,7 +1158,7 @@ export function App() {
             overwrite = true;
           } else if (items.length === 1) {
             const ok = await showConfirm({
-              title: dict().overwriteTitle(item.name),
+              title: dict().overwriteTitle(targetName ?? item.name),
               body: dict().overwriteBody,
               confirmLabel: dict().replace,
               destructive: true,
@@ -1161,8 +1173,8 @@ export function App() {
               }
               setTransferConflict({
                 info: {
-                  fileName: item.name,
-                  relativePath: item.name,
+                  fileName: targetName ?? item.name,
+                  relativePath: targetName ?? item.name,
                   remainingCount: items.length - i,
                 },
                 resolve,
@@ -1183,8 +1195,8 @@ export function App() {
 
         setTransferStatus(
           items.length === 1
-            ? (statusOverride ?? dict().transferringTitle(item.name))
-            : dict().transferringBatchTitle(i + 1, items.length, item.name),
+            ? (statusOverride ?? dict().transferringTitle(targetName ?? item.name))
+            : dict().transferringBatchTitle(i + 1, items.length, targetName ?? item.name),
         );
 
         try {
@@ -1193,6 +1205,7 @@ export function App() {
             mode,
             sourcePath: item.sourcePath,
             targetDir,
+            ...(targetName ? { targetName } : {}),
             overwrite,
             signal: ac.signal,
           });
@@ -1821,6 +1834,7 @@ export function App() {
         const totalSize = Math.max(0, Number(size || 0));
         setUploadProgress({
           id,
+          direction: "export",
           phase: "uploading",
           targetDir: dst.path,
           targetLabel: dst.displayName || name,
@@ -1954,6 +1968,7 @@ export function App() {
         activeUploadAbort = ac;
         setUploadProgress({
           id,
+          direction: "export",
           phase: "scanning",
           targetDir: dst.path,
           targetLabel: dst.displayName || folderName,
@@ -2567,7 +2582,7 @@ export function App() {
       }
 
       if (
-        (e.key === "Delete" || e.key === "Backspace") &&
+        isDeleteSelectionShortcut(e) &&
         selectionCount() > 0 &&
         canWrite()
       ) {

@@ -67,8 +67,11 @@ export interface UploadErrorItem {
   message: string;
 }
 
+export type TransferDirection = "upload" | "export";
+
 export interface UploadProgress {
   id: number;
+  direction?: TransferDirection;
   phase: UploadPhase;
   targetDir: string;
   targetLabel: string;

@@ -131,21 +131,26 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
   const titleText = () => {
     const pr = props.progress;
     if (!pr) return "";
-    if (pr.phase === "scanning") return props.dict.uploadScanning;
+    const isExport = pr.direction === "export";
+    if (pr.phase === "scanning") {
+      return isExport ? props.dict.exportScanning : props.dict.uploadScanning;
+    }
     if (pr.phase === "uploading") {
       if (pr.totalFiles > 0) {
-        return props.dict.uploadingTitle(
-          Math.min(
-            pr.totalFiles,
-            pr.completedFiles + pr.skippedFiles + pr.failedFiles + 1,
-          ),
+        const current = Math.min(
           pr.totalFiles,
+          pr.completedFiles + pr.skippedFiles + pr.failedFiles + 1,
         );
+        return isExport
+          ? props.dict.exportingTitle(current, pr.totalFiles)
+          : props.dict.uploadingTitle(current, pr.totalFiles);
       }
       return props.dict.uploadingFoldersOnly(pr.createdDirs, pr.totalDirs);
     }
     if (pr.phase === "cancelled") {
-      return props.dict.uploadCancelledTitle(pr.completedFiles, pr.totalFiles);
+      return isExport
+        ? props.dict.exportCancelledTitle(pr.completedFiles, pr.totalFiles)
+        : props.dict.uploadCancelledTitle(pr.completedFiles, pr.totalFiles);
     }
     if (pr.phase === "error") {
       return props.dict.opFailed;
@@ -153,13 +158,21 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
     const issueCount = Math.max(failedTasks().length, pr.errors.length);
     const skippedCount = skippedTasks().length;
     if (issueCount > 0 || skippedCount > 0) {
-      return props.dict.uploadFinishedWithIssues(
-        pr.completedFiles,
-        issueCount,
-        skippedCount,
-      );
+      return isExport
+        ? props.dict.exportFinishedWithIssues(
+            pr.completedFiles,
+            issueCount,
+            skippedCount,
+          )
+        : props.dict.uploadFinishedWithIssues(
+            pr.completedFiles,
+            issueCount,
+            skippedCount,
+          );
     }
-    return props.dict.uploadDoneTitle(pr.completedFiles, pr.createdDirs);
+    return isExport
+      ? props.dict.exportDoneTitle(pr.completedFiles, pr.createdDirs)
+      : props.dict.uploadDoneTitle(pr.completedFiles, pr.createdDirs);
   };
 
   const taskStatusLabel = (t: UploadTaskItem): string => {
