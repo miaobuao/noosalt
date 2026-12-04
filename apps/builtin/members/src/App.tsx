@@ -3,7 +3,6 @@ import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_SRV_DOMAINS_GOVERNANCE,
   CAP_FS_MOUNT_MEMBERS_RW,
-  compareCodeUnits,
   createAvatarLoader,
   localizeError,
   memberAvatarPath,
@@ -39,24 +38,16 @@ import {
 } from "./components/InviteCard";
 import { MemberRow } from "./components/MemberRow";
 import { getMembersDict } from "./locales";
+import {
+  canGovernSpaceRole,
+  canRevokeGrant,
+  sortMembersForDisplay,
+} from "./memberRules";
 
 function invitableRoles(spaceRole?: MemberRole): GrantableRole[] {
   if (spaceRole === "Owner") return ["Manager", "Editor", "Viewer"];
   if (spaceRole === "Manager") return ["Editor", "Viewer"];
   return [];
-}
-
-function roleRank(m: MemberInfo): number {
-  switch (m.role) {
-    case "Owner":
-      return 0;
-    case "Manager":
-      return 1;
-    case "Editor":
-      return 2;
-    case "Viewer":
-      return 3;
-  }
 }
 
 function shortHex(hex: string): string {
@@ -193,7 +184,10 @@ export function App() {
   );
   const allowedRoles = createMemo(() => invitableRoles(callerRole()));
   const canGovern = createMemo(() =>
-    meta().capabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE),
+    canGovernSpaceRole(
+      meta().capabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE),
+      callerRole(),
+    ),
   );
   const personalSpaceHex = createMemo(
     () =>
@@ -298,23 +292,9 @@ export function App() {
     }
   });
 
-  const sortedMembers = createMemo(() => {
-    const self = selfHex();
-    return members()
-      .slice()
-      .sort((a, b) => {
-        const ra = roleRank(a);
-        const rb = roleRank(b);
-        if (ra !== rb) return ra - rb;
-        const aSelf = String(a.userHex || "").toLowerCase() === self;
-        const bSelf = String(b.userHex || "").toLowerCase() === self;
-        if (aSelf !== bSelf) return aSelf ? -1 : 1;
-        return compareCodeUnits(
-          String(a.userHex || ""),
-          String(b.userHex || ""),
-        );
-      });
-  });
+  const sortedMembers = createMemo(() =>
+    sortMembersForDisplay(members(), selfHex()),
+  );
 
   const filteredMembers = createMemo(() => {
     const sorted = sortedMembers();
@@ -929,7 +909,7 @@ export function App() {
                             {dict().showInviteCode}
                           </NsButton>
                         </Show>
-                        <Show when={g.lifecycle !== "revoked"}>
+                        <Show when={canRevokeGrant(g.lifecycle)}>
                           <NsButton
                             variant="text"
                             disabled={revokingId() === g.grantIdHex}

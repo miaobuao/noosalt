@@ -9,7 +9,7 @@ export const membersZh: MembersDict = {
   audienceLabel: "邀请方式",
   audienceOpen: "开放邀请",
   audienceTargeted: "指定成员",
-  expectedPlaceholder: "指定成员身份 ID（可选）",
+  expectedPlaceholder: "输入指定成员的身份 ID",
   maxUsesLabel: "使用次数",
   maxUsesSingle: "单次",
   maxUsesUnlimited: "不限次数",

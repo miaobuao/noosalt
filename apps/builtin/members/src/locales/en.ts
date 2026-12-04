@@ -9,7 +9,7 @@ export const membersEn = {
   audienceLabel: "Invite type",
   audienceOpen: "Open invite",
   audienceTargeted: "Specific member",
-  expectedPlaceholder: "Specific member ID (optional)",
+  expectedPlaceholder: "Enter member identity ID",
   maxUsesLabel: "Use limit",
   maxUsesSingle: "1 use",
   maxUsesUnlimited: "Unlimited",
