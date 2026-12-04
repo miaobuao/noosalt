@@ -15,7 +15,6 @@ import type { HostMessageDict } from "../i18n/en.ts";
 import { pickBrowserTargets, sanitizeSuggestedFileName } from "../stage/webHostFiles.ts";
 import {
   type HostBridge,
-  HostClientError,
   type OpenResolutionInfo,
   type SpaceInfo,
   type SpacePickerEntryInfo,
@@ -101,10 +100,8 @@ export async function triggerDevicePick(
     if (nativeRes.status === "cancelled") {
       return null;
     }
-    throw new HostClientError(
-      "Unsupported",
-      "Native OS file picker is unavailable on this platform.",
-    );
+    // status === "unsupported" (e.g. mobile Tauri or minimal Linux without zenity/kdialog):
+    // fall through cleanly to the browser file picker below.
   }
 
   const targets = await pickBrowserTargets({
@@ -808,6 +805,7 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
 
 export interface OpenWithDialogProps {
   resolution: OpenResolutionInfo | null;
+  locale?: "en" | "zh";
   messages: HostMessageDict;
   onResolve: (choice: OpenWithChoice | null) => void;
 }
@@ -916,7 +914,9 @@ export function OpenWithDialog(props: OpenWithDialogProps) {
                     />
                     <div class="min-w-0 flex-1">
                       <div class="text-sm font-semibold truncate">
-                        {cand.name.en || Object.values(cand.name)[0] || cand.appId}
+                        {(props.locale === "zh" ? cand.name.zh || cand.name.en : cand.name.en || cand.name.zh) ||
+                          Object.values(cand.name)[0] ||
+                          cand.appId}
                       </div>
                       <div class="host-mono text-xs truncate" style={{ color: "var(--ui-muted)" }}>
                         {cand.appId}

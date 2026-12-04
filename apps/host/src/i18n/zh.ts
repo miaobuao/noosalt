@@ -50,7 +50,7 @@ export const zhMessages: HostMessageDict = {
   passwordStrengthStrong: "较强",
   exportRecoveryTitle: "导出恢复备份",
   exportRecoverySubtitle:
-    "保存恢复备份以便设备遗失时找回身份。在管理主设备上可随时重新导出备份。",
+    "保存恢复备份以便设备遗失时找回身份。恢复既有空间需配合另一台在线设备的恢复辅助码；若无在线设备执行独立冷恢复，仅会以你的身份初始化全新的空个人空间。",
   exportRecoveryNoRootTitle: "仅可在管理主设备上导出恢复备份",
   exportRecoveryNoRootBody:
     "出于安全边界约束，只有当前管理主设备保存加密根密钥。请前往管理主设备导出，或在「设备与配对」中将管理主设备转移到本机。",
@@ -67,7 +67,8 @@ export const zhMessages: HostMessageDict = {
   generateCard: "生成备份",
   generatingCard: "正在生成备份...",
   saveCardTitle: "保存恢复备份",
-  saveCardDesc: "请复制或下载此恢复备份并妥善保管。你也可以随时在设置中重新导出。",
+  saveCardDesc:
+    "请复制或下载此恢复备份并妥善保管。它仅用于恢复你的身份密钥（不包含空间文件的离线副本），之后也可随时在设置中重新导出。",
   identityIdLabel: "身份 ID",
   hintPrefix: "提示：",
   copyRecoveryText: "复制备份文本",
@@ -250,6 +251,11 @@ export const zhMessages: HostMessageDict = {
   removeMemberAction: "移除成员",
   transferOwnershipTitle: "转移空间所有权？",
   transferOwnershipAction: "转移所有权",
+  transferOwnershipWarning: "此操作不可撤销。转移后你将立即失去该空间的所有者权限。",
+  roleOwner: "所有者",
+  roleManager: "管理员",
+  roleEditor: "编辑者",
+  roleViewer: "只读成员",
   govSpaceLabel: "空间：",
   govMemberLabel: "成员：",
   govRoleLabel: "角色：",

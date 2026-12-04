@@ -1,3 +1,4 @@
+import { resolveLocale } from "../i18n/index.ts";
 import type {
   CreatedInvitation,
   HostUiModalsDelegate,
@@ -460,9 +461,14 @@ function requireAnyCapability(proc: LaunchedProcessSummary | null, caps: string[
   }
 }
 
-function resolveAppDisplayName(proc: LaunchedProcessSummary | null, pid: number): string {
+function resolveAppDisplayName(
+  proc: LaunchedProcessSummary | null,
+  pid: number,
+  locale?: string,
+): string {
   if (!proc) return `Process ${pid}`;
-  return proc.name.en || Object.values(proc.name)[0] || proc.appId;
+  if (locale === "zh" && proc.name.zh) return proc.name.zh;
+  return proc.name.en || proc.name.zh || Object.values(proc.name)[0] || proc.appId;
 }
 
 export async function callKernelServiceRaw(
@@ -1553,9 +1559,10 @@ export async function dispatchKernelRpc(
     let confirmReq: Parameters<HostUiModalsDelegate["confirmGovernanceAction"]>[0];
     let notifySpace = true;
 
+    let revokeCacheKey: string | null = null;
     if (method === "members.revokeGrant") {
       const grantIdHex = requireString(params, "grantIdHex");
-      hostInviteBundleCache.delete(`${nodeId}:${grantIdHex.trim().toLowerCase()}`);
+      revokeCacheKey = `${nodeId}:${grantIdHex.trim().toLowerCase()}`;
       kernelMethod = "revokeGrant";
       payload = { grantIdHex };
       confirmReq = { kind: "revoke_grant", spaceName: space.name, grantIdHex };
@@ -1614,6 +1621,9 @@ export async function dispatchKernelRpc(
       callParams,
       { hostApprovalId: prep.pendingApproval.approvalId },
     );
+    if (revokeCacheKey) {
+      hostInviteBundleCache.delete(revokeCacheKey);
+    }
     if (notifySpace) {
       await ctx.broadcastSpacesChanged();
     }
@@ -1664,7 +1674,7 @@ export async function dispatchKernelRpc(
 
     const promptResult = await ctx.uiModals.requestPermissionPrompt({
       pid,
-      appName: resolveAppDisplayName(proc, pid),
+      appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
       target,
       reason: optionalTrimmedString(params.reason) ?? prep.reason,
       approvalId: prep.approvalId,
@@ -1793,7 +1803,7 @@ export async function dispatchKernelRpc(
 
     const picked = await ctx.uiModals.pickPortalHandles({
       pid,
-      appName: resolveAppDisplayName(proc, pid),
+      appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
       intent: rawIntent,
       kind: rawKind,
       writable,
@@ -1872,7 +1882,7 @@ export async function dispatchKernelRpc(
     if (typeof params.url === "string") {
       const validated = validateExternalUrl(params.url);
       const confirmed = await ctx.uiModals.confirmExternalUrl({
-        appName: resolveAppDisplayName(proc, pid),
+        appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
         url: validated.url,
         displayHost: validated.displayHost,
         protocol: validated.protocol,
@@ -2041,7 +2051,7 @@ export async function dispatchKernelRpc(
       }
       const promptRes = await ctx.uiModals.requestPermissionPrompt({
         pid,
-        appName: resolveAppDisplayName(proc, pid),
+        appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
         target,
         reason: prep.reason,
         approvalId: prep.approvalId,

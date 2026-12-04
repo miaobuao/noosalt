@@ -33,6 +33,21 @@ function formatExpiry(unixSecs: number | null | undefined, neverLabel: string): 
   return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 }
 
+function localizedRoleLabel(role: string | undefined, messages: HostMessageDict): string {
+  switch (role) {
+    case "Owner":
+      return messages.roleOwner;
+    case "Manager":
+      return messages.roleManager;
+    case "Editor":
+      return messages.roleEditor;
+    case "Viewer":
+      return messages.roleViewer;
+    default:
+      return role ?? "";
+  }
+}
+
 export interface TrustedInviteDialogProps {
   request: TrustedInviteRequest | null;
   messages: HostMessageDict;
@@ -159,7 +174,9 @@ export function TrustedInviteDialog(props: TrustedInviteDialogProps) {
                   </div>
                   <div class="flex justify-between gap-3">
                     <span style={{ color: "var(--ui-muted)" }}>{props.messages.inviteRoleLabel}</span>
-                    <span class="font-medium">{req().requestedRole}</span>
+                    <span class="font-medium">
+                      {localizedRoleLabel(req().requestedRole, props.messages)}
+                    </span>
                   </div>
                   <div class="flex justify-between gap-3">
                     <span style={{ color: "var(--ui-muted)" }}>
@@ -370,7 +387,7 @@ export function GovernanceConfirmDialog(props: GovernanceConfirmDialogProps) {
               <div>
                 {props.messages.govRoleLabel}{" "}
                 <span class="font-semibold" style={{ color: "var(--ui-ink)" }}>
-                  {req().role}
+                  {localizedRoleLabel(req().role, props.messages)}
                 </span>
               </div>
             </Show>
@@ -378,6 +395,18 @@ export function GovernanceConfirmDialog(props: GovernanceConfirmDialogProps) {
               <div>
                 {props.messages.govGrantLabel}{" "}
                 <span class="host-mono">{req().grantIdHex}</span>
+              </div>
+            </Show>
+            <Show when={req().kind === "transfer_ownership"}>
+              <div
+                role="alert"
+                class="rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
+                style={{
+                  background: "var(--ui-error-container)",
+                  color: "var(--ui-on-error-container)",
+                }}
+              >
+                {props.messages.transferOwnershipWarning}
               </div>
             </Show>
           </div>

@@ -134,6 +134,7 @@ export function RecoveryExportModal(props: RecoveryExportModalProps) {
   return (
     <TopLayerDialog
       open={props.open}
+      dismissible={!exported()}
       title={exported() ? props.messages.saveCardTitle : props.messages.exportRecoveryTitle}
       subtitle={
         exported() ? props.messages.saveCardDesc : props.messages.exportRecoverySubtitle

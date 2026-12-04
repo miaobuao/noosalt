@@ -292,7 +292,8 @@ export function App() {
       accountSwitcherOpen() ||
       directRenameOpen() ||
       directRemoveOpen() ||
-      devicesPairingOpen(),
+      devicesPairingOpen() ||
+      exportRecoveryOpen(),
   );
 
   createEffect(() => {
@@ -1214,6 +1215,7 @@ export function App() {
 
       <OpenWithDialog
         resolution={openWithPrompt()?.resolution ?? null}
+        locale={resolvedLocale()}
         messages={messages()}
         onResolve={(res) => {
           const cur = openWithPrompt();
