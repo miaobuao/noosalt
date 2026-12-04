@@ -379,6 +379,7 @@ pub async fn create_node_identity(node_id: u64) -> Result<NodeInit, ClientError>
             .await
             .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
         hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Node);
         let personal = SpaceId::personal(subject.user);
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
@@ -465,6 +466,7 @@ pub async fn recover_node_identity(
         };
         let personal = SpaceId::personal(subject.user);
         hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+        notify_node_sys_topic(node_id, SysWatchTopic::Node);
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
         let status = fabric
@@ -643,6 +645,7 @@ fn spawn_enrollee_pairing_poller(node_id: u64) -> Result<(), ClientError> {
                             reason = "best-effort dedicated blind nodes hydration after background enrollment"
                         )]
                         let _ = hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await;
+                        notify_node_sys_topic(node_id, SysWatchTopic::Node);
                         break;
                     }
                     EnrolleePairingPhase::Rejected => break,
@@ -689,6 +692,7 @@ pub async fn enrollee_pairing_status(
                 record_bound_identity(node_id, subj).await?;
                 mark_recorded_subject(node_id, subj)?;
                 hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+                notify_node_sys_topic(node_id, SysWatchTopic::Node);
             }
         }
         Ok(status.map(|s| EnrolleePairingInfo {
@@ -736,6 +740,7 @@ pub async fn join_pairing(
                 record_bound_identity(node_id, subj).await?;
                 mark_recorded_subject(node_id, subj)?;
                 hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
+                notify_node_sys_topic(node_id, SysWatchTopic::Node);
             }
             EnrolleePairingPhase::ApproverVerified => {
                 spawn_enrollee_pairing_poller(node_id)?;

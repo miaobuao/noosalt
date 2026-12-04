@@ -125,6 +125,7 @@ pub enum HostAdminOp {
     CommitCreateSpace,
     AbortCreateSpace,
     RemoveSpace,
+    HostTouchSpaceHot,
     ClaimInvitation,
     ListPendingInvitations,
     CancelPendingInvitation,
@@ -218,6 +219,7 @@ impl HostAdminOp {
             | Self::CommitCreateSpace
             | Self::AbortCreateSpace
             | Self::RemoveSpace
+            | Self::HostTouchSpaceHot
             | Self::ClaimInvitation
             | Self::ListPendingInvitations
             | Self::CancelPendingInvitation
@@ -262,6 +264,7 @@ impl HostAdminOp {
 pub enum ProcessSyscall {
     SetStorageQuota,
     ReclaimStorage,
+    TouchSpaceHot,
     ProcKill,
     ProcCheckHttpTarget,
     PermissionsQuery,
@@ -383,6 +386,7 @@ impl HostCommand {
             "commit_create_space" => Some(Self::Admin(HostAdminOp::CommitCreateSpace)),
             "abort_create_space" => Some(Self::Admin(HostAdminOp::AbortCreateSpace)),
             "remove_space" => Some(Self::Admin(HostAdminOp::RemoveSpace)),
+            "host_touch_space_hot" => Some(Self::Admin(HostAdminOp::HostTouchSpaceHot)),
             "claim_invitation" => Some(Self::Admin(HostAdminOp::ClaimInvitation)),
             "list_pending_invitations" => Some(Self::Admin(HostAdminOp::ListPendingInvitations)),
             "cancel_pending_invitation" => Some(Self::Admin(HostAdminOp::CancelPendingInvitation)),
@@ -442,6 +446,7 @@ impl HostCommand {
             // ProcessSyscall: Mandatory `pid` / `callerPid` kernel-authorized calls
             "set_storage_quota" => Some(Self::Syscall(ProcessSyscall::SetStorageQuota)),
             "reclaim_storage" => Some(Self::Syscall(ProcessSyscall::ReclaimStorage)),
+            "touch_space_hot" => Some(Self::Syscall(ProcessSyscall::TouchSpaceHot)),
             "proc_kill" => Some(Self::Syscall(ProcessSyscall::ProcKill)),
             "proc_check_http_target" => Some(Self::Syscall(ProcessSyscall::ProcCheckHttpTarget)),
             "permissions_query" => Some(Self::Syscall(ProcessSyscall::PermissionsQuery)),
@@ -828,6 +833,14 @@ struct StagedSpaceParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SpaceHexParams {
     node_id: u64,
+    space_hex: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TouchSpaceHotParams {
+    node_id: u64,
+    caller_pid: u64,
     space_hex: String,
 }
 
@@ -1781,6 +1794,11 @@ async fn dispatch_admin_accounts_node_and_spaces(
             host::remove_space(p.node_id, p.space_hex).await?;
             Ok(HostDispatchResponse::empty())
         }
+        HostAdminOp::HostTouchSpaceHot => {
+            let p: SpaceHexParams = parse_params(params)?;
+            host::touch_space_hot(p.node_id, p.space_hex).await?;
+            Ok(HostDispatchResponse::empty())
+        }
         HostAdminOp::ClaimInvitation => {
             let p: NodeBundleHexParams = parse_params(params)?;
             let out = host::claim_invitation(p.node_id, p.bundle_hex).await?;
@@ -2068,6 +2086,11 @@ async fn dispatch_process_control_and_srv(
             let p: NodeCallerPidParams = parse_params(params)?;
             let out = host::reclaim_storage_for_pid(p.node_id, p.caller_pid).await?;
             HostDispatchResponse::json(out)
+        }
+        ProcessSyscall::TouchSpaceHot => {
+            let p: TouchSpaceHotParams = parse_params(params)?;
+            host::touch_space_hot_for_pid(p.node_id, p.caller_pid, p.space_hex).await?;
+            Ok(HostDispatchResponse::empty())
         }
         ProcessSyscall::ProcKill => {
             let p: ProcKillByPidParams = parse_params(params)?;
@@ -2590,6 +2613,10 @@ mod tests {
                 json!({ "nodeId": 1, "quotaBytes": 1024 }),
             ),
             ("reclaim_storage", json!({ "nodeId": 1 })),
+            (
+                "touch_space_hot",
+                json!({ "nodeId": 1, "spaceHex": "00".repeat(32) }),
+            ),
             ("permissions_list_for_actor", json!({ "nodeId": 1 })),
             (
                 "permissions_set_by_host",
@@ -2611,5 +2638,18 @@ mod tests {
                 .expect_err("missing callerPid/approvalId must fail closed");
             assert_eq!(err.code, ClientErrorCode::InvalidInput);
         }
+
+        let touch = HostCommand::parse("host_touch_space_hot").expect("host_touch_space_hot op");
+        assert_eq!(touch, HostCommand::Admin(HostAdminOp::HostTouchSpaceHot));
+        assert_eq!(touch.remote_policy(), RemoteCommandPolicy::Allowed);
+
+        let bad_touch = dispatch_host_command(
+            "touch_space_hot",
+            json!({ "nodeId": 1, "callerPid": 1, "spaceHex": "00".repeat(32), "unexpected": true }),
+            None,
+        )
+        .await
+        .expect_err("unknown field in touch_space_hot must fail closed");
+        assert_eq!(bad_touch.code, ClientErrorCode::InvalidInput);
     }
 }

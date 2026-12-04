@@ -123,6 +123,7 @@ impl FabricCeremonies for FabricNode {
                 drop_st.dht.local_seed_initialized = false;
                 drop_st.access_tokens.clear();
                 drop_st.access_tokens_hydrated = false;
+                drop_st.client_routing.dedicated_nodes.clear();
                 drop_st.blind_pushed_chunks.clear();
             }
             self.notify_blind_access_policy_changed();

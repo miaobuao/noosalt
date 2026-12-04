@@ -1539,6 +1539,8 @@ pub(crate) async fn handle_portal_security_call(
                 | "rename_account"
                 | "remove_account"
                 | "safe_mode"
+                | "blind_dedicated_nodes"
+                | "blind_access_tokens"
         ),
         _ => false,
     };
