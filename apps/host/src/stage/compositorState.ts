@@ -44,6 +44,7 @@ export class CompositorStateMachine {
   static readonly SEAT_WM = "wm";
   static readonly SEAT_HOST = "host";
   private static readonly GRANT_TTL_MS = 15_000;
+  private static readonly MAX_TRACKED_GRANTS = 256;
 
   private controlEpoch = 0;
   private lastAcceptedRevision = -1;
@@ -65,7 +66,56 @@ export class CompositorStateMachine {
     return this.wmCrashTimestamps.length >= 2;
   }
 
+  private sweepExpiredGrants(nowMs: number): void {
+    for (const [id, grant] of this.grants.entries()) {
+      if (grant.expiresAtMs < nowMs) {
+        this.grants.delete(id);
+      }
+    }
+    while (this.grants.size > CompositorStateMachine.MAX_TRACKED_GRANTS) {
+      const oldestKey = this.grants.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.grants.delete(oldestKey);
+    }
+  }
+
+  private validateGrant(
+    grantId: string,
+    expectedKind: FocusGrant["kind"],
+    expectedTarget: string,
+    nowMs: number,
+  ): FocusGrant {
+    const grant = this.grants.get(grantId);
+    if (!grant) {
+      throw new HostClientError("PermissionDenied", `unknown focus grant ${grantId}`);
+    }
+    if (grant.kind !== expectedKind || grant.targetSurfaceId !== expectedTarget) {
+      throw new HostClientError(
+        "PermissionDenied",
+        `focus grant ${grantId} does not authorize ${expectedKind} activation for ${expectedTarget}`,
+      );
+    }
+    if (grant.consumed) {
+      throw new HostClientError("StaleFocusGrant", `focus grant ${grantId} was already consumed`);
+    }
+    if (grant.expiresAtMs < nowMs) {
+      throw new HostClientError("StaleFocusGrant", `focus grant ${grantId} has expired`);
+    }
+    if (grant.issuedEpoch !== this.seatInteractionEpoch) {
+      throw new HostClientError(
+        "StaleFocusGrant",
+        `focus grant ${grantId} epoch ${grant.issuedEpoch} does not match seat epoch ${this.seatInteractionEpoch}`,
+      );
+    }
+    return grant;
+  }
+
+  getTrackedGrantCount(): number {
+    return this.grants.size;
+  }
+
   issueWmInteractiveGrant(nowMs = Date.now()): FocusGrant {
+    this.sweepExpiredGrants(nowMs);
     const id = `fg-wm-${this.controlEpoch}-${this.nextGrantNum++}`;
     const grant: FocusGrant = {
       id,
@@ -125,6 +175,9 @@ export class CompositorStateMachine {
 
   unregisterSurface(surfaceId: string): boolean {
     this.knownSurfaces.delete(surfaceId);
+    if (this.preOverlayFocusTarget === surfaceId) {
+      this.preOverlayFocusTarget = CompositorStateMachine.SEAT_WM;
+    }
     if (this.seatTarget === surfaceId) {
       this.seatTarget = this.hostModalActive
         ? CompositorStateMachine.SEAT_HOST
@@ -167,6 +220,7 @@ export class CompositorStateMachine {
   }
 
   issueTargetedGrant(surfaceId: string, nowMs = Date.now()): FocusGrant {
+    this.sweepExpiredGrants(nowMs);
     const id = `fg-${this.controlEpoch}-${this.nextGrantNum++}`;
     const grant: FocusGrant = {
       id,
@@ -196,57 +250,164 @@ export class CompositorStateMachine {
     if (input.shellLayer === "bottom" && input.focusPolicy === "exclusive") {
       throw new HostClientError("InvalidInput", "bottom shellLayer cannot use exclusive focus");
     }
+    if (input.shellLayer === "bottom" && input.overlaySession !== null) {
+      throw new HostClientError("InvalidInput", "bottom shellLayer cannot include an overlaySession");
+    }
 
     const prevSeat = this.seatTarget;
+    let nextSeat = this.seatTarget;
+    let nextPreOverlay = this.preOverlayFocusTarget;
+    let nextOverlaySession: OverlaySession | null = this.overlaySession;
+    let grantToConsume: FocusGrant | null = null;
 
     if (input.shellLayer === "overlay") {
-      if (!this.overlaySession) {
-        this.preOverlayFocusTarget =
+      if (
+        !input.overlaySession ||
+        typeof input.overlaySession.sessionId !== "string" ||
+        !input.overlaySession.sessionId.trim() ||
+        (input.overlaySession.kind !== "menu" && input.overlaySession.kind !== "drag")
+      ) {
+        throw new HostClientError(
+          "InvalidInput",
+          "overlay shellLayer requires a valid overlaySession",
+        );
+      }
+      if (this.hostModalActive) {
+        throw new HostClientError(
+          "PermissionDenied",
+          "cannot enter overlay while a host modal is active",
+        );
+      }
+      if (this.overlaySession !== null) {
+        if (
+          input.overlaySession.sessionId !== this.overlaySession.sessionId ||
+          input.overlaySession.kind !== this.overlaySession.kind
+        ) {
+          throw new HostClientError(
+            "PermissionDenied",
+            "overlay sessionId and kind are locked while an overlay session is active",
+          );
+        }
+      } else {
+        const rawOverlayGrantId =
+          typeof input.overlaySession.grantId === "string" ? input.overlaySession.grantId.trim() : "";
+        const fallbackIntentGrantId =
+          input.focusIntent &&
+          input.focusIntent.kind === "activate" &&
+          input.focusIntent.target === CompositorStateMachine.SEAT_WM &&
+          typeof input.focusIntent.grantId === "string"
+            ? input.focusIntent.grantId.trim()
+            : "";
+        const overlayGrantId = rawOverlayGrantId || fallbackIntentGrantId;
+        if (overlayGrantId) {
+          grantToConsume = this.validateGrant(
+            overlayGrantId,
+            "wmInteractive",
+            CompositorStateMachine.SEAT_WM,
+            nowMs,
+          );
+        } else if (this.seatTarget !== CompositorStateMachine.SEAT_WM) {
+          throw new HostClientError(
+            "PermissionDenied",
+            "entering overlay while another surface owns seat focus requires a valid wmInteractive focus grant",
+          );
+        }
+        nextPreOverlay =
           this.seatTarget === CompositorStateMachine.SEAT_HOST
             ? CompositorStateMachine.SEAT_WM
             : this.seatTarget;
-      }
-      if (input.overlaySession) {
-        this.overlaySession = {
+        nextOverlaySession = {
           sessionId: input.overlaySession.sessionId,
           kind: input.overlaySession.kind,
           controlEpoch: this.controlEpoch,
         };
       }
-      if (!this.hostModalActive) {
-        this.seatTarget = CompositorStateMachine.SEAT_WM;
-      }
+      nextSeat = CompositorStateMachine.SEAT_WM;
     } else {
       const wasOverlay = this.overlaySession !== null;
-      this.overlaySession = null;
+      nextOverlaySession = null;
       const intent = input.focusIntent;
-      if (!this.hostModalActive && intent && intent.kind === "activate" && intent.target) {
-        const target = intent.target;
+
+      if (intent && intent.kind === "activate") {
+        if (this.hostModalActive) {
+          throw new HostClientError(
+            "PermissionDenied",
+            "cannot activate a surface while a host modal is active",
+          );
+        }
+        const target = typeof intent.target === "string" ? intent.target : "";
+        if (!target) {
+          throw new HostClientError("InvalidInput", "activate focusIntent requires a target");
+        }
+        const grantId = typeof intent.grantId === "string" ? intent.grantId.trim() : "";
         if (target === CompositorStateMachine.SEAT_WM) {
-          this.seatTarget = CompositorStateMachine.SEAT_WM;
-          this.preOverlayFocusTarget = CompositorStateMachine.SEAT_WM;
-        } else if (input.visibleSurfaceIds.has(target)) {
-          if (intent.grantId) {
-            const grant = this.grants.get(intent.grantId);
-            if (grant && !grant.consumed && grant.expiresAtMs >= nowMs) {
-              grant.consumed = true;
-            }
+          if (grantId) {
+            grantToConsume = this.validateGrant(
+              grantId,
+              "wmInteractive",
+              CompositorStateMachine.SEAT_WM,
+              nowMs,
+            );
+          } else if (this.seatTarget !== CompositorStateMachine.SEAT_WM) {
+            throw new HostClientError(
+              "PermissionDenied",
+              "activating workbench while another surface owns seat focus requires a wmInteractive focus grant",
+            );
           }
-          this.seatTarget = target;
-          this.preOverlayFocusTarget = target;
+          nextSeat = CompositorStateMachine.SEAT_WM;
+          nextPreOverlay = CompositorStateMachine.SEAT_WM;
+        } else {
+          if (!this.knownSurfaces.has(target) || !input.visibleSurfaceIds.has(target)) {
+            throw new HostClientError(
+              "InvalidInput",
+              `cannot activate hidden or unknown surface ${target}`,
+            );
+          }
+          if (grantId) {
+            grantToConsume = this.validateGrant(grantId, "targeted", target, nowMs);
+          } else if (this.seatTarget !== CompositorStateMachine.SEAT_WM) {
+            throw new HostClientError(
+              "PermissionDenied",
+              `activating surface ${target} without a targeted focus grant is denied`,
+            );
+          }
+          nextSeat = target;
+          nextPreOverlay = target;
         }
       } else if (wasOverlay && !this.hostModalActive) {
-        this.seatTarget = this.knownSurfaces.has(this.preOverlayFocusTarget)
-          ? this.preOverlayFocusTarget
-          : CompositorStateMachine.SEAT_WM;
+        const canRestore =
+          this.preOverlayFocusTarget === CompositorStateMachine.SEAT_WM ||
+          (this.knownSurfaces.has(this.preOverlayFocusTarget) &&
+            input.visibleSurfaceIds.has(this.preOverlayFocusTarget));
+        nextSeat = canRestore ? this.preOverlayFocusTarget : CompositorStateMachine.SEAT_WM;
+        if (!canRestore) {
+          nextPreOverlay = CompositorStateMachine.SEAT_WM;
+        }
+      } else if (
+        !this.hostModalActive &&
+        nextSeat !== CompositorStateMachine.SEAT_WM &&
+        nextSeat !== CompositorStateMachine.SEAT_HOST &&
+        !input.visibleSurfaceIds.has(nextSeat)
+      ) {
+        nextSeat = CompositorStateMachine.SEAT_WM;
+        if (nextPreOverlay === prevSeat) {
+          nextPreOverlay = CompositorStateMachine.SEAT_WM;
+        }
       }
     }
 
+    if (grantToConsume) {
+      grantToConsume.consumed = true;
+    }
+    this.overlaySession = nextOverlaySession;
+    this.seatTarget = nextSeat;
+    this.preOverlayFocusTarget = nextPreOverlay;
     this.lastAcceptedRevision = input.revision;
     const seatFocusChanged = this.seatTarget !== prevSeat;
     if (seatFocusChanged) {
       this.seatInteractionEpoch += 1;
     }
+    this.sweepExpiredGrants(nowMs);
     return { seatTarget: this.seatTarget, seatFocusChanged };
   }
 }

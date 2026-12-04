@@ -30,7 +30,7 @@ pub enum NativePickOutcome {
 }
 
 /// Sanitizes an optional suggested file name so it never carries path separators, NULs,
-/// control characters, or traversal segments into native dialog defaults.
+/// control characters, leading option dashes, or traversal segments into native dialog defaults.
 pub fn sanitize_suggested_file_name(raw: Option<&str>) -> String {
     let trimmed = raw.unwrap_or("").trim();
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
@@ -41,12 +41,14 @@ pub fn sanitize_suggested_file_name(raw: Option<&str>) -> String {
         .collect();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "untitled".to_owned()
+    } else if cleaned.starts_with('-') {
+        format!("_{cleaned}")
     } else {
         cleaned
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 fn parse_newline_paths(stdout: &[u8]) -> Vec<PathBuf> {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -56,8 +58,24 @@ fn parse_newline_paths(stdout: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Opens a native OS open/save file or folder dialog synchronously (invoke via `spawn_blocking`).
-pub fn pick_os_paths(
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn parse_nul_delimited_paths(stdout: &[u8]) -> Vec<PathBuf> {
+    stdout
+        .split(|b| *b == 0)
+        .filter_map(|chunk| {
+            let text = String::from_utf8_lossy(chunk);
+            let trimmed = text.trim_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        })
+        .collect()
+}
+
+/// Opens a native OS open/save file or folder dialog asynchronously via `tokio::process::Command`.
+pub async fn pick_os_paths(
     kind: NativePickKind,
     intent: NativePickIntent,
     multiple: bool,
@@ -65,15 +83,15 @@ pub fn pick_os_paths(
 ) -> Result<NativePickOutcome, String> {
     #[cfg(target_os = "linux")]
     {
-        pick_linux(kind, intent, multiple, suggested_name)
+        pick_linux(kind, intent, multiple, suggested_name).await
     }
     #[cfg(target_os = "macos")]
     {
-        pick_macos(kind, intent, multiple, suggested_name)
+        pick_macos(kind, intent, multiple, suggested_name).await
     }
     #[cfg(target_os = "windows")]
     {
-        pick_windows(kind, intent, multiple, suggested_name)
+        pick_windows(kind, intent, multiple, suggested_name).await
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -83,13 +101,13 @@ pub fn pick_os_paths(
 }
 
 #[cfg(target_os = "linux")]
-fn pick_linux(
+async fn pick_linux(
     kind: NativePickKind,
     intent: NativePickIntent,
     multiple: bool,
     suggested_name: Option<&str>,
 ) -> Result<NativePickOutcome, String> {
-    use std::process::Command;
+    use tokio::process::Command;
 
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Ok(NativePickOutcome::Unsupported);
@@ -115,7 +133,7 @@ fn pick_linux(
             zenity_args.push(format!("--filename={name}"));
         }
     }
-    match Command::new("zenity").args(&zenity_args).output() {
+    match Command::new("zenity").args(&zenity_args).output().await {
         Ok(out) => {
             if out.status.success() {
                 let paths = parse_newline_paths(&out.stdout);
@@ -149,10 +167,11 @@ fn pick_linux(
         }
         (NativePickKind::File, NativePickIntent::Save) => {
             kdialog_args.push("--getsavefilename".to_owned());
+            kdialog_args.push("--".to_owned());
             kdialog_args.push(sanitize_suggested_file_name(suggested_name));
         }
     }
-    match Command::new("kdialog").args(&kdialog_args).output() {
+    match Command::new("kdialog").args(&kdialog_args).output().await {
         Ok(out) => {
             if out.status.success() {
                 let paths = parse_newline_paths(&out.stdout);
@@ -175,29 +194,29 @@ fn pick_linux(
 }
 
 #[cfg(target_os = "macos")]
-fn pick_macos(
+async fn pick_macos(
     kind: NativePickKind,
     intent: NativePickIntent,
     multiple: bool,
     suggested_name: Option<&str>,
 ) -> Result<NativePickOutcome, String> {
-    use std::process::Command;
+    use tokio::process::Command;
 
     let (script, extra_arg): (&str, Option<String>) = match (kind, intent) {
         (NativePickKind::Directory, _) => (
-            "on run argv\nreturn POSIX path of (choose folder)\nend run",
+            "on run argv\nreturn (POSIX path of (choose folder)) & (ASCII character 0)\nend run",
             None,
         ),
         (NativePickKind::File, NativePickIntent::Open) if multiple => (
-            "on run argv\nset chosen to choose file with multiple selections allowed\nset outText to \"\"\nrepeat with f in chosen\nset outText to outText & (POSIX path of f) & linefeed\nend repeat\nreturn outText\nend run",
+            "on run argv\nset chosen to choose file with multiple selections allowed\nset outText to \"\"\nrepeat with f in chosen\nset outText to outText & (POSIX path of f) & (ASCII character 0)\nend repeat\nreturn outText\nend run",
             None,
         ),
         (NativePickKind::File, NativePickIntent::Open) => (
-            "on run argv\nreturn POSIX path of (choose file)\nend run",
+            "on run argv\nreturn (POSIX path of (choose file)) & (ASCII character 0)\nend run",
             None,
         ),
         (NativePickKind::File, NativePickIntent::Save) => (
-            "on run argv\nreturn POSIX path of (choose file name default name (item 1 of argv))\nend run",
+            "on run argv\nreturn (POSIX path of (choose file name default name (item 1 of argv))) & (ASCII character 0)\nend run",
             Some(sanitize_suggested_file_name(suggested_name)),
         ),
     };
@@ -207,9 +226,12 @@ fn pick_macos(
     if let Some(arg) = extra_arg {
         cmd.arg("--").arg(arg);
     }
-    let out = cmd.output().map_err(|e| format!("launch osascript: {e}"))?;
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("launch osascript: {e}"))?;
     if out.status.success() {
-        let paths = parse_newline_paths(&out.stdout);
+        let paths = parse_nul_delimited_paths(&out.stdout);
         return if paths.is_empty() {
             Ok(NativePickOutcome::Cancelled)
         } else {
@@ -224,33 +246,35 @@ fn pick_macos(
 }
 
 #[cfg(target_os = "windows")]
-fn pick_windows(
+async fn pick_windows(
     kind: NativePickKind,
     intent: NativePickIntent,
     multiple: bool,
     suggested_name: Option<&str>,
 ) -> Result<NativePickOutcome, String> {
-    use std::process::Command;
+    use tokio::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let script = match (kind, intent) {
         (NativePickKind::Directory, _) => concat!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
             "Add-Type -AssemblyName System.Windows.Forms; ",
             "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
-            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath + [char]0) }"
         ),
         (NativePickKind::File, NativePickIntent::Open) if multiple => concat!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
             "Add-Type -AssemblyName System.Windows.Forms; ",
             "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
             "$d.Multiselect = $true; ",
-            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { Write-Output $_ } }"
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { [Console]::Out.Write($_ + [char]0) } }"
         ),
         (NativePickKind::File, NativePickIntent::Open) => concat!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
             "Add-Type -AssemblyName System.Windows.Forms; ",
             "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
-            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName + [char]0) }"
         ),
         (NativePickKind::File, NativePickIntent::Save) => concat!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
@@ -258,11 +282,12 @@ fn pick_windows(
             "$d = New-Object System.Windows.Forms.SaveFileDialog; ",
             "$d.OverwritePrompt = $true; ",
             "$d.FileName = $env:SPACE_PICKER_DEFAULT_NAME; ",
-            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName + [char]0) }"
         ),
     };
 
     let mut cmd = Command::new("powershell");
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script]);
     if intent == NativePickIntent::Save {
         cmd.env(
@@ -272,11 +297,12 @@ fn pick_windows(
     }
     let out = cmd
         .output()
+        .await
         .map_err(|e| format!("launch powershell: {e}"))?;
     if !out.status.success() {
         return Ok(NativePickOutcome::Unsupported);
     }
-    let paths = parse_newline_paths(&out.stdout);
+    let paths = parse_nul_delimited_paths(&out.stdout);
     if paths.is_empty() {
         Ok(NativePickOutcome::Cancelled)
     } else {
@@ -294,6 +320,10 @@ mod tests {
         assert_eq!(sanitize_suggested_file_name(Some("")), "untitled");
         assert_eq!(sanitize_suggested_file_name(Some("..")), "untitled");
         assert_eq!(sanitize_suggested_file_name(Some("/etc/passwd")), "passwd");
+        assert_eq!(
+            sanitize_suggested_file_name(Some("--option.txt")),
+            "_--option.txt"
+        );
         assert_eq!(
             sanitize_suggested_file_name(Some("C:\\Users\\a\\report\n.pdf")),
             "report.pdf"

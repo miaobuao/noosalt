@@ -49,6 +49,7 @@ export function buildIsolatedWorkerPreludeJs(): string {
   try { self.postMessage({ type: 'spacekernel:prelude-loaded' }); } catch (_) {}
 
   const blockedGlobals = [
+    'Blob',
     'Worker',
     'SharedWorker',
     'importScripts',
@@ -83,6 +84,23 @@ export function buildIsolatedWorkerPreludeJs(): string {
       } catch (_) {
         try {
           target[name] = undefined;
+        } catch (_) {}
+      }
+    }
+  }
+
+  if (typeof URL === 'function') {
+    for (const urlMethod of ['createObjectURL', 'revokeObjectURL']) {
+      try {
+        Object.defineProperty(URL, urlMethod, {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      } catch (_) {
+        try {
+          URL[urlMethod] = undefined;
         } catch (_) {}
       }
     }
@@ -162,6 +180,7 @@ export function buildIsolatedWorkerPreludeJs(): string {
 
     function makeErr(code, message) {
       const err = new Error(message || 'worker host rpc failed');
+      err.name = 'SpaceKernelError';
       err.code = String(code || 'Internal');
       return err;
     }
@@ -477,12 +496,22 @@ export function buildIsolatedWorkerPreludeJs(): string {
       if (!msg || typeof msg !== 'object') return;
       if (msg.event && typeof msg.event === 'string') {
         if (msg.event === 'srv-event') {
-          handleSrvEvent(msg.payload || msg);
+          const srvEnvelope =
+            typeof msg.connectionId === 'string'
+              ? msg
+              : (msg.payload &&
+                  typeof msg.payload === 'object' &&
+                  !(msg.payload instanceof Uint8Array) &&
+                  !ArrayBuffer.isView(msg.payload)
+                  ? msg.payload
+                  : msg);
+          handleSrvEvent(srvEnvelope);
         }
         const set = listeners.get(msg.event);
         if (set) {
+          const delivered = msg.event === 'srv-event' && typeof msg.connectionId === 'string' ? msg : msg.payload;
           for (const fn of Array.from(set)) {
-            try { fn(msg.payload); } catch (_) {}
+            try { fn(delivered); } catch (_) {}
           }
         }
         return;
@@ -850,6 +879,7 @@ export function buildIsolatedWorkerPreludeJs(): string {
       }
 
       const urlCache = new Map();
+      const visiting = new Set();
       const decoder = new TextDecoder();
       function normalizeRel(baseDir, rawSpec) {
         const clean = rawSpec.split('#')[0].split('?')[0].trim();
@@ -873,26 +903,34 @@ export function buildIsolatedWorkerPreludeJs(): string {
 
       function buildModuleBlobUrl(path) {
         if (urlCache.has(path)) return urlCache.get(path);
+        if (visiting.has(path)) {
+          throw new Error('circular ES module import detected: ' + path);
+        }
         const entry = fileMap.get(path);
         if (!entry) return null;
-        const slashIdx = path.lastIndexOf('/');
-        const baseDir = slashIdx === -1 ? '' : path.slice(0, slashIdx);
-        let source = decoder.decode(entry.bytes);
-        source = source.replace(
-          /(\\b(?:import|export)\\s*(?:[^'"\`;]*?\\bfrom\\s*)?|\\bimport\\s*\\(\\s*)(['"])([^'"]+)\\2/g,
-          function(full, prefix, quote, spec) {
-            const resolved = normalizeRel(baseDir, spec);
-            if (!resolved) return full;
-            const childUrl = buildModuleBlobUrl(resolved);
-            return childUrl ? prefix + quote + childUrl + quote : full;
-          },
-        );
-        const blobUrl = savedCreateObjectURL(
-          new savedBlob([source], { type: 'text/javascript' }),
-        );
-        urlCache.set(path, blobUrl);
-        createdUrls.push(blobUrl);
-        return blobUrl;
+        visiting.add(path);
+        try {
+          const slashIdx = path.lastIndexOf('/');
+          const baseDir = slashIdx === -1 ? '' : path.slice(0, slashIdx);
+          let source = decoder.decode(entry.bytes);
+          source = source.replace(
+            /(\\b(?:import|export)\\s*(?:[^'"\`;]*?\\bfrom\\s*)?|\\bimport\\s*\\(\\s*)(['"])([^'"]+)\\2/g,
+            function(full, prefix, quote, spec) {
+              const resolved = normalizeRel(baseDir, spec);
+              if (!resolved) return full;
+              const childUrl = buildModuleBlobUrl(resolved);
+              return childUrl ? prefix + quote + childUrl + quote : full;
+            },
+          );
+          const blobUrl = savedCreateObjectURL(
+            new savedBlob([source], { type: 'text/javascript' }),
+          );
+          urlCache.set(path, blobUrl);
+          createdUrls.push(blobUrl);
+          return blobUrl;
+        } finally {
+          visiting.delete(path);
+        }
       }
 
       let appBlobUrl = null;

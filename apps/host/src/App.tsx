@@ -7,6 +7,10 @@ import {
   RenameAccountDialog,
 } from "./modals/AccountModals.tsx";
 import {
+  HostOperationController,
+  type HostOperationOwner,
+} from "./modals/hostOperationController.ts";
+import {
   ExternalUrlConfirmDialog,
   GovernanceConfirmDialog,
   TrustedInviteDialog,
@@ -17,6 +21,7 @@ import type {
   HostPermissionConfirmRequest,
   HostUiModalsDelegate,
   OpenWithChoice,
+  PackageActionConfirmRequest,
   PackageApprovalRequest,
   PackageApprovalResult,
   PermissionPromptRequest,
@@ -27,7 +32,10 @@ import type {
   TrustedInviteResult,
 } from "./modals/modalTypes.ts";
 import { OnboardingScreen } from "./modals/OnboardingScreen.tsx";
-import { PackageApprovalDialog } from "./modals/PackageModals.tsx";
+import {
+  PackageActionConfirmDialog,
+  PackageApprovalDialog,
+} from "./modals/PackageModals.tsx";
 import { DevicesPairingDialog } from "./modals/PairingModals.tsx";
 import {
   HostPermissionConfirmDialog,
@@ -52,6 +60,7 @@ import {
   runDesktopIsolationSelftest,
 } from "./selftest/desktopSelftest.ts";
 import {
+  clearPendingJoinProfilesCache,
   clearTrackedSpaceMetaCache,
   createAndInitializeSpace,
   enqueuePendingJoinProfile,
@@ -182,7 +191,8 @@ export function App() {
   const [updateAvailable, setUpdateAvailable] = createSignal(false);
   let pwaHandle: PwaUpdateHandle | null = null;
 
-  // Trusted Top-Layer Modal States
+  // Trusted Top-Layer Modal States (single-concurrency HostOperationController)
+  const hostOps = new HostOperationController();
   const [permPrompt, setPermPrompt] = createSignal<{
     request: PermissionPromptRequest;
     resolve: (res: PermissionPromptResult) => void;
@@ -194,6 +204,10 @@ export function App() {
   const [packagePrompt, setPackagePrompt] = createSignal<{
     request: PackageApprovalRequest;
     resolve: (res: PackageApprovalResult | null) => void;
+  } | null>(null);
+  const [packageActionConfirm, setPackageActionConfirm] = createSignal<{
+    request: PackageActionConfirmRequest;
+    resolve: (ok: boolean) => void;
   } | null>(null);
   const [portalPickPrompt, setPortalPickPrompt] = createSignal<{
     request: PortalPickRequest;
@@ -226,7 +240,30 @@ export function App() {
   const [directRemoveOpen, setDirectRemoveOpen] = createSignal(false);
   const [devicesPairingOpen, setDevicesPairingOpen] = createSignal(false);
   const [exportRecoveryOpen, setExportRecoveryOpen] = createSignal(false);
-  let exportRecoveryWaiter: (() => void) | null = null;
+  let activeSecurityDialogFinish: (() => void) | null = null;
+
+  const finishActiveSecurityDialog = () => {
+    const done = activeSecurityDialogFinish;
+    activeSecurityDialogFinish = null;
+    done?.();
+  };
+
+  const resetAllSecurityDialogs = () => {
+    activeSecurityDialogFinish = null;
+    setCreateSpaceOpen(false);
+    setJoinSpaceOpen(false);
+    setRemoveSpaceTarget(null);
+    setAccountSwitcherOpen(false);
+    setDirectRenameOpen(false);
+    setDirectRemoveOpen(false);
+    setDevicesPairingOpen(false);
+    setExportRecoveryOpen(false);
+  };
+
+  const cancelAllHostOperations = () => {
+    hostOps.cancelAll();
+    resetAllSecurityDialogs();
+  };
 
   const isDark = createMemo(() => {
     const mode = preferences().themeMode;
@@ -302,6 +339,7 @@ export function App() {
       permPrompt() !== null ||
       hostPermConfirm() !== null ||
       packagePrompt() !== null ||
+      packageActionConfirm() !== null ||
       portalPickPrompt() !== null ||
       openWithPrompt() !== null ||
       invitePrompt() !== null ||
@@ -619,8 +657,10 @@ export function App() {
   };
 
   const handleSwitchAccount = async (accountId: string) => {
+    cancelAllHostOperations();
     clearCachedInviteBundlesForNode();
     clearTrackedSpaceMetaCache();
+    clearPendingJoinProfilesCache();
     await bridge.teardownForAccountSwitch?.().catch(() => {});
     setNodeId(null);
     await bridge.invoke<string>("set_active_account", {
@@ -636,8 +676,10 @@ export function App() {
   };
 
   const handleAddAccount = async () => {
+    cancelAllHostOperations();
     clearCachedInviteBundlesForNode();
     clearTrackedSpaceMetaCache();
+    clearPendingJoinProfilesCache();
     await bridge.teardownForAccountSwitch?.().catch(() => {});
     setNodeId(null);
     const created = (
@@ -673,7 +715,9 @@ export function App() {
 
   const handleRemoveAccount = async (accountId: string) => {
     const wasActive = workspace()?.activeAccountId === accountId;
+    clearPendingJoinProfilesCache(accountId);
     if (wasActive) {
+      cancelAllHostOperations();
       clearCachedInviteBundlesForNode();
       clearTrackedSpaceMetaCache();
       await bridge.teardownForAccountSwitch?.().catch(() => {});
@@ -692,50 +736,115 @@ export function App() {
     }
   };
 
+  const defaultOwner = (pid?: number | null): HostOperationOwner => ({
+    nodeId: nodeId(),
+    pid: pid ?? null,
+  });
+
   const uiModals: HostUiModalsDelegate = {
-    requestPermissionPrompt: (request) =>
-      new Promise((resolve) => {
-        setPermPrompt({ request, resolve });
+    requestPermissionPrompt: (request, owner) =>
+      hostOps.runModal<PermissionPromptResult>({
+        kind: "permission_prompt",
+        owner: owner ?? defaultOwner(request.pid),
+        open: (resolve) => setPermPrompt({ request, resolve }),
+        closeUi: () => setPermPrompt(null),
+        cancelValue: { decision: "deny" },
       }),
-    confirmHostPermissionChange: (request) =>
-      new Promise((resolve) => {
-        setHostPermConfirm({ request, resolve });
+    confirmHostPermissionChange: (request, owner) =>
+      hostOps.runModal<boolean>({
+        kind: "host_permission_confirm",
+        owner: owner ?? defaultOwner(),
+        open: (resolve) => setHostPermConfirm({ request, resolve }),
+        closeUi: () => setHostPermConfirm(null),
+        cancelValue: false,
       }),
-    showPackageApproval: (request) =>
-      new Promise((resolve) => {
-        setPackagePrompt({ request, resolve });
+    showPackageApproval: (request, owner) =>
+      hostOps.runModal<PackageApprovalResult | null>({
+        kind: "package_approval",
+        owner: owner ?? defaultOwner(),
+        open: (resolve) => setPackagePrompt({ request, resolve }),
+        closeUi: () => setPackagePrompt(null),
+        cancelValue: null,
       }),
-    pickPortalHandles: async (request) => {
+    confirmPackageAction: (request, owner) =>
+      hostOps.runModal<boolean>({
+        kind: "package_action_confirm",
+        owner: owner ?? defaultOwner(),
+        open: (resolve) => setPackageActionConfirm({ request, resolve }),
+        closeUi: () => setPackageActionConfirm(null),
+        cancelValue: false,
+      }),
+    pickPortalHandles: async (request, owner) => {
+      const opOwner = owner ?? defaultOwner(request.pid);
       if (request.source === "device") {
-        return triggerDevicePick(bridge, nodeId(), request);
+        return hostOps.runAsync<PortalPickResult | null>({
+          kind: "portal_pick_device",
+          owner: opOwner,
+          cancelValue: null,
+          task: () => triggerDevicePick(bridge, nodeId(), request),
+        });
       }
-      return new Promise((resolve) => {
-        setPortalPickPrompt({ request, resolve });
+      return hostOps.runModal<PortalPickResult | null>({
+        kind: "portal_pick",
+        owner: opOwner,
+        open: (resolve) => setPortalPickPrompt({ request, resolve }),
+        closeUi: () => setPortalPickPrompt(null),
+        cancelValue: null,
       });
     },
-    showOpenWithChooser: (resolution) =>
-      new Promise((resolve) => {
-        setOpenWithPrompt({ resolution, resolve });
+    showOpenWithChooser: (resolution, owner) =>
+      hostOps.runModal<OpenWithChoice | null>({
+        kind: "open_with",
+        owner: owner ?? defaultOwner(),
+        open: (resolve) => setOpenWithPrompt({ resolution, resolve }),
+        closeUi: () => setOpenWithPrompt(null),
+        cancelValue: null,
       }),
-    showTrustedInvite: (request) =>
-      new Promise((resolve) => {
-        setInvitePrompt({ request, resolve });
+    showTrustedInvite: (request, owner) =>
+      hostOps.runModal<TrustedInviteResult | null>({
+        kind: "trusted_invite",
+        owner: owner ?? defaultOwner(),
+        open: (resolve) => setInvitePrompt({ request, resolve }),
+        closeUi: () => setInvitePrompt(null),
+        cancelValue: null,
       }),
-    confirmGovernanceAction: (request) =>
-      new Promise((resolve) => {
-        setGovConfirm({ request, resolve });
+    confirmGovernanceAction: (request, owner) =>
+      hostOps.runModal<boolean>({
+        kind: "governance_confirm",
+        owner: owner ?? defaultOwner(),
+        open: (resolve) => setGovConfirm({ request, resolve }),
+        closeUi: () => setGovConfirm(null),
+        cancelValue: false,
       }),
-    confirmExternalUrl: (request) =>
-      new Promise((resolve) => {
-        setExternalUrlConfirm({ request, resolve });
+    confirmExternalUrl: (request, owner) =>
+      hostOps.runModal<boolean>({
+        kind: "external_url_confirm",
+        owner: owner ?? defaultOwner(),
+        open: (resolve) => setExternalUrlConfirm({ request, resolve }),
+        closeUi: () => setExternalUrlConfirm(null),
+        cancelValue: false,
       }),
-    openSecurityAction: async (action, spaceHex) => {
+    openSecurityAction: async (action, spaceHex, owner) => {
       if (action === "safe_mode" || action === "session_rescue") {
+        cancelAllHostOperations();
         setSafeMode(true);
         return;
       }
+      const opOwner = owner ?? defaultOwner();
       if (action === "create_space") {
-        setCreateSpaceOpen(true);
+        await hostOps.runModal<void>({
+          kind: "security_create_space",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setCreateSpaceOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setCreateSpaceOpen(false);
+          },
+          cancelValue: undefined,
+        });
         return;
       }
       if (action === "join_space") {
@@ -743,39 +852,119 @@ export function App() {
         if (nid !== null) {
           void refreshJoinDefaultDisplayName(nid);
         }
-        setJoinSpaceOpen(true);
+        await hostOps.runModal<void>({
+          kind: "security_join_space",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setJoinSpaceOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setJoinSpaceOpen(false);
+          },
+          cancelValue: undefined,
+        });
         return;
       }
       if (action === "remove_space" && spaceHex) {
         const target = spaces().find(
           (s) => !s.isPersonal && s.spaceHex.toLowerCase() === spaceHex.toLowerCase(),
         );
-        if (target) setRemoveSpaceTarget(target);
+        if (!target) return;
+        await hostOps.runModal<void>({
+          kind: "security_remove_space",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setRemoveSpaceTarget(target);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setRemoveSpaceTarget(null);
+          },
+          cancelValue: undefined,
+        });
         return;
       }
       if (action === "accounts") {
-        setAccountSwitcherOpen(true);
+        await hostOps.runModal<void>({
+          kind: "security_accounts",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setAccountSwitcherOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setAccountSwitcherOpen(false);
+          },
+          cancelValue: undefined,
+        });
         return;
       }
       if (action === "devices_pairing") {
-        setDevicesPairingOpen(true);
+        await hostOps.runModal<void>({
+          kind: "security_devices_pairing",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setDevicesPairingOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setDevicesPairingOpen(false);
+          },
+          cancelValue: undefined,
+        });
         return;
       }
       if (action === "export_recovery") {
-        setExportRecoveryOpen(true);
-        await new Promise<void>((resolve) => {
-          const prev = exportRecoveryWaiter;
-          exportRecoveryWaiter = resolve;
-          prev?.();
+        await hostOps.runModal<void>({
+          kind: "security_export_recovery",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setExportRecoveryOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setExportRecoveryOpen(false);
+          },
+          cancelValue: undefined,
         });
         return;
       }
       if (action === "rename_account") {
-        setDirectRenameOpen(true);
+        await hostOps.runModal<void>({
+          kind: "security_rename_account",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setDirectRenameOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setDirectRenameOpen(false);
+          },
+          cancelValue: undefined,
+        });
         return;
       }
       if (action === "remove_account") {
-        setDirectRemoveOpen(true);
+        await hostOps.runModal<void>({
+          kind: "security_remove_account",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setDirectRemoveOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setDirectRemoveOpen(false);
+          },
+          cancelValue: undefined,
+        });
       }
     },
   };
@@ -797,6 +986,7 @@ export function App() {
       setUpdateAvailable(true);
     });
     const unsubUnauthorized = bridge.remoteAuth?.onUnauthorized(() => {
+      cancelAllHostOperations();
       setNodeId(null);
       setNodeStatus(null);
       setSpaces([]);
@@ -805,9 +995,14 @@ export function App() {
 
     let unsubNativeSafeMode: (() => void) | null = null;
     if (bridge.kind === "tauri" && bridge.onNativeSafeMode) {
-      void bridge.onNativeSafeMode(() => setSafeMode(true)).then((fn) => {
-        unsubNativeSafeMode = fn;
-      });
+      void bridge
+        .onNativeSafeMode(() => {
+          cancelAllHostOperations();
+          setSafeMode(true);
+        })
+        .then((fn) => {
+          unsubNativeSafeMode = fn;
+        });
     }
 
     const hostDebug = {
@@ -819,27 +1014,34 @@ export function App() {
           reason: "Connect to external endpoint to verify Top-Layer modal isolation.",
           approvalId: "demo-approval",
         }),
-      enterSafeMode: () => setSafeMode(true),
+      enterSafeMode: () => {
+        cancelAllHostOperations();
+        setSafeMode(true);
+      },
       exitSafeMode: () => setSafeMode(false),
       runtimeKind: bridge.kind,
     };
-    (window as unknown as Record<string, unknown>).__spaceHostDebug = hostDebug;
+    const isDevBuild = Boolean(import.meta.env.DEV);
+    if (isDevBuild) {
+      (window as unknown as Record<string, unknown>).__spaceHostDebug = hostDebug;
+    }
 
     void (async () => {
-      if (await checkDesktopSelftestEnabled()) {
+      const selftestEnabled = await checkDesktopSelftestEnabled();
+      if (selftestEnabled) {
+        (window as unknown as Record<string, unknown>).__spaceHostDebug = hostDebug;
         setBootState("ready");
         await runDesktopIsolationSelftest({
           openDemoModal: () => {
-            void hostDebug.openDemoPermissionModal();
+            void hostDebug.openDemoPermissionModal().catch(() => {});
           },
           closeDemoModal: () => {
-            const cur = permPrompt();
-            if (cur) {
-              setPermPrompt(null);
-              cur.resolve({ decision: "deny" });
-            }
+            hostOps.cancelAll();
           },
-          enterSafeMode: () => setSafeMode(true),
+          enterSafeMode: () => {
+            cancelAllHostOperations();
+            setSafeMode(true);
+          },
         });
         return;
       }
@@ -860,6 +1062,8 @@ export function App() {
     })();
 
     onCleanup(() => {
+      cancelAllHostOperations();
+      delete (window as unknown as Record<string, unknown>).__spaceHostDebug;
       mediaQuery?.removeEventListener("change", onSchemeChange);
       window.removeEventListener("resize", onResize);
       unsubVersion?.();
@@ -1257,7 +1461,13 @@ export function App() {
                     return next;
                   });
                 }}
-                onSafeModeTriggered={() => setSafeMode(true)}
+                onSafeModeTriggered={() => {
+                  cancelAllHostOperations();
+                  setSafeMode(true);
+                }}
+                onCancelPidOperations={(opNodeId, pid) => {
+                  hostOps.cancelForPid(opNodeId, pid);
+                }}
                 uiModals={uiModals}
               />
             );
@@ -1299,8 +1509,17 @@ export function App() {
         onResolve={(res) => {
           const cur = packagePrompt();
           if (!cur) return;
-          setPackagePrompt(null);
           cur.resolve(res);
+        }}
+      />
+
+      <PackageActionConfirmDialog
+        request={packageActionConfirm()?.request ?? null}
+        messages={messages()}
+        onResolve={(ok) => {
+          const cur = packageActionConfirm();
+          if (!cur) return;
+          cur.resolve(ok);
         }}
       />
 
@@ -1366,7 +1585,10 @@ export function App() {
       <CreateSpaceDialog
         open={createSpaceOpen()}
         messages={messages()}
-        onClose={() => setCreateSpaceOpen(false)}
+        onClose={() => {
+          setCreateSpaceOpen(false);
+          finishActiveSecurityDialog();
+        }}
         onSubmit={async (name) => {
           const nid = nodeId();
           const status = nodeStatus();
@@ -1385,7 +1607,10 @@ export function App() {
         messages={messages()}
         defaultDisplayName={joinDefaultDisplayName()}
         pendingInvitations={pendingInvitations()}
-        onClose={() => setJoinSpaceOpen(false)}
+        onClose={() => {
+          setJoinSpaceOpen(false);
+          finishActiveSecurityDialog();
+        }}
         onInspectInvitation={async (bundleHex) => {
           try {
             return (
@@ -1409,8 +1634,13 @@ export function App() {
           if (nid === null) return;
           await bridge.invoke("cancel_pending_invitation", { nodeId: nid, invitationHex });
           const accountId = workspace()?.activeAccountId;
+          const status = nodeStatus();
+          const personalSpaceHex =
+            status?.identity.kind === "unlocked"
+              ? status.identity.personalSpaceHex
+              : (spaces().find((s) => s.isPersonal)?.spaceHex ?? null);
           if (accountId) {
-            removePendingJoinProfile(accountId, domainHex);
+            await removePendingJoinProfile(bridge, nid, accountId, personalSpaceHex, domainHex);
           }
         }}
         onSubmit={async ({ bundleHex, displayName, preview }) => {
@@ -1423,6 +1653,11 @@ export function App() {
             })
           ).result;
           const accountId = workspace()?.activeAccountId;
+          const status = nodeStatus();
+          const personalSpaceHex =
+            status?.identity.kind === "unlocked"
+              ? status.identity.personalSpaceHex
+              : (spaces().find((s) => s.isPersonal)?.spaceHex ?? null);
           const domainHex = claimed.domainHex || preview?.domainHex || "";
           if (
             accountId &&
@@ -1430,9 +1665,17 @@ export function App() {
             claimed.phase !== "rejected" &&
             preview?.role !== "Viewer"
           ) {
-            enqueuePendingJoinProfile(accountId, domainHex, displayName, true);
+            await enqueuePendingJoinProfile(
+              bridge,
+              nid,
+              accountId,
+              personalSpaceHex,
+              domainHex,
+              displayName,
+              true,
+            );
           } else if (accountId && domainHex && claimed.phase === "rejected") {
-            removePendingJoinProfile(accountId, domainHex);
+            await removePendingJoinProfile(bridge, nid, accountId, personalSpaceHex, domainHex);
           }
           await refreshNodeState(nid);
           await refreshPendingInvitations(nid);
@@ -1443,7 +1686,10 @@ export function App() {
       <RemoveSpaceDialog
         spaceName={removeSpaceTarget()?.name ?? null}
         messages={messages()}
-        onClose={() => setRemoveSpaceTarget(null)}
+        onClose={() => {
+          setRemoveSpaceTarget(null);
+          finishActiveSecurityDialog();
+        }}
         onConfirm={async () => {
           const nid = nodeId();
           const sp = removeSpaceTarget();
@@ -1458,7 +1704,10 @@ export function App() {
         workspace={workspace()}
         activeAccountIsManagementHost={activeIsManagementHost()}
         messages={messages()}
-        onClose={() => setAccountSwitcherOpen(false)}
+        onClose={() => {
+          setAccountSwitcherOpen(false);
+          finishActiveSecurityDialog();
+        }}
         onSwitchAccount={handleSwitchAccount}
         onAddAccount={handleAddAccount}
         onRenameAccount={handleRenameAccount}
@@ -1469,7 +1718,10 @@ export function App() {
         open={directRenameOpen()}
         initialLabel={activeAccount()?.label ?? ""}
         messages={messages()}
-        onClose={() => setDirectRenameOpen(false)}
+        onClose={() => {
+          setDirectRenameOpen(false);
+          finishActiveSecurityDialog();
+        }}
         onSubmit={async (label) => {
           const acct = activeAccount();
           if (!acct) return;
@@ -1482,7 +1734,10 @@ export function App() {
         account={activeAccount()}
         isManagementHost={activeIsManagementHost()}
         messages={messages()}
-        onClose={() => setDirectRemoveOpen(false)}
+        onClose={() => {
+          setDirectRemoveOpen(false);
+          finishActiveSecurityDialog();
+        }}
         onConfirm={async () => {
           const acct = activeAccount();
           if (!acct) return;
@@ -1495,7 +1750,10 @@ export function App() {
         bridge={bridge}
         nodeId={nodeId()}
         messages={messages()}
-        onClose={() => setDevicesPairingOpen(false)}
+        onClose={() => {
+          setDevicesPairingOpen(false);
+          finishActiveSecurityDialog();
+        }}
       />
 
       <RecoveryExportModal
@@ -1520,11 +1778,13 @@ export function App() {
         }}
         onClose={() => {
           setExportRecoveryOpen(false);
-          const done = exportRecoveryWaiter;
-          exportRecoveryWaiter = null;
-          done?.();
+          finishActiveSecurityDialog();
         }}
-        onOpenDevices={() => setDevicesPairingOpen(true)}
+        onOpenDevices={() => {
+          setExportRecoveryOpen(false);
+          finishActiveSecurityDialog();
+          setDevicesPairingOpen(true);
+        }}
         onExported={async () => {
           const nid = nodeId();
           if (nid !== null) {

@@ -161,6 +161,8 @@ export const zhMessages: HostMessageDict = {
   repairStorage: "修复本地存储",
   repairing: "正在修复...",
   repairSuccess: "本地存储已校验并修复。",
+  safeModeResetWorkbench: "重置默认工作台绑定",
+  safeModeResetWorkbenchDone: "已将默认工作台绑定恢复为系统内置工作台。",
   exitSafeMode: "退出安全模式",
   returnNormalSession: "返回正常会话",
 
@@ -300,6 +302,16 @@ export const zhMessages: HostMessageDict = {
   technicalDetails: "技术详情",
   sourceHashLabel: "源码校验摘要",
   installedHashLabel: "已安装快照摘要",
+  uninstallAppTitle: "卸载应用？",
+  uninstallAppBody: "「{caller}」请求卸载应用「{app}」并停止其正在运行的实例。",
+  uninstallAppAction: "卸载",
+  setBindingTitle: "修改默认处理程序？",
+  setBindingBody: "「{caller}」请求将 {key}（{scope}）绑定到 {target}。",
+  clearBindingTitle: "重置默认处理程序？",
+  clearBindingBody: "「{caller}」请求清除 {key} 的 {scope} 绑定。",
+  systemContractBindingWarning:
+    "此操作会更改核心系统界面契约。请仅在确认信任该替换组件时批准。",
+  confirmBindingAction: "确认更改",
 
   // File/Folder Picker, Open With, Save As
   chooseFolderFor: "选择文件夹：",

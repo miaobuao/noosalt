@@ -114,7 +114,7 @@ function isAsciiWs(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
 }
 
-function findSafeHeadInsertionOffset(rawHtml: string): number | null {
+export function findSafeHeadInsertionOffset(rawHtml: string): number | null {
   const len = rawHtml.length;
   let pos = 0;
   let seenDoctype = false;
@@ -125,7 +125,12 @@ function findSafeHeadInsertionOffset(rawHtml: string): number | null {
       pos++;
     }
     if (pos >= len || rawHtml.charCodeAt(pos) !== 0x3c) break;
-    if (rawHtml.startsWith("<!--", pos)) break;
+    if (rawHtml.startsWith("<!--", pos)) {
+      const closeIdx = rawHtml.indexOf("-->", pos + 4);
+      if (closeIdx === -1) break;
+      pos = closeIdx + 3;
+      continue;
+    }
     const rest = rawHtml.slice(pos);
     if (!seenDoctype && !seenHtml) {
       const doctypeMatch = /^<!doctype\s+html\s*>/i.exec(rest);

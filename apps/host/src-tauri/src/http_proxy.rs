@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -14,8 +14,11 @@ use space_os::runtime_services::process::is_non_public_ip;
 use tokio::sync::{mpsc, watch};
 use url::{Host, Url};
 
+use crate::local_origin::AllowedLoopbackPorts;
+
 const MAX_REDIRECT_HOPS: usize = 5;
 const CONNECT_TIMEOUT_SECS: u64 = 30;
+const MAX_PINNED_CLIENTS: usize = 32;
 
 #[derive(Debug)]
 pub enum ProxyError {
@@ -214,31 +217,152 @@ fn parse_scheme_host_port(url: &Url) -> Result<(HttpSchemeKind, String, NonZeroU
     Ok((scheme, host_str, port))
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+fn is_loopback_or_unspecified(ip: IpAddr) -> bool {
+    let c = canonical_ip(ip);
+    c.is_loopback() || c.is_unspecified()
+}
+
+fn is_blocked_internal_loopback_port(blocked_ports: &AllowedLoopbackPorts, port: u16) -> bool {
+    blocked_ports.is_known_or_retired(port) || (cfg!(debug_assertions) && port == 1420)
+}
+
+fn check_ip_allowed(
+    ip: IpAddr,
+    port: NonZeroU16,
+    allow_explicit_loopback: bool,
+    blocked_ports: &AllowedLoopbackPorts,
+) -> Result<(), ProxyError> {
+    let c = canonical_ip(ip);
+    if (c.is_loopback() || c.is_unspecified())
+        && is_blocked_internal_loopback_port(blocked_ports, port.get())
+    {
+        return Err(ProxyError::Forbidden(format!(
+            "blocked internal host loopback target {ip}:{port}"
+        )));
+    }
+    if allow_explicit_loopback {
+        if !c.is_loopback() && is_non_public_ip(c) {
+            return Err(ProxyError::Forbidden(format!(
+                "blocked non-public IP address {ip}"
+            )));
+        }
+    } else if is_non_public_ip(c) {
+        return Err(ProxyError::Forbidden(format!(
+            "blocked non-public IP address {ip}"
+        )));
+    }
+    Ok(())
+}
+
+fn base_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+}
+
+fn shared_literal_client() -> Result<reqwest::Client, ProxyError> {
+    static SHARED_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match SHARED_CLIENT.get_or_init(|| base_client_builder().build().map_err(|e| e.to_string())) {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(ProxyError::Upstream(format!("build HTTP client: {msg}"))),
+    }
+}
+
+type PinnedClientKey = (String, Vec<SocketAddr>);
+
+fn client_for_pinned_dns(pinned: PinnedDnsResolver) -> Result<reqwest::Client, ProxyError> {
+    static PINNED_CACHE: OnceLock<Mutex<VecDeque<(PinnedClientKey, reqwest::Client)>>> =
+        OnceLock::new();
+    let cache = PINNED_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut sorted_addrs = pinned.addrs.clone();
+    sorted_addrs.sort_unstable();
+    let key = (pinned.expected_host.clone(), sorted_addrs);
+
+    if let Ok(guard) = cache.lock()
+        && let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key)
+    {
+        return Ok(existing.clone());
+    }
+
+    let client = base_client_builder()
+        .dns_resolver(Arc::new(pinned))
+        .build()
+        .map_err(|e| ProxyError::Upstream(format!("build HTTP client: {e}")))?;
+
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            drop(guard.remove(pos));
+        }
+        while guard.len() >= MAX_PINNED_CLIENTS {
+            drop(guard.pop_front());
+        }
+        guard.push_back((key, client.clone()));
+    }
+    Ok(client)
+}
+
 async fn validate_and_pin_hop(
     url: &Url,
     auth: &TargetAuthorizer,
     dns: &dyn HostDnsResolver,
+    blocked_ports: &AllowedLoopbackPorts,
 ) -> Result<Option<PinnedDnsResolver>, ProxyError> {
     let (scheme, host_str, port) = parse_scheme_host_port(url)?;
+
+    // Unconditionally block active or retired internal host loopback ports BEFORE authorization.
+    match url.host() {
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if is_loopback_or_unspecified(ip)
+                && is_blocked_internal_loopback_port(blocked_ports, port.get())
+            {
+                return Err(ProxyError::Forbidden(format!(
+                    "blocked internal host loopback target {ip}:{port}"
+                )));
+            }
+        }
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if is_loopback_or_unspecified(ip)
+                && is_blocked_internal_loopback_port(blocked_ports, port.get())
+            {
+                return Err(ProxyError::Forbidden(format!(
+                    "blocked internal host loopback target {ip}:{port}"
+                )));
+            }
+        }
+        Some(Host::Domain(domain)) => {
+            let lower_domain = domain.to_ascii_lowercase();
+            if (lower_domain == "localhost" || lower_domain.ends_with(".localhost"))
+                && is_blocked_internal_loopback_port(blocked_ports, port.get())
+            {
+                return Err(ProxyError::Forbidden(format!(
+                    "blocked internal host loopback target {lower_domain}:{port}"
+                )));
+            }
+        }
+        None => return Err(ProxyError::BadRequest("URL host is required".to_owned())),
+    }
+
     let allow_explicit_loopback = auth.authorize(scheme, &host_str, port).await?;
 
     match url.host() {
         Some(Host::Ipv4(v4)) => {
-            let ip = IpAddr::V4(v4);
-            if !allow_explicit_loopback && is_non_public_ip(ip) {
-                return Err(ProxyError::Forbidden(format!(
-                    "blocked non-public IP address {ip}"
-                )));
-            }
+            check_ip_allowed(IpAddr::V4(v4), port, allow_explicit_loopback, blocked_ports)?;
             Ok(None)
         }
         Some(Host::Ipv6(v6)) => {
-            let ip = IpAddr::V6(v6);
-            if !allow_explicit_loopback && is_non_public_ip(ip) {
-                return Err(ProxyError::Forbidden(format!(
-                    "blocked non-public IP address {ip}"
-                )));
-            }
+            check_ip_allowed(IpAddr::V6(v6), port, allow_explicit_loopback, blocked_ports)?;
             Ok(None)
         }
         Some(Host::Domain(domain)) => {
@@ -254,14 +378,9 @@ async fn validate_and_pin_hop(
             if raw_addrs.is_empty() {
                 return Err(ProxyError::Upstream("DNS returned no addresses".to_owned()));
             }
-            let mut pinned_addrs = Vec::with_capacity(raw_addrs.len());
+            let mut pinned_addrs = Vec::new();
             for sock in raw_addrs {
-                if !allow_explicit_loopback && is_non_public_ip(sock.ip()) {
-                    return Err(ProxyError::Forbidden(format!(
-                        "blocked non-public IP address {}",
-                        sock.ip()
-                    )));
-                }
+                check_ip_allowed(sock.ip(), port, allow_explicit_loopback, blocked_ports)?;
                 pinned_addrs.push(SocketAddr::new(sock.ip(), port.get()));
             }
             Ok(Some(PinnedDnsResolver {
@@ -276,14 +395,17 @@ async fn validate_and_pin_hop(
 pub async fn execute_streaming_http_proxy(
     spec: ProxyRequestSpec,
     auth: TargetAuthorizer,
+    blocked_ports: Arc<AllowedLoopbackPorts>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<ProxyStreamResponse, ProxyError> {
-    execute_streaming_http_proxy_with_dns(spec, auth, cancel_rx, &SystemDnsResolver).await
+    execute_streaming_http_proxy_with_dns(spec, auth, blocked_ports, cancel_rx, &SystemDnsResolver)
+        .await
 }
 
 pub async fn execute_streaming_http_proxy_with_dns(
     spec: ProxyRequestSpec,
     auth: TargetAuthorizer,
+    blocked_ports: Arc<AllowedLoopbackPorts>,
     mut cancel_rx: watch::Receiver<bool>,
     dns: &dyn HostDnsResolver,
 ) -> Result<ProxyStreamResponse, ProxyError> {
@@ -306,17 +428,13 @@ pub async fn execute_streaming_http_proxy_with_dns(
         if *cancel_rx.borrow() {
             return Err(ProxyError::Cancelled);
         }
-        let pinned_dns = validate_and_pin_hop(&current_url, &auth, dns).await?;
+        let pinned_dns =
+            validate_and_pin_hop(&current_url, &auth, dns, blocked_ports.as_ref()).await?;
 
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS));
-        if let Some(pinned) = pinned_dns {
-            builder = builder.dns_resolver(Arc::new(pinned));
-        }
-        let client = builder
-            .build()
-            .map_err(|e| ProxyError::Upstream(format!("build HTTP client: {e}")))?;
+        let client = match pinned_dns {
+            Some(pinned) => client_for_pinned_dns(pinned)?,
+            None => shared_literal_client()?,
+        };
 
         let mut req_builder = client.request(current_method.clone(), current_url.clone());
         for (k, v) in &effective_headers {
@@ -453,6 +571,7 @@ mod tests {
             responses: vec![Ok(vec!["127.0.0.1:443".parse().expect("addr")])],
         };
         let public_only_auth = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| Ok(false)));
+        let blocked_ports = Arc::new(AllowedLoopbackPorts::default());
         let (_tx, rx) = watch::channel(false);
         let err = execute_streaming_http_proxy_with_dns(
             ProxyRequestSpec {
@@ -462,6 +581,7 @@ mod tests {
                 body: None,
             },
             public_only_auth,
+            Arc::clone(&blocked_ports),
             rx,
             &ssrf_dns,
         )
@@ -515,6 +635,7 @@ mod tests {
                 body: None,
             },
             scoped_auth,
+            blocked_ports,
             rx2,
             &rebind_dns,
         )
@@ -617,6 +738,7 @@ mod tests {
             }
         }));
 
+        let blocked_ports = Arc::new(AllowedLoopbackPorts::default());
         // 1. Same-origin 302 preserves Authorization header.
         let (_tx1, rx1) = watch::channel(false);
         let mut same_resp = execute_streaming_http_proxy(
@@ -630,6 +752,7 @@ mod tests {
                 body: None,
             },
             allow_ab.clone(),
+            Arc::clone(&blocked_ports),
             rx1,
         )
         .await
@@ -656,6 +779,7 @@ mod tests {
                 body: None,
             },
             allow_ab,
+            blocked_ports,
             rx2,
         )
         .await
@@ -672,5 +796,144 @@ mod tests {
 
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn blocks_active_and_retired_host_loopback_ports_before_authorization() {
+        let blocked_ports = Arc::new(AllowedLoopbackPorts::default());
+        assert!(blocked_ports.register(41234));
+        assert!(blocked_ports.register(41235));
+        blocked_ports.unregister(41235); // retired but must stay blocked
+
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let auth_calls_clone = Arc::clone(&auth_calls);
+        let permissive_auth = TargetAuthorizer::PolicyFn(Arc::new(move |_, _, _| {
+            auth_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }));
+
+        for url in [
+            "http://127.0.0.1:41234/secret",
+            "http://[::1]:41234/secret",
+            "http://[::ffff:127.0.0.1]:41234/secret",
+            "http://0.0.0.0:41234/secret",
+            "http://localhost:41234/secret",
+            "http://127.0.0.1:41235/retired",
+        ] {
+            let (_tx, rx) = watch::channel(false);
+            let err = execute_streaming_http_proxy(
+                ProxyRequestSpec {
+                    url: url.to_owned(),
+                    method: "GET".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                },
+                permissive_auth.clone(),
+                Arc::clone(&blocked_ports),
+                rx,
+            )
+            .await
+            .err()
+            .expect("host loopback port must be rejected");
+            assert!(
+                matches!(err, ProxyError::Forbidden(_)),
+                "expected Forbidden for {url}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            auth_calls.load(Ordering::SeqCst),
+            0,
+            "active and retired loopback ports must be rejected before calling authorizer"
+        );
+
+        // Domain resolving to an active internal loopback port MUST be rejected even if authorized.
+        let dns = ScriptedDnsResolver {
+            calls: AtomicUsize::new(0),
+            responses: vec![
+                Ok(vec!["127.0.0.1:41234".parse().expect("addr")]),
+                Ok(vec!["[::ffff:127.0.0.1]:41235".parse().expect("addr")]),
+            ],
+        };
+        for url in [
+            "http://rebind-active.test:41234/steal",
+            "http://rebind-retired.test:41235/steal",
+        ] {
+            let (_tx, rx) = watch::channel(false);
+            let err = execute_streaming_http_proxy_with_dns(
+                ProxyRequestSpec {
+                    url: url.to_owned(),
+                    method: "GET".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                },
+                permissive_auth.clone(),
+                Arc::clone(&blocked_ports),
+                rx,
+                &dns,
+            )
+            .await
+            .err()
+            .expect("DNS-resolved host loopback port must be rejected");
+            assert!(matches!(err, ProxyError::Forbidden(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_loopback_authorization_still_rejects_link_local_and_private_ips() {
+        let blocked_ports = Arc::new(AllowedLoopbackPorts::default());
+        let allow_loopback_auth = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| Ok(true)));
+
+        for url in [
+            "http://169.254.169.254:80/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]:80/latest/meta-data/",
+            "http://10.0.0.1:8080/internal",
+            "http://192.168.1.1:8080/router",
+            "http://0.0.0.0:8080/any",
+        ] {
+            let (_tx, rx) = watch::channel(false);
+            let err = execute_streaming_http_proxy(
+                ProxyRequestSpec {
+                    url: url.to_owned(),
+                    method: "GET".to_owned(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                },
+                allow_loopback_auth.clone(),
+                Arc::clone(&blocked_ports),
+                rx,
+            )
+            .await
+            .err()
+            .expect(
+                "non-loopback private/link-local IP must be rejected even with explicit loopback",
+            );
+            assert!(
+                matches!(err, ProxyError::Forbidden(_)),
+                "expected Forbidden for {url}, got {err:?}"
+            );
+        }
+
+        // Domain resolving to cloud metadata IP must also be rejected even when allow_explicit_loopback=true.
+        let metadata_dns = ScriptedDnsResolver {
+            calls: AtomicUsize::new(0),
+            responses: vec![Ok(vec!["169.254.169.254:80".parse().expect("addr")])],
+        };
+        let (_tx, rx) = watch::channel(false);
+        let err = execute_streaming_http_proxy_with_dns(
+            ProxyRequestSpec {
+                url: "http://local-dev.test:80/latest/meta-data/".to_owned(),
+                method: "GET".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            allow_loopback_auth,
+            blocked_ports,
+            rx,
+            &metadata_dns,
+        )
+        .await
+        .err()
+        .expect("metadata IP via DNS must be rejected");
+        assert!(matches!(err, ProxyError::Forbidden(_)));
     }
 }

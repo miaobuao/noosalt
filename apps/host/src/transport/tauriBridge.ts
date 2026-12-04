@@ -8,6 +8,7 @@ import {
   type NativeCommittedOpenResult,
   type NativeSpawnedInstanceResult,
   type NativeSpawnedSurface,
+  type NativeSpawnedWorker,
   type NativeUiRpcRequest,
   type PickedHandleInfo,
   type FsMountInfo,
@@ -22,15 +23,8 @@ interface TauriInvokeResultWire {
   message?: string;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let out = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    out += String.fromCharCode(...slice);
-  }
-  return btoa(out);
-}
+const MAX_BUFFERED_SUB_EVENTS = 4096;
+const BINARY_RESULT_KEYS = ["bytes", "data", "output", "payload"] as const;
 
 function base64ToBytes(b64: string): Uint8Array {
   const raw = atob(b64);
@@ -39,6 +33,87 @@ function base64ToBytes(b64: string): Uint8Array {
     out[i] = raw.charCodeAt(i);
   }
   return out;
+}
+
+export function encodeSpacekernelFrame(
+  header: Record<string, unknown>,
+  binary: Uint8Array | null = null,
+): Uint8Array {
+  const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+  const binLen = binary ? binary.byteLength : 0;
+  const out = new Uint8Array(4 + headerBytes.byteLength + binLen);
+  new DataView(out.buffer, out.byteOffset, out.byteLength).setUint32(
+    0,
+    headerBytes.byteLength,
+    false,
+  );
+  out.set(headerBytes, 4);
+  if (binary && binLen > 0) {
+    out.set(binary, 4 + headerBytes.byteLength);
+  }
+  return out;
+}
+
+export function decodeSpacekernelFrame(raw: ArrayBuffer | Uint8Array): {
+  header: TauriInvokeResultWire;
+  binary: Uint8Array | null;
+} {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (bytes.byteLength < 4) {
+    throw new HostClientError("Internal", "truncated native IPC response frame");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headerLen = view.getUint32(0, false);
+  const headerEnd = 4 + headerLen;
+  if (headerLen === 0 || headerEnd > bytes.byteLength) {
+    throw new HostClientError("Internal", "malformed native IPC response frame header");
+  }
+  const headerText = new TextDecoder("utf-8").decode(bytes.subarray(4, headerEnd));
+  const header = JSON.parse(headerText) as TauriInvokeResultWire;
+  const binary = headerEnd < bytes.byteLength ? bytes.slice(headerEnd) : null;
+  return { header, binary };
+}
+
+function toUint8Array(val: unknown): Uint8Array | null {
+  if (val instanceof Uint8Array) return val;
+  if (val instanceof ArrayBuffer) return new Uint8Array(val);
+  return null;
+}
+
+export function extractBinaryFromUiReply(result: unknown): {
+  sanitizedResult: unknown;
+  binaryKey: string | null;
+  binary: Uint8Array | null;
+} {
+  const direct = toUint8Array(result);
+  if (direct !== null) {
+    return { sanitizedResult: {}, binaryKey: "bytes", binary: direct };
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    return { sanitizedResult: result, binaryKey: null, binary: null };
+  }
+  const rec = result as Record<string, unknown>;
+  for (const key of BINARY_RESULT_KEYS) {
+    const bin = toUint8Array(rec[key]);
+    if (bin !== null) {
+      const rest: Record<string, unknown> = {};
+      for (const k of Object.keys(rec)) {
+        if (k !== key) rest[k] = rec[k];
+      }
+      return { sanitizedResult: rest, binaryKey: key, binary: bin };
+    }
+  }
+  for (const key of Object.keys(rec)) {
+    const bin = toUint8Array(rec[key]);
+    if (bin !== null) {
+      const rest: Record<string, unknown> = {};
+      for (const k of Object.keys(rec)) {
+        if (k !== key) rest[k] = rec[k];
+      }
+      return { sanitizedResult: rest, binaryKey: key, binary: bin };
+    }
+  }
+  return { sanitizedResult: result, binaryKey: null, binary: null };
 }
 
 export function isTauriRuntime(): boolean {
@@ -61,23 +136,18 @@ export class TauriHostBridge implements HostBridge {
     params: Record<string, unknown> = {},
     binary: Uint8Array | null = null,
   ): Promise<HostInvokeResponse<T>> {
-    const response = await tauriInvoke<TauriInvokeResultWire>("host_invoke", {
-      command,
-      paramsJson: JSON.stringify(params),
-      binaryBase64: binary !== null ? bytesToBase64(binary) : null,
-    });
-    if (!response.ok) {
+    const frame = encodeSpacekernelFrame({ command, params }, binary);
+    const raw = await tauriInvoke<ArrayBuffer | Uint8Array>("host_invoke", frame);
+    const { header, binary: respBinary } = decodeSpacekernelFrame(raw);
+    if (!header.ok) {
       throw new HostClientError(
-        response.code ?? "Internal",
-        response.message ?? `command '${command}' failed`,
+        header.code ?? "Internal",
+        header.message ?? `command '${command}' failed`,
       );
     }
     return {
-      result: response.result as T,
-      binary:
-        response.binaryBase64 !== undefined && response.binaryBase64 !== null
-          ? base64ToBytes(response.binaryBase64)
-          : null,
+      result: header.result as T,
+      binary: respBinary,
     };
   }
 
@@ -86,16 +156,52 @@ export class TauriHostBridge implements HostBridge {
     cursor: number,
     onBatch: (batch: WatchBatch) => void,
   ): Promise<() => void> {
-    const subId = await tauriInvoke<string>("host_subscribe_events", { nodeId, cursor });
+    let resolvedSubId: string | null = null;
+    let disposed = false;
+    const buffered: Array<{ subId: string; batch: WatchBatch }> = [];
+
+    // Register the event listener before starting the Rust subscription so early
+    // batches emitted before `host_subscribe_events` resolves are never lost.
     const unlisten = await tauriListen<{ subId: string; batch: WatchBatch }>(
       "host://batch",
       (ev) => {
-        if (ev.payload.subId === subId) {
+        if (disposed) return;
+        if (resolvedSubId === null) {
+          if (buffered.length < MAX_BUFFERED_SUB_EVENTS) {
+            buffered.push(ev.payload);
+          }
+          return;
+        }
+        if (ev.payload.subId === resolvedSubId) {
           onBatch(ev.payload.batch);
         }
       },
     );
+
+    let subId: string;
+    try {
+      subId = await tauriInvoke<string>("host_subscribe_events", { nodeId, cursor });
+    } catch (err) {
+      disposed = true;
+      buffered.length = 0;
+      unlisten();
+      throw err;
+    }
+
+    resolvedSubId = subId;
+    if (buffered.length > 0) {
+      const toReplay = buffered.splice(0, buffered.length);
+      for (const item of toReplay) {
+        if (disposed) break;
+        if (item.subId === subId) {
+          onBatch(item.batch);
+        }
+      }
+    }
+
     return () => {
+      disposed = true;
+      buffered.length = 0;
       unlisten();
       void tauriInvoke("host_unsubscribe_events", { subId }).catch(() => {});
     };
@@ -125,6 +231,19 @@ export class TauriHostBridge implements HostBridge {
     env: Record<string, unknown>;
   }): Promise<NativeSpawnedInstanceResult> {
     return tauriInvoke<NativeSpawnedInstanceResult>("origin_spawn_instance", { req: args });
+  }
+
+  async spawnNativeWorker(args: {
+    nodeId: number;
+    appId: string;
+    sourceSpaceHex?: string | null;
+    unitId: string;
+    preludeJs: string;
+    tokens: Record<string, string>;
+    isDark: boolean;
+    env: Record<string, unknown>;
+  }): Promise<NativeSpawnedWorker> {
+    return tauriInvoke<NativeSpawnedWorker>("origin_spawn_worker", { req: args });
   }
 
   async commitNativeOpen(args: {
@@ -204,15 +323,24 @@ export class TauriHostBridge implements HostBridge {
     errorCode?: ClientErrorCode;
     errorMessage?: string;
   }): Promise<void> {
-    await tauriInvoke("host_rpc_ui_reply", {
-      reply: {
-        requestId: args.requestId,
-        ok: args.ok,
-        resultJson: args.result !== undefined ? JSON.stringify(args.result) : null,
-        errorCode: args.errorCode ?? null,
-        errorMessage: args.errorMessage ?? null,
-      },
-    });
+    const extracted =
+      args.ok && args.result !== undefined
+        ? extractBinaryFromUiReply(args.result)
+        : { sanitizedResult: undefined, binaryKey: null, binary: null };
+    const header: Record<string, unknown> = {
+      requestId: args.requestId,
+      ok: args.ok,
+      errorCode: args.errorCode ?? null,
+      errorMessage: args.errorMessage ?? null,
+    };
+    if (args.ok && args.result !== undefined) {
+      header.result = extracted.sanitizedResult;
+    }
+    if (extracted.binaryKey !== null) {
+      header.binaryKey = extracted.binaryKey;
+    }
+    const frame = encodeSpacekernelFrame(header, extracted.binary);
+    await tauriInvoke("host_rpc_ui_reply", frame);
   }
 
   async onNativeSafeMode(handler: () => void): Promise<() => void> {
@@ -228,6 +356,7 @@ export class TauriHostBridge implements HostBridge {
       method: string;
       paramsJson: string;
       connectionId?: string | null;
+      binaryBase64?: string | null;
     }>("host://rpc-ui", (ev) => {
       let params: Record<string, unknown> = {};
       try {
@@ -237,6 +366,19 @@ export class TauriHostBridge implements HostBridge {
         }
       } catch {
         params = {};
+      }
+      if (
+        typeof ev.payload.binaryBase64 === "string" &&
+        ev.payload.binaryBase64.length > 0 &&
+        params.bytes === undefined &&
+        params.data === undefined &&
+        params.payload === undefined
+      ) {
+        try {
+          params.bytes = base64ToBytes(ev.payload.binaryBase64);
+        } catch {
+          // Leave params untouched if incoming base64 is malformed.
+        }
       }
       handler({
         requestId: ev.payload.requestId,

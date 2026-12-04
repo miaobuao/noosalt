@@ -230,6 +230,9 @@ export function parseSafeHttpRequest(args: {
   if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname) {
     throw new HostClientError("InvalidInput", `Invalid HTTP(S) URL: "${args.url}"`);
   }
+  if (parsed.username || parsed.password) {
+    throw new HostClientError("InvalidInput", "Credentials in HTTP(S) URL are forbidden");
+  }
   const upperMethod = (args.method ?? "GET").trim().toUpperCase();
   if (!ALLOWED_METHODS.has(upperMethod)) {
     throw new HostClientError("InvalidInput", `Unsupported HTTP method: "${args.method}"`);
@@ -259,6 +262,9 @@ interface ActiveStream {
   pid: number;
   controller: AbortController;
   aborted: boolean;
+  revoked: boolean;
+  errorDelivered: boolean;
+  onError: (errorCode: string, errorMessage: string) => void;
 }
 
 export class WebHostHttpProxy {
@@ -277,8 +283,21 @@ export class WebHostHttpProxy {
   }): void {
     const key = `${args.pid}:${args.streamId}`;
     const controller = new AbortController();
-    const active: ActiveStream = { pid: args.pid, controller, aborted: false };
+    const active: ActiveStream = {
+      pid: args.pid,
+      controller,
+      aborted: false,
+      revoked: false,
+      errorDelivered: false,
+      onError: args.onError,
+    };
     this.streams.set(key, active);
+
+    const deliverError = (code: string, message: string) => {
+      if (active.errorDelivered) return;
+      active.errorDelivered = true;
+      args.onError(code, message);
+    };
 
     void (async () => {
       try {
@@ -391,11 +410,13 @@ export class WebHostHttpProxy {
           args.onDone();
         }
       } catch (err) {
-        if (!active.aborted) {
+        if (active.revoked) {
+          deliverError("PermissionDenied", "HTTP permission revoked");
+        } else if (!active.aborted) {
           if (err instanceof HostClientError) {
-            args.onError(err.code, err.message);
+            deliverError(err.code, err.message);
           } else {
-            args.onError("NetworkError", err instanceof Error ? err.message : String(err));
+            deliverError("NetworkError", err instanceof Error ? err.message : String(err));
           }
         }
       } finally {
@@ -421,6 +442,15 @@ export class WebHostHttpProxy {
       if (entry.pid !== pid) continue;
       this.streams.delete(k);
       entry.aborted = true;
+      entry.revoked = true;
+      if (!entry.errorDelivered) {
+        entry.errorDelivered = true;
+        try {
+          entry.onError("PermissionDenied", "HTTP permission revoked");
+        } catch {
+          // Ignore callback error.
+        }
+      }
       try {
         entry.controller.abort();
       } catch {

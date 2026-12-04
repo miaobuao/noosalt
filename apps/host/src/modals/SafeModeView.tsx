@@ -1,8 +1,9 @@
 import { createSignal, onMount, Show } from "solid-js";
-import { HardDrive, RefreshCw, ShieldAlert, Trash2, Wrench } from "lucide-solid";
+import { HardDrive, RefreshCw, RotateCcw, ShieldAlert, Trash2, Wrench } from "lucide-solid";
 import type { HostMessageDict } from "../i18n/en.ts";
 import type {
   HostBridge,
+  LaunchedProcessInfo,
   NodeStatus,
   StorageOverview,
   StorageReclaimResult,
@@ -92,6 +93,46 @@ export function SafeModeView(props: SafeModeViewProps) {
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetDefaultWorkbench = async () => {
+    if (props.nodeId === null) return;
+    setBusy(true);
+    setFeedback(null);
+    let tempPid: number | null = null;
+    try {
+      const wb = (
+        await props.bridge.invoke<LaunchedProcessInfo>("proc_spawn_workbench", {
+          nodeId: props.nodeId,
+          target: "sessionRescue",
+        })
+      ).result;
+      tempPid = wb.pid;
+      for (const scope of ["global", "space"] as const) {
+        await props.bridge.invoke("srv_set_contract_binding_by_host", {
+          nodeId: props.nodeId,
+          pid: wb.pid,
+          scope,
+          contract: "sys.surface.wm@1",
+          targetPackageId: wb.appId || "sys.workbench",
+          targetSourceSpaceHex: wb.sourceSpaceHex ?? null,
+          targetUnitId: null,
+        });
+      }
+      setFeedback({ kind: "info", text: props.messages.safeModeResetWorkbenchDone });
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (tempPid !== null) {
+        await props.bridge
+          .invoke("proc_kill", { nodeId: props.nodeId, pid: tempPid })
+          .catch(() => {});
+      }
       setBusy(false);
     }
   };
@@ -230,7 +271,7 @@ export function SafeModeView(props: SafeModeViewProps) {
         </Show>
 
         <div class="space-y-4 pt-1">
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <button
               type="button"
               class="inline-flex items-center justify-center gap-1.5 px-3 h-10 rounded-xl text-[0.8125rem] font-medium whitespace-nowrap border cursor-pointer disabled:opacity-50"
@@ -259,6 +300,23 @@ export function SafeModeView(props: SafeModeViewProps) {
               <Wrench size={14} class="shrink-0" />
               <span class="truncate">{props.messages.safeModeRepair}</span>
             </button>
+
+            <Show when={props.nodeId !== null && props.nodeStatus?.identity.kind === "unlocked"}>
+              <button
+                type="button"
+                data-testid="safe-mode-reset-workbench"
+                class="inline-flex items-center justify-center gap-1.5 px-3 h-10 rounded-xl text-[0.8125rem] font-medium whitespace-nowrap border cursor-pointer disabled:opacity-50"
+                style={{
+                  "border-color": "var(--ui-border)",
+                  background: "var(--ui-surface-low)",
+                }}
+                onClick={() => void handleResetDefaultWorkbench()}
+                disabled={busy()}
+              >
+                <RotateCcw size={14} class="shrink-0" />
+                <span class="truncate">{props.messages.safeModeResetWorkbench}</span>
+              </button>
+            </Show>
 
             <Show
               when={

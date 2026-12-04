@@ -43,10 +43,12 @@ mod native_app {
     use crate::http_proxy::TargetAuthorizer;
     use crate::local_origin::{
         AllowedLoopbackPorts, LaunchedProcessSummary, LocalOriginConfig, LocalOriginServerHandle,
-        OriginDesignState, UiRpcCallback, start_local_origin_server,
+        OriginDesignState, UiRpcCallback, UiRpcOutput, decode_spacekernel_frame,
+        encode_spacekernel_frame, parse_fs_mounts, start_local_origin_server,
     };
 
-    type PendingUiRpcMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, ClientError>>>>>;
+    type PendingUiRpcMap =
+        Arc<Mutex<HashMap<String, oneshot::Sender<Result<UiRpcOutput, ClientError>>>>>;
 
     struct HostState {
         ports: Arc<AllowedLoopbackPorts>,
@@ -54,7 +56,7 @@ mod native_app {
         event_subs: Mutex<HashMap<String, Arc<AtomicBool>>>,
         pending_ui_rpcs: PendingUiRpcMap,
         next_sub_id: AtomicU64,
-        next_ui_rpc_id: AtomicU64,
+        next_ui_rpc_id: Arc<AtomicU64>,
         selftest_path: Option<PathBuf>,
     }
 
@@ -66,17 +68,15 @@ mod native_app {
                 event_subs: Mutex::new(HashMap::new()),
                 pending_ui_rpcs: Arc::new(Mutex::new(HashMap::new())),
                 next_sub_id: AtomicU64::new(1),
-                next_ui_rpc_id: AtomicU64::new(1),
+                next_ui_rpc_id: Arc::new(AtomicU64::new(1)),
                 selftest_path,
             }
         }
 
         fn make_ui_rpc_callback(&self, app: AppHandle, node_id: u64) -> UiRpcCallback {
             let pending = Arc::clone(&self.pending_ui_rpcs);
-            let counter = Arc::new(AtomicU64::new(
-                self.next_ui_rpc_id.fetch_add(1_000_000, Ordering::Relaxed),
-            ));
-            Arc::new(move |pid, method, params, connection_id| {
+            let counter = Arc::clone(&self.next_ui_rpc_id);
+            Arc::new(move |pid, method, params, connection_id, binary| {
                 let app_handle = app.clone();
                 let pending_map = Arc::clone(&pending);
                 let id_num = counter.fetch_add(1, Ordering::Relaxed);
@@ -91,6 +91,8 @@ mod native_app {
                     }
                     let params_json =
                         serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_owned());
+                    let binary_base64 =
+                        binary.map(|b| base64::engine::general_purpose::STANDARD.encode(b));
                     if let Err(err) = app_handle.emit(
                         "host://rpc-ui",
                         json!({
@@ -100,6 +102,7 @@ mod native_app {
                             "method": method,
                             "paramsJson": params_json,
                             "connectionId": connection_id,
+                            "binaryBase64": binary_base64,
                         }),
                     ) {
                         // Best-effort cleanup of the pending waiter entry on emit failure.
@@ -117,20 +120,6 @@ mod native_app {
                 })
             })
         }
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct TauriInvokeWire {
-        ok: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        result: Option<Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        binary_base64: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        code: Option<space_os::runtime_services::error::ClientErrorCode>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -154,10 +143,45 @@ mod native_app {
         #[serde(default)]
         domain_hex: Option<String>,
         #[serde(default)]
+        unit_id: Option<String>,
+        #[serde(default)]
+        instance_key: Option<String>,
+        #[serde(default)]
+        source_surface: Option<String>,
+        #[serde(default)]
+        focus_grant: Option<String>,
+        #[serde(default)]
+        seat_epoch: Option<u64>,
+        #[serde(default)]
         launch_origin: Option<LaunchOriginKind>,
         tokens: BTreeMap<String, String>,
         is_dark: bool,
         env: Value,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SpawnWorkerReq {
+        node_id: u64,
+        app_id: String,
+        #[serde(default)]
+        source_space_hex: Option<String>,
+        unit_id: String,
+        prelude_js: String,
+        tokens: BTreeMap<String, String>,
+        is_dark: bool,
+        env: Value,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SpawnedWorkerWire {
+        process: LaunchedProcessSummary,
+        origin: String,
+        boot_url: String,
+        prelude_url: String,
+        entry_url: String,
+        attach_nonce: String,
     }
 
     #[derive(Deserialize)]
@@ -194,7 +218,13 @@ mod native_app {
         request_id: String,
         ok: bool,
         #[serde(default)]
+        result: Option<Value>,
+        #[serde(default)]
         result_json: Option<String>,
+        #[serde(default)]
+        binary_key: Option<String>,
+        #[serde(default)]
+        binary_base64: Option<String>,
         #[serde(default)]
         error_code: Option<space_os::runtime_services::error::ClientErrorCode>,
         #[serde(default)]
@@ -297,6 +327,7 @@ mod native_app {
                 frame_ancestors: main_window_frame_ancestors(app),
                 sdk_js_bytes,
                 ui_kit_css_bytes,
+                worker_prelude_js: None,
                 design,
                 ui_rpc: state.make_ui_rpc_callback(app.clone(), node_id),
                 http_auth: TargetAuthorizer::Kernel { node_id, pid },
@@ -363,6 +394,7 @@ mod native_app {
 
     #[tauri::command]
     async fn host_pick_and_grant_os_handles(
+        state: State<'_, HostState>,
         req: PickOsHandlesReq,
     ) -> Result<NativePickGrantResultWire, String> {
         use crate::native_picker::{
@@ -377,13 +409,13 @@ mod native_app {
             "save" => NativePickIntent::Save,
             _ => NativePickIntent::Open,
         };
-        let suggested = req.suggested_name.clone();
-        let multiple = req.multiple;
-        let outcome = tokio::task::spawn_blocking(move || {
-            pick_os_paths(pick_kind, pick_intent, multiple, suggested.as_deref())
-        })
-        .await
-        .map_err(|e| format!("native picker task join failed: {e}"))??;
+        let outcome = pick_os_paths(
+            pick_kind,
+            pick_intent,
+            req.multiple,
+            req.suggested_name.as_deref(),
+        )
+        .await?;
 
         let paths = match outcome {
             NativePickOutcome::Selected(paths) => paths,
@@ -406,7 +438,7 @@ mod native_app {
         let writable = pick_intent == NativePickIntent::Save;
         let allow_create =
             pick_intent == NativePickIntent::Save && pick_kind == NativePickKind::File;
-        let mut handles = Vec::with_capacity(paths.len());
+        let mut handles = Vec::new();
         let mut mounts = Vec::new();
         for os_path in paths {
             let outcome = host::portal_grant_picked_host_path(
@@ -421,6 +453,12 @@ mod native_app {
             .map_err(|e| e.message)?;
             handles.push(outcome.handle);
             mounts = outcome.mounts;
+        }
+        if !mounts.is_empty()
+            && let Ok(guard) = state.origins.lock()
+            && let Some(origin) = guard.get(&(req.node_id, req.pid))
+        {
+            origin.update_mounts(mounts.clone());
         }
         Ok(NativePickGrantResultWire {
             status: "granted",
@@ -454,59 +492,142 @@ mod native_app {
         Ok(dir.to_string_lossy().into_owned())
     }
 
+    fn encode_ipc_invoke_response(
+        header: &Value,
+        binary: &[u8],
+    ) -> Result<tauri::ipc::Response, String> {
+        let frame = encode_spacekernel_frame(header, binary).map_err(|e| e.message)?;
+        Ok(tauri::ipc::Response::new(frame))
+    }
+
+    fn parse_ipc_invoke_request(
+        request: &tauri::ipc::Request<'_>,
+    ) -> Result<(String, Value, Option<Vec<u8>>), ClientError> {
+        match request.body() {
+            tauri::ipc::InvokeBody::Raw(bytes) => {
+                let (header, tail) = decode_spacekernel_frame(bytes)?;
+                let command = header
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ClientError::invalid_input("missing command in invoke frame"))?
+                    .to_owned();
+                let params = header
+                    .get("params")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                let binary = if tail.is_empty() { None } else { Some(tail) };
+                Ok((command, params, binary))
+            }
+            tauri::ipc::InvokeBody::Json(val) => {
+                let command = val
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ClientError::invalid_input("missing command in JSON invoke"))?
+                    .to_owned();
+                let params = if let Some(raw_json) = val.get("paramsJson").and_then(Value::as_str) {
+                    if raw_json.trim().is_empty() {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        serde_json::from_str(raw_json).map_err(|e| {
+                            ClientError::invalid_input(format!("invalid paramsJson: {e}"))
+                        })?
+                    }
+                } else {
+                    val.get("params")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+                };
+                let binary = match val.get("binaryBase64").and_then(Value::as_str) {
+                    Some(b64) => Some(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| {
+                                ClientError::invalid_input(format!("invalid base64 payload: {e}"))
+                            })?,
+                    ),
+                    None => None,
+                };
+                Ok((command, params, binary))
+            }
+        }
+    }
+
+    fn apply_origin_permission_updates(
+        origins: &HashMap<(u64, u64), LocalOriginServerHandle>,
+        node_id: u64,
+        updates_val: Option<&Value>,
+        fallback_pid: Option<u64>,
+        http_endpoint_revoked: bool,
+    ) {
+        let mut handled_any = false;
+        if let Some(arr) = updates_val.and_then(Value::as_array) {
+            for item in arr {
+                let Some(pid) = item.get("pid").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let Some(origin) = origins.get(&(node_id, pid)) else {
+                    continue;
+                };
+                handled_any = true;
+                let prev_caps = origin.capabilities();
+                let next_mounts = item
+                    .get("mounts")
+                    .and_then(parse_fs_mounts)
+                    .unwrap_or_default();
+                let next_caps: Vec<String> = item
+                    .get("capabilities")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let http_cap_revoked = prev_caps
+                    .iter()
+                    .filter(|c| c.starts_with("io:http:"))
+                    .any(|old| !next_caps.iter().any(|cur| cur == old));
+                origin.update_permissions(next_mounts, next_caps);
+                if http_cap_revoked || http_endpoint_revoked {
+                    origin.abort_active_http_streams();
+                }
+            }
+        }
+        if !handled_any
+            && http_endpoint_revoked
+            && let Some(pid) = fallback_pid
+            && let Some(origin) = origins.get(&(node_id, pid))
+        {
+            origin.abort_active_http_streams();
+        }
+    }
+
     #[tauri::command]
     async fn host_invoke(
         state: State<'_, HostState>,
-        command: String,
-        params_json: String,
-        binary_base64: Option<String>,
-    ) -> Result<TauriInvokeWire, String> {
+        request: tauri::ipc::Request<'_>,
+    ) -> Result<tauri::ipc::Response, String> {
         node_bootstrap::ensure_platform_driver_registered();
-        let params: Value = if params_json.trim().is_empty() {
-            Value::Object(serde_json::Map::new())
-        } else {
-            match serde_json::from_str(&params_json) {
-                Ok(v) => v,
-                Err(err) => {
-                    return Ok(TauriInvokeWire {
-                        ok: false,
-                        result: None,
-                        binary_base64: None,
-                        code: Some(
-                            space_os::runtime_services::error::ClientErrorCode::InvalidInput,
-                        ),
-                        message: Some(format!("invalid params JSON: {err}")),
-                    });
-                }
+        let (command, params, binary) = match parse_ipc_invoke_request(&request) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return encode_ipc_invoke_response(
+                    &json!({
+                        "ok": false,
+                        "code": err.code,
+                        "message": err.message,
+                    }),
+                    &[],
+                );
             }
-        };
-        let binary = match binary_base64 {
-            Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64) {
-                Ok(bytes) => Some(bytes),
-                Err(err) => {
-                    return Ok(TauriInvokeWire {
-                        ok: false,
-                        result: None,
-                        binary_base64: None,
-                        code: Some(
-                            space_os::runtime_services::error::ClientErrorCode::InvalidInput,
-                        ),
-                        message: Some(format!("invalid base64 payload: {err}")),
-                    });
-                }
-            },
-            None => None,
         };
 
         let target_node_id = params.get("nodeId").and_then(Value::as_u64);
-        let revoke_http_pid = if matches!(
-            command.as_str(),
-            "permissions_revoke_self" | "permissions_set_by_host" | "permissions_commit_approval"
-        ) {
-            params.get("pid").and_then(Value::as_u64)
-        } else {
-            None
-        };
+        let target_pid = params.get("pid").and_then(Value::as_u64);
+        let target_is_http_endpoint = params
+            .get("target")
+            .and_then(|t| t.get("kind"))
+            .and_then(Value::as_str)
+            == Some("httpEndpoint");
+        let requested_decision = params
+            .get("decision")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
 
         match dispatch_host_command(&command, params, binary).await {
             Ok(resp) => {
@@ -541,48 +662,65 @@ mod native_app {
                             handle.shutdown();
                         }
                     }
-                } else if command == "permissions_set_by_host"
-                    || command == "permissions_commit_approval"
-                {
-                    let guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
-                    if let (Some(nid), Some(pid)) = (target_node_id, revoke_http_pid) {
-                        if let Some(origin) = guard.get(&(nid, pid)) {
-                            origin.abort_active_http_streams();
-                        }
-                    } else if let Some(nid) = target_node_id {
-                        for ((origin_nid, _), origin) in guard.iter() {
-                            if *origin_nid == nid {
-                                origin.abort_active_http_streams();
-                            }
-                        }
-                    } else {
-                        for origin in guard.values() {
-                            origin.abort_active_http_streams();
-                        }
+                } else if matches!(
+                    command.as_str(),
+                    "permissions_set_by_host"
+                        | "permissions_commit_approval"
+                        | "permissions_revoke_self"
+                ) {
+                    if let Some(nid) = target_node_id {
+                        let http_endpoint_revoked = target_is_http_endpoint
+                            && (command == "permissions_revoke_self"
+                                || matches!(
+                                    requested_decision.as_deref(),
+                                    Some("deny" | "prompt")
+                                )
+                                || resp
+                                    .result
+                                    .get("state")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s != "granted"));
+                        let guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
+                        apply_origin_permission_updates(
+                            &guard,
+                            nid,
+                            resp.result.get("updates"),
+                            target_pid,
+                            http_endpoint_revoked,
+                        );
                     }
-                } else if let (Some(nid), Some(pid)) = (target_node_id, revoke_http_pid) {
-                    let guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(origin) = guard.get(&(nid, pid)) {
-                        origin.abort_active_http_streams();
+                } else if matches!(
+                    command.as_str(),
+                    "portal_grant_picked_space_handle"
+                        | "portal_grant_picked_space_save_file"
+                        | "portal_register_external_mount"
+                        | "portal_unregister_external_mount"
+                ) && let (Some(nid), Some(pid)) = (target_node_id, target_pid)
+                {
+                    let mounts_val = resp.result.get("mounts").unwrap_or(&resp.result);
+                    if let Some(next_mounts) = parse_fs_mounts(mounts_val)
+                        && let Ok(guard) = state.origins.lock()
+                        && let Some(origin) = guard.get(&(nid, pid))
+                    {
+                        origin.update_mounts(next_mounts);
                     }
                 }
-                Ok(TauriInvokeWire {
-                    ok: true,
-                    result: Some(resp.result),
-                    binary_base64: resp
-                        .binary
-                        .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
-                    code: None,
-                    message: None,
-                })
+                encode_ipc_invoke_response(
+                    &json!({
+                        "ok": true,
+                        "result": resp.result,
+                    }),
+                    resp.binary.as_deref().unwrap_or(&[]),
+                )
             }
-            Err(err) => Ok(TauriInvokeWire {
-                ok: false,
-                result: None,
-                binary_base64: None,
-                code: Some(err.code),
-                message: Some(err.message),
-            }),
+            Err(err) => encode_ipc_invoke_response(
+                &json!({
+                    "ok": false,
+                    "code": err.code,
+                    "message": err.message,
+                }),
+                &[],
+            ),
         }
     }
 
@@ -617,6 +755,10 @@ mod native_app {
                     let Some(handle) = guard.get(&(node_id, sev.pid)) else {
                         return true;
                     };
+                    // Worker origins do not attach WebSockets; forward worker srv-events through HostStage.
+                    if handle.is_worker {
+                        return true;
+                    }
                     let data: Value = if sev.event_json.trim().is_empty() {
                         Value::Object(serde_json::Map::new())
                     } else {
@@ -629,9 +771,9 @@ mod native_app {
                         "data": data,
                     });
                     if let Some(bytes) = sev.binary_payload.as_deref() {
-                        handle.push_binary_event("srv-event", header, "payload", bytes);
+                        handle.push_srv_binary_event(header, "payload", bytes);
                     } else {
-                        handle.push_event("srv-event", header);
+                        handle.push_srv_event(header);
                     }
                     false
                 });
@@ -639,6 +781,9 @@ mod native_app {
                     let Some(handle) = guard.get(&(node_id, wev.pid)) else {
                         return true;
                     };
+                    if handle.is_worker {
+                        return true;
+                    }
                     handle.push_event(
                         "fs-watch",
                         json!({
@@ -710,16 +855,16 @@ mod native_app {
         state: State<'_, HostState>,
         req: SpawnInstanceReq,
     ) -> Result<SpawnedInstanceWire, String> {
-        let domain = req.domain_hex.or(req.source_space_hex);
+        let _ = (&req.domain_hex, &req.unit_id, &req.instance_key);
         let res = host::proc_spawn_instance(
             req.node_id,
             req.caller_pid,
-            domain,
+            req.source_space_hex,
             req.app_id,
             req.launch_origin.unwrap_or(LaunchOriginKind::Launcher),
-            None,
-            None,
-            None,
+            req.source_surface,
+            req.focus_grant,
+            req.seat_epoch,
         )
         .await
         .map_err(|e| e.message)?;
@@ -747,6 +892,81 @@ mod native_app {
             launched,
             event_json: res.event_json,
         })
+    }
+
+    #[tauri::command]
+    async fn origin_spawn_worker(
+        app: AppHandle,
+        state: State<'_, HostState>,
+        req: SpawnWorkerReq,
+    ) -> Result<SpawnedWorkerWire, String> {
+        let process = host::proc_spawn_service_unit(
+            req.node_id,
+            req.app_id,
+            req.source_space_hex,
+            req.unit_id,
+        )
+        .await
+        .map_err(|e| e.message)?;
+        let pid = process.pid;
+        let handle = match start_local_origin_server(
+            Arc::clone(&state.ports),
+            LocalOriginConfig {
+                node_id: req.node_id,
+                process,
+                launch_target: None,
+                frame_ancestors: main_window_frame_ancestors(&app),
+                sdk_js_bytes: Vec::new(),
+                ui_kit_css_bytes: None,
+                worker_prelude_js: Some(req.prelude_js.into_bytes()),
+                design: OriginDesignState {
+                    tokens: req.tokens,
+                    is_dark: req.is_dark,
+                    env: req.env,
+                },
+                ui_rpc: state.make_ui_rpc_callback(app.clone(), req.node_id),
+                http_auth: TargetAuthorizer::Kernel {
+                    node_id: req.node_id,
+                    pid,
+                },
+            },
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                drop(host::proc_kill(req.node_id, pid).await);
+                return Err(e.message);
+            }
+        };
+
+        let wire = SpawnedWorkerWire {
+            process: handle.summary.clone(),
+            origin: handle.origin.clone(),
+            boot_url: handle.launch_url.clone(),
+            prelude_url: handle.worker_prelude_url.clone().unwrap_or_default(),
+            entry_url: handle.worker_entry_url.clone().unwrap_or_default(),
+            attach_nonce: handle.worker_attach_nonce.clone().unwrap_or_default(),
+        };
+
+        let insert_res = match state.origins.lock() {
+            Ok(mut guard) => Ok(guard.insert((req.node_id, pid), handle)),
+            Err(_) => {
+                handle.shutdown();
+                Err("origin server registry lock poisoned".to_owned())
+            }
+        };
+        let prev = match insert_res {
+            Ok(prev) => prev,
+            Err(err) => {
+                drop(host::proc_kill(req.node_id, pid).await);
+                return Err(err);
+            }
+        };
+        if let Some(old) = prev {
+            old.shutdown();
+        }
+        Ok(wire)
     }
 
     #[tauri::command]
@@ -878,31 +1098,49 @@ mod native_app {
     }
 
     #[tauri::command]
-    fn open_external_url(url: String) -> Result<(), String> {
+    async fn open_external_url(url: String) -> Result<(), String> {
         let normalized = validate_external_url(&url)?;
         #[cfg(target_os = "macos")]
         {
-            std::process::Command::new("open")
+            let mut cmd = tokio::process::Command::new("open");
+            cmd.arg("--")
                 .arg(&normalized)
-                .spawn()
-                .map_err(|e| format!("open external URL: {e}"))?;
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut child = cmd.spawn().map_err(|e| format!("open external URL: {e}"))?;
+            tokio::spawn(async move {
+                drop(child.wait().await);
+            });
             Ok(())
         }
         #[cfg(target_os = "linux")]
         {
-            std::process::Command::new("xdg-open")
-                .arg(&normalized)
-                .spawn()
-                .map_err(|e| format!("open external URL: {e}"))?;
+            let mut cmd = tokio::process::Command::new("xdg-open");
+            cmd.arg(&normalized)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut child = cmd.spawn().map_err(|e| format!("open external URL: {e}"))?;
+            tokio::spawn(async move {
+                drop(child.wait().await);
+            });
             Ok(())
         }
         #[cfg(target_os = "windows")]
         {
-            std::process::Command::new("rundll32")
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = tokio::process::Command::new("rundll32");
+            cmd.creation_flags(CREATE_NO_WINDOW)
                 .arg("url.dll,FileProtocolHandler")
                 .arg(&normalized)
-                .spawn()
-                .map_err(|e| format!("open external URL: {e}"))?;
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut child = cmd.spawn().map_err(|e| format!("open external URL: {e}"))?;
+            tokio::spawn(async move {
+                drop(child.wait().await);
+            });
             Ok(())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -951,7 +1189,38 @@ mod native_app {
     }
 
     #[tauri::command]
-    fn host_rpc_ui_reply(state: State<'_, HostState>, reply: UiRpcReply) {
+    fn host_rpc_ui_reply(
+        state: State<'_, HostState>,
+        request: tauri::ipc::Request<'_>,
+    ) -> Result<(), String> {
+        let (reply, binary_tail): (UiRpcReply, Option<Vec<u8>>) = match request.body() {
+            tauri::ipc::InvokeBody::Raw(bytes) => {
+                let (header, tail) = decode_spacekernel_frame(bytes).map_err(|e| e.message)?;
+                let parsed: UiRpcReply = serde_json::from_value(header)
+                    .map_err(|e| format!("invalid UI RPC reply header: {e}"))?;
+                let bin = if tail.is_empty() && parsed.binary_key.is_none() {
+                    None
+                } else {
+                    Some(tail)
+                };
+                (parsed, bin)
+            }
+            tauri::ipc::InvokeBody::Json(val) => {
+                let inner = val.get("reply").unwrap_or(val);
+                let parsed: UiRpcReply = serde_json::from_value(inner.clone())
+                    .map_err(|e| format!("invalid UI RPC reply JSON: {e}"))?;
+                let bin = match parsed.binary_base64.as_deref() {
+                    Some(b64) => Some(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| format!("invalid UI RPC reply base64: {e}"))?,
+                    ),
+                    None => None,
+                };
+                (parsed, bin)
+            }
+        };
+
         let tx = {
             let mut guard = state
                 .pending_ui_rpcs
@@ -961,12 +1230,23 @@ mod native_app {
         };
         if let Some(sender) = tx {
             let outcome = if reply.ok {
-                let parsed = reply
-                    .result_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                    .unwrap_or(Value::Null);
-                Ok(parsed)
+                let parsed = if let Some(val) = reply.result {
+                    val
+                } else {
+                    reply
+                        .result_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .unwrap_or(Value::Null)
+                };
+                let out = match (reply.binary_key, binary_tail) {
+                    (Some(key), Some(bytes)) => UiRpcOutput::with_binary(parsed, key, bytes),
+                    (None, Some(bytes)) if !bytes.is_empty() => {
+                        UiRpcOutput::with_binary(parsed, "bytes".to_owned(), bytes)
+                    }
+                    _ => UiRpcOutput::json(parsed),
+                };
+                Ok(out)
             } else {
                 Err(ClientError::new(
                     reply
@@ -979,6 +1259,7 @@ mod native_app {
             };
             drop(sender.send(outcome));
         }
+        Ok(())
     }
 
     #[tauri::command]
@@ -1058,12 +1339,12 @@ mod native_app {
             capabilities: vec!["srv:connect:kernel.host.assets.read@1".to_owned()],
             http_hosts: Vec::new(),
         };
-        let ui_rpc: UiRpcCallback = Arc::new(|_pid, method, params, _conn| {
+        let ui_rpc: UiRpcCallback = Arc::new(|_pid, method, params, _conn, _bin| {
             Box::pin(async move {
                 let sample = b"0123456789ABCDEF";
                 match method.as_str() {
-                    "selftest.echo" => Ok(params),
-                    "host.getAssetMeta" => Ok(json!({
+                    "selftest.echo" => Ok(UiRpcOutput::json(params)),
+                    "host.getAssetMeta" => Ok(UiRpcOutput::json(json!({
                         "asset": {
                             "slot": "selftest",
                             "revision": 1,
@@ -1072,7 +1353,7 @@ mod native_app {
                             "kind": "video",
                             "sizeBytes": sample.len(),
                         }
-                    })),
+                    }))),
                     "host.readAssetRange" => {
                         let offset = usize::try_from(params["offset"].as_u64().unwrap_or(0))
                             .unwrap_or(usize::MAX);
@@ -1080,10 +1361,10 @@ mod native_app {
                             .unwrap_or(usize::MAX);
                         let end = offset.saturating_add(len).min(sample.len());
                         let slice = &sample[offset.min(sample.len())..end];
-                        Ok(json!({
+                        Ok(UiRpcOutput::json(json!({
                             "dataBase64": base64::engine::general_purpose::STANDARD.encode(slice),
                             "eof": end >= sample.len(),
-                        }))
+                        })))
                     }
                     other => Err(ClientError::new(
                         ClientErrorCode::Unsupported,
@@ -1101,6 +1382,7 @@ mod native_app {
                 frame_ancestors: main_window_frame_ancestors(&app),
                 sdk_js_bytes: probe_sdk.as_bytes().to_vec(),
                 ui_kit_css_bytes: None,
+                worker_prelude_js: None,
                 design: OriginDesignState {
                     tokens: BTreeMap::new(),
                     is_dark: false,
@@ -1188,41 +1470,81 @@ mod native_app {
     }
 
     #[cfg(desktop)]
-    fn save_window_geometry(app: &AppHandle, win: &tauri::WebviewWindow) {
-        let Some(path) = window_state_path(app) else {
-            return;
-        };
-        let Ok(scale) = win.scale_factor() else {
-            return;
-        };
+    fn capture_window_geometry(
+        app: &AppHandle,
+        win: &tauri::WebviewWindow,
+    ) -> Option<(PathBuf, PersistedWindowGeometry)> {
+        let path = window_state_path(app)?;
+        let scale = win.scale_factor().ok()?;
         if !scale.is_finite() || scale <= 0.0 {
-            return;
+            return None;
         }
         let maximized = win.is_maximized().unwrap_or(false);
-        let Ok(size) = win.inner_size() else {
-            return;
-        };
+        let size = win.inner_size().ok()?;
         let logical_size: LogicalSize<f64> = size.to_logical(scale);
         if logical_size.width < 360.0 || logical_size.height < 560.0 {
-            return;
+            return None;
         }
         let pos = win.outer_position().ok().map(|p| {
             let lp: LogicalPosition<f64> = p.to_logical(scale);
             (lp.x, lp.y)
         });
-        let geom = PersistedWindowGeometry {
-            width: logical_size.width.round(),
-            height: logical_size.height.round(),
-            x: pos.map(|(x, _)| x.round()),
-            y: pos.map(|(_, y)| y.round()),
-            maximized,
-        };
+        Some((
+            path,
+            PersistedWindowGeometry {
+                width: logical_size.width.round(),
+                height: logical_size.height.round(),
+                x: pos.map(|(x, _)| x.round()),
+                y: pos.map(|(_, y)| y.round()),
+                maximized,
+            },
+        ))
+    }
+
+    #[cfg(desktop)]
+    fn write_window_geometry_atomic(path: &PathBuf, geom: &PersistedWindowGeometry, rev: u64) {
         if let Some(parent) = path.parent() {
             drop(std::fs::create_dir_all(parent));
         }
-        if let Ok(json_bytes) = serde_json::to_vec(&geom) {
-            drop(std::fs::write(path, json_bytes));
+        let Ok(json_bytes) = serde_json::to_vec(geom) else {
+            return;
+        };
+        let tmp_path = path.with_extension(format!("json.tmp.{}.{rev}", std::process::id()));
+        if std::fs::write(&tmp_path, json_bytes).is_ok()
+            && std::fs::rename(&tmp_path, path).is_err()
+        {
+            drop(std::fs::remove_file(&tmp_path));
         }
+    }
+
+    #[cfg(desktop)]
+    fn schedule_window_geometry_save(
+        app: &AppHandle,
+        win: &tauri::WebviewWindow,
+        rev_counter: &Arc<AtomicU64>,
+        immediate: bool,
+    ) {
+        let Some((path, geom)) = capture_window_geometry(app, win) else {
+            return;
+        };
+        let rev = rev_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        if immediate {
+            write_window_geometry_atomic(&path, &geom, rev);
+            return;
+        }
+        let latest_rev = Arc::clone(rev_counter);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if latest_rev.load(Ordering::Acquire) != rev {
+                return;
+            }
+            drop(
+                tokio::task::spawn_blocking(move || {
+                    write_window_geometry_atomic(&path, &geom, rev);
+                })
+                .await,
+            );
+        });
     }
 
     #[cfg(desktop)]
@@ -1316,6 +1638,7 @@ mod native_app {
                 host_unsubscribe_events,
                 origin_spawn_workbench,
                 origin_spawn_instance,
+                origin_spawn_worker,
                 origin_commit_open,
                 origin_close_surface,
                 origin_push_event,
@@ -1378,15 +1701,25 @@ mod native_app {
                     }
                     let app_for_geom = app.handle().clone();
                     let win_for_geom = win.clone();
-                    win.on_window_event(move |event| {
-                        if matches!(
-                            event,
-                            WindowEvent::Resized(_)
-                                | WindowEvent::Moved(_)
-                                | WindowEvent::CloseRequested { .. }
-                        ) {
-                            save_window_geometry(&app_for_geom, &win_for_geom);
+                    let geom_rev = Arc::new(AtomicU64::new(0));
+                    win.on_window_event(move |event| match event {
+                        WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                            schedule_window_geometry_save(
+                                &app_for_geom,
+                                &win_for_geom,
+                                &geom_rev,
+                                false,
+                            );
                         }
+                        WindowEvent::CloseRequested { .. } => {
+                            schedule_window_geometry_save(
+                                &app_for_geom,
+                                &win_for_geom,
+                                &geom_rev,
+                                true,
+                            );
+                        }
+                        _ => {}
                     });
                 }
                 // Clear any residual WebView storage from prior sessions before mounting app surfaces.

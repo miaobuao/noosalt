@@ -531,7 +531,7 @@ export async function enrichSpacesWithMeta(
 }
 
 // =============================================================================
-// Pending Join Profile Queue (Per-Account Persistent Delivery After Admission)
+// Pending Join Profile Queue (Encrypted Personal-Space Persistent Delivery)
 // =============================================================================
 
 export interface PendingJoinProfileEntry {
@@ -540,17 +540,25 @@ export interface PendingJoinProfileEntry {
   updatedAtMs: number;
 }
 
-function pendingJoinStorageKey(accountId: string): string {
-  return `spacekernel:pending-join-profiles:v1:${accountId}`;
+const PENDING_JOIN_HOST_DIR = "/.meta/host";
+const PENDING_JOIN_FILE_PATH = "/.meta/host/pending-join-profiles.json";
+
+const pendingJoinCacheByAccount = new Map<string, Record<string, PendingJoinProfileEntry>>();
+const loadedPendingJoinAccounts = new Set<string>();
+
+export function clearPendingJoinProfilesCache(accountId?: string): void {
+  if (accountId) {
+    pendingJoinCacheByAccount.delete(accountId);
+    loadedPendingJoinAccounts.delete(accountId);
+    return;
+  }
+  pendingJoinCacheByAccount.clear();
+  loadedPendingJoinAccounts.clear();
 }
 
-function readPendingJoinMap(accountId: string): Record<string, PendingJoinProfileEntry> {
-  if (!accountId || typeof window === "undefined" || !window.localStorage) {
-    return {};
-  }
+function parsePendingJoinJson(raw: string): Record<string, PendingJoinProfileEntry> {
+  if (!raw.trim()) return {};
   try {
-    const raw = window.localStorage.getItem(pendingJoinStorageKey(accountId));
-    if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out: Record<string, PendingJoinProfileEntry> = {};
@@ -578,55 +586,115 @@ function readPendingJoinMap(accountId: string): Record<string, PendingJoinProfil
   }
 }
 
-function writePendingJoinMap(
+async function loadPendingJoinMap(
+  bridge: HostBridge,
+  nodeId: number,
   accountId: string,
-  map: Record<string, PendingJoinProfileEntry>,
-): void {
-  if (!accountId || typeof window === "undefined" || !window.localStorage) {
-    return;
+  personalSpaceHex: string | null | undefined,
+): Promise<Record<string, PendingJoinProfileEntry>> {
+  if (!accountId) return {};
+  if (loadedPendingJoinAccounts.has(accountId)) {
+    return { ...pendingJoinCacheByAccount.get(accountId) };
   }
+  const normPersonal = (personalSpaceHex ?? "").trim().toLowerCase();
+  if (!normPersonal) {
+    return { ...pendingJoinCacheByAccount.get(accountId) };
+  }
+  const fs = createHostSpaceFs(bridge, nodeId, { kind: "space", spaceHex: normPersonal });
   try {
-    if (Object.keys(map).length === 0) {
-      window.localStorage.removeItem(pendingJoinStorageKey(accountId));
-    } else {
-      window.localStorage.setItem(pendingJoinStorageKey(accountId), JSON.stringify(map));
+    const raw = await fs.readText(PENDING_JOIN_FILE_PATH);
+    const parsed = parsePendingJoinJson(raw);
+    const merged = { ...parsed, ...pendingJoinCacheByAccount.get(accountId) };
+    pendingJoinCacheByAccount.set(accountId, merged);
+    loadedPendingJoinAccounts.add(accountId);
+    return { ...merged };
+  } catch (err) {
+    if (isNotFoundFsError(err)) {
+      const existing = pendingJoinCacheByAccount.get(accountId) ?? {};
+      pendingJoinCacheByAccount.set(accountId, existing);
+      loadedPendingJoinAccounts.add(accountId);
+      return { ...existing };
     }
-  } catch {
-    // Ignore storage quota errors in private browsing modes.
+    return { ...pendingJoinCacheByAccount.get(accountId) };
   }
 }
 
-export function enqueuePendingJoinProfile(
+async function persistPendingJoinMap(
+  bridge: HostBridge,
+  nodeId: number,
   accountId: string,
+  personalSpaceHex: string | null | undefined,
+  map: Record<string, PendingJoinProfileEntry>,
+): Promise<void> {
+  if (!accountId) return;
+  pendingJoinCacheByAccount.set(accountId, { ...map });
+  loadedPendingJoinAccounts.add(accountId);
+  const normPersonal = (personalSpaceHex ?? "").trim().toLowerCase();
+  if (!normPersonal) return;
+  const fs = createHostSpaceFs(bridge, nodeId, { kind: "space", spaceHex: normPersonal });
+  try {
+    if (Object.keys(map).length === 0) {
+      try {
+        await fs.remove(PENDING_JOIN_FILE_PATH);
+      } catch (err) {
+        if (!isNotFoundFsError(err)) throw err;
+      }
+      return;
+    }
+    try {
+      await fs.mkdir(PENDING_JOIN_HOST_DIR, { writePolicy: "managers_only" });
+    } catch {
+      // Directory may already exist.
+    }
+    await fs.writeText(PENDING_JOIN_FILE_PATH, JSON.stringify(map), {
+      writePolicy: "managers_only",
+    });
+  } catch {
+    // Keep in-memory cache intact if Personal Space is not yet materialized.
+  }
+}
+
+export async function enqueuePendingJoinProfile(
+  bridge: HostBridge,
+  nodeId: number,
+  accountId: string,
+  personalSpaceHex: string | null | undefined,
   domainHex: string,
   displayName: string | null,
   copyDefaultAvatar = true,
-): void {
+): Promise<void> {
   const normDomain = domainHex.trim().toLowerCase();
   if (!accountId || !/^[0-9a-f]{64}$/.test(normDomain)) return;
   const cleanName = normalizeMemberName(displayName);
-  const map = readPendingJoinMap(accountId);
+  const map = await loadPendingJoinMap(bridge, nodeId, accountId, personalSpaceHex);
   map[normDomain] = {
     displayName: cleanName,
     copyDefaultAvatar,
     updatedAtMs: Date.now(),
   };
-  writePendingJoinMap(accountId, map);
+  await persistPendingJoinMap(bridge, nodeId, accountId, personalSpaceHex, map);
 }
 
-export function removePendingJoinProfile(accountId: string, domainHex: string): void {
+export async function removePendingJoinProfile(
+  bridge: HostBridge,
+  nodeId: number,
+  accountId: string,
+  personalSpaceHex: string | null | undefined,
+  domainHex: string,
+): Promise<void> {
   const normDomain = domainHex.trim().toLowerCase();
   if (!accountId || !normDomain) return;
-  const map = readPendingJoinMap(accountId);
+  const map = await loadPendingJoinMap(bridge, nodeId, accountId, personalSpaceHex);
   if (normDomain in map) {
     delete map[normDomain];
-    writePendingJoinMap(accountId, map);
+    await persistPendingJoinMap(bridge, nodeId, accountId, personalSpaceHex, map);
   }
 }
 
 export function hasPendingJoinProfiles(accountId: string | null | undefined): boolean {
   if (!accountId) return false;
-  return Object.keys(readPendingJoinMap(accountId)).length > 0;
+  const cached = pendingJoinCacheByAccount.get(accountId);
+  return Boolean(cached && Object.keys(cached).length > 0);
 }
 
 const inFlightJoinProfileFlushes = new Set<string>();
@@ -642,12 +710,16 @@ export async function flushPendingJoinProfiles(
   userHex: string,
   spaces: SpaceInfo[],
 ): Promise<boolean> {
-  const map = readPendingJoinMap(accountId);
+  const personalSpace = spaces.find((s) => s.isPersonal);
+  const personalSpaceHex =
+    personalSpace && personalSpace.cryptoReady && personalSpace.rootResourceHex
+      ? personalSpace.spaceHex
+      : null;
+  const map = await loadPendingJoinMap(bridge, nodeId, accountId, personalSpaceHex);
   const pendingDomains = Object.keys(map);
   if (pendingDomains.length === 0) return false;
 
   const normUser = userHex.trim().toLowerCase();
-  const personalSpace = spaces.find((s) => s.isPersonal);
   let cachedDefaultProfile: PersonalDefaultProfile | undefined;
   let flushedAny = false;
 
@@ -658,7 +730,7 @@ export async function flushPendingJoinProfiles(
     if (!sp || !sp.cryptoReady || !sp.rootResourceHex) continue;
 
     if (sp.role === null || sp.role === "Viewer") {
-      removePendingJoinProfile(accountId, domainHex);
+      await removePendingJoinProfile(bridge, nodeId, accountId, personalSpaceHex, domainHex);
       continue;
     }
 
@@ -685,7 +757,7 @@ export async function flushPendingJoinProfiles(
 
       const existingProfiles = await readSpaceProfilesFromFs(fs, SPACE_META_MEMBERS_DIR);
       if (existingProfiles.has(normUser)) {
-        removePendingJoinProfile(accountId, domainHex);
+        await removePendingJoinProfile(bridge, nodeId, accountId, personalSpaceHex, domainHex);
         continue;
       }
 
@@ -725,7 +797,7 @@ export async function flushPendingJoinProfiles(
         );
         flushedAny = true;
       }
-      removePendingJoinProfile(accountId, domainHex);
+      await removePendingJoinProfile(bridge, nodeId, accountId, personalSpaceHex, domainHex);
     } catch {
       // Transient sync/network error — keep entry queued for next retry.
     } finally {

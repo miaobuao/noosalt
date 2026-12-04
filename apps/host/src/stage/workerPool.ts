@@ -1,4 +1,12 @@
-import { HostClientError, type LaunchedProcessInfo } from "../transport/types.ts";
+import {
+  HostClientError,
+  type LaunchedProcessInfo,
+  type NativeSpawnedWorker,
+} from "../transport/types.ts";
+
+export type WorkerMountSpec =
+  | { mode: "web"; process: LaunchedProcessInfo }
+  | { mode: "tauri"; nativeWorker: NativeSpawnedWorker };
 
 export const MAX_WORKERS_PER_DOMAIN = 2;
 export const MAX_WORKERS_GLOBAL = 4;
@@ -21,7 +29,7 @@ interface PoolSlot {
 }
 
 export interface WorkerPoolCallbacks {
-  mountWorker: (process: LaunchedProcessInfo) => Promise<void>;
+  mountWorker: (spec: WorkerMountSpec) => Promise<void>;
   unmountWorker: (pid: number, reason: string) => Promise<void>;
   killProcess: (pid: number) => Promise<void>;
 }
@@ -46,21 +54,22 @@ export class WorkerPoolRuntime {
   }
 
   async spawnWorker(
-    process: LaunchedProcessInfo,
+    spec: WorkerMountSpec,
     domainKey: string,
     kind: WorkerUnitKind,
   ): Promise<void> {
     if (this.disposed) {
       throw new HostClientError("Cancelled", "worker pool disposed");
     }
-    if (this.slots.has(process.pid)) {
+    const pid = spec.mode === "tauri" ? spec.nativeWorker.process.pid : spec.process.pid;
+    if (this.slots.has(pid)) {
       return;
     }
 
     await this.ensureCapacity(domainKey);
 
     const slot: PoolSlot = {
-      pid: process.pid,
+      pid,
       domainKey,
       kind,
       lastActivityAt: Date.now(),
@@ -84,12 +93,12 @@ export class WorkerPoolRuntime {
       }, ONESHOT_WORKER_MAX_LIFETIME_MS);
     }
 
-    this.slots.set(process.pid, slot);
+    this.slots.set(pid, slot);
     try {
-      await this.callbacks.mountWorker(process);
+      await this.callbacks.mountWorker(spec);
     } catch (err) {
       this.clearSlotTimers(slot);
-      this.slots.delete(process.pid);
+      this.slots.delete(pid);
       throw err;
     }
   }

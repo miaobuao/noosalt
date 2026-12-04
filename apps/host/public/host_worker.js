@@ -6,7 +6,7 @@
 let bridge = null;
 let ready = false;
 const pendingQueue = [];
-const activeSubs = new Set();
+const activeSubs = new Map();
 
 function resolveWasmBindgen() {
   if (typeof wasm_bindgen !== 'undefined') return wasm_bindgen;
@@ -62,33 +62,56 @@ async function handleInvoke(msg) {
 
 function handleSubscribe(msg) {
   const { subId, nodeId, cursor } = msg;
-  activeSubs.add(subId);
+  const subState = { active: true, backendSubId: null };
+  activeSubs.set(subId, subState);
   try {
     const resJson = bridge.host_subscribe_events(nodeId, cursor, function onBatch(batchJson, binaries) {
-      if (!activeSubs.has(subId)) {
+      if (!subState.active || !activeSubs.has(subId)) {
         return false;
       }
-      if (Array.isArray(binaries) && binaries.length > 0) {
-        const transfers = [];
-        const owned = binaries.map((b) => {
-          if (b instanceof Uint8Array) {
-            const arr =
-              b.byteOffset === 0 && b.byteLength === b.buffer.byteLength
-                ? b
-                : b.slice();
-            transfers.push(arr.buffer);
-            return arr;
-          }
-          return null;
-        });
-        self.postMessage({ type: 'event', subId, batchJson, binaries: owned }, transfers);
-      } else {
-        self.postMessage({ type: 'event', subId, batchJson });
+      try {
+        if (Array.isArray(binaries) && binaries.length > 0) {
+          const transfers = [];
+          const owned = binaries.map((b) => {
+            if (b instanceof Uint8Array) {
+              const arr =
+                b.byteOffset === 0 && b.byteLength === b.buffer.byteLength
+                  ? b
+                  : b.slice();
+              transfers.push(arr.buffer);
+              return arr;
+            }
+            return null;
+          });
+          self.postMessage({ type: 'event', subId, batchJson, binaries: owned }, transfers);
+        } else {
+          self.postMessage({ type: 'event', subId, batchJson });
+        }
+        return true;
+      } catch {
+        subState.active = false;
+        activeSubs.delete(subId);
+        return false;
       }
-      return true;
     });
+    let ackOk = true;
+    try {
+      const parsed = JSON.parse(resJson);
+      if (parsed && parsed.ok === false) {
+        ackOk = false;
+      } else if (parsed && (typeof parsed.subId === 'string' || typeof parsed.subId === 'number')) {
+        subState.backendSubId = parsed.subId;
+      }
+    } catch {
+      ackOk = false;
+    }
+    if (!ackOk) {
+      subState.active = false;
+      activeSubs.delete(subId);
+    }
     self.postMessage({ type: 'subscribe-ack', subId, resultJson: resJson });
   } catch (err) {
+    subState.active = false;
     activeSubs.delete(subId);
     self.postMessage({
       type: 'subscribe-ack',
@@ -102,13 +125,28 @@ function handleSubscribe(msg) {
   }
 }
 
+function handleUnsubscribe(subId) {
+  const subState = activeSubs.get(subId);
+  if (subState) {
+    subState.active = false;
+    activeSubs.delete(subId);
+    if (bridge && typeof bridge.host_unsubscribe_events === 'function') {
+      try {
+        bridge.host_unsubscribe_events(subState.backendSubId !== null ? subState.backendSubId : subId);
+      } catch {
+        // Best-effort backend unsubscribe cleanup.
+      }
+    }
+  }
+}
+
 function dispatchMessage(msg) {
   if (msg.type === 'invoke') {
     void handleInvoke(msg);
   } else if (msg.type === 'subscribe') {
     handleSubscribe(msg);
   } else if (msg.type === 'unsubscribe') {
-    activeSubs.delete(msg.subId);
+    handleUnsubscribe(msg.subId);
   }
 }
 
@@ -152,6 +190,12 @@ async function initWorker(jsUrl, wasmUrl) {
           id: queued.id,
           headerJson: JSON.stringify({ ok: false, code: 'Internal', message }),
           binary: null,
+        });
+      } else if (queued.type === 'subscribe') {
+        self.postMessage({
+          type: 'subscribe-ack',
+          subId: queued.subId,
+          resultJson: JSON.stringify({ ok: false, code: 'Internal', message }),
         });
       }
     }

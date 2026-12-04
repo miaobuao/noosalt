@@ -168,6 +168,8 @@ export const enMessages = {
   repairStorage: "Repair Local Storage",
   repairing: "Repairing...",
   repairSuccess: "Local storage verified and repaired.",
+  safeModeResetWorkbench: "Reset Default Workbench Binding",
+  safeModeResetWorkbenchDone: "Default workbench binding restored to the built-in Workbench.",
   exitSafeMode: "Exit Safe Mode",
   returnNormalSession: "Return to Normal Session",
 
@@ -312,6 +314,16 @@ export const enMessages = {
   technicalDetails: "Technical details",
   sourceHashLabel: "Source Verification Digest",
   installedHashLabel: "Installed Snapshot Digest",
+  uninstallAppTitle: "Uninstall App?",
+  uninstallAppBody: "{caller} wants to uninstall {app} and stop any running instances.",
+  uninstallAppAction: "Uninstall",
+  setBindingTitle: "Change Default Handler?",
+  setBindingBody: "{caller} wants to bind {key} ({scope}) to {target}.",
+  clearBindingTitle: "Reset Default Handler?",
+  clearBindingBody: "{caller} wants to clear the {scope} binding for {key}.",
+  systemContractBindingWarning:
+    "This changes a core system surface contract. Only confirm if you trust this replacement.",
+  confirmBindingAction: "Confirm Change",
 
   // File/Folder Picker, Open With, Save As
   chooseFolderFor: "Choose folder for",

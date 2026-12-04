@@ -592,6 +592,15 @@ export interface RemoteAuthBridge {
   onUnauthorized(fn: () => void): () => void;
 }
 
+export interface NativeSpawnedWorker {
+  process: LaunchedProcessSummary;
+  origin: string;
+  bootUrl: string;
+  preludeUrl: string;
+  entryUrl: string;
+  attachNonce: string;
+}
+
 export interface HostBridge {
   readonly kind: "tauri" | "web" | "remote";
   readonly remoteAuth?: RemoteAuthBridge;
@@ -629,6 +638,16 @@ export interface HostBridge {
     isDark: boolean;
     env: Record<string, unknown>;
   }): Promise<NativeSpawnedInstanceResult>;
+  spawnNativeWorker?(args: {
+    nodeId: number;
+    appId: string;
+    sourceSpaceHex?: string | null;
+    unitId: string;
+    preludeJs: string;
+    tokens: Record<string, string>;
+    isDark: boolean;
+    env: Record<string, unknown>;
+  }): Promise<NativeSpawnedWorker>;
   commitNativeOpen?(args: {
     nodeId: number;
     callerPid: number;

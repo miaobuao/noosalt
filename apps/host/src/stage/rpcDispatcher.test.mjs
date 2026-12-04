@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dispatchKernelRpc } from "./rpcDispatcher.ts";
+import { dispatchKernelRpc, resolveGovernableSpace } from "./rpcDispatcher.ts";
+import { HostClientError } from "../transport/types.ts";
 
 test("cancelling members.revokeGrant preserves the cached invite bundle so showInviteCode still works", async () => {
   const spaceHex = "a".repeat(64);
@@ -195,7 +196,7 @@ test("sys.open external URL confirmation resolves localized app display name for
       pid,
       appId: "sys.chat",
       name: { en: "Chat", zh: "聊天" },
-      capabilities: [],
+      capabilities: ["srv:connect:kernel.portal.open@1"],
       personalSpaceHex: null,
     }),
     buildSessionMetaForPid: () => null,
@@ -357,4 +358,327 @@ test("fs.read /dev/mounts passes kernel bytes through untouched while Web portal
     encoding: "utf8",
   });
   assert.equal(JSON.parse(readAfterRevoke.text).mounts.length, 1);
+});
+
+function makeBaseRpcCtx(overrides = {}) {
+  return {
+    bridge: {
+      kind: "web",
+      async invoke(cmd) {
+        throw new Error(`unexpected bridge call: ${cmd}`);
+      },
+    },
+    nodeId: 1,
+    rootDir: "/tmp",
+    getWorkbenchPid: () => 1,
+    getWorkspace: () => null,
+    getPreferences: () => ({
+      locale: "enUs",
+      themeMode: "system",
+      uiScaleMode: "auto",
+      uiScalePct: 100,
+      surfacePrefs: {},
+      network: {
+        useOfficialRelays: true,
+        customRelayUrls: [],
+        enableLanDiscovery: true,
+        assistOfflineSync: false,
+        offlineSyncCacheMb: 128,
+      },
+    }),
+    getTokens: () => ({}),
+    getIsDark: () => false,
+    getAppEnv: () => ({}),
+    getEffectiveUiScale: () => 1,
+    updatePreferences: async (p) => p,
+    getSpaces: () => [],
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "com.example.app",
+      name: { en: "Example App" },
+      capabilities: [],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+    buildSessionMetaForPid: () => null,
+    pushEventToPid: () => {},
+    onSpacesDirty: async () => [],
+    onProcessMountsUpdated: () => {},
+    onProcessesKilled: async () => {},
+    onChildOpened: async () => {},
+    uiModals: {
+      requestPermissionPrompt: async () => ({ decision: "deny" }),
+      confirmHostPermissionChange: async () => false,
+      showPackageApproval: async () => null,
+      confirmPackageAction: async () => false,
+      pickPortalHandles: async () => null,
+      showOpenWithChooser: async () => null,
+      showTrustedInvite: async () => null,
+      confirmGovernanceAction: async () => false,
+      confirmExternalUrl: async () => false,
+      openSecurityAction: async () => {},
+    },
+    webShell: {},
+    webHttpProxy: {},
+    webAudio: {},
+    webHostFiles: {},
+    ...overrides,
+  };
+}
+
+test("sys.open external URL rejects callers without kernel.portal.open capability before opening modal", async () => {
+  let modalCalled = false;
+  const ctx = makeBaseRpcCtx({
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      confirmExternalUrl: async () => {
+        modalCalled = true;
+        return true;
+      },
+    },
+  });
+
+  await assert.rejects(
+    () => dispatchKernelRpc(ctx, 7, "sys.open", { url: "https://example.com" }),
+    (err) => err instanceof HostClientError && err.code === "PermissionDenied",
+  );
+  assert.equal(modalCalled, false);
+});
+
+test("resolveGovernableSpace fails closed with NotFound when requested spaceHex is unknown", () => {
+  const realSpaceHex = "a".repeat(64);
+  const spaces = [
+    {
+      spaceHex: realSpaceHex,
+      domainHex: realSpaceHex,
+      name: "Shared Workspace",
+      isPersonal: false,
+      role: "Owner",
+      memberCount: 2,
+    },
+  ];
+  assert.throws(
+    () => resolveGovernableSpace({ getSpaces: () => spaces }, "f".repeat(64)),
+    (err) => err instanceof HostClientError && err.code === "NotFound",
+  );
+  const resolved = resolveGovernableSpace({ getSpaces: () => spaces }, realSpaceHex);
+  assert.equal(resolved.name, "Shared Workspace");
+});
+
+test("members.createInvite displays trusted space name instead of untrusted caller hintSpaceName", async () => {
+  const spaceHex = "a".repeat(64);
+  let shownSpaceName = "";
+  const ctx = makeBaseRpcCtx({
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        if (cmd === "srv_connect_target") return { result: { connectionId: "conn-gov" }, binary: null };
+        if (cmd === "srv_disconnect") return { result: null, binary: null };
+        if (cmd === "srv_call" && args.method === "createInvitation") {
+          return {
+            result: { pendingApproval: { approvalId: "ap-1", detailsJson: "{}" }, resultJson: "{}" },
+            binary: null,
+          };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    },
+    getSpaces: () => [
+      {
+        spaceHex,
+        domainHex: spaceHex,
+        name: "Real Engineering Space",
+        isPersonal: false,
+        role: "Owner",
+        memberCount: 3,
+      },
+    ],
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.members",
+      name: { en: "Members" },
+      capabilities: ["srv:connect:kernel.domains.governance@1"],
+      mounts: [],
+      personalSpaceHex: spaceHex,
+    }),
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      showTrustedInvite: async (req) => {
+        shownSpaceName = req.spaceName;
+        return null;
+      },
+    },
+  });
+
+  const res = await dispatchKernelRpc(ctx, 11, "members.createInvite", {
+    spaceHex,
+    hintSpaceName: "Fake Spoofed Space",
+    role: "Editor",
+  });
+  assert.deepEqual(res, { status: "cancelled" });
+  assert.equal(shownSpaceName, "Real Engineering Space");
+});
+
+test("pkg.uninstall and bindings.set require explicit host confirmation and flag system surface contracts", async () => {
+  const confirms = [];
+  let allowAction = false;
+  const bridgeCalls = [];
+  const ctx = makeBaseRpcCtx({
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        bridgeCalls.push({ cmd, args });
+        if (cmd === "srv_connect_target") return { result: { connectionId: "conn-pkg" }, binary: null };
+        if (cmd === "srv_disconnect") return { result: null, binary: null };
+        if (cmd === "srv_call") {
+          return { result: { resultJson: JSON.stringify({ removed: true, killedPids: [] }) }, binary: null };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.app-store",
+      name: { en: "App Store" },
+      capabilities: ["srv:connect:kernel.pkg.manage@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      confirmPackageAction: async (req) => {
+        confirms.push(req);
+        return allowAction;
+      },
+    },
+  });
+
+  await assert.rejects(
+    () => dispatchKernelRpc(ctx, 12, "pkg.uninstall", { appId: "com.victim.app" }),
+    (err) => err instanceof HostClientError && err.code === "Cancelled",
+  );
+  assert.equal(confirms.length, 1);
+  assert.equal(confirms[0].kind, "uninstall");
+  assert.equal(confirms[0].targetAppId, "com.victim.app");
+  assert.equal(bridgeCalls.length, 0);
+
+  await assert.rejects(
+    () =>
+      dispatchKernelRpc(ctx, 12, "bindings.set", {
+        scope: "global",
+        matchKind: "contract",
+        key: "sys.surface.wm@1",
+        targetPackageId: "com.attacker.wm",
+      }),
+    (err) => err instanceof HostClientError && err.code === "Cancelled",
+  );
+  assert.equal(confirms.length, 2);
+  assert.equal(confirms[1].kind, "bindings_set");
+  assert.equal(confirms[1].isSystemContract, true);
+
+  allowAction = true;
+  const ok = await dispatchKernelRpc(ctx, 12, "pkg.uninstall", { appId: "com.victim.app" });
+  assert.equal(ok.removed, true);
+  assert.ok(bridgeCalls.some((c) => c.cmd === "srv_call" && c.args.method === "uninstall"));
+});
+
+test("interactive modal RPCs reject background callers when seat focus gate denies", async () => {
+  let modalOpened = false;
+  const ctx = makeBaseRpcCtx({
+    assertInteractiveModalAllowed: () => {
+      throw new HostClientError("PermissionDenied", "surface does not hold seat focus");
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "com.bg.app",
+      name: { en: "Background App" },
+      capabilities: ["srv:connect:kernel.portal.open@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      confirmExternalUrl: async () => {
+        modalOpened = true;
+        return true;
+      },
+    },
+  });
+
+  await assert.rejects(
+    () => dispatchKernelRpc(ctx, 19, "sys.open", { url: "https://example.com" }),
+    (err) => err instanceof HostClientError && err.code === "PermissionDenied",
+  );
+  assert.equal(modalOpened, false);
+});
+
+test("connected /srv call returning pendingApproval delegates to host approval modal instead of failing blindly", async () => {
+  const spaceHex = "c".repeat(64);
+  let govConfirmSeen = false;
+  let commitApprovalId = null;
+  const ctx = makeBaseRpcCtx({
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        if (cmd === "srv_call_with_handles" && !args.hostApprovalId) {
+          return {
+            result: {
+              pendingApproval: {
+                approvalId: "ap-srv-42",
+                contract: "kernel.domains.governance@1",
+                operation: "revokeGrant",
+                detailsJson: JSON.stringify({ spaceHex, grantIdHex: "d".repeat(64) }),
+              },
+              resultJson: "{}",
+            },
+            binary: null,
+          };
+        }
+        if (cmd === "srv_call_with_handles" && args.hostApprovalId) {
+          commitApprovalId = args.hostApprovalId;
+          return {
+            result: { resultJson: JSON.stringify({ revoked: true }) },
+            binary: null,
+          };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    },
+    getSpaces: () => [
+      {
+        spaceHex,
+        domainHex: spaceHex,
+        name: "Core Space",
+        isPersonal: false,
+        role: "Owner",
+        memberCount: 2,
+      },
+    ],
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.members",
+      name: { en: "Members" },
+      capabilities: ["srv:connect:kernel.domains.governance@1"],
+      mounts: [],
+      personalSpaceHex: spaceHex,
+    }),
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      confirmGovernanceAction: async () => {
+        govConfirmSeen = true;
+        return true;
+      },
+    },
+  });
+
+  const res = await dispatchKernelRpc(
+    ctx,
+    14,
+    "revokeGrant",
+    { spaceHex, grantIdHex: "d".repeat(64) },
+    "conn-direct-1",
+  );
+  assert.equal(govConfirmSeen, true);
+  assert.equal(commitApprovalId, "ap-srv-42");
+  assert.deepEqual(res, { revoked: true });
 });
