@@ -1167,7 +1167,9 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
             .expect("cust sync");
     }
 
-    // Bob establishes session with Custodian first, then reconciles Drop subscriptions for BOTH dom1 & dom2.
+    // Configure Custodian explicitly as BlindDrop anchor (private peer_caps are never leaked into
+    // public BlindDrop custodian discovery) and reconcile Drop subscriptions for BOTH dom1 & dom2.
+    bob.fab.set_blind_anchors([cust.ep]);
     bob.fab
         .sync_with_peer(cust.ep, dom1)
         .await
@@ -1175,16 +1177,18 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
     bob.net.reset_counts();
     bob.fab.run_drop_maintenance_tick().await;
     assert_eq!(
-        bob.net.open_bi_count_to(cust.ep),
-        1,
-        "TWO parent domains on the same custodian MUST share ONE multiplexed BlindDrop::Subscribe stream!"
+        bob.fab.active_drop_subscription_snapshot().await,
+        vec![(cust.ep, 4)],
+        "TWO parent domains (domain + user mailboxes each) on the same custodian MUST share ONE multiplexed BlindDrop::Subscribe stream!"
     );
-    // Repeated maintenance tick with unchanged mailboxes MUST keep reusing the single live stream.
+    let streams_after_initial = bob.net.open_bi_count_to(cust.ep);
+    // Repeated maintenance tick with unchanged mailboxes MUST keep reusing the single live stream
+    // with zero extra bi-streams opened.
     bob.fab.run_drop_maintenance_tick().await;
     assert_eq!(
         bob.net.open_bi_count_to(cust.ep),
-        1,
-        "Unchanged mailbox set must NOT reopen BlindDrop::Subscribe streams"
+        streams_after_initial,
+        "Unchanged mailbox set must NOT reopen BlindDrop::Subscribe streams or reissue DHT probes"
     );
 
     // Silence direct gossip between Alice & Bob so records arrive STRICTLY through Custodian's DropSubscribe stream.

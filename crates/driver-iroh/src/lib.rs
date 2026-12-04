@@ -1233,6 +1233,29 @@ impl RawConnection for IrohRawConnection {
     fn is_closed(&self) -> bool {
         self.conn.close_reason().is_some()
     }
+
+    fn remote_ip(&self) -> Option<std::net::IpAddr> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let paths = self.conn.paths();
+            let mut fallback = None;
+            for path in paths.iter() {
+                if let iroh::TransportAddr::Ip(sock) = path.remote_addr() {
+                    if path.is_selected() {
+                        return Some(sock.ip());
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(sock.ip());
+                    }
+                }
+            }
+            fallback
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
 }
 
 struct InboundConnGuard {
@@ -1698,6 +1721,16 @@ mod tests {
             .await
             .expect("accept_connection timeout")
             .expect("server_conn");
+        assert_eq!(
+            client_conn.remote_ip(),
+            Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "Direct IP QUIC connection must expose observed remote IP"
+        );
+        assert_eq!(
+            server_conn.remote_ip(),
+            Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "Accepted direct IP QUIC connection must expose observed remote IP"
+        );
         let client_stream = client_conn.open_bi().await.expect("open_bi");
         let oversized_stream = Bytes::from(vec![0u8; MAX_STREAM_FRAME_BYTES + 1]);
         assert!(

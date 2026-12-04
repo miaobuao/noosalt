@@ -499,14 +499,21 @@ pub(crate) struct DropSubsystemState {
     /// Durable domains that observed a Drop cursor gap or custodian reboot and require fallback
     /// `Sync` (survives network partition + receiver crash/reboot until reconciled).
     pub pending_gap_sync_domains: BTreeSet<AccessDomainId>,
-    /// Equal-peer Gossip/PEX volunteer directory & local persisted volunteer cache.
-    pub volunteers: super::VolunteerDirectoryState,
+    /// Blind Kademlia DHT routing table (active servers) / read-only cache (client-only nodes).
+    pub dht: super::DhtSubsystemState,
 }
 
 impl DropSubsystemState {
-    pub fn new(storage_class: StorageClass) -> Self {
+    pub fn new_with_mode(
+        storage_class: StorageClass,
+        initial_mode: BlindDropCustodianMode,
+    ) -> Self {
+        let custodian = (storage_class != StorageClass::Ephemeral).then(|| CustodianState {
+            mode: initial_mode,
+            ..CustodianState::default()
+        });
         Self {
-            custodian: (storage_class != StorageClass::Ephemeral).then(CustodianState::default),
+            custodian,
             blind_anchors: BTreeSet::new(),
             pow_nonce_cache: BTreeMap::new(),
             blind_deposited_records: BTreeSet::new(),
@@ -518,7 +525,7 @@ impl DropSubsystemState {
             delivered_offline_obligations: BTreeMap::new(),
             delivered_offline_order: VecDeque::new(),
             pending_gap_sync_domains: BTreeSet::new(),
-            volunteers: super::VolunteerDirectoryState::default(),
+            dht: super::DhtSubsystemState::default(),
         }
     }
 

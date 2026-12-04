@@ -1,10 +1,11 @@
-// D1 storage operations for the equal-peer BlindDrop volunteer directory.
+// D1 storage operations for the equal-peer BlindDrop DHT seed directory.
 // Optimized for Cloudflare Workers Free Tier quotas while resisting Sybil eclipse,
 // endpoint pre-squatting, concurrent TOCTOU quota bypass, and write amplification:
 // - 1 atomic conditional SQL UPSERT per accepted heartbeat (enforcing subnet quotas across
-//   ALL modes, bidirectional key pinning, monotonic sequence numbers, and refresh rate limits).
+//   ALL modes, bidirectional TOFU cardVk pinning per endpoint, monotonic sequence numbers,
+//   and refresh rate limits).
 // - Time-windowed rotating stratified snapshot sampling keyed by the server's secret salt so
-//   self-asserted Sybils can never permanently eclipse honest volunteers.
+//   self-asserted Sybils can never permanently eclipse honest nodes.
 // - Cron-driven stale row cleanup keeping database size < 1 MiB.
 
 import { domainSeparatedHash } from "./blake3.ts";
@@ -13,7 +14,7 @@ import {
   MODE_DRAINING,
   MODE_OFF,
   bytesToHex,
-  type VerifiedVolunteerCard,
+  type VerifiedDhtNodeCard,
 } from "./card.ts";
 import { requireSubnetHmacSalt } from "./subnet.ts";
 
@@ -45,7 +46,7 @@ export interface DirectoryConfig {
 export const DEFAULT_DIRECTORY_CONFIG: DirectoryConfig = {
   activeTtlMs: 3 * 60 * 60 * 1000, // 3 hours (4x a 45-minute heartbeat interval)
   staleRetentionMs: 24 * 60 * 60 * 1000, // 24 hours tombstone / key-pin horizon
-  subnetMaxPerSnapshot: 2, // Anti-Sybil: at most 2 volunteers per /24 or /48 subnet in snapshot
+  subnetMaxPerSnapshot: 2, // Anti-Sybil: at most 2 nodes per /24 or /48 subnet in snapshot
   subnetMaxActiveEndpoints: 8, // Anti-Sybil: hard cap on distinct endpoints per subnet across all modes
   snapshotLimit: 64,
   snapshotCacheSeconds: 300, // 5 min Edge CDN cache
@@ -53,9 +54,10 @@ export const DEFAULT_DIRECTORY_CONFIG: DirectoryConfig = {
   rotationWindowMs: 60 * 60 * 1000, // 1 hour deterministic stratified rotation window
 };
 
-interface ExistingVolunteerRow {
+interface ExistingSeedRow {
   endpoint_hex: string;
-  volunteer_vk_hex: string;
+  dht_node_id_hex: string;
+  card_vk_hex: string;
   mode: number;
   seq: string;
   first_seen_ms: number;
@@ -78,7 +80,7 @@ export type HeartbeatIngestOutcome =
 
 export async function ingestHeartbeat(
   db: D1DatabaseLike,
-  card: VerifiedVolunteerCard,
+  card: VerifiedDhtNodeCard,
   subnetHash: string,
   nowMs: number,
   config: DirectoryConfig,
@@ -90,77 +92,84 @@ export async function ingestHeartbeat(
 
   // Single atomic conditional UPSERT prevents TOCTOU races on:
   // 1. Unknown/expired non-active (MODE_OFF / MODE_DRAINING) pre-squatting and D1 row flooding.
-  // 2. Bidirectional 1:1 pinning between `endpoint_hex` and `volunteer_vk_hex`.
+  // 2. Bidirectional 1:1 TOFU pinning between `endpoint_hex` and `card_vk_hex`.
   // 3. Per-subnet endpoint quota across ALL modes (active + draining + off tombstones).
   // 4. Exact unsigned-integer sequence monotonicity and per-endpoint refresh rate limiting.
   const upsertRes = await db
     .prepare(
       `INSERT INTO volunteers (
-         endpoint_hex, volunteer_vk_hex, storage_class, mode, seq,
+         endpoint_hex, dht_node_id_hex, card_vk_hex, storage_class, mode, seq,
          card_cbor_hex, subnet_hash, first_seen_ms, last_seen_ms, heartbeat_count
        )
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1
        WHERE
-         (?4 = ?13 OR EXISTS (
+         (?5 = ?14 OR EXISTS (
            SELECT 1 FROM volunteers v
-           WHERE v.endpoint_hex = ?1 AND v.last_seen_ms >= ?9
+           WHERE v.endpoint_hex = ?1 AND v.last_seen_ms >= ?10
          ))
          AND NOT EXISTS (
            SELECT 1 FROM volunteers v
-           WHERE v.volunteer_vk_hex = ?2
+           WHERE v.card_vk_hex = ?3
              AND v.endpoint_hex != ?1
-             AND v.last_seen_ms >= ?9
+             AND v.last_seen_ms >= ?10
          )
          AND (
            SELECT COUNT(*) FROM volunteers v
-           WHERE v.subnet_hash = ?7
-             AND v.last_seen_ms >= ?9
+           WHERE v.subnet_hash = ?8
+             AND v.last_seen_ms >= ?10
              AND v.endpoint_hex != ?1
-         ) < ?12
+         ) < ?13
        ON CONFLICT(endpoint_hex) DO UPDATE SET
-         volunteer_vk_hex = excluded.volunteer_vk_hex,
+         dht_node_id_hex = excluded.dht_node_id_hex,
+         card_vk_hex = excluded.card_vk_hex,
          storage_class = excluded.storage_class,
          mode = excluded.mode,
          seq = excluded.seq,
          card_cbor_hex = excluded.card_cbor_hex,
          subnet_hash = excluded.subnet_hash,
          first_seen_ms = CASE
-           WHEN volunteers.last_seen_ms >= ?9
-            AND volunteers.volunteer_vk_hex = excluded.volunteer_vk_hex
-            AND volunteers.mode = ?13
-            AND excluded.mode = ?13
-            AND volunteers.last_seen_ms >= ?10
+           WHEN volunteers.last_seen_ms >= ?10
+            AND volunteers.card_vk_hex = excluded.card_vk_hex
+            AND volunteers.mode = ?14
+            AND excluded.mode = ?14
+            AND volunteers.last_seen_ms >= ?11
            THEN volunteers.first_seen_ms
            ELSE excluded.first_seen_ms
          END,
          last_seen_ms = excluded.last_seen_ms,
          heartbeat_count = CASE
-           WHEN volunteers.last_seen_ms >= ?9
-            AND volunteers.volunteer_vk_hex = excluded.volunteer_vk_hex
-            AND volunteers.mode = ?13
-            AND excluded.mode = ?13
-            AND volunteers.last_seen_ms >= ?10
+           WHEN volunteers.last_seen_ms >= ?10
+            AND volunteers.card_vk_hex = excluded.card_vk_hex
+            AND volunteers.mode = ?14
+            AND excluded.mode = ?14
+            AND volunteers.last_seen_ms >= ?11
            THEN volunteers.heartbeat_count + 1
            ELSE 1
          END
        WHERE
-         volunteers.last_seen_ms < ?9
+         volunteers.last_seen_ms < ?10
          OR (
-           volunteers.volunteer_vk_hex = excluded.volunteer_vk_hex
+           volunteers.card_vk_hex = excluded.card_vk_hex
            AND (
              LENGTH(excluded.seq) > LENGTH(volunteers.seq)
              OR (LENGTH(excluded.seq) = LENGTH(volunteers.seq) AND excluded.seq >= volunteers.seq)
            )
+           AND NOT (
+             volunteers.mode != ?14
+             AND excluded.mode = ?14
+             AND excluded.seq = volunteers.seq
+           )
            AND (
-             volunteers.last_seen_ms <= ?11
-             OR (volunteers.mode = ?13 AND excluded.mode IN (?14, ?15))
-             OR (volunteers.mode = ?14 AND excluded.mode = ?15)
+             volunteers.last_seen_ms <= ?12
+             OR (volunteers.mode = ?14 AND excluded.mode IN (?15, ?16))
+             OR (volunteers.mode = ?15 AND excluded.mode = ?16)
            )
          )`,
     )
     .bind(
       card.endpointHex,
-      card.volunteerVkHex,
+      card.dhtNodeIdHex,
+      card.cardVkHex,
       card.storageClass,
       card.mode,
       seqStr,
@@ -185,15 +194,15 @@ export async function ingestHeartbeat(
   const [existing, vkOwner, subnetCountRow] = await Promise.all([
     db
       .prepare(
-        "SELECT endpoint_hex, volunteer_vk_hex, mode, seq, first_seen_ms, last_seen_ms, heartbeat_count FROM volunteers WHERE endpoint_hex = ?1",
+        "SELECT endpoint_hex, dht_node_id_hex, card_vk_hex, mode, seq, first_seen_ms, last_seen_ms, heartbeat_count FROM volunteers WHERE endpoint_hex = ?1",
       )
       .bind(card.endpointHex)
-      .first<ExistingVolunteerRow>(),
+      .first<ExistingSeedRow>(),
     db
       .prepare(
-        "SELECT endpoint_hex FROM volunteers WHERE volunteer_vk_hex = ?1 AND endpoint_hex != ?2 AND last_seen_ms >= ?3 LIMIT 1",
+        "SELECT endpoint_hex FROM volunteers WHERE card_vk_hex = ?1 AND endpoint_hex != ?2 AND last_seen_ms >= ?3 LIMIT 1",
       )
-      .bind(card.volunteerVkHex, card.endpointHex, staleCutoff)
+      .bind(card.cardVkHex, card.endpointHex, staleCutoff)
       .first<{ endpoint_hex: string }>(),
     db
       .prepare(
@@ -207,14 +216,17 @@ export async function ingestHeartbeat(
   const isExistingFresh = existing !== null && existing.last_seen_ms >= staleCutoff;
 
   if (existing !== null && isExistingFresh) {
-    if (existing.volunteer_vk_hex !== card.volunteerVkHex) {
+    if (existing.card_vk_hex !== card.cardVkHex) {
       return { ok: false, status: 403, reason: "pinned_key_mismatch" };
     }
     if (vkOwner !== null) {
       return { ok: false, status: 403, reason: "pinned_key_mismatch" };
     }
     const existingSeq = BigInt(existing.seq);
-    if (card.seq < existingSeq) {
+    if (
+      card.seq < existingSeq ||
+      (existing.mode !== MODE_ACTIVE && card.mode === MODE_ACTIVE && card.seq === existingSeq)
+    ) {
       return { ok: false, status: 409, reason: "stale_sequence" };
     }
     if (subnetCount >= config.subnetMaxActiveEndpoints) {
@@ -268,21 +280,23 @@ export function normalizeRelayUrl(raw: string): string | null {
   return trimmed.replace(/\/+$/, "");
 }
 
-export interface VolunteerSnapshotItem {
+export interface DhtSeedSnapshotItem {
+  dhtNodeIdHex: string;
   cardCborHex: string;
   uptimeSec: number;
 }
 
-export interface VolunteerSnapshotDocument {
+export interface DhtSeedSnapshotDocument {
   version: 1;
   generatedAtMs: number;
   ttlSeconds: number;
   relays: string[];
-  volunteers: VolunteerSnapshotItem[];
+  volunteers: DhtSeedSnapshotItem[];
 }
 
 interface SnapshotCandidateRow {
   endpoint_hex: string;
+  dht_node_id_hex: string;
   subnet_hash: string;
   storage_class: number;
   card_cbor_hex: string;
@@ -341,12 +355,12 @@ export async function listActiveRelays(db: D1DatabaseLike): Promise<string[]> {
   return relays;
 }
 
-export async function buildVolunteerSnapshot(
+export async function buildDhtSeedSnapshot(
   db: D1DatabaseLike,
   nowMs: number,
   config: DirectoryConfig,
   rotationSalt: string,
-): Promise<VolunteerSnapshotDocument> {
+): Promise<DhtSeedSnapshotDocument> {
   const validatedSalt = requireSubnetHmacSalt(rotationSalt);
   const saltBytes = textEncoder.encode(validatedSalt);
   const windowIndex = BigInt(Math.max(0, Math.floor(nowMs / config.rotationWindowMs)));
@@ -368,6 +382,7 @@ export async function buildVolunteerSnapshot(
         `WITH ranked AS (
            SELECT
              endpoint_hex,
+             dht_node_id_hex,
              subnet_hash,
              storage_class,
              card_cbor_hex,
@@ -380,7 +395,7 @@ export async function buildVolunteerSnapshot(
            FROM volunteers
            WHERE mode = ?1 AND last_seen_ms >= ?2
          )
-         SELECT endpoint_hex, subnet_hash, storage_class, card_cbor_hex, first_seen_ms, last_seen_ms
+         SELECT endpoint_hex, dht_node_id_hex, subnet_hash, storage_class, card_cbor_hex, first_seen_ms, last_seen_ms
          FROM ranked
          WHERE subnet_rank <= ?4
          ORDER BY first_seen_ms ASC, CASE WHEN endpoint_hex >= ?3 THEN 0 ELSE 1 END, endpoint_hex ASC
@@ -393,6 +408,7 @@ export async function buildVolunteerSnapshot(
         `WITH ranked AS (
            SELECT
              endpoint_hex,
+             dht_node_id_hex,
              subnet_hash,
              storage_class,
              card_cbor_hex,
@@ -405,7 +421,7 @@ export async function buildVolunteerSnapshot(
            FROM volunteers
            WHERE mode = ?1 AND last_seen_ms >= ?2
          )
-         SELECT endpoint_hex, subnet_hash, storage_class, card_cbor_hex, first_seen_ms, last_seen_ms
+         SELECT endpoint_hex, dht_node_id_hex, subnet_hash, storage_class, card_cbor_hex, first_seen_ms, last_seen_ms
          FROM ranked
          WHERE subnet_rank <= ?4
          ORDER BY CASE WHEN endpoint_hex >= ?3 THEN 0 ELSE 1 END, endpoint_hex ASC
@@ -480,7 +496,8 @@ export async function buildVolunteerSnapshot(
     pickedEndpoints.add(cand.endpoint_hex);
   }
 
-  const volunteers: VolunteerSnapshotItem[] = selected.map((row) => ({
+  const volunteers: DhtSeedSnapshotItem[] = selected.map((row) => ({
+    dhtNodeIdHex: row.dht_node_id_hex,
     cardCborHex: row.card_cbor_hex,
     uptimeSec: Math.max(0, Math.floor((nowMs - row.first_seen_ms) / 1000)),
   }));
@@ -494,7 +511,7 @@ export async function buildVolunteerSnapshot(
   };
 }
 
-export async function pruneStaleVolunteers(
+export async function pruneStaleNodes(
   db: D1DatabaseLike,
   nowMs: number,
   retentionMs: number,

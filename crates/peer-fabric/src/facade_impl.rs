@@ -113,8 +113,8 @@ impl FabricCeremonies for FabricNode {
                 guard.enrollee_pairing = None;
             }
             if let Ok(mut drop_st) = self.drop.lock() {
-                drop_st.volunteers.local_seed = Zeroizing::new([0u8; 32]);
-                drop_st.volunteers.local_seed_initialized = false;
+                drop_st.dht.local_seed = Zeroizing::new([0u8; 32]);
+                drop_st.dht.local_seed_initialized = false;
             }
             for topic in stale_topics {
                 #[expect(
@@ -146,11 +146,7 @@ impl FabricCeremonies for FabricNode {
                 reason = "best-effort hydration of persisted pending invitations on unlock"
             )]
             let _ = self.hydrate_pending_invitations().await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort hydration of sealed volunteer signer on unlock"
-            )]
-            let _ = self.ensure_volunteer_signer_hydrated().await;
+            self.ensure_dht_signer_hydrated().await?;
             for domain in self.node.list_domains()? {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -174,11 +170,7 @@ impl FabricCeremonies for FabricNode {
     ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
         Box::pin(async move {
             let dev = self.node.initialize_identity(&user, device_seed).await?;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort hydration of sealed volunteer signer after identity init"
-            )]
-            let _ = self.ensure_volunteer_signer_hydrated().await;
+            self.ensure_dht_signer_hydrated().await?;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "watch channel may have no subscribers"
@@ -198,11 +190,7 @@ impl FabricCeremonies for FabricNode {
                 .node
                 .initialize_identity_with_root_entropy(root_entropy, device_seed)
                 .await?;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort hydration of sealed volunteer signer after identity init"
-            )]
-            let _ = self.ensure_volunteer_signer_hydrated().await;
+            self.ensure_dht_signer_hydrated().await?;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "watch channel may have no subscribers"
@@ -1074,20 +1062,36 @@ impl FabricDataPlane for FabricNode {
             }
             let controls = self.node.domain_control_records(child_domain)?;
             let root_object = dom.domain_roots().iter().next().copied();
-            let mut custodians: Vec<EndpointId> = self.blind_anchors_snapshot();
-            for cand in self.active_volunteer_candidates() {
-                if !custodians.contains(&cand.endpoint) {
-                    custodians.push(cand.endpoint);
-                }
-            }
-            for ep in self.known_peers_snapshot() {
-                if !custodians.contains(&ep) {
-                    custodians.push(ep);
-                }
-            }
+            let parent_secret = parent_state.as_ref().and_then(|ps| {
+                self.node
+                    .domain_phase_secret(parent_domain, ps.head())
+                    .ok()
+                    .flatten()
+            });
+            let known_peers = self.known_peers_snapshot();
+            let self_ep = self.endpoint_id();
             for member in members {
                 if dom.effective_role(member, parent_state.as_ref()).is_none() {
                     continue;
+                }
+                let mut custodians = match parent_secret.as_ref() {
+                    Some(secret) => {
+                        let bucket =
+                            crate::drop::derive_user_drop_bucket(parent_domain, secret, member);
+                        self.discover_blind_drop_custodians_async(
+                            bucket,
+                            crate::drop::DHT_DEFAULT_REPLICATION_K,
+                        )
+                        .await
+                    }
+                    None => self.blind_anchors_snapshot(),
+                };
+                if custodians.is_empty() {
+                    for &ep in &known_peers {
+                        if ep != self_ep && !custodians.contains(&ep) {
+                            custodians.push(ep);
+                        }
+                    }
                 }
                 let payload = UserDropPayloadV1::ChildDomainInvite {
                     child_domain,
@@ -1096,10 +1100,10 @@ impl FabricDataPlane for FabricNode {
                     phase_secrets: all_phase_secrets.clone(),
                     root_object,
                 };
-                for &custodian in &custodians {
+                for custodian in custodians {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort drop replication across known custodians"
+                        reason = "best-effort drop replication across discovered custodians"
                     )]
                     let _ = self
                         .send_user_drop_hpke(
@@ -1581,7 +1585,8 @@ struct PostControlPhaseSecretFanout {
     drop_parent: AccessDomainId,
     inbox_phase_secret: PhaseSecret,
     payload: Arc<UserDropPayloadV1>,
-    targets: Vec<(UserId, EndpointId)>,
+    members: Vec<UserId>,
+    fallback_peers: Vec<EndpointId>,
 }
 
 struct PostControlDropFanout {
@@ -1617,32 +1622,53 @@ impl FabricNode {
         drop(n0_future::task::spawn(async move {
             if let Some(ps) = fanout.phase_secret_fanout {
                 let sem = Arc::new(Semaphore::new(PHASE_SECRET_FANOUT_CONCURRENCY));
-                let mut tasks = Vec::with_capacity(ps.targets.len());
-                for (member, custodian) in ps.targets {
-                    let fab = Arc::clone(&fabric);
-                    let sem_c = Arc::clone(&sem);
-                    let inbox_sec = ps.inbox_phase_secret.clone();
-                    let payload = Arc::clone(&ps.payload);
-                    let drop_parent = ps.drop_parent;
-                    tasks.push(n0_future::task::spawn(async move {
-                        let Ok(_permit) = sem_c.acquire_owned().await else {
-                            return;
-                        };
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort async HPKE phase secret drop fan-out; online Sync also distributes rotated secrets"
-                        )]
-                        let _ = fab
-                            .send_user_drop_hpke_with_secret(
-                                custodian,
-                                drop_parent,
-                                &inbox_sec,
-                                member,
-                                &payload,
-                                DropTtlMs::default_ttl(),
-                            )
-                            .await;
-                    }));
+                let mut tasks = Vec::new();
+                for member in ps.members {
+                    let bucket = crate::drop::derive_user_drop_bucket(
+                        ps.drop_parent,
+                        &ps.inbox_phase_secret,
+                        member,
+                    );
+                    let mut target_custodians = fabric
+                        .discover_blind_drop_custodians_async(
+                            bucket,
+                            crate::drop::DHT_DEFAULT_REPLICATION_K,
+                        )
+                        .await;
+                    if target_custodians.is_empty() {
+                        target_custodians.extend(
+                            ps.fallback_peers
+                                .iter()
+                                .copied()
+                                .take(crate::drop::DHT_DEFAULT_REPLICATION_K),
+                        );
+                    }
+                    for custodian in target_custodians {
+                        let fab = Arc::clone(&fabric);
+                        let sem_c = Arc::clone(&sem);
+                        let inbox_sec = ps.inbox_phase_secret.clone();
+                        let payload = Arc::clone(&ps.payload);
+                        let drop_parent = ps.drop_parent;
+                        tasks.push(n0_future::task::spawn(async move {
+                            let Ok(_permit) = sem_c.acquire_owned().await else {
+                                return;
+                            };
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort async HPKE phase secret drop fan-out; online Sync also distributes rotated secrets"
+                            )]
+                            let _ = fab
+                                .send_user_drop_hpke_with_secret(
+                                    custodian,
+                                    drop_parent,
+                                    &inbox_sec,
+                                    member,
+                                    &payload,
+                                    DropTtlMs::default_ttl(),
+                                )
+                                .await;
+                        }));
+                    }
                 }
                 for task in tasks {
                     #[expect(
@@ -1990,7 +2016,6 @@ impl FabricNode {
             && !after_members.is_empty()
             && total_recipients <= KEY_DIST_INLINE_MAX_RECIPIENTS
         {
-            const PHASE_SECRET_DROP_CUSTODIAN_K: usize = 3;
             let drop_parent = parent_domain.unwrap_or(domain);
             let known_peers = self.known_peers_snapshot();
             if has_blind_targets || !known_peers.is_empty() {
@@ -2018,7 +2043,7 @@ impl FabricNode {
                     domain_controls: controls,
                     phase_secrets: BTreeMap::from([(new_head, rotated_secret.clone())]),
                 });
-                let mut targets = Vec::new();
+                let mut members = Vec::new();
                 for &member in &after_members {
                     if member == dev.user_id() {
                         let own_devices = self
@@ -2029,34 +2054,15 @@ impl FabricNode {
                             continue;
                         }
                     }
-                    let bucket = crate::drop::derive_user_drop_bucket(
-                        drop_parent,
-                        &inbox_phase_secret,
-                        member,
-                    );
-                    let mut target_custodians: Vec<EndpointId> = self
-                        .discover_blind_drop_custodians(bucket, PHASE_SECRET_DROP_CUSTODIAN_K)
-                        .into_iter()
-                        .map(|c| c.endpoint)
-                        .collect();
-                    if target_custodians.is_empty() {
-                        target_custodians.extend(
-                            known_peers
-                                .iter()
-                                .copied()
-                                .take(PHASE_SECRET_DROP_CUSTODIAN_K),
-                        );
-                    }
-                    for custodian in target_custodians {
-                        targets.push((member, custodian));
-                    }
+                    members.push(member);
                 }
-                if !targets.is_empty() {
+                if !members.is_empty() {
                     phase_secret_fanout = Some(PostControlPhaseSecretFanout {
                         drop_parent,
                         inbox_phase_secret,
                         payload,
-                        targets,
+                        members,
+                        fallback_peers: known_peers,
                     });
                 }
             }

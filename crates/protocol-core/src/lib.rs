@@ -49,7 +49,10 @@ pub use ids::{
     InvitationId, ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId,
     RecordId, RecoveryCardId, RecoveryPublicKey, SpaceId, SubkeyId, TopicId, TypeId, UserId,
 };
-pub use net::{is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6};
+pub use net::{
+    CanonicalSubnetPrefix, extract_public_ip_from_addrs, extract_public_ip_from_socket_addr,
+    is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6, normalize_ip,
+};
 pub use reconcile::{
     MAX_RECONCILE_IDS_PER_RANGE, MAX_RECONCILE_OFFER_IDS_PER_STEP, MAX_RECONCILE_RANGES_PER_FRAME,
     MAX_RECONCILE_TOTAL_IDS_PER_FRAME, RECONCILE_ID_LIST_THRESHOLD, RECONCILE_SPLIT_FACTOR,

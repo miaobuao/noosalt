@@ -1,29 +1,30 @@
-// Cloudflare Worker for the equal-peer BlindDrop Volunteer Directory.
+// Cloudflare Worker for the equal-peer BlindDrop DHT Seed Directory.
 //
 // Free-tier design:
-// - POST /v1/heartbeat: verifies self-signed BlindVolunteerCardV1 (CBOR + BLAKE3 PoW + Ed25519)
-//   at the edge BEFORE touching D1, hashes IPv4 /24 or IPv6 /48 subnet with HMAC-SHA256 (zero raw
-//   IP persistence), and executes a single atomic conditional D1 UPSERT.
+// - POST /v1/heartbeat: verifies self-signed BlindDhtNodeCardV1 (canonical CBOR + S/Kademlia
+//   16-bit BLAKE3 PoW + Ed25519) at the edge BEFORE touching D1, hashes IPv4 /24 or IPv6 /48
+//   subnet with HMAC-SHA256 (zero raw IP persistence), and executes a single atomic conditional
+//   D1 UPSERT.
 // - GET /v1/volunteers.json & GET /v1/relays.json: serve CDN-cached JSON snapshots
 //   (Cache-Control + caches.default + content-hashed ETag) with time-windowed rotating stratified
-//   volunteer sampling capped per subnet.
+//   DHT seed sampling capped per subnet.
 // - Cron (every 15 min): prunes stale rows (>24h) and optionally publishes static `volunteers.json`
 //   to R2 (`SNAPSHOT_BUCKET`) so public reads never touch Worker invocations.
 
 import {
-  MAX_VOLUNTEER_CARD_BYTES,
+  MAX_DHT_CARD_BYTES,
   bytesToHex,
   hexToBytes,
-  verifyVolunteerCardCbor,
+  verifyDhtNodeCardCbor,
 } from "./card.ts";
 import {
   DEFAULT_DIRECTORY_CONFIG,
   type D1DatabaseLike,
   type DirectoryConfig,
-  buildVolunteerSnapshot,
+  buildDhtSeedSnapshot,
   ingestHeartbeat,
   listActiveRelays,
-  pruneStaleVolunteers,
+  pruneStaleNodes,
 } from "./store.ts";
 import { canonicalSubnetPrefix, computeSubnetHash, requireSubnetHmacSalt } from "./subnet.ts";
 
@@ -64,7 +65,7 @@ export interface DirectoryRequestOptions {
   testClientIp?: string;
 }
 
-const MAX_HEARTBEAT_HTTP_BODY_BYTES = MAX_VOLUNTEER_CARD_BYTES * 2 + 256;
+const MAX_HEARTBEAT_HTTP_BODY_BYTES = MAX_DHT_CARD_BYTES * 2 + 256;
 const textEncoder = new TextEncoder();
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -285,8 +286,8 @@ async function handleHeartbeat(
     );
   }
 
-  // Strictly verify PoW and Ed25519 signature at edge BEFORE touching D1.
-  const verified = await verifyVolunteerCardCbor(cardBytes);
+  // Strictly verify S/Kademlia PoW and Ed25519 signature at edge BEFORE touching D1.
+  const verified = await verifyDhtNodeCardCbor(cardBytes);
   if (!verified.ok) {
     return jsonResponse(
       400,
@@ -308,7 +309,7 @@ async function handleHeartbeat(
   }
   return jsonResponse(
     200,
-    { ok: true, action: outcome.action },
+    { ok: true, action: outcome.action, dhtNodeIdHex: verified.card.dhtNodeIdHex },
     { "Cache-Control": "no-store" },
   );
 }
@@ -352,13 +353,16 @@ async function handleGetVolunteers(
     }
   }
 
-  const snapshot = await buildVolunteerSnapshot(env.DB, nowMs, config, salt);
+  const snapshot = await buildDhtSeedSnapshot(env.DB, nowMs, config, salt);
   const body = JSON.stringify(snapshot);
   const stableEtagInput = JSON.stringify({
     version: snapshot.version,
     ttlSeconds: snapshot.ttlSeconds,
     relays: snapshot.relays,
-    volunteerCards: snapshot.volunteers.map((v) => v.cardCborHex),
+    volunteerCards: snapshot.volunteers.map((v) => ({
+      dhtNodeIdHex: v.dhtNodeIdHex,
+      cardCborHex: v.cardCborHex,
+    })),
   });
   const etag = await sha256Etag(stableEtagInput);
   const cacheControl = `public, max-age=${config.snapshotCacheSeconds}, s-maxage=${config.snapshotCacheSeconds}, stale-while-revalidate=${config.snapshotCacheSeconds * 2}`;
@@ -499,12 +503,12 @@ export async function runDirectoryCron(
   nowMs = Date.now(),
 ): Promise<{ pruned: number; publishedToR2: boolean; activeCount: number }> {
   const config = resolveDirectoryConfig(env);
-  const pruned = await pruneStaleVolunteers(env.DB, nowMs, config.staleRetentionMs);
+  const pruned = await pruneStaleNodes(env.DB, nowMs, config.staleRetentionMs);
   if (!env.SNAPSHOT_BUCKET) {
     return { pruned, publishedToR2: false, activeCount: 0 };
   }
   const salt = requireSubnetHmacSalt(env.SUBNET_HMAC_SALT);
-  const snapshot = await buildVolunteerSnapshot(env.DB, nowMs, config, salt);
+  const snapshot = await buildDhtSeedSnapshot(env.DB, nowMs, config, salt);
   const body = JSON.stringify(snapshot);
   await env.SNAPSHOT_BUCKET.put("v1/volunteers.json", body, {
     httpMetadata: {

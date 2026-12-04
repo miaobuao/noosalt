@@ -52,6 +52,8 @@ impl WireValue for BlindDropCustodianMode {
 pub enum BlindDropStreamKind {
     Put = 0,
     Subscribe = 1,
+    DhtPing = 2,
+    DhtFindNode = 3,
 }
 
 impl WireValue for BlindDropStreamKind {
@@ -63,6 +65,8 @@ impl WireValue for BlindDropStreamKind {
         match decoder.unsigned()? {
             0 => Ok(Self::Put),
             1 => Ok(Self::Subscribe),
+            2 => Ok(Self::DhtPing),
+            3 => Ok(Self::DhtFindNode),
             _ => Err(DecodeError::InvalidValue),
         }
     }

@@ -14,11 +14,11 @@ use node_substrate::{
 use super::{
     BlindCipherEnvelopeV1, BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind,
     BlindDropSubChallenge, BlindDropSubReq, BlindMailboxKeys, BlindMailboxSubAuth, BlindPayloadV1,
-    DEFAULT_BLIND_POW_DIFFICULTY_BITS, DROP_MAINTENANCE_INTERVAL_MS, DropBucketId, DropBucketRange,
-    DropBucketWatermark, DropCandidate, DropCursorState, DropEnvelopeV1, DropPendingEntry,
-    DropPutDecision, DropStreamFrame, DropUserEnvelopeV1, MAX_BLIND_POW_DIFFICULTY_BITS,
-    MAX_PENDING_DEP_QUEUE, UserDropPayloadV1, derive_domain_blind_mailbox,
-    derive_user_blind_mailbox, drop_cursor_kv_key, select_blind_drop_custodians,
+    DEFAULT_BLIND_POW_DIFFICULTY_BITS, DHT_DEFAULT_REPLICATION_K, DROP_MAINTENANCE_INTERVAL_MS,
+    DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState, DropEnvelopeV1,
+    DropPendingEntry, DropPutDecision, DropStreamFrame, DropUserEnvelopeV1,
+    MAX_BLIND_POW_DIFFICULTY_BITS, MAX_PENDING_DEP_QUEUE, UserDropPayloadV1,
+    derive_domain_blind_mailbox, derive_user_blind_mailbox, drop_cursor_kv_key,
     solve_first_write_pow, verify_drop_put_ack, verify_first_write_pow,
 };
 use crate::engine::{ActiveDropSubscription, FabricBucket, PREAMBLE_TIMEOUT_MS};
@@ -1512,38 +1512,8 @@ impl crate::engine::FabricNode {
         Ok(admitted_total)
     }
 
-    /// Discovers eligible equal-peer BlindDrop custodians for `mailbox_id` across optional
-    /// configured seeds, Gossip/PEX-discovered active volunteers, and non-Ephemeral connected
-    /// peers ranked purely by `(storage_class DESC, hrw_hash ASC)`.
-    pub fn discover_blind_drop_custodians(
-        &self,
-        mailbox_id: DropBucketId,
-        k: usize,
-    ) -> Vec<DropCandidate> {
-        let stable_anchors = self.blind_anchors_snapshot();
-        let mut volunteer_peers = self.active_volunteer_candidates();
-        if let Ok(st) = self.state.lock() {
-            for (&endpoint, (_, caps)) in &st.peer_caps {
-                if caps.storage_class != StorageClass::Ephemeral {
-                    volunteer_peers.push(DropCandidate {
-                        endpoint,
-                        storage_class: caps.storage_class,
-                        is_in_audience: false,
-                    });
-                }
-            }
-        }
-        select_blind_drop_custodians(
-            mailbox_id,
-            self.endpoint_id(),
-            &stable_anchors,
-            &volunteer_peers,
-            k,
-        )
-    }
-
     /// Best-effort replication of a local committed `SignedRecordV1` to discovered BlindDrop
-    /// volunteers/custodians (no-op when no active volunteers or seeds exist).
+    /// custodians (`k = 3` via Blind Kademlia DHT; no-op when no DHT contacts or anchors exist).
     pub(crate) async fn replicate_record_to_blind_drop(
         &self,
         domain: AccessDomainId,
@@ -1559,16 +1529,18 @@ impl crate::engine::FabricNode {
             return;
         };
         let keys = derive_domain_blind_mailbox(domain, &secret);
-        let custodians = self.discover_blind_drop_custodians(keys.mailbox_id, 2);
+        let custodians = self
+            .discover_blind_drop_custodians_async(keys.mailbox_id, DHT_DEFAULT_REPLICATION_K)
+            .await;
         if custodians.is_empty() {
             return;
         }
         let record_id = signed.record_id();
         let mut deposited = false;
-        for cand in custodians {
+        for custodian in custodians {
             if matches!(
                 self.drop_put(
-                    cand.endpoint,
+                    custodian,
                     &keys,
                     DropEnvelopeV1::DomainRecord(signed.clone()),
                     DropTtlMs::default_ttl(),
@@ -1587,7 +1559,8 @@ impl crate::engine::FabricNode {
         }
     }
 
-    /// Best-effort replication of a `DomainControlRecordV1` to discovered BlindDrop custodians.
+    /// Best-effort replication of a `DomainControlRecordV1` to discovered BlindDrop custodians
+    /// (`k = 3` via Blind Kademlia DHT).
     pub(crate) async fn replicate_domain_control_to_blind_drop(
         &self,
         domain: AccessDomainId,
@@ -1598,16 +1571,18 @@ impl crate::engine::FabricNode {
             return;
         }
         let keys = derive_domain_blind_mailbox(domain, phase_secret);
-        let custodians = self.discover_blind_drop_custodians(keys.mailbox_id, 2);
+        let custodians = self
+            .discover_blind_drop_custodians_async(keys.mailbox_id, DHT_DEFAULT_REPLICATION_K)
+            .await;
         if custodians.is_empty() {
             return;
         }
         let cid = dc.control_id();
         let mut deposited = false;
-        for cand in custodians {
+        for custodian in custodians {
             if matches!(
                 self.drop_put(
-                    cand.endpoint,
+                    custodian,
                     &keys,
                     DropEnvelopeV1::DomainControl(dc.clone()),
                     DropTtlMs::default_ttl(),
@@ -1693,7 +1668,7 @@ impl crate::engine::FabricNode {
             }
         }
 
-        self.reconcile_volunteer_mesh().await;
+        self.run_dht_maintenance_tick().await;
         self.reconcile_blind_drop_outbound().await;
         self.retry_pending_offline_invitation_claims().await;
         self.reconcile_drop_subscriptions().await;
@@ -1711,7 +1686,14 @@ impl crate::engine::FabricNode {
                 return;
             };
 
-            const SUBSCRIBED_CUSTODIANS_PER_MAILBOX: usize = 2;
+            const SUBSCRIBED_CUSTODIANS_PER_MAILBOX: usize = DHT_DEFAULT_REPLICATION_K;
+            let live_subs: BTreeMap<EndpointId, bool> = {
+                let subs = self.drop_subscriptions.lock().await;
+                subs.iter()
+                    .map(|(&ep, sub)| (ep, sub.alive.load(Ordering::Acquire)))
+                    .collect()
+            };
+
             let mut desired: BTreeMap<EndpointId, BTreeMap<DropBucketId, BlindMailboxKeys>> =
                 BTreeMap::new();
 
@@ -1748,14 +1730,13 @@ impl crate::engine::FabricNode {
                 {
                     let dom_keys = derive_domain_blind_mailbox(domain, &dom_secret);
                     self.register_drop_bucket_domain(dom_keys.mailbox_id, domain);
-                    let custodians: Vec<EndpointId> = self
-                        .discover_blind_drop_custodians(
+                    let custodians = self
+                        .discover_blind_drop_custodians_for_subscription(
                             dom_keys.mailbox_id,
                             SUBSCRIBED_CUSTODIANS_PER_MAILBOX,
+                            &live_subs,
                         )
-                        .into_iter()
-                        .map(|c| c.endpoint)
-                        .collect();
+                        .await;
                     add_mailbox_to_custodians(dom_keys, custodians);
                 }
                 if let Ok(Some(parent_state)) = self.node.domain_state(parent_domain)
@@ -1765,14 +1746,13 @@ impl crate::engine::FabricNode {
                 {
                     let user_keys =
                         derive_user_blind_mailbox(parent_domain, &parent_secret, local_user);
-                    let custodians: Vec<EndpointId> = self
-                        .discover_blind_drop_custodians(
+                    let custodians = self
+                        .discover_blind_drop_custodians_for_subscription(
                             user_keys.mailbox_id,
                             SUBSCRIBED_CUSTODIANS_PER_MAILBOX,
+                            &live_subs,
                         )
-                        .into_iter()
-                        .map(|c| c.endpoint)
-                        .collect();
+                        .await;
                     add_mailbox_to_custodians(user_keys, custodians);
                 }
             }
@@ -1782,13 +1762,12 @@ impl crate::engine::FabricNode {
                 let mut targets = anchor_eps;
                 if targets.is_empty() {
                     targets = self
-                        .discover_blind_drop_custodians(
+                        .discover_blind_drop_custodians_for_subscription(
                             claim_keys.mailbox_id,
                             SUBSCRIBED_CUSTODIANS_PER_MAILBOX,
+                            &live_subs,
                         )
-                        .into_iter()
-                        .map(|c| c.endpoint)
-                        .collect();
+                        .await;
                 }
                 add_mailbox_to_custodians(claim_keys, targets);
             }
@@ -1803,13 +1782,12 @@ impl crate::engine::FabricNode {
                 }
                 if targets.is_empty() {
                     targets = self
-                        .discover_blind_drop_custodians(
+                        .discover_blind_drop_custodians_for_subscription(
                             reply_keys.mailbox_id,
                             SUBSCRIBED_CUSTODIANS_PER_MAILBOX,
+                            &live_subs,
                         )
-                        .into_iter()
-                        .map(|c| c.endpoint)
-                        .collect();
+                        .await;
                 }
                 add_mailbox_to_custodians(reply_keys, targets);
             }

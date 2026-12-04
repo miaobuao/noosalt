@@ -1,5 +1,5 @@
-// Cryptographic verification and wire encoding for `BlindVolunteerCardV1`.
-// Matches `crates/peer-fabric/src/drop/volunteers.rs` byte-for-byte.
+// Cryptographic verification and wire encoding for `BlindDhtNodeCardV1`.
+// Matches `crates/peer-fabric` S/Kademlia DHT node card wire format byte-for-byte.
 
 import { bytesToHex, hexToBytes as nobleHexToBytes } from "@noble/hashes/utils.js";
 import { blake3, concatBytes, domainSeparatedHash } from "./blake3.ts";
@@ -9,13 +9,18 @@ export { bytesToHex };
 
 const textEncoder = new TextEncoder();
 
-const PURPOSE_BLIND_VOLUNTEER_SIG = textEncoder.encode("spacekernel/blind-volunteer-sig/v1");
-const PURPOSE_BLIND_VOLUNTEER_POW = textEncoder.encode("spacekernel/blind-volunteer-pow/v1");
+export const PURPOSE_BLIND_DHT_NODE_ID = "spacekernel/blind-dht-node-id/v1";
+export const PURPOSE_BLIND_DHT_ID_POW = "spacekernel/blind-dht-id-pow/v1";
+export const PURPOSE_BLIND_DHT_CARD_SIG = "spacekernel/blind-dht-card-sig/v1";
 
-export const DEFAULT_VOLUNTEER_POW_BITS = 12;
-export const MAX_VOLUNTEER_CARD_BYTES = 4096;
-export const MAX_VOLUNTEER_ADDRS = 8;
-export const MAX_VOLUNTEER_ADDR_BYTES = 256;
+const PURPOSE_BLIND_DHT_NODE_ID_BYTES = textEncoder.encode(PURPOSE_BLIND_DHT_NODE_ID);
+const PURPOSE_BLIND_DHT_ID_POW_BYTES = textEncoder.encode(PURPOSE_BLIND_DHT_ID_POW);
+const PURPOSE_BLIND_DHT_CARD_SIG_BYTES = textEncoder.encode(PURPOSE_BLIND_DHT_CARD_SIG);
+
+export const DEFAULT_DHT_ID_POW_BITS = 16;
+export const MAX_DHT_CARD_BYTES = 4096;
+export const MAX_DHT_CARD_ADDRS = 8;
+export const MAX_DHT_CARD_ADDR_BYTES = 256;
 
 export const STORAGE_CLASS_EPHEMERAL = 0;
 export const STORAGE_CLASS_INTERMITTENT = 1;
@@ -26,14 +31,15 @@ export const MODE_OFF = 0;
 export const MODE_ACTIVE = 1;
 export const MODE_DRAINING = 2;
 
-export interface VerifiedVolunteerCard {
+export interface VerifiedDhtNodeCard {
   endpointHex: string;
-  volunteerVkHex: string;
+  dhtNodeIdHex: string;
+  cardVkHex: string;
   storageClass: number;
   mode: number;
   seq: bigint;
   addrs: string[];
-  powNonce: bigint;
+  dhtPowNonce: bigint;
   cardCborHex: string;
 }
 
@@ -67,30 +73,39 @@ function leadingZeroBits(hash: Uint8Array): number {
   return total;
 }
 
-export function verifyVolunteerPow(
-  endpoint: Uint8Array,
-  volunteerVk: Uint8Array,
-  seq: bigint,
-  powNonce: bigint,
-  difficultyBits = DEFAULT_VOLUNTEER_POW_BITS,
-): boolean {
-  const hash = domainSeparatedHash(PURPOSE_BLIND_VOLUNTEER_POW, [
+export function computeDhtIdPowHash(endpoint: Uint8Array, dhtPowNonce: bigint): Uint8Array {
+  return domainSeparatedHash(PURPOSE_BLIND_DHT_ID_POW_BYTES, [
     endpoint,
-    volunteerVk,
-    u64ToBeBytes(seq),
-    u64ToBeBytes(powNonce),
+    u64ToBeBytes(dhtPowNonce),
   ]);
-  return difficultyBits === 0 || leadingZeroBits(hash) >= difficultyBits;
 }
 
-export function encodeSignableVolunteerCard(
+export function verifyDhtIdPow(
+  endpoint: Uint8Array,
+  dhtPowNonce: bigint,
+  difficultyBits = DEFAULT_DHT_ID_POW_BITS,
+): boolean {
+  return (
+    difficultyBits === 0 ||
+    leadingZeroBits(computeDhtIdPowHash(endpoint, dhtPowNonce)) >= difficultyBits
+  );
+}
+
+export function deriveDhtNodeId(endpoint: Uint8Array, dhtPowNonce: bigint): Uint8Array {
+  return domainSeparatedHash(PURPOSE_BLIND_DHT_NODE_ID_BYTES, [
+    endpoint,
+    u64ToBeBytes(dhtPowNonce),
+  ]);
+}
+
+export function encodeSignableDhtNodeCard(
   endpoint: Uint8Array,
   storageClass: number,
   mode: number,
   seq: bigint,
   addrs: readonly string[],
-  volunteerVk: Uint8Array,
-  powNonce: bigint,
+  cardVk: Uint8Array,
+  dhtPowNonce: bigint,
 ): Uint8Array {
   const enc = new CanonicalCborEncoder();
   enc.array(8);
@@ -103,24 +118,24 @@ export function encodeSignableVolunteerCard(
   for (const addr of addrs) {
     enc.text(addr);
   }
-  enc.bytes(volunteerVk);
-  enc.unsigned(powNonce);
+  enc.bytes(cardVk);
+  enc.unsigned(dhtPowNonce);
   return enc.finish();
 }
 
-export function encodeSignedVolunteerCard(
+export function encodeSignedDhtNodeCard(
   endpoint: Uint8Array,
   storageClass: number,
   mode: number,
   seq: bigint,
   addrs: readonly string[],
-  volunteerVk: Uint8Array,
-  powNonce: bigint,
+  cardVk: Uint8Array,
+  dhtPowNonce: bigint,
   sig: Uint8Array,
 ): Uint8Array {
   const enc = new CanonicalCborEncoder();
   enc.array(9);
-  enc.unsigned(1n);
+  enc.unsigned(1n); // SchemaVersion = 1
   enc.bytes(endpoint);
   enc.unsigned(BigInt(storageClass));
   enc.unsigned(BigInt(mode));
@@ -129,10 +144,14 @@ export function encodeSignedVolunteerCard(
   for (const addr of addrs) {
     enc.text(addr);
   }
-  enc.bytes(volunteerVk);
-  enc.unsigned(powNonce);
+  enc.bytes(cardVk);
+  enc.unsigned(dhtPowNonce);
   enc.bytes(sig);
   return enc.finish();
+}
+
+export function computeDhtNodeCardSigDigest(signableBytes: Uint8Array): Uint8Array {
+  return blake3(concatBytes([PURPOSE_BLIND_DHT_CARD_SIG_BYTES, signableBytes]));
 }
 
 async function verifyEd25519Raw(
@@ -177,10 +196,10 @@ function hasControlChars(text: string): boolean {
   return false;
 }
 
-export async function verifyVolunteerCardCbor(
+export async function verifyDhtNodeCardCbor(
   cborBytes: Uint8Array,
-): Promise<{ ok: true; card: VerifiedVolunteerCard } | { ok: false; reason: string }> {
-  if (cborBytes.length === 0 || cborBytes.length > MAX_VOLUNTEER_CARD_BYTES) {
+): Promise<{ ok: true; card: VerifiedDhtNodeCard } | { ok: false; reason: string }> {
+  if (cborBytes.length === 0 || cborBytes.length > MAX_DHT_CARD_BYTES) {
     return { ok: false, reason: "invalid_card_size" };
   }
 
@@ -189,8 +208,8 @@ export async function verifyVolunteerCardCbor(
   let mode: number;
   let seq: bigint;
   let addrs: string[];
-  let volunteerVk: Uint8Array;
-  let powNonce: bigint;
+  let cardVk: Uint8Array;
+  let dhtPowNonce: bigint;
   let sig: Uint8Array;
 
   try {
@@ -213,12 +232,12 @@ export async function verifyVolunteerCardCbor(
     mode = Number(rawMode);
     seq = dec.unsigned();
     const addrCount = dec.arrayLen();
-    if (addrCount > MAX_VOLUNTEER_ADDRS) {
+    if (addrCount > MAX_DHT_CARD_ADDRS) {
       return { ok: false, reason: "too_many_addrs" };
     }
     addrs = [];
     for (let i = 0; i < addrCount; i += 1) {
-      const addr = dec.text(MAX_VOLUNTEER_ADDR_BYTES);
+      const addr = dec.text(MAX_DHT_CARD_ADDR_BYTES);
       if (addr.length === 0) {
         return { ok: false, reason: "empty_addr" };
       }
@@ -227,8 +246,8 @@ export async function verifyVolunteerCardCbor(
       }
       addrs.push(addr);
     }
-    volunteerVk = dec.fixedBytes(32);
-    powNonce = dec.unsigned();
+    cardVk = dec.fixedBytes(32);
+    dhtPowNonce = dec.unsigned();
     sig = dec.fixedBytes(64);
     dec.ensureFinished();
   } catch {
@@ -238,43 +257,46 @@ export async function verifyVolunteerCardCbor(
   if (isAllZeroBytes(endpoint)) {
     return { ok: false, reason: "invalid_endpoint" };
   }
-  if (isAllZeroBytes(volunteerVk)) {
-    return { ok: false, reason: "invalid_volunteer_vk" };
+  if (isAllZeroBytes(cardVk)) {
+    return { ok: false, reason: "invalid_card_vk" };
   }
 
   if (storageClass === STORAGE_CLASS_EPHEMERAL) {
     return { ok: false, reason: "ephemeral_not_allowed" };
   }
 
-  if (!verifyVolunteerPow(endpoint, volunteerVk, seq, powNonce, DEFAULT_VOLUNTEER_POW_BITS)) {
+  if (!verifyDhtIdPow(endpoint, dhtPowNonce, DEFAULT_DHT_ID_POW_BITS)) {
     return { ok: false, reason: "invalid_pow" };
   }
 
-  const signable = encodeSignableVolunteerCard(
+  const signable = encodeSignableDhtNodeCard(
     endpoint,
     storageClass,
     mode,
     seq,
     addrs,
-    volunteerVk,
-    powNonce,
+    cardVk,
+    dhtPowNonce,
   );
-  const digest = blake3(concatBytes([PURPOSE_BLIND_VOLUNTEER_SIG, signable]));
-  const sigValid = await verifyEd25519Raw(volunteerVk, digest, sig);
+  const digest = computeDhtNodeCardSigDigest(signable);
+  const sigValid = await verifyEd25519Raw(cardVk, digest, sig);
   if (!sigValid) {
     return { ok: false, reason: "invalid_signature" };
   }
+
+  const dhtNodeId = deriveDhtNodeId(endpoint, dhtPowNonce);
 
   return {
     ok: true,
     card: {
       endpointHex: bytesToHex(endpoint),
-      volunteerVkHex: bytesToHex(volunteerVk),
+      dhtNodeIdHex: bytesToHex(dhtNodeId),
+      cardVkHex: bytesToHex(cardVk),
       storageClass,
       mode,
       seq,
       addrs,
-      powNonce,
+      dhtPowNonce,
       cardCborHex: bytesToHex(cborBytes),
     },
   };

@@ -18,12 +18,14 @@ use node_substrate::{
     seal_sharded_key_distribution,
 };
 use peer_fabric::{
-    AckCoverageKind, AckScope, CustodianCoverage, DeviceIdentity, DomainControlRecordV1,
-    DomainInvitationV1, DropBucketWatermark, DropCursorState, DropEnvelopeV1, DropPendingEntry,
-    DropStoredMeta, DropStreamFrame, DropSubscribeCursor, DropTtlMs, DropUserEnvelopeV1,
-    DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope, OfflineDeliveryObligation,
-    OfflineDeliveryState, PeerCaps, PeerLinkReq, PeerLinkResp, SignedRecordV1, StorageClass,
-    SyncObligationEntry, UserControlRecordV1, UserDropPayloadV1, VerifiedDurableAck, WireValue,
+    AckCoverageKind, AckScope, BlindDhtNodeCardV1, BlindDropStreamKind, CustodianCoverage,
+    DeviceIdentity, DhtFindNodeReq, DhtFindNodeResp, DhtNodeId, DhtPingReq, DhtPingResp,
+    DomainControlRecordV1, DomainInvitationV1, DropBucketWatermark, DropCursorState,
+    DropEnvelopeV1, DropPendingEntry, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
+    DropTtlMs, DropUserEnvelopeV1, DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope,
+    OfflineDeliveryObligation, OfflineDeliveryState, PeerCaps, PeerLinkReq, PeerLinkResp,
+    PersistedDhtContactV1, SignedRecordV1, StorageClass, SyncObligationEntry, UserControlRecordV1,
+    UserDropPayloadV1, VerifiedDurableAck, WireValue,
 };
 
 struct SplitMix64(u64);
@@ -81,6 +83,14 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<DropCursorState>(data);
     assert_canonical_bijection::<DropSubscribeCursor>(data);
     assert_canonical_bijection::<DropBucketWatermark>(data);
+    assert_canonical_bijection::<BlindDropStreamKind>(data);
+    assert_canonical_bijection::<DhtNodeId>(data);
+    assert_canonical_bijection::<BlindDhtNodeCardV1>(data);
+    assert_canonical_bijection::<DhtPingReq>(data);
+    assert_canonical_bijection::<DhtPingResp>(data);
+    assert_canonical_bijection::<DhtFindNodeReq>(data);
+    assert_canonical_bijection::<DhtFindNodeResp>(data);
+    assert_canonical_bijection::<PersistedDhtContactV1>(data);
     assert_canonical_bijection::<CipherObjectV1>(data);
     assert_canonical_bijection::<SignedRecordV1>(data);
     assert_canonical_bijection::<DomainControlRecordV1>(data);

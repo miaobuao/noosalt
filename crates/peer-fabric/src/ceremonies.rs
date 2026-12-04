@@ -789,6 +789,14 @@ impl FabricNode {
                     targets.push(ep);
                 }
             }
+            if targets.is_empty() {
+                targets = self
+                    .discover_blind_drop_custodians_async(
+                        claim_keys.mailbox_id,
+                        crate::drop::DHT_DEFAULT_REPLICATION_K,
+                    )
+                    .await;
+            }
             let mut deposited = false;
             for ep in targets {
                 if ep == local_ep {
@@ -2046,17 +2054,18 @@ impl FabricNode {
         let claim_read_vk = SigningKeyPair::from_seed(*claim_read_seed).verifying_key();
         let claim_mailbox_keys =
             derive_invite_claim_mailbox_reader(grant_id, &secret, *claim_read_seed);
-        let anchor_eps: Vec<EndpointId> = self
-            .discover_blind_drop_custodians(claim_mailbox_keys.mailbox_id, 3)
-            .into_iter()
-            .map(|c| c.endpoint)
-            .collect();
+        let anchor_eps = self
+            .discover_blind_drop_custodians_async(
+                claim_mailbox_keys.mailbox_id,
+                crate::drop::DHT_DEFAULT_REPLICATION_K,
+            )
+            .await;
         let blind_anchors: Vec<InvitationEntrypoint> = anchor_eps
             .iter()
             .copied()
             .map(|endpoint| InvitationEntrypoint {
                 endpoint,
-                addrs: self.volunteer_addrs(endpoint),
+                addrs: self.dht_contact_addrs(endpoint),
             })
             .collect();
         let invitation = DomainInvitationV1::sign_with_claim_read_vk(
@@ -2656,11 +2665,6 @@ impl FabricNode {
                     anchor_endpoints.push(ep);
                 }
             }
-            for cand in self.active_volunteer_candidates() {
-                if cand.endpoint != local_ep && !anchor_endpoints.contains(&cand.endpoint) {
-                    anchor_endpoints.push(cand.endpoint);
-                }
-            }
 
             let mut reply_write_seed = Zeroizing::new([0u8; 32]);
             let mut reply_read_seed = Zeroizing::new([0u8; 32]);
@@ -2679,10 +2683,16 @@ impl FabricNode {
                 &bundle.invitation.secret,
                 claim_read_vk,
             );
-            if anchor_endpoints.is_empty() {
-                for cand in self.discover_blind_drop_custodians(claim_keys.mailbox_id, 2) {
-                    if cand.endpoint != local_ep && !anchor_endpoints.contains(&cand.endpoint) {
-                        anchor_endpoints.push(cand.endpoint);
+            if anchor_endpoints.len() < crate::drop::DHT_DEFAULT_REPLICATION_K {
+                for ep in self
+                    .discover_blind_drop_custodians_async(
+                        claim_keys.mailbox_id,
+                        crate::drop::DHT_DEFAULT_REPLICATION_K,
+                    )
+                    .await
+                {
+                    if ep != local_ep && !anchor_endpoints.contains(&ep) {
+                        anchor_endpoints.push(ep);
                     }
                 }
             }

@@ -52,7 +52,7 @@ pub(crate) enum FabricBucket {
     PendingDeps = 5,
     OfflineObl = 6,
     DropGapSync = 7,
-    DropVolunteers = 8,
+    DhtRoutingTable = 8,
 }
 
 const FABRIC_META_KEY_STORE_VERSION: &[u8] = b"fabric_store_version";
@@ -921,6 +921,7 @@ pub struct FabricNode {
     peer_dial_locks: Mutex<BTreeMap<EndpointId, Arc<AsyncMutex<()>>>>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
+    pub(crate) dht_card_build_gate: AsyncMutex<()>,
     /// Keyed strictly by custodian `EndpointId`: 1 multiplexed DropSubscribe stream per custodian.
     pub(crate) drop_subscriptions: AsyncMutex<BTreeMap<EndpointId, ActiveDropSubscription>>,
     preauth_semaphore: Arc<Semaphore>,
@@ -941,6 +942,22 @@ impl FabricNode {
     /// Boots `FabricNode` over a `LocalNode`, checking the linear storage version gate and
     /// recovering durable `SyncObligation`s and isolated `Drop` subsystem state from `FabricKv`.
     pub async fn boot(node: Arc<LocalNode>, caps: PeerCaps) -> Result<Arc<Self>, FabricError> {
+        let default_mode = if caps.storage_class == crate::wire::StorageClass::Ephemeral {
+            BlindDropCustodianMode::Off
+        } else {
+            BlindDropCustodianMode::Active
+        };
+        Self::boot_with_drop_mode(node, caps, default_mode).await
+    }
+
+    /// Boots `FabricNode` with an explicit initial [`BlindDropCustodianMode`] so client-only
+    /// platforms (Web/WASM, Mobile, opt-out Desktop) hydrate directly into `ClientDhtCache`
+    /// without ever exposing an `Active` DHT server boot window.
+    pub async fn boot_with_drop_mode(
+        node: Arc<LocalNode>,
+        caps: PeerCaps,
+        initial_drop_mode: BlindDropCustodianMode,
+    ) -> Result<Arc<Self>, FabricError> {
         let (events_tx, _) = broadcast::channel(512);
         let mut st = FabricRuntimeState::default();
 
@@ -952,6 +969,7 @@ impl FabricNode {
             let one = NonZeroU32::MIN;
             let mut empty = true;
             for bucket in [
+                FabricBucket::Meta,
                 FabricBucket::Obligations,
                 FabricBucket::DropItems,
                 FabricBucket::DropSeq,
@@ -959,7 +977,7 @@ impl FabricNode {
                 FabricBucket::PendingDeps,
                 FabricBucket::OfflineObl,
                 FabricBucket::DropGapSync,
-                FabricBucket::DropVolunteers,
+                FabricBucket::DhtRoutingTable,
             ] {
                 let (entries, _) = kv
                     .scan_prefix(bucket as u8, Vec::new(), None, one)
@@ -1038,18 +1056,21 @@ impl FabricNode {
         }
 
         let (session_shutdown_tx, _) = watch::channel(0u64);
-        let initial_drop_mode = if caps.storage_class == crate::wire::StorageClass::Ephemeral {
+        let effective_drop_mode = if caps.storage_class == crate::wire::StorageClass::Ephemeral {
             BlindDropCustodianMode::Off
         } else {
-            BlindDropCustodianMode::Active
+            initial_drop_mode
         };
-        let (blind_drop_mode_tx, _) = watch::channel(initial_drop_mode);
+        let (blind_drop_mode_tx, _) = watch::channel(effective_drop_mode);
         let fabric = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
             node,
             caps,
             state: Mutex::new(st),
-            drop: Mutex::new(DropSubsystemState::new(caps.storage_class)),
+            drop: Mutex::new(DropSubsystemState::new_with_mode(
+                caps.storage_class,
+                effective_drop_mode,
+            )),
             ceremonies: Mutex::new(CeremonyRuntimeState::default()),
             direct_listeners: Arc::new(Mutex::new(DirectStreamRegistry::default())),
             stream_cancellations: Arc::new(Mutex::new(StreamCancellationRegistry::default())),
@@ -1064,6 +1085,7 @@ impl FabricNode {
             peer_dial_locks: Mutex::new(BTreeMap::new()),
             drop_write_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
+            dht_card_build_gate: AsyncMutex::new(()),
             drop_subscriptions: AsyncMutex::new(BTreeMap::new()),
             preauth_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PREAUTH_CONNS)),
             ceremony_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CEREMONY_STREAMS)),
@@ -1614,25 +1636,6 @@ impl FabricNode {
             let mut subs = self.drop_subscriptions.lock().await;
             subs.clear();
         }
-        let leave_volunteers = if let Ok(mut drop_st) = self.drop.lock() {
-            let was_joined = drop_st.volunteers.topic_joined;
-            drop_st.volunteers.topic_joined = false;
-            drop_st.volunteers.joined_peers.clear();
-            was_joined
-        } else {
-            false
-        };
-        if leave_volunteers {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort leave of public volunteer topic during teardown"
-            )]
-            let _ = self
-                .node
-                .raw_net()
-                .leave_topic(crate::drop::blind_volunteer_topic_id())
-                .await;
-        }
         let (sessions_to_close, endpoints_to_disconnect, dropped_preferred) =
             if let Ok(mut st) = self.state.lock() {
                 let mut endpoints: BTreeSet<EndpointId> = st.all_sessions.keys().copied().collect();
@@ -1901,7 +1904,9 @@ impl FabricNode {
             ConnectionPreambleV1::BlindDrop(kind) => {
                 drop(preauth_permit);
                 let pool = match kind {
-                    BlindDropStreamKind::Put => InboundPoolKind::ControlRpc,
+                    BlindDropStreamKind::Put
+                    | BlindDropStreamKind::DhtPing
+                    | BlindDropStreamKind::DhtFindNode => InboundPoolKind::ControlRpc,
                     BlindDropStreamKind::Subscribe => InboundPoolKind::LongStream,
                 };
                 let Some((_permit, _peer_guard)) =
@@ -1911,10 +1916,19 @@ impl FabricNode {
                     conn.close().await;
                     return Ok(None);
                 };
+                let remote_ip = conn.remote_ip();
                 let res = match kind {
                     BlindDropStreamKind::Put => self.handle_blind_drop_put_stream(stream0).await,
                     BlindDropStreamKind::Subscribe => {
                         self.handle_blind_drop_subscribe_stream(stream0).await
+                    }
+                    BlindDropStreamKind::DhtPing => {
+                        self.handle_dht_ping_stream(peer_endpoint, remote_ip, stream0)
+                            .await
+                    }
+                    BlindDropStreamKind::DhtFindNode => {
+                        self.handle_dht_find_node_stream(peer_endpoint, remote_ip, stream0)
+                            .await
                     }
                 };
                 conn.close().await;

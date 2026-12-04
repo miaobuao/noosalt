@@ -13,12 +13,12 @@ use node_substrate::{
     UserIdentity,
 };
 use peer_fabric::{
-    BlindCipherEnvelopeV1, BlindMailboxKeys, BlindPayloadV1, DEFAULT_BLIND_POW_DIFFICULTY_BITS,
-    DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricDataPlane,
-    FabricEvent, FabricNode, ObjectScope, OfflineDeliveryState, PeerCaps, ProtocolFlags,
-    StorageClass, UserDropPayloadV1, WireValue, derive_domain_blind_mailbox,
-    derive_user_blind_mailbox, derive_user_drop_bucket, select_drop_custodians,
-    solve_first_write_pow,
+    BlindCipherEnvelopeV1, BlindDhtNodeCardV1, BlindDropCustodianMode, BlindMailboxKeys,
+    BlindPayloadV1, DEFAULT_BLIND_POW_DIFFICULTY_BITS, DEFAULT_DHT_ID_POW_BITS, DhtNodeId,
+    DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricDataPlane, FabricEvent,
+    FabricNode, KademliaRoutingTable, ObjectScope, OfflineDeliveryState, PeerCaps, ProtocolFlags,
+    StorageClass, UserDropPayloadV1, WireValue, derive_dht_node_id, derive_domain_blind_mailbox,
+    derive_user_blind_mailbox, derive_user_drop_bucket, solve_dht_id_pow, solve_first_write_pow,
 };
 use space_fs::FsPath;
 use space_os::{
@@ -760,45 +760,83 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
     let ephemeral = EndpointId::from_bytes([14; 32]);
     exchange_all_user_controls(&[&alice, &bob, &carol, &custodian]).await;
 
-    // 1. Verify deadlock-free HRW candidate ordering:
-    //    excludes `self` and `Ephemeral`; orders `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)`.
+    // 1. Verify Kademlia routing table active-only & XOR-distance ordering:
+    //    excludes `self`, `Ephemeral`, and `Off`/`Draining`; ranks strictly by XOR distance.
     let test_bucket = derive_user_drop_bucket(
         AccessDomainId::from_bytes([0xC0; 32]),
         &PhaseSecret::from_bytes([0xC0; 32]),
         carol.user.user_id(),
     );
-    let cands = vec![
-        DropCandidate {
-            endpoint: alice.endpoint, // self -> MUST exclude!
-            storage_class: StorageClass::AlwaysOn,
-            is_in_audience: false,
-        },
-        DropCandidate {
-            endpoint: ephemeral, // Ephemeral -> MUST exclude!
-            storage_class: StorageClass::Ephemeral,
-            is_in_audience: false,
-        },
-        DropCandidate {
-            endpoint: bob.endpoint, // in_audience=true, Durable -> lower priority than non-audience
-            storage_class: StorageClass::Durable,
-            is_in_audience: true,
-        },
-        DropCandidate {
-            endpoint: custodian.endpoint, // in_audience=false, AlwaysOn -> TOP candidate!
-            storage_class: StorageClass::AlwaysOn,
-            is_in_audience: false,
-        },
-        DropCandidate {
-            endpoint: EndpointId::from_bytes([15; 32]), // in_audience=false, Intermittent -> 2nd
-            storage_class: StorageClass::Intermittent,
-            is_in_audience: false,
-        },
+    let alice_dht_id = derive_dht_node_id(
+        alice.endpoint,
+        solve_dht_id_pow(alice.endpoint, DEFAULT_DHT_ID_POW_BITS),
+    );
+    let mut rt = KademliaRoutingTable::new(alice_dht_id);
+    let card_self = BlindDhtNodeCardV1::sign(
+        alice.endpoint,
+        StorageClass::AlwaysOn,
+        BlindDropCustodianMode::Active,
+        1,
+        vec!["1.1.1.1:4433".to_owned()],
+        &node_substrate::SigningKeyPair::from_seed([0xA1; 32]),
+    );
+    let card_eph = BlindDhtNodeCardV1::sign(
+        ephemeral,
+        StorageClass::Ephemeral,
+        BlindDropCustodianMode::Active,
+        1,
+        vec!["1.1.2.1:4433".to_owned()],
+        &node_substrate::SigningKeyPair::from_seed([0xA2; 32]),
+    );
+    let card_off = BlindDhtNodeCardV1::sign(
+        bob.endpoint,
+        StorageClass::Durable,
+        BlindDropCustodianMode::Off,
+        1,
+        vec!["1.1.3.1:4433".to_owned()],
+        &node_substrate::SigningKeyPair::from_seed([0xA3; 32]),
+    );
+    let card_custodian = BlindDhtNodeCardV1::sign(
+        custodian.endpoint,
+        StorageClass::AlwaysOn,
+        BlindDropCustodianMode::Active,
+        1,
+        vec!["1.1.4.1:4433".to_owned()],
+        &node_substrate::SigningKeyPair::from_seed([0xA4; 32]),
+    );
+    let card_peer = BlindDhtNodeCardV1::sign(
+        EndpointId::from_bytes([15; 32]),
+        StorageClass::Intermittent,
+        BlindDropCustodianMode::Active,
+        1,
+        vec!["1.1.5.1:4433".to_owned()],
+        &node_substrate::SigningKeyPair::from_seed([0xA5; 32]),
+    );
+    for c in [
+        card_self,
+        card_eph,
+        card_off,
+        card_custodian.clone(),
+        card_peer.clone(),
+    ] {
+        let _ = rt.ingest_card(alice.endpoint, c, None, true, 1_000);
+    }
+    let target_id = DhtNodeId::from_bucket_id(test_bucket);
+    let selected = rt.closest_contacts(target_id, 3, Some(alice.endpoint));
+    assert_eq!(selected.len(), 2);
+    let mut expected = [
+        (
+            target_id.xor_distance(&card_custodian.dht_node_id()),
+            card_custodian.endpoint,
+        ),
+        (
+            target_id.xor_distance(&card_peer.dht_node_id()),
+            card_peer.endpoint,
+        ),
     ];
-    let selected = select_drop_custodians(test_bucket, alice.endpoint, &cands, 3);
-    assert_eq!(selected.len(), 3);
-    assert_eq!(selected[0].endpoint, custodian.endpoint);
-    assert_eq!(selected[1].endpoint, EndpointId::from_bytes([15; 32]));
-    assert_eq!(selected[2].endpoint, bob.endpoint);
+    expected.sort_unstable();
+    assert_eq!(selected[0].card.endpoint, expected[0].1);
+    assert_eq!(selected[1].card.endpoint, expected[1].1);
 
     // 2. Setup 3-person private group {Alice, Bob (Durable), Carol (offline)} under parent Space
     let parent_domain = AccessDomainId::from_bytes([0xC1; 32]);
@@ -899,11 +937,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
             &group_keys,
             DropEnvelopeV1::DomainRecord(rec.clone()),
             DropTtlMs::new(5_000).expect("ttl"),
-            &[DropCandidate {
-                endpoint: custodian.endpoint,
-                storage_class: StorageClass::AlwaysOn,
-                is_in_audience: false,
-            }],
+            &[custodian.endpoint],
         )
         .await
         .expect("fulfill via drop");
@@ -962,11 +996,7 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
             &group_keys,
             DropEnvelopeV1::DomainRecord(rec.clone()),
             DropTtlMs::new(10_000).expect("ttl"),
-            &[DropCandidate {
-                endpoint: custodian.endpoint,
-                storage_class: StorageClass::AlwaysOn,
-                is_in_audience: false,
-            }],
+            &[custodian.endpoint],
         )
         .await
         .expect("renew");
@@ -2381,11 +2411,7 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
             &keys,
             DropEnvelopeV1::DomainRecord(rec_a),
             DropTtlMs::new(60_000).expect("ttl"),
-            &[DropCandidate {
-                endpoint: custodian.endpoint,
-                storage_class: StorageClass::AlwaysOn,
-                is_in_audience: false,
-            }],
+            &[custodian.endpoint],
         )
         .await
         .expect("fulfill");
@@ -2745,25 +2771,39 @@ async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_of
         .expect("create private child");
     share_root_domain(&alice, &[&carol], child_domain).await;
 
-    // Authenticate PeerLink once with Custodian so PeerCaps are discovered organically!
+    // Keep Alice & Carol strictly client-only (`Off`) so only Custodian serves the public DHT,
+    // while Carol IS present in Alice's private `peer_caps` via `sync_with_peer`.
+    alice
+        .fabric
+        .set_blind_drop_custodian_mode(BlindDropCustodianMode::Off);
+    carol
+        .fabric
+        .set_blind_drop_custodian_mode(BlindDropCustodianMode::Off);
     let _ = alice
         .fabric
-        .sync_with_peer(custodian.endpoint, parent_domain)
+        .sync_with_peer(carol.endpoint, parent_domain)
         .await;
+    let _ = alice
+        .fabric
+        .dht_ping_peer(custodian.endpoint)
+        .await
+        .expect("alice dht ping custodian");
     let _ = carol
         .fabric
-        .sync_with_peer(custodian.endpoint, parent_domain)
-        .await;
+        .dht_ping_peer(custodian.endpoint)
+        .await
+        .expect("carol dht ping custodian");
 
     let child_keys = domain_mailbox(&alice, child_domain);
     let child_bucket = child_keys.mailbox_id;
 
-    // Custodian is NOT in child_domain audience, yet MUST be discovered as top blind custodian!
-    let discovered = alice.fabric.discover_blind_drop_custodians(child_bucket, 2);
-    assert_eq!(discovered.len(), 2);
-    assert_eq!(discovered[0].endpoint, custodian.endpoint);
-    assert!(!discovered[0].is_in_audience);
-    assert_eq!(discovered[0].storage_class, StorageClass::AlwaysOn);
+    // Custodian is NOT in child_domain audience, yet MUST be discovered via Blind Kademlia DHT,
+    // and private `peer_caps` (Carol) MUST NOT leak into public custodian discovery!
+    let discovered = alice
+        .fabric
+        .discover_blind_drop_custodians_async(child_bucket, 2)
+        .await;
+    assert_eq!(discovered, vec![custodian.endpoint]);
 
     // Carol goes offline from Alice; Alice writes to private child and drops the blind record to Custodian.
     hub.set_partition(alice.endpoint, carol.endpoint, true);
@@ -2786,7 +2826,7 @@ async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_of
         let decision = alice
             .fabric
             .drop_put(
-                discovered[0].endpoint,
+                discovered[0],
                 &child_keys,
                 DropEnvelopeV1::DomainRecord(rec),
                 DropTtlMs::clamped(60_000).expect("ttl"),
