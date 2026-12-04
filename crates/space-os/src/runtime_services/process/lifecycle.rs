@@ -3,10 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use peer_fabric::{AccessDomainId, ObjectId, SpaceId};
-use space_fs::{
-    DevBackend, FsBackend, FsError, FsPath, MemoryBackend, Namespace, ReadOnlyBackend,
-    SubtreeBackend,
-};
+use space_fs::{DevBackend, FsBackend, FsError, FsPath, MemoryBackend, Namespace, ReadOnlyBackend};
 
 use super::app_process::{http_hosts_in, slice_backend_subtree, space_mount_grants_in};
 use super::mounts::{
@@ -75,7 +72,13 @@ impl ProcessManager {
             &pkg.app_id,
             &unit_id,
         ));
-        let dev_backend = Arc::new(DevBackend::new(pid, &personal_space_hex, &pkg.app_id));
+        let ns = Arc::new(Namespace::new());
+        let dev_backend = Arc::new(DevBackend::with_namespace(
+            pid,
+            &personal_space_hex,
+            &pkg.app_id,
+            Arc::downgrade(&ns),
+        ));
 
         let mut granted_caps =
             parse_capability_set(pkg.approved_capabilities.iter().map(String::as_str))
@@ -96,24 +99,17 @@ impl ProcessManager {
         }
         validate_capability_invariants(&granted_caps).map_err(|_| FsError::PermissionDenied)?;
         let http_hosts = http_hosts_in(&granted_caps);
-        let ns = Arc::new(Namespace::new());
+        let caps_vec: Vec<String> = granted_caps.iter().map(GrantedCapability::to_key).collect();
+        let has_local_read = granted_caps.contains(&GrantedCapability::Fs(FsGrant::LocalRead));
+        let space_grants = space_mount_grants_in(&granted_caps, &grant_snap.space_bindings);
+        let caps_arc = Arc::new(RwLock::new(granted_caps));
 
-        if granted_caps.iter().any(|g| {
-            GrantedCapability::kernel_srv(KernelContract::PkgRead).is_runtime_granted_by(g)
-        }) {
-            ns.bind(
-                FsPath::parse("/sys")?,
-                self.sys.backend().clone(),
-                false,
-                "sys",
-            )?;
-        } else {
-            let sdk_sub = Arc::new(SubtreeBackend::new(
-                self.sys.backend().clone(),
-                FsPath::parse("/sdk")?,
-            ));
-            ns.bind(FsPath::parse("/sys/sdk")?, sdk_sub, false, "sys-sdk")?;
-        }
+        ns.bind(
+            FsPath::parse("/sys")?,
+            self.build_sys_backend(Arc::clone(&caps_arc)),
+            false,
+            "sys",
+        )?;
         ns.bind(
             FsPath::parse("/var")?,
             var_backend,
@@ -160,7 +156,7 @@ impl ProcessManager {
         )?;
 
         // Device-local read-only `/local` mount (`FsGrant::LocalRead`):
-        if granted_caps.contains(&GrantedCapability::Fs(FsGrant::LocalRead)) {
+        if has_local_read {
             let local_ro = slice_backend_subtree(
                 Arc::clone(&self.local_fs) as Arc<dyn FsBackend>,
                 None,
@@ -171,7 +167,6 @@ impl ProcessManager {
 
         // Uniform Space volume mounts (`/spaces/<spaceHex>[<path>]`) governed by per-mount `SpaceBinding`:
         let mut effective_mounts: Vec<BoundSpaceMount> = Vec::new();
-        let space_grants = space_mount_grants_in(&granted_caps, &grant_snap.space_bindings);
         if !space_grants.is_empty() {
             let ready_spaces = self.list_ready_root_spaces_with_access().await?;
             let desired = compute_desired_space_mounts(&space_grants, &ready_spaces);
@@ -208,7 +203,6 @@ impl ProcessManager {
         let entry_html = String::from_utf8(entry_bytes)
             .map_err(|_| FsError::InvalidInput("app entry HTML must be UTF-8".into()))?;
         let mounts = ns.mounts()?;
-        let caps_vec: Vec<String> = granted_caps.iter().map(GrantedCapability::to_key).collect();
 
         let proc_arc = Arc::new(AppProcess {
             pid,
@@ -233,7 +227,7 @@ impl ProcessManager {
             durable_handles: RwLock::new(initial_durable_handles),
             host_handle_revocations: RwLock::new(BTreeMap::new()),
             declared_capabilities: declared_caps,
-            capabilities: RwLock::new(granted_caps),
+            capabilities: caps_arc,
             next_handle_seq: AtomicU64::new(1),
         });
 

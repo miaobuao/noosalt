@@ -1016,6 +1016,23 @@ async fn load_or_create_registry(root: &ResolvedRoot) -> Result<AccountRegistryV
     .await
 }
 
+/// Best-effort read-only lookup of the active account label and total local account count
+/// for synthetic `/sys/node` reporting.
+pub(crate) async fn read_account_summary(binding: &AccountBinding) -> (Option<String>, usize) {
+    let Ok(root) = resolve_root(&binding.root_dir) else {
+        return (None, 1);
+    };
+    let Ok(reg) = load_or_create_registry(&root).await else {
+        return (None, 1);
+    };
+    let label = reg
+        .accounts()
+        .iter()
+        .find(|a| a.account_id == binding.account_id)
+        .and_then(|a| a.label.clone());
+    (label, reg.accounts().len().max(1))
+}
+
 fn make_session_info(
     record: &AccountRegistryRecord,
     node_state: AccountNodeState,
@@ -1410,7 +1427,7 @@ pub async fn rename_account(
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
-        with_root_lock(&root_key, async move {
+        let updated = with_root_lock(&root_key, async move {
             update_registry(&root, move |current| {
                 let mut reg =
                     current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
@@ -1423,7 +1440,12 @@ pub async fn rename_account(
             })
             .await
         })
-        .await
+        .await?;
+        host::notify_root_sys_topic(
+            &root_key,
+            crate::runtime_services::sys_views::SysWatchTopic::Node,
+        );
+        Ok(updated)
     })
     .await
 }

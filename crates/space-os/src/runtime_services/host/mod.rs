@@ -23,6 +23,7 @@ use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 pub use crate::runtime_services::export::{
     SpaceExportEntry, SpaceExportEntryKind, SpaceExportManifest, export_space_content,
@@ -310,31 +311,51 @@ pub(crate) async fn reconcile_network_for_root(
     root_key: &str,
     prefs: &NetworkPreferences,
 ) -> Result<(), ClientError> {
-    let hooks: Vec<NetworkReconcileHook> = {
+    let (hooks, pms): (Vec<NetworkReconcileHook>, Vec<Arc<ProcessManager>>) = {
         let guard = nodes_map()
             .lock()
             .map_err(|_| ClientError::internal("node registry poisoned"))?;
-        guard
-            .values()
-            .filter_map(|entry| {
-                let matches = entry
-                    .account_binding
-                    .as_ref()
-                    .is_some_and(|b| b.root_key == root_key);
-                if matches {
-                    entry.reconcile_network.as_ref().map(Arc::clone)
-                } else {
-                    None
+        let mut h = Vec::new();
+        let mut p = Vec::new();
+        for entry in guard.values() {
+            let matches = entry
+                .account_binding
+                .as_ref()
+                .is_some_and(|b| b.root_key == root_key);
+            if matches {
+                if let Some(hook) = entry.reconcile_network.as_ref() {
+                    h.push(Arc::clone(hook));
                 }
-            })
-            .collect()
+                p.push(Arc::clone(&entry.fs_apps));
+            }
+        }
+        (h, p)
     };
     for hook in hooks {
         if hook(prefs.clone()).await.is_err() {
             // Live relay reconcile is best-effort (e.g. DirectOnly nodes ignore relay updates).
         }
     }
+    for pm in pms {
+        pm.notify_sys_topic(SysWatchTopic::Node);
+        pm.notify_sys_topic(SysWatchTopic::Spaces);
+    }
     Ok(())
+}
+
+pub(crate) fn notify_root_sys_topic(root_key: &str, topic: SysWatchTopic) {
+    let Ok(guard) = nodes_map().lock() else {
+        return;
+    };
+    for entry in guard.values() {
+        if entry
+            .account_binding
+            .as_ref()
+            .is_some_and(|b| b.root_key == root_key)
+        {
+            entry.fs_apps.notify_sys_topic(topic);
+        }
+    }
 }
 
 pub(crate) fn other_bound_fabrics(

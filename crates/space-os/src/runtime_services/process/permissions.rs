@@ -485,6 +485,24 @@ impl ProcessManager {
                                     .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
                                     .await?;
                             }
+                            GrantedCapability::Srv(
+                                crate::runtime_services::manifest::SrvGrant::Kernel(
+                                    KernelContract::PkgRead
+                                    | KernelContract::Wm
+                                    | KernelContract::SpacesRead
+                                    | KernelContract::HostNode,
+                                ),
+                            ) => {
+                                // Re-bind `/sys` so any open handles or stale mount generations
+                                // under revoked synthetic views are invalidated immediately.
+                                let sys_path = FsPath::parse("/sys")?;
+                                proc_ref.namespace.bind(
+                                    sys_path,
+                                    self.build_sys_backend(Arc::clone(&proc_ref.capabilities)),
+                                    false,
+                                    "sys",
+                                )?;
+                            }
                             _ => {}
                         }
                     }

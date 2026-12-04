@@ -26,6 +26,7 @@ pub mod shell;
 pub mod storage;
 pub mod streaming;
 pub mod sys_tree;
+pub mod sys_views;
 
 use std::collections::BTreeMap;
 use std::fmt;
