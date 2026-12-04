@@ -3608,14 +3608,21 @@ const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
     invariant: 'handle_blind_drop_subscribe_stream MUST verify each BlindDropSubItem read_sig against challenge_nonce',
     file: 'crates/peer-fabric/src/drop/custodian_runtime.rs',
     before: `        for sub in &req.subscriptions {
-            if !unique_buckets.insert(sub.mailbox_id) || !sub.verify(challenge_nonce) {
+            if bucket_modes
+                .insert(sub.mailbox_id, sub.delivery_mode)
+                .is_some()
+                || !sub.verify(local_ep, challenge_nonce)
+            {
                 self.reject_drop_subscribe_stream(stream.as_ref()).await;
                 return Ok(());
             }
         }`,
-    after: `        let _ = challenge_nonce;
+    after: `        let _ = (local_ep, challenge_nonce);
         for sub in &req.subscriptions {
-            if !unique_buckets.insert(sub.mailbox_id) {
+            if bucket_modes
+                .insert(sub.mailbox_id, sub.delivery_mode)
+                .is_some()
+            {
                 self.reject_drop_subscribe_stream(stream.as_ref()).await;
                 return Ok(());
             }
@@ -3984,16 +3991,20 @@ fn is_access_token_active(record: &BlindAccessTokenRecord) -> bool {
                     if !frame_seen.insert(sub.bucket)
                         || auth.mailbox_id != sub.bucket
                         || auth.cursor != sub.cursor
-                        || !auth.verify(challenge_nonce)
+                        || auth.delivery_mode != sub.delivery_mode
+                        || auth.start_at_tail != sub.start_at_tail
+                        || !auth.verify(local_ep, challenge_nonce)
                     {
                         self.send_drop_subscribe_unauthorized(stream).await;
                         return Ok(false);
                     }`,
     after: `                for (sub, auth) in subscriptions.iter().zip(auths.iter()) {
-                    let _ = challenge_nonce;
+                    let _ = (local_ep, challenge_nonce);
                     if !frame_seen.insert(sub.bucket)
                         || auth.mailbox_id != sub.bucket
                         || auth.cursor != sub.cursor
+                        || auth.delivery_mode != sub.delivery_mode
+                        || auth.start_at_tail != sub.start_at_tail
                     {
                         self.send_drop_subscribe_unauthorized(stream).await;
                         return Ok(false);
@@ -4088,6 +4099,303 @@ fn is_access_token_active(record: &BlindAccessTokenRecord) -> bool {
       '--test',
       'blind_custodian_integration',
       'kernel_reserved_spacekernel_isolated_from_userland_portals_manifests_and_watches',
+    ],
+  },
+  {
+    id: 'blind-push-ssrf-non-public-ip-bypass',
+    layer: 'blind-push',
+    invariant:
+      'check_resolved_ip_allowed MUST reject non-public resolved IPs (loopback, RFC1918, CGNAT, link-local, ULA, IPv4-mapped IPv6) unless private LAN targets are allowed',
+    file: 'crates/blind-push/src/ssrf_http.rs',
+    before: `pub fn check_resolved_ip_allowed(
+    ip: IpAddr,
+    allow_private_lan_targets: bool,
+) -> Result<IpAddr, SsrfHttpError> {
+    let normalized = normalize_ip(ip);
+    if !allow_private_lan_targets && is_non_public_ip(normalized) {
+        return Err(SsrfHttpError::NonPublicIp(normalized));
+    }
+    Ok(normalized)
+}`,
+    after: `pub fn check_resolved_ip_allowed(
+    ip: IpAddr,
+    allow_private_lan_targets: bool,
+) -> Result<IpAddr, SsrfHttpError> {
+    let normalized = normalize_ip(ip);
+    let _ = allow_private_lan_targets;
+    if false && is_non_public_ip(normalized) {
+        return Err(SsrfHttpError::NonPublicIp(normalized));
+    }
+    Ok(normalized)
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'ssrf_http_delivery',
+      'ssrf_dns_blocks_non_public_ips_ipv4_mapped_v6_and_mixed_responses',
+    ],
+  },
+  {
+    id: 'blind-push-ssrf-no-proxy-bypass',
+    layer: 'blind-push',
+    invariant:
+      'base_push_client_builder MUST set .no_proxy() so HTTP_PROXY/HTTPS_PROXY/ALL_PROXY cannot bypass DNS pinning or hijack push traffic',
+    file: 'crates/blind-push/src/ssrf_http.rs',
+    before: `fn base_push_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PUSH_HTTP_CONNECT_TIMEOUT)
+        .timeout(PUSH_HTTP_REQUEST_TIMEOUT)
+}`,
+    after: `fn base_push_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PUSH_HTTP_CONNECT_TIMEOUT)
+        .timeout(PUSH_HTTP_REQUEST_TIMEOUT)
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'ssrf_http_delivery',
+      'ssrf_http_no_proxy_ignores_environment_proxy_bypass',
+    ],
+  },
+  {
+    id: 'blind-push-ssrf-redirect-policy-bypass',
+    layer: 'blind-push',
+    invariant:
+      'base_push_client_builder MUST disable HTTP redirects via Policy::none() to block 301/302/307/308 SSRF pivots',
+    file: 'crates/blind-push/src/ssrf_http.rs',
+    before: `fn base_push_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PUSH_HTTP_CONNECT_TIMEOUT)
+        .timeout(PUSH_HTTP_REQUEST_TIMEOUT)
+}`,
+    after: `fn base_push_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(PUSH_HTTP_CONNECT_TIMEOUT)
+        .timeout(PUSH_HTTP_REQUEST_TIMEOUT)
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'ssrf_http_delivery',
+      'native_http_delivery_blocks_redirects_caps_body_pins_dns_and_maps_statuses',
+    ],
+  },
+  {
+    id: 'blind-push-owner-principal-binding-bypass',
+    layer: 'blind-push',
+    invariant:
+      'PushOwnerPrincipal::from_verified_caller MUST bind registrations to verified DeviceRef or transport EndpointId so attackers cannot hijack or unregister another caller',
+    file: 'crates/blind-push/src/store.rs',
+    before: `    pub const fn from_verified_caller(
+        caller: VerifiedBlindCaller,
+        caller_endpoint: EndpointId,
+    ) -> Self {
+        match caller {
+            VerifiedBlindCaller::AccountDevice(device_ref) => Self::AccountDevice(device_ref),
+            VerifiedBlindCaller::AccessToken { .. } | VerifiedBlindCaller::Public { .. } => {
+                Self::Endpoint(caller_endpoint)
+            }
+        }
+    }`,
+    after: `    pub const fn from_verified_caller(
+        caller: VerifiedBlindCaller,
+        caller_endpoint: EndpointId,
+    ) -> Self {
+        let _ = (caller, caller_endpoint);
+        Self::Endpoint(EndpointId::from_bytes([0u8; 32]))
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'agent_client_dst',
+      'owner_hijack_stale_revision_tombstone_pow_and_three_tier_quotas',
+    ],
+  },
+  {
+    id: 'blind-push-challenge-pow-bypass',
+    layer: 'blind-push',
+    invariant:
+      'BlindPushAgentComponent MUST verify challenge-bound BLAKE3 PoW before accepting Register RPCs',
+    file: 'crates/blind-push/src/agent.rs',
+    before: `                if !verify_push_pow(
+                    self.fabric.endpoint_id(),
+                    ctx.peer_endpoint(),
+                    challenge_nonce,
+                    revision,
+                    op_digest,
+                    pow_nonce,
+                    required_pow_bits,
+                ) {
+                    return BlindPushRpcResp::Rejected {
+                        reason: PushRejectReason::InvalidPow,
+                    };
+                }`,
+    after: `                if false
+                    && !verify_push_pow(
+                        self.fabric.endpoint_id(),
+                        ctx.peer_endpoint(),
+                        challenge_nonce,
+                        revision,
+                        op_digest,
+                        pow_nonce,
+                        required_pow_bits,
+                    )
+                {
+                    return BlindPushRpcResp::Rejected {
+                        reason: PushRejectReason::InvalidPow,
+                    };
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'agent_client_dst',
+      'owner_hijack_stale_revision_tombstone_pow_and_three_tier_quotas',
+    ],
+  },
+  {
+    id: 'blind-push-stale-revision-guard-bypass',
+    layer: 'blind-push',
+    invariant:
+      'AgentState::is_stale_revision MUST reject non-increasing revisions across active registrations and Unregister tombstones',
+    file: 'crates/blind-push/src/agent.rs',
+    before: `    fn is_stale_revision(&self, reg_key: &PushRegKey, revision: u64) -> bool {
+        self.registrations
+            .get(reg_key)
+            .is_some_and(|existing| existing.revision >= revision)
+            || self
+                .tombstones
+                .get(reg_key)
+                .is_some_and(|tomb| tomb.last_revision >= revision)
+    }`,
+    after: `    fn is_stale_revision(&self, reg_key: &PushRegKey, revision: u64) -> bool {
+        let _ = (self, reg_key, revision);
+        false
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'agent_client_dst',
+      'owner_hijack_stale_revision_tombstone_pow_and_three_tier_quotas',
+    ],
+  },
+  {
+    id: 'blind-push-gone-target-revision-guard-bypass',
+    layer: 'blind-push',
+    invariant:
+      '404/410 Gone cleanup MUST compare reg.target_revision == dispatched target_revision so stale Gone outcomes never delete a freshly rotated push subscription',
+    file: 'crates/blind-push/src/agent.rs',
+    before: `                    let should_remove = st
+                        .registrations
+                        .get(&job.reg_key)
+                        .is_some_and(|reg| reg.target_revision == job.target_revision);`,
+    after: `                    let _ = job.target_revision;
+                    let should_remove = st.registrations.contains_key(&job.reg_key);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'agent_client_dst',
+      'delivery_outcomes_gone_target_revision_guard_413_tickle_retry_429_and_401',
+    ],
+  },
+  {
+    id: 'blind-push-notify-only-payload-stripping-bypass',
+    layer: 'blind-push',
+    invariant:
+      'prepare_delivery_locked MUST strip inline ciphertexts to Tickle for NotifyOnly registrations even when a shared observer receives inline envelopes for another client',
+    file: 'crates/blind-push/src/agent.rs',
+    before: `        let allow_encrypted_hint =
+            st.policy.allow_preview_forwarding && reg.preview_enabled && watch_allows_inline;`,
+    after: `        let _ = (st.policy.allow_preview_forwarding, reg.preview_enabled, watch_allows_inline);
+        let allow_encrypted_hint = true;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'agent_client_dst',
+      'colocated_local_observer_zero_dial_end_to_end_hint_and_notify_only_isolation',
+    ],
+  },
+  {
+    id: 'blind-push-on-lock-teardown-bypass',
+    layer: 'blind-push',
+    invariant:
+      'BlindPushAgentComponent::on_lock MUST synchronously zeroize the in-memory VAPID key, drop observers, and stop serving requests',
+    file: 'crates/blind-push/src/agent.rs',
+    before: `    fn on_lock(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.locked = true;
+            st.lifecycle_gen = st.lifecycle_gen.wrapping_add(1);
+            st.teardown_runtime_state();
+            st.registrations.clear();
+        }
+    }`,
+    after: `    fn on_lock(&self) {
+        let _ = &self.state;
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'agent_client_dst',
+      'access_token_scope_isolation_live_revocation_and_lock_unlock_recovery',
+    ],
+  },
+  {
+    id: 'blind-push-client-dedicated-only-fail-closed-bypass',
+    layer: 'blind-push',
+    invariant:
+      'PushClientComponent::select_active_agent MUST fail closed when blind_dedicated_only is true and no custom_agent is configured, never falling back to public directory agents',
+    file: 'crates/blind-push/src/client.rs',
+    before: `        let routing = self.fabric.blind_client_routing_policy();
+        if routing.dedicated_only {
+            self.set_status(PushClientStatus::BlockedByDedicatedOnly);
+            return Err(PushClientError::DedicatedOnlyBlocked);
+        }`,
+    after: `        let routing = self.fabric.blind_client_routing_policy();
+        if false && routing.dedicated_only {
+            self.set_status(PushClientStatus::BlockedByDedicatedOnly);
+            return Err(PushClientError::DedicatedOnlyBlocked);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'blind-push',
+      '--locked',
+      '--test',
+      'agent_client_dst',
+      'push_client_dedicated_only_custom_precedence_personal_exclusion_mute_and_vapid_mismatch',
     ],
   },
 ];
