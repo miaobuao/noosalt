@@ -454,3 +454,81 @@ test("boardCrdtCodec retains tombstones when delete/restore arrives before upser
   assert.equal(snap.schema_version, 1);
   assert.throws(() => boardCrdtCodec.importSnapshot({ ...snap, schema_version: 2 }));
 });
+
+test("createSpaceKernelBoardAdapter surfaces open/write persistence failures instead of silently dropping strokes", async () => {
+  const failingFs = {
+    async mkdir() {
+      throw new Error("quota exceeded");
+    },
+    async stat() {
+      throw new Error("quota exceeded");
+    },
+    async readBytes() {
+      throw new Error("quota exceeded");
+    },
+    async readText() {
+      throw new Error("quota exceeded");
+    },
+    async writeBytes() {
+      throw new Error("quota exceeded");
+    },
+    async writeText() {
+      throw new Error("quota exceeded");
+    },
+    async createLog() {
+      throw new Error("quota exceeded");
+    },
+    async appendLog() {
+      throw new Error("quota exceeded");
+    },
+    async readLog() {
+      throw new Error("quota exceeded");
+    },
+    versions: {
+      async writeCas() {
+        throw new Error("quota exceeded");
+      },
+      async tips() {
+        throw new Error("quota exceeded");
+      },
+      async readBytes() {
+        throw new Error("quota exceeded");
+      },
+      async merge() {
+        throw new Error("quota exceeded");
+      },
+    },
+  };
+
+  const errors = [];
+  const adapter = createSpaceKernelBoardAdapter({
+    fs: failingFs,
+    bundleDir: "/spaces/aaaa/data/board.board",
+    channel: "board:test",
+    selfUserHex: "aa".repeat(32),
+    canWrite: true,
+  });
+  const off = adapter.subscribeError?.((err) => errors.push(err));
+
+  await assert.rejects(
+    () =>
+      adapter.applyDelta({
+        kind: "upsert",
+        object: {
+          kind: "stroke",
+          id: "s1",
+          brush: "pen",
+          color: "#000",
+          size: 4,
+          opacity: 1,
+          points: [[0, 0, 0.5]],
+        },
+        zIndex: 1,
+        hlc: 100,
+      }),
+    /quota exceeded|unavailable/i,
+  );
+  assert.ok(errors.some((e) => e instanceof Error), "expected adapter to emit persistence error");
+  off?.();
+  adapter.dispose();
+});

@@ -110,6 +110,7 @@ export function BoardSurface(props: BoardSurfaceProps) {
     Record<string, { stroke: BoardStrokeObject; ts: number }>
   >({});
   const [spacePressed, setSpacePressed] = createSignal(false);
+  const [syncError, setSyncError] = createSignal<string | null>(null);
 
   let stageEl: HTMLDivElement | undefined;
   let canvasEl: HTMLCanvasElement | undefined;
@@ -180,7 +181,15 @@ export function BoardSurface(props: BoardSurfaceProps) {
 
   function commitDelta(delta: BoardCrdtDelta) {
     if (!canWrite()) return;
-    props.adapter.applyDelta(delta).catch(() => {});
+    props.adapter
+      .applyDelta(delta)
+      .then(() => {
+        if (syncError()) setSyncError(null);
+      })
+      .catch((err) => {
+        const detail = err instanceof Error && err.message ? err.message : "";
+        setSyncError(detail || labels().saveError || DEFAULT_BOARD_LABELS.saveError || "Save failed");
+      });
   }
 
   function pushUndo(entry: UndoEntry) {
@@ -793,6 +802,16 @@ export function BoardSurface(props: BoardSurfaceProps) {
       }
     });
 
+    const offError = props.adapter.subscribeError?.((err) => {
+      if (!err) {
+        setSyncError(null);
+      } else {
+        setSyncError(
+          err.message || labels().saveError || DEFAULT_BOARD_LABELS.saveError || "Save failed",
+        );
+      }
+    });
+
     if (stageEl && typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => scheduleRender());
       ro.observe(stageEl);
@@ -867,6 +886,7 @@ export function BoardSurface(props: BoardSurfaceProps) {
       document.removeEventListener("keyup", onKeyUp);
       offState();
       offPresence();
+      offError?.();
     });
   });
 
@@ -915,6 +935,18 @@ export function BoardSurface(props: BoardSurfaceProps) {
             </Show>
             <Show when={!canWrite()}>
               <span class="ns-board-topbar-pill warn">{labels().readOnly}</span>
+            </Show>
+            <Show when={syncError()}>
+              {(msg) => (
+                <span
+                  role="alert"
+                  data-testid="board-sync-error"
+                  class="ns-board-topbar-pill warn"
+                  title={msg()}
+                >
+                  {labels().saveError ?? DEFAULT_BOARD_LABELS.saveError}
+                </span>
+              )}
             </Show>
           </div>
 
