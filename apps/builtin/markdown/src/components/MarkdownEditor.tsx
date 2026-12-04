@@ -54,6 +54,7 @@ import {
   computeSearchStats,
   createSyntaxHighlightExtension,
   getMarkdownCodeLanguages,
+  type CollabEditorBinding,
   type FindQueryState,
   type SearchStats,
 } from "@spacekernel/editor-core";
@@ -81,6 +82,10 @@ export interface MarkdownEditorController {
   loadDocument: (
     text: string,
     opts?: { preserveScroll?: boolean; resetHistory?: boolean },
+  ) => void;
+  attachCollab: (
+    binding: CollabEditorBinding | null,
+    opts?: { preserveScroll?: boolean },
   ) => void;
   getText: () => string;
   getDocLength: () => number;
@@ -217,25 +222,30 @@ function createMarkdownSurfaceTheme(
   });
 }
 
-function extractMetrics(state: EditorState): MarkdownMetricsSnapshot {
+function extractMetrics(
+  state: EditorState,
+  collab: CollabEditorBinding | null,
+): MarkdownMetricsSnapshot {
   const main = state.selection.main;
   const lineInfo = state.doc.lineAt(main.head);
   return {
     line: lineInfo.number,
     col: main.head - lineInfo.from + 1,
     lineCount: state.doc.lines,
-    canUndo: undoDepth(state) > 0,
-    canRedo: redoDepth(state) > 0,
+    canUndo: collab ? collab.undoManager.undoStack.length > 0 : undoDepth(state) > 0,
+    canRedo: collab ? collab.undoManager.redoStack.length > 0 : redoDepth(state) > 0,
   };
 }
 
 export function MarkdownEditor(props: MarkdownEditorProps) {
   let hostEl: HTMLDivElement | undefined;
   let view: EditorView | null = null;
+  let activeCollab: CollabEditorBinding | null = null;
   let suppressChangeEvent = false;
   let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
   const [zoomHudSize, setZoomHudSize] = createSignal<number | null>(null);
 
+  const collabComp = new Compartment();
   const surfaceThemeComp = new Compartment();
   const syntaxThemeComp = new Compartment();
   const modeDecorComp = new Compartment();
@@ -382,16 +392,19 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       codeLanguages: getMarkdownCodeLanguages(),
     });
 
+    const historyOrCollabExt: Extension = activeCollab
+      ? activeCollab.extension
+      : [history(), keymap.of(historyKeymap)];
+
     const extensions: Extension[] = [
       shortcutKeymap,
       keymap.of([
         ...closeBracketsKeymap,
         ...defaultKeymap,
-        ...historyKeymap,
         ...foldKeymap,
         indentWithTab,
       ]),
-      history(),
+      collabComp.of(historyOrCollabExt),
       drawSelection(),
       dropCursor(),
       indentOnInput(),
@@ -423,7 +436,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
           props.onDocChange(update.state.doc.length);
         }
         if (update.docChanged || update.selectionSet) {
-          props.onMetricsChange(extractMetrics(update.state));
+          props.onMetricsChange(extractMetrics(update.state, activeCollab));
         }
       }),
     ];
@@ -438,7 +451,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
       parent: hostEl,
     });
     view = editorView;
-    props.onMetricsChange(extractMetrics(editorView.state));
+    props.onMetricsChange(extractMetrics(editorView.state, activeCollab));
 
     const controller: MarkdownEditorController = {
       loadDocument(text, opts) {
@@ -453,6 +466,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
         suppressChangeEvent = true;
         try {
           if (resetHistory) {
+            activeCollab = null;
             view.setState(buildState(text));
           } else {
             view.dispatch({
@@ -467,7 +481,34 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
               if (view) view.scrollDOM.scrollTop = prevScrollTop;
             });
           }
-          props.onMetricsChange(extractMetrics(view.state));
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
+        } finally {
+          suppressChangeEvent = false;
+        }
+      },
+
+      attachCollab(binding, opts) {
+        if (!view) return;
+        const preserveScroll = opts?.preserveScroll ?? false;
+        const prevScrollTop = preserveScroll ? view.scrollDOM.scrollTop : 0;
+        const prevLineNum = preserveScroll
+          ? view.state.doc.lineAt(view.state.selection.main.head).number
+          : 1;
+        const nextDoc = binding ? binding.ytext.toString() : view.state.doc.toString();
+
+        activeCollab = binding;
+        suppressChangeEvent = true;
+        try {
+          view.setState(buildState(nextDoc));
+          if (preserveScroll) {
+            const clamped = Math.min(prevLineNum, view.state.doc.lines);
+            const pos = view.state.doc.line(clamped).from;
+            view.dispatch({ selection: EditorSelection.cursor(pos) });
+            requestAnimationFrame(() => {
+              if (view) view.scrollDOM.scrollTop = prevScrollTop;
+            });
+          }
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
         } finally {
           suppressChangeEvent = false;
         }
@@ -496,13 +537,23 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
 
       undo() {
         if (!view || !isEditableNow()) return;
-        undo(view);
+        if (activeCollab) {
+          activeCollab.undoManager.undo();
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
+        } else {
+          undo(view);
+        }
         view.focus();
       },
 
       redo() {
         if (!view || !isEditableNow()) return;
-        redo(view);
+        if (activeCollab) {
+          activeCollab.undoManager.redo();
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
+        } else {
+          redo(view);
+        }
         view.focus();
       },
 

@@ -1,9 +1,6 @@
 import type { CallOptions, FileVersion, FsFileTip, FsStat } from "@spacekernel/sdk";
-import {
-  findCommonAncestorVersionHex,
-  mergeThreeWay,
-  type ThreeWayMergeResult,
-} from "./diff.ts";
+import { mergeTextCrdt } from "./collab.ts";
+import { findCommonAncestorVersionHex } from "./diff.ts";
 
 export interface EditorMergeFsAdapter {
   readText(path: string, opts?: CallOptions): Promise<string>;
@@ -27,32 +24,85 @@ export interface EditorMergeFsAdapter {
   };
 }
 
-export interface EditorMergeSession {
-  mode: "local-vs-remote" | "multi-tip";
+export interface AutoMergeCommitResult {
+  mergedText: string;
+  versionHex: string | null;
   baseVersionHex: string | null;
-  remoteVersionHex: string | null;
   parentVersionHexes: string[];
-  oursLabel?: string;
-  theirsLabel?: string;
-  mergeResult: ThreeWayMergeResult;
+  collapsedTipCount: number;
 }
 
 /**
- * Prepares a 3-way merge session when local unsaved edits conflict with a newer
- * remote file state (either via CAS Conflict on save or live remote sync).
+ * Automatically converges a file's concurrent offline DAG tips (>= 2) against their exact
+ * DAG common ancestor using deterministic character/token-level CRDT merge, and commits the
+ * merged snapshot via `versions.merge` while preserving every original tip in version history.
  */
-export async function prepareLocalConflictMerge(
+export async function autoMergeMultiTipCrdt(
+  fs: EditorMergeFsAdapter,
+  path: string,
+  encodeBytes?: (text: string) => Uint8Array | string,
+  opts?: CallOptions,
+): Promise<AutoMergeCommitResult | null> {
+  const tips = await fs.versions.tips(path, opts);
+  if (tips.length < 2) return null;
+
+  const sortedTips = [...tips].sort((a, b) => a.versionHex.localeCompare(b.versionHex));
+  const history = await fs.versions.list(path, opts).catch(() => [] as FileVersion[]);
+
+  let accText = await fs.versions.readText(path, sortedTips[0]!.versionHex, opts);
+  let accDagHex = sortedTips[0]!.versionHex;
+  let accKey = sortedTips[0]!.versionHex;
+  let primaryLcaHex: string | null = null;
+
+  for (let i = 1; i < sortedTips.length; i++) {
+    const nextTip = sortedTips[i]!;
+    const lcaHex = findCommonAncestorVersionHex(history, accDagHex, nextTip.versionHex);
+    if (i === 1) primaryLcaHex = lcaHex;
+    const [nextText, lcaText] = await Promise.all([
+      fs.versions.readText(path, nextTip.versionHex, opts),
+      lcaHex ? fs.versions.readText(path, lcaHex, opts).catch(() => "") : Promise.resolve(""),
+    ]);
+    accText = mergeTextCrdt(lcaText, accText, nextText, {
+      oursKey: accKey,
+      theirsKey: nextTip.versionHex,
+    });
+    if (lcaHex) accDagHex = lcaHex;
+    accKey = `${accKey}+${nextTip.versionHex}`;
+  }
+
+  const parentVersionHexes = Array.from(new Set(sortedTips.map((t) => t.versionHex)));
+  const payload = encodeBytes ? encodeBytes(accText) : accText;
+  const versionHex = await fs.versions.merge(path, parentVersionHexes, payload, opts);
+
+  return {
+    mergedText: accText,
+    versionHex,
+    baseVersionHex: primaryLcaHex,
+    parentVersionHexes,
+    collapsedTipCount: parentVersionHexes.length,
+  };
+}
+
+/**
+ * Automatically converges local unsaved editor edits with a newer remote file state (after a
+ * CAS Conflict on save) using deterministic character/token-level CRDT merge, then commits
+ * atomically via `versions.merge` (when remote also has >= 2 tips) or `versions.writeCas`.
+ */
+export async function autoMergeLocalConflictCrdt(
   fs: EditorMergeFsAdapter,
   path: string,
   input: {
     baseText: string;
     baseVersionHex: string | null;
     oursText: string;
+    encodeBytes?: (text: string) => Uint8Array | string;
   },
   opts?: CallOptions,
-): Promise<EditorMergeSession> {
+): Promise<AutoMergeCommitResult> {
   const tips = await fs.versions.tips(path, opts).catch(() => [] as FsFileTip[]);
-  let remoteVersionHex: string | null = tips[0]?.versionHex ?? null;
+  const sortedTips = [...tips].sort((a, b) => a.versionHex.localeCompare(b.versionHex));
+
+  let remoteVersionHex: string | null = sortedTips[0]?.versionHex ?? null;
   if (!remoteVersionHex && fs.stat) {
     const st = await fs.stat(path, opts).catch(() => null);
     if (st?.kind === "File" && st.versionHex) {
@@ -63,21 +113,27 @@ export async function prepareLocalConflictMerge(
   let theirsText: string;
   let parentVersionHexes: string[];
 
-  if (tips.length >= 2) {
-    // Collapse existing concurrent tips first against their common ancestor so local edits
-    // merge cleanly on top of the combined remote state when possible.
+  if (sortedTips.length >= 2) {
     const history = await fs.versions.list(path, opts).catch(() => [] as FileVersion[]);
-    const tip0 = tips[0]!;
-    const tip1 = tips[1]!;
-    const lcaHex = findCommonAncestorVersionHex(history, tip0.versionHex, tip1.versionHex);
-    const [t0Text, t1Text, lcaText] = await Promise.all([
-      fs.versions.readText(path, tip0.versionHex, opts),
-      fs.versions.readText(path, tip1.versionHex, opts),
-      lcaHex ? fs.versions.readText(path, lcaHex, opts).catch(() => "") : Promise.resolve(""),
-    ]);
-    const remoteCombined = mergeThreeWay(lcaText, t0Text, t1Text);
-    theirsText = remoteCombined.clean ? remoteCombined.mergedText : t0Text;
-    parentVersionHexes = Array.from(new Set(tips.map((t) => t.versionHex)));
+    let accText = await fs.versions.readText(path, sortedTips[0]!.versionHex, opts);
+    let accDagHex = sortedTips[0]!.versionHex;
+    let accKey = sortedTips[0]!.versionHex;
+    for (let i = 1; i < sortedTips.length; i++) {
+      const nextTip = sortedTips[i]!;
+      const lcaHex = findCommonAncestorVersionHex(history, accDagHex, nextTip.versionHex);
+      const [nextText, lcaText] = await Promise.all([
+        fs.versions.readText(path, nextTip.versionHex, opts),
+        lcaHex ? fs.versions.readText(path, lcaHex, opts).catch(() => "") : Promise.resolve(""),
+      ]);
+      accText = mergeTextCrdt(lcaText, accText, nextText, {
+        oursKey: accKey,
+        theirsKey: nextTip.versionHex,
+      });
+      if (lcaHex) accDagHex = lcaHex;
+      accKey = `${accKey}+${nextTip.versionHex}`;
+    }
+    theirsText = accText;
+    parentVersionHexes = Array.from(new Set(sortedTips.map((t) => t.versionHex)));
   } else {
     theirsText = remoteVersionHex
       ? await fs.versions.readText(path, remoteVersionHex, opts)
@@ -85,74 +141,18 @@ export async function prepareLocalConflictMerge(
     parentVersionHexes = remoteVersionHex ? [remoteVersionHex] : [];
   }
 
-  const mergeResult = mergeThreeWay(input.baseText, input.oursText, theirsText);
+  const mergedText = mergeTextCrdt(input.baseText, input.oursText, theirsText);
+  const payload = input.encodeBytes ? input.encodeBytes(mergedText) : mergedText;
+  const versionHex =
+    parentVersionHexes.length >= 2
+      ? await fs.versions.merge(path, parentVersionHexes, payload, opts)
+      : await fs.versions.writeCas(path, payload, remoteVersionHex, opts);
+
   return {
-    mode: "local-vs-remote",
+    mergedText,
+    versionHex,
     baseVersionHex: input.baseVersionHex,
-    remoteVersionHex,
     parentVersionHexes,
-    mergeResult,
+    collapsedTipCount: parentVersionHexes.length,
   };
-}
-
-/**
- * Prepares a 3-way merge session for a file that already has >= 2 concurrent
- * DAG tips (for example after offline edits on multiple devices synced).
- */
-export async function prepareMultiTipMerge(
-  fs: EditorMergeFsAdapter,
-  path: string,
-  opts?: CallOptions,
-): Promise<EditorMergeSession | null> {
-  const tips = await fs.versions.tips(path, opts);
-  if (tips.length < 2) return null;
-
-  const history = await fs.versions.list(path, opts).catch(() => [] as FileVersion[]);
-  const leftTip = tips[0]!;
-  const rightTip = tips[1]!;
-  const lcaHex = findCommonAncestorVersionHex(
-    history,
-    leftTip.versionHex,
-    rightTip.versionHex,
-  );
-
-  const [leftText, rightText, baseText] = await Promise.all([
-    fs.versions.readText(path, leftTip.versionHex, opts),
-    fs.versions.readText(path, rightTip.versionHex, opts),
-    lcaHex ? fs.versions.readText(path, lcaHex, opts).catch(() => "") : Promise.resolve(""),
-  ]);
-
-  const leftShort = `#${leftTip.versionHex.slice(0, 8)}`;
-  const rightShort = `#${rightTip.versionHex.slice(0, 8)}`;
-  const mergeResult = mergeThreeWay(baseText, leftText, rightText, {
-    labels: { ours: leftShort, theirs: rightShort },
-  });
-
-  return {
-    mode: "multi-tip",
-    baseVersionHex: lcaHex,
-    remoteVersionHex: leftTip.versionHex,
-    parentVersionHexes: Array.from(new Set(tips.map((t) => t.versionHex))),
-    oursLabel: leftShort,
-    theirsLabel: rightShort,
-    mergeResult,
-  };
-}
-
-/**
- * Persists a resolved merge session atomically back to the Space filesystem.
- * Uses `versions.merge` when collapsing multiple DAG tips and `versions.writeCas`
- * when advancing a single remote tip.
- */
-export async function commitEditorMergeSession(
-  fs: EditorMergeFsAdapter,
-  path: string,
-  session: EditorMergeSession,
-  mergedContent: Uint8Array | string,
-  opts?: CallOptions,
-): Promise<string | null> {
-  if (session.parentVersionHexes.length >= 2) {
-    return fs.versions.merge(path, session.parentVersionHexes, mergedContent, opts);
-  }
-  return fs.versions.writeCas(path, mergedContent, session.remoteVersionHex, opts);
 }

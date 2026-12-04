@@ -1,6 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
-  ConflictMergeView,
+  CollabPresenceAvatars,
   EMPTY_SEARCH_STATS,
   FileTooLargeError,
   FindReplaceBar,
@@ -8,17 +8,19 @@ import {
   HistoryList,
   LARGE_FILE_THRESHOLD_BYTES,
   MAX_EDITABLE_BYTES,
-  commitEditorMergeSession,
+  autoMergeLocalConflictCrdt,
+  autoMergeMultiTipCrdt,
+  createEditorCollabSession,
   decodeDocumentBytes,
   detectLanguageId,
   encodeDocumentText,
   formatByteSize,
-  prepareLocalConflictMerge,
-  prepareMultiTipMerge,
   readFileBytesStreamed,
+  type CollabEditorBinding,
+  type CollabPeer,
   type DocumentLoadState,
   type EditorBanner,
-  type EditorMergeSession,
+  type EditorCollabSession,
   type EditorOverlay,
   type EolStyle,
   type FindQueryState,
@@ -26,11 +28,13 @@ import {
   type SearchStats,
 } from "@spacekernel/editor-core";
 import {
+  SRV_PUBSUB,
   isSpaceKernelError,
   localizeError,
   spacekernel,
   type FileVersion,
   type OpenTarget,
+  type PubsubServiceConnection,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import {
@@ -88,9 +92,7 @@ export function App() {
   const [pendingOpenTarget, setPendingOpenTarget] = createSignal<OpenTarget | null>(null);
   const [saving, setSaving] = createSignal(false);
   const [versions, setVersions] = createSignal<FileVersion[]>([]);
-  const [mergeSession, setMergeSession] = createSignal<EditorMergeSession | null>(null);
-  const [mergeSaving, setMergeSaving] = createSignal(false);
-  const [mergeError, setMergeError] = createSignal<string | null>(null);
+  const [collabPeers, setCollabPeers] = createSignal<CollabPeer[]>([]);
 
   const [prefs, setPrefs] = createSignal<TextEditorPrefs>(
     defaultTextEditorPrefs(),
@@ -126,6 +128,9 @@ export function App() {
   const prefsSaver = createTextEditorPrefsSaver();
   let controller: EditorController | null = null;
   let pendingInitialDoc: string | null = null;
+  let pendingInitialCollab: CollabEditorBinding | null = null;
+  let pubsubConn: PubsubServiceConnection | null = null;
+  let collabSession: EditorCollabSession | null = null;
   let openSeq = 0;
   let loadAbort: AbortController | null = null;
   let syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -155,11 +160,71 @@ export function App() {
     () => byteLength() > LARGE_FILE_THRESHOLD_BYTES,
   );
 
+  function disposeCollabSession() {
+    if (collabSession) {
+      collabSession.dispose();
+      collabSession = null;
+    }
+    pendingInitialCollab = null;
+    setCollabPeers([]);
+  }
+
+  function startCollabSession(
+    filePath: string,
+    versionHex: string | null,
+    initialText: string,
+    preserveScroll: boolean,
+  ) {
+    disposeCollabSession();
+    const selfHex = (env().userHex || "").trim();
+    const session = createEditorCollabSession({
+      path: filePath,
+      baseVersionHex: versionHex,
+      baseText: initialText,
+      writable: canWrite(),
+      identity: {
+        userHex: selfHex,
+      },
+      pubsub: pubsubConn,
+      onPeersChange: (peers) => setCollabPeers(peers),
+      onRemoteCommitted: (newVer) => {
+        if (collabSession !== session || target()?.path !== filePath) return;
+        setLoadedVersionHex(newVer);
+        void spacekernel.fs.versions
+          .readText(filePath, newVer)
+          .then((committedText) => {
+            if (collabSession !== session || target()?.path !== filePath) return;
+            setSavedText(committedText);
+            recomputeDirty();
+            if (activeTab() === "history") {
+              void loadHistory().catch(() => {});
+            }
+          })
+          .catch(() => {});
+      },
+      onEpochAdopted: (nextBinding) => {
+        if (collabSession !== session) return;
+        const adoptedText = nextBinding.ytext.toString();
+        if (controller) {
+          controller.attachCollab(nextBinding, { preserveScroll: true });
+        } else {
+          pendingInitialCollab = nextBinding;
+        }
+        recomputeDirty(adoptedText.length);
+      },
+    });
+    collabSession = session;
+    const binding = session.getBinding();
+    if (controller) {
+      controller.attachCollab(binding, { preserveScroll });
+    } else {
+      pendingInitialCollab = binding;
+      pendingInitialDoc = null;
+    }
+  }
+
   const isEditorVisible = createMemo(
-    () =>
-      activeTab() === "content" &&
-      docState().kind === "ready" &&
-      mergeSession() === null,
+    () => activeTab() === "content" && docState().kind === "ready",
   );
 
   const canSave = createMemo(() => {
@@ -168,8 +233,7 @@ export function App() {
       !canWrite() ||
       activeTab() !== "content" ||
       docState().kind !== "ready" ||
-      saving() ||
-      mergeSession() !== null
+      saving()
     ) {
       return false;
     }
@@ -327,12 +391,11 @@ export function App() {
 
       const decoded = decodeDocumentBytes(bytes);
       setBanner(null);
-      setMergeSession(null);
-      setMergeError(null);
       setLoadedVersionHex(versionHex);
       setByteLength(decoded.byteLength);
 
       if (decoded.kind === "binary") {
+        disposeCollabSession();
         setDocState({ kind: "binary", byteLength: decoded.byteLength });
         setSavedText("");
         setSavedEol("LF");
@@ -340,35 +403,67 @@ export function App() {
         setHasBom(false);
         setIsDirty(false);
       } else {
-        setSavedText(decoded.text);
+        let effectiveText = decoded.text;
+        let effectiveVersionHex = versionHex;
+        let effectiveByteLen = decoded.byteLength;
+        let bannerAfter: EditorBanner | null = null;
+
+        const tips = await spacekernel.fs.versions
+          .tips(nextTarget.path, { signal: abortController.signal })
+          .catch(() => []);
+        if (seq !== openSeq) return;
+        if (tips.length >= 2) {
+          if (canWrite()) {
+            try {
+              const autoMerged = await autoMergeMultiTipCrdt(
+                spacekernel.fs,
+                nextTarget.path,
+                (text) => encodeDocumentText(text, decoded.eol, decoded.hasBom),
+                { signal: abortController.signal },
+              );
+              if (seq !== openSeq) return;
+              if (autoMerged) {
+                effectiveText = autoMerged.mergedText;
+                effectiveByteLen = encodeDocumentText(
+                  effectiveText,
+                  decoded.eol,
+                  decoded.hasBom,
+                ).byteLength;
+                effectiveVersionHex =
+                  autoMerged.versionHex ??
+                  (await spacekernel.fs
+                    .stat(nextTarget.path, { signal: abortController.signal })
+                    .then((s) => (s.kind === "File" ? (s.versionHex ?? null) : null))
+                    .catch(() => versionHex));
+                bannerAfter = { kind: "auto-merged" };
+              }
+            } catch {
+              bannerAfter = { kind: "multi-tip-conflict", tipCount: tips.length };
+            }
+          } else {
+            bannerAfter = { kind: "multi-tip-conflict", tipCount: tips.length };
+          }
+        }
+
+        setLoadedVersionHex(effectiveVersionHex);
+        setByteLength(effectiveByteLen);
+        setSavedText(effectiveText);
         setSavedEol(decoded.eol);
         setCurrentEol(decoded.eol);
         setHasBom(decoded.hasBom);
         setIsDirty(false);
         setDocState({ kind: "ready" });
-        if (controller) {
-          controller.loadDocument(decoded.text, {
-            resetHistory: true,
-            preserveScroll: !!opts?.preserveScroll && !isNewTarget,
-          });
-        } else {
-          pendingInitialDoc = decoded.text;
-        }
+        setBanner(bannerAfter);
+        startCollabSession(
+          nextTarget.path,
+          effectiveVersionHex,
+          effectiveText,
+          !!opts?.preserveScroll && !isNewTarget,
+        );
       }
 
       if (activeTab() === "history") {
         await loadHistory().catch(() => {});
-      }
-      if (decoded.kind !== "binary") {
-        void spacekernel.fs.versions
-          .tips(nextTarget.path)
-          .then((tips) => {
-            if (seq !== openSeq) return;
-            if (tips.length >= 2 && banner() === null) {
-              setBanner({ kind: "multi-tip-conflict", tipCount: tips.length });
-            }
-          })
-          .catch(() => {});
       }
     } catch (err) {
       if (seq !== openSeq || abortController.signal.aborted) return;
@@ -439,7 +534,9 @@ export function App() {
       setByteLength(bytes.byteLength);
       setIsDirty(false);
       const st = await spacekernel.fs.stat(createdTarget.path).catch(() => null);
-      setLoadedVersionHex(st?.kind === "File" ? (st.versionHex ?? null) : null);
+      const nextVer = st?.kind === "File" ? (st.versionHex ?? null) : null;
+      setLoadedVersionHex(nextVer);
+      startCollabSession(createdTarget.path, nextVer, text, true);
       setBanner(null);
     } catch (err) {
       if (!isSpaceKernelError(err, "Cancelled")) {
@@ -466,66 +563,53 @@ export function App() {
     setByteLength(byteLen);
     setIsDirty(false);
     setDocState({ kind: "ready" });
-    if (controller) {
+    if (collabSession && collabSession.path === curPath) {
+      collabSession.replaceText(text, "external");
+    } else if (controller) {
       controller.loadDocument(text, { preserveScroll: true });
     } else {
       pendingInitialDoc = text;
     }
-    if (nextVer) {
-      setLoadedVersionHex(nextVer);
-    } else {
+    let resolvedVer = nextVer;
+    if (!resolvedVer) {
       const st = await spacekernel.fs.stat(curPath).catch(() => null);
       if (st?.kind === "File" && st.versionHex) {
-        setLoadedVersionHex(st.versionHex);
+        resolvedVer = st.versionHex;
       }
     }
-    setMergeSession(null);
-    setMergeError(null);
+    if (resolvedVer) {
+      setLoadedVersionHex(resolvedVer);
+    }
+    if (collabSession && collabSession.path === curPath) {
+      collabSession.notifyCommitted(resolvedVer, text);
+    }
     setBanner(bannerAfter);
     if (activeTab() === "history") {
       await loadHistory().catch(() => {});
     }
   }
 
-  async function openLocalConflictMerge(oursTextOverride?: string) {
+  async function autoMergeOnSaveConflict(oursTextOverride?: string) {
     const curTarget = target();
     if (!curTarget || !curTarget.path || !canWrite()) return;
     const oursText = oursTextOverride ?? currentEditorText();
     const nextEol = currentEol();
     try {
-      const session = await prepareLocalConflictMerge(
-        spacekernel.fs,
+      const result = await autoMergeLocalConflictCrdt(spacekernel.fs, curTarget.path, {
+        baseText: savedText(),
+        baseVersionHex: loadedVersionHex(),
+        oursText,
+        encodeBytes: (t) => encodeDocumentText(t, nextEol, hasBom()),
+      });
+      const mergedBytes = encodeDocumentText(result.mergedText, nextEol, hasBom());
+      await finalizeCommittedText(
         curTarget.path,
-        {
-          baseText: savedText(),
-          baseVersionHex: loadedVersionHex(),
-          oursText,
-        },
+        result.mergedText,
+        nextEol,
+        mergedBytes.byteLength,
+        result.versionHex,
+        { kind: "auto-merged" },
       );
-      if (session.mergeResult.clean) {
-        const mergedText = session.mergeResult.mergedText;
-        const mergedBytes = encodeDocumentText(mergedText, nextEol, hasBom());
-        const nextVer = await commitEditorMergeSession(
-          spacekernel.fs,
-          curTarget.path,
-          session,
-          mergedBytes,
-        );
-        await finalizeCommittedText(
-          curTarget.path,
-          mergedText,
-          nextEol,
-          mergedBytes.byteLength,
-          nextVer,
-          { kind: "auto-merged" },
-        );
-        return;
-      }
-      setMergeError(null);
-      setMergeSession(session);
-      setActiveTab("content");
-      setOverlay("none");
-      setBanner(null);
     } catch (err) {
       if (isSpaceKernelError(err, "Conflict")) {
         setBanner({ kind: "remote-conflict" });
@@ -535,81 +619,6 @@ export function App() {
           message: localizeError(err, locale(), dict().saveFailed),
         });
       }
-    }
-  }
-
-  async function openMultiTipConflictMerge() {
-    const curTarget = target();
-    if (!curTarget || !curTarget.path || !canWrite()) return;
-    const nextEol = currentEol();
-    setSaving(true);
-    try {
-      const session = await prepareMultiTipMerge(spacekernel.fs, curTarget.path);
-      if (!session) {
-        setBanner(null);
-        return;
-      }
-      if (session.mergeResult.clean) {
-        const mergedText = session.mergeResult.mergedText;
-        const mergedBytes = encodeDocumentText(mergedText, nextEol, hasBom());
-        const nextVer = await commitEditorMergeSession(
-          spacekernel.fs,
-          curTarget.path,
-          session,
-          mergedBytes,
-        );
-        await finalizeCommittedText(
-          curTarget.path,
-          mergedText,
-          nextEol,
-          mergedBytes.byteLength,
-          nextVer,
-          { kind: "auto-merged" },
-        );
-        return;
-      }
-      setMergeError(null);
-      setMergeSession(session);
-      setActiveTab("content");
-      setOverlay("none");
-      setBanner(null);
-    } catch (err) {
-      setBanner({
-        kind: "save-error",
-        message: localizeError(err, locale(), dict().saveFailed),
-      });
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function applyResolvedMerge(mergedText: string) {
-    const curTarget = target();
-    const session = mergeSession();
-    if (!curTarget || !curTarget.path || !session || !canWrite()) return;
-    setMergeSaving(true);
-    setMergeError(null);
-    try {
-      const nextEol = currentEol();
-      const mergedBytes = encodeDocumentText(mergedText, nextEol, hasBom());
-      const nextVer = await commitEditorMergeSession(
-        spacekernel.fs,
-        curTarget.path,
-        session,
-        mergedBytes,
-      );
-      await finalizeCommittedText(
-        curTarget.path,
-        mergedText,
-        nextEol,
-        mergedBytes.byteLength,
-        nextVer,
-        null,
-      );
-    } catch (err) {
-      setMergeError(localizeError(err, locale(), dict().saveFailed));
-    } finally {
-      setMergeSaving(false);
     }
   }
 
@@ -637,13 +646,18 @@ export function App() {
       setSavedEol(nextEol);
       setByteLength(nextBytes.byteLength);
       setIsDirty(false);
-      if (nextVer) {
-        setLoadedVersionHex(nextVer);
-      } else {
+      let resolvedVer = nextVer;
+      if (!resolvedVer) {
         const st = await spacekernel.fs.stat(curTarget.path).catch(() => null);
         if (st?.kind === "File" && st.versionHex) {
-          setLoadedVersionHex(st.versionHex);
+          resolvedVer = st.versionHex;
         }
+      }
+      if (resolvedVer) {
+        setLoadedVersionHex(resolvedVer);
+      }
+      if (collabSession && collabSession.path === curTarget.path) {
+        collabSession.notifyCommitted(resolvedVer, nextText);
       }
       setBanner(null);
       if (activeTab() === "history") {
@@ -651,7 +665,7 @@ export function App() {
       }
     } catch (err) {
       if (isSpaceKernelError(err, "Conflict")) {
-        await openLocalConflictMerge(nextText);
+        await autoMergeOnSaveConflict(nextText);
       } else {
         setBanner({
           kind: "save-error",
@@ -690,18 +704,25 @@ export function App() {
       setByteLength(nextBytes.byteLength);
       setIsDirty(false);
       setDocState({ kind: "ready" });
-      if (controller) {
+      if (collabSession && collabSession.path === curTarget.path) {
+        collabSession.replaceText(restoredText, "local");
+      } else if (controller) {
         controller.loadDocument(restoredText, { resetHistory: true });
       } else {
         pendingInitialDoc = restoredText;
       }
-      if (nextVer) {
-        setLoadedVersionHex(nextVer);
-      } else {
+      let resolvedVer = nextVer;
+      if (!resolvedVer) {
         const st = await spacekernel.fs.stat(curTarget.path).catch(() => null);
         if (st?.kind === "File" && st.versionHex) {
-          setLoadedVersionHex(st.versionHex);
+          resolvedVer = st.versionHex;
         }
+      }
+      if (resolvedVer) {
+        setLoadedVersionHex(resolvedVer);
+      }
+      if (collabSession && collabSession.path === curTarget.path) {
+        collabSession.notifyCommitted(resolvedVer, restoredText);
       }
       setBanner(null);
       await loadHistory().catch(() => {});
@@ -726,6 +747,36 @@ export function App() {
     try {
       const st = await spacekernel.fs.stat(cur.path);
       if (st.kind === "File" && st.versionHex && st.versionHex !== loadedVersionHex()) {
+        if (collabSession && collabSession.path === cur.path && docState().kind === "ready") {
+          const bytes = await readFileBytesStreamed(
+            spacekernel,
+            cur.path,
+            new AbortController().signal,
+          );
+          const decoded = decodeDocumentBytes(bytes);
+          if (decoded.kind !== "binary") {
+            const prevSaved = savedText();
+            const reconciled = collabSession.reconcileExternalText(
+              st.versionHex,
+              decoded.text,
+              prevSaved,
+            );
+            setLoadedVersionHex(st.versionHex);
+            setSavedText(decoded.text);
+            setSavedEol(decoded.eol);
+            setByteLength(
+              encodeDocumentText(reconciled.mergedText, currentEol(), hasBom()).byteLength,
+            );
+            recomputeDirty(reconciled.mergedText.length);
+            if (reconciled.hadLocalChanges && reconciled.changed) {
+              setBanner({ kind: "auto-merged" });
+            }
+            if (activeTab() === "history") {
+              await loadHistory().catch(() => {});
+            }
+            return;
+          }
+        }
         if (isDirty()) {
           setBanner({ kind: "remote-updated" });
         } else {
@@ -805,6 +856,9 @@ export function App() {
     onCleanup(() => {
       clearSyncRetryTimer();
       abortPendingLoad();
+      disposeCollabSession();
+      pubsubConn?.close().catch(() => {});
+      pubsubConn = null;
       prefsSaver.dispose();
       document.removeEventListener("keydown", onKeyDown);
       offTarget();
@@ -812,6 +866,9 @@ export function App() {
 
     void spacekernel.ready().then(async (readyMeta) => {
       setSdkReady(true);
+      pubsubConn = await spacekernel
+        .connect(SRV_PUBSUB, "1")
+        .catch(() => null);
       const prefsPromise = loadTextEditorPrefs()
         .then((loadedPrefs) => {
           setPrefs(loadedPrefs);
@@ -855,8 +912,18 @@ export function App() {
       .catch(() => {});
   });
 
+  createEffect(() => {
+    const writable = canWrite();
+    collabSession?.setWritable(writable);
+  });
+
+  createEffect(() => {
+    const userHex = (env().userHex || "").trim();
+    collabSession?.setLocalIdentity({ userHex });
+  });
+
   const showStatusCard = () => {
-    if (activeTab() !== "content" || mergeSession() !== null) return false;
+    if (activeTab() !== "content") return false;
     const k = docState().kind;
     return k === "loading" || k === "syncing" || k === "error" || k === "too-large";
   };
@@ -997,6 +1064,12 @@ export function App() {
             />
           </Show>
 
+          <CollabPresenceAvatars
+            peers={collabPeers()}
+            label={dict().collaboratorsOnline}
+            class="inline-flex max-[560px]:hidden"
+          />
+
           <NsButton
             id="saveBtn"
             size="sm"
@@ -1005,7 +1078,7 @@ export function App() {
             }
             class={
               canWrite()
-                ? "max-[560px]:!min-h-[30px] max-[560px]:!px-3 max-[560px]:!text-[0.75rem]"
+                ? "shrink-0 max-[560px]:!min-h-[30px] max-[560px]:!px-2.5 max-[560px]:!text-[0.75rem]"
                 : "!hidden"
             }
             disabled={!canSave()}
@@ -1036,41 +1109,31 @@ export function App() {
         <div class="inline-flex shrink-0 items-center gap-1">
           <Show
             when={
-              canWrite() &&
-              (banner()?.kind === "remote-conflict" ||
-                banner()?.kind === "remote-updated")
+              target() !== null &&
+              (banner()?.kind === "auto-merged" ||
+                banner()?.kind === "multi-tip-conflict")
             }
           >
             <NsButton
               variant="tonal"
               size="sm"
-              data-testid="banner-merge-btn"
+              data-testid="banner-history-btn"
               class="min-h-7"
-              disabled={saving()}
               onClick={() => {
-                void openLocalConflictMerge();
+                setBanner(null);
+                setActiveTab("history");
+                void loadHistory();
               }}
             >
-              {dict().mergeChanges}
+              {dict().viewHistory}
             </NsButton>
           </Show>
           <Show
-            when={canWrite() && banner()?.kind === "multi-tip-conflict"}
+            when={
+              banner()?.kind === "auto-merged" ||
+              banner()?.kind === "multi-tip-conflict"
+            }
           >
-            <NsButton
-              variant="tonal"
-              size="sm"
-              data-testid="banner-merge-tips-btn"
-              class="min-h-7"
-              disabled={saving()}
-              onClick={() => {
-                void openMultiTipConflictMerge();
-              }}
-            >
-              {dict().mergeVersions}
-            </NsButton>
-          </Show>
-          <Show when={banner()?.kind === "auto-merged"}>
             <NsButton
               variant="text"
               size="sm"
@@ -1193,7 +1256,11 @@ export function App() {
         visible={isEditorVisible()}
         onControllerReady={(ctrl) => {
           controller = ctrl;
-          if (pendingInitialDoc !== null) {
+          if (pendingInitialCollab !== null) {
+            const binding = pendingInitialCollab;
+            pendingInitialCollab = null;
+            ctrl.attachCollab(binding);
+          } else if (pendingInitialDoc !== null) {
             const doc = pendingInitialDoc;
             pendingInitialDoc = null;
             ctrl.loadDocument(doc, { resetHistory: true });
@@ -1290,26 +1357,6 @@ export function App() {
         </div>
       </div>
 
-      <ConflictMergeView
-        visible={activeTab() === "content" && mergeSession() !== null}
-        mergeResult={mergeSession()?.mergeResult ?? null}
-        oursLabel={mergeSession()?.oursLabel}
-        theirsLabel={mergeSession()?.theirsLabel}
-        baseVersionHex={mergeSession()?.baseVersionHex}
-        saving={mergeSaving()}
-        error={mergeError()}
-        dict={dict()}
-        onApplyMerged={applyResolvedMerge}
-        onCancel={() => {
-          const mode = mergeSession()?.mode;
-          setMergeSession(null);
-          setMergeError(null);
-          if (mode === "local-vs-remote") {
-            setBanner({ kind: "remote-conflict" });
-          }
-        }}
-      />
-
       <HistoryList
         versions={versions()}
         myUserHex={env().userHex || ""}
@@ -1337,6 +1384,7 @@ export function App() {
           wordWrap={prefs().wordWrap}
           largeFileMode={isLargeFile()}
           readOnly={!canWrite()}
+          collabPeers={collabPeers()}
           dict={dict()}
           onOpenGoto={() => openGotoBar()}
           onLanguageChange={(lang) => setLanguageId(lang)}

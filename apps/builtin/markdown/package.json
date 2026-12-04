@@ -38,6 +38,14 @@
                 "kernel.portal.pick@1"
               ]
             }
+          },
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pubsub@1"
+              ]
+            }
           }
         ],
         "triggers": [
