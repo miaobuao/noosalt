@@ -9,23 +9,27 @@ use replica_kernel::{
     AccessDomainId, BlobChunkId, CanonicalSet, CipherObjectV1, DeviceEndpointBeaconV1, DeviceId,
     DeviceRef, DeviceStatus, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState,
     EndpointId, HpkePublicKey, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
-    ManifestBranchNodeV1, ManifestBranchRef, ObjectFrontierTipV1, ObjectGenesisV1,
-    ObjectHeadStateV1, ObjectId, PhaseSecret, RecordId, RecordMetaV1, RecordPlaintextV1, RefScope,
-    Role, SignedRecordV1, SubkeyId, UserControlRecordV1, UserId, WireValue, can_user_edit_object,
-    open_manifest_branch,
+    MAX_RECONCILE_OFFER_IDS_PER_STEP, ManifestBranchNodeV1, ManifestBranchRef, ObjectFrontierTipV1,
+    ObjectGenesisV1, ObjectHeadStateV1, ObjectId, PhaseSecret, RECONCILE_ID_LIST_THRESHOLD,
+    RECONCILE_SPLIT_FACTOR, RangeFingerprint, ReconcileAccumulator, ReconcileBound, ReconcileIndex,
+    ReconcileMessageV1, ReconcileRangePayload, ReconcileStore, RecordId, RecordMetaV1,
+    RecordPlaintextV1, RefScope, Role, SignedRecordV1, SubkeyId, UserControlRecordV1, UserId,
+    WireValue, can_user_edit_object, open_manifest_branch,
 };
 
 use crate::hal::{HalError, KeyRange, KvWriteOp, PageCursor, ScanDirection};
 use crate::lifecycle::{CachedObjectHead, LocalNode, MAX_CACHED_TIPS_PER_OBJECT, NodeError};
 use crate::store_schema::{
     NS_BLOB_REFCOUNTS, NS_KEY_SHARDS, NS_OBJECT_TIPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS,
-    NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_SCOPE_ORIGIN_INDEX,
-    NS_TREE_BLOB_OWNERS, StoredRecordRowV1, blob_refcount_key,
-    decode_and_verify_scope_origin_value, decode_key_shard_bundle, encode_key_shard_bundle,
-    key_shard_key, key_shard_prefix, parse_phase_record_key, parse_record_scope_index_key,
-    parse_scope_origin_index_key, phase_record_prefix, record_index_key, record_object_prefix,
-    record_row_key, record_scope_index_key, record_scope_prefix, scope_origin_index_key,
-    tree_blob_owner_key, unseal_pending_manifest_row, verify_object_tip_mac,
+    NS_RECONCILE_INDEX, NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_REJECTED_RECORDS,
+    NS_SCOPE_ORIGIN_INDEX, NS_TREE_BLOB_OWNERS, StoredRecordRowV1, blob_refcount_key,
+    decode_and_verify_scope_origin_value, decode_key_shard_bundle, decode_reconcile_accumulator,
+    encode_key_shard_bundle, key_shard_key, key_shard_prefix, parse_phase_record_key,
+    parse_record_scope_index_key, parse_scope_origin_index_key, phase_record_prefix,
+    reconcile_bucket_prefix, reconcile_domain_total_key, reconcile_object_key,
+    record_index_bucket_prefix, record_index_key, record_object_prefix, record_row_key,
+    record_scope_index_key, record_scope_prefix, scope_origin_index_key, tree_blob_owner_key,
+    unseal_pending_manifest_row, verify_object_tip_mac,
 };
 
 /// Bounded pagination limit (`1..=256`, default `64`) for `LocalNode::read_tips`.
@@ -889,6 +893,155 @@ impl LocalNode {
             }
         }
         Ok((page, has_more))
+    }
+
+    /// Precomputed ordered roster + prefix record counts for O(log N + limit) paginated user-control
+    /// streaming across multi-page `SyncControls` without rebuilding user sets per page.
+    pub fn build_domain_sync_user_controls_index(
+        &self,
+        domain: AccessDomainId,
+        extra_essential_users: &[UserId],
+    ) -> Result<(Vec<UserId>, Vec<usize>), NodeError> {
+        let guard = self.lock_inner()?;
+        let unlocked = guard.unlocked()?;
+        let mut essential_users = BTreeSet::new();
+        essential_users.insert(unlocked.local_device.user_id());
+        for &u in extra_essential_users {
+            essential_users.insert(u);
+        }
+        let mut member_users = BTreeSet::new();
+        if let Some(dom) = guard.domains.get(&domain) {
+            Self::collect_domain_control_chain_users(dom, &mut essential_users);
+            if let Some(pdom) = guard.parent_domain_of(dom) {
+                Self::collect_domain_control_chain_users(pdom, &mut essential_users);
+            }
+            for &u in dom.members().keys() {
+                if !essential_users.contains(&u) {
+                    member_users.insert(u);
+                }
+            }
+        }
+        let mut users = Vec::with_capacity(essential_users.len() + member_users.len());
+        let mut prefix_counts = Vec::with_capacity(essential_users.len() + member_users.len());
+        let mut running = 0usize;
+        for u in essential_users.into_iter().chain(member_users) {
+            let count = guard.users.get(&u).map_or(0, |st| st.records().len());
+            if count == 0 {
+                continue;
+            }
+            running = running.saturating_add(count);
+            users.push(u);
+            prefix_counts.push(running);
+        }
+        Ok((users, prefix_counts))
+    }
+
+    /// Reads one page of `UserControlRecordV1`s from a prebuilt `(users, prefix_counts)` index
+    /// in O(log N + limit) time under the inner lock.
+    pub fn domain_sync_user_controls_page_indexed(
+        &self,
+        users: &[UserId],
+        prefix_counts: &[usize],
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<UserControlRecordV1>, bool), NodeError> {
+        if users.is_empty() || users.len() != prefix_counts.len() {
+            return Ok((Vec::new(), false));
+        }
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let start_idx = prefix_counts.partition_point(|&cum| cum <= offset);
+        if start_idx >= users.len() {
+            return Ok((Vec::new(), false));
+        }
+        let mut skipped = if start_idx == 0 {
+            0
+        } else {
+            prefix_counts[start_idx - 1]
+        };
+        let mut page = Vec::with_capacity(limit);
+        for &u in &users[start_idx..] {
+            let Some(st) = guard.users.get(&u) else {
+                continue;
+            };
+            let recs = st.records();
+            if skipped.saturating_add(recs.len()) <= offset {
+                skipped = skipped.saturating_add(recs.len());
+                continue;
+            }
+            let start_in_user = offset.saturating_sub(skipped);
+            skipped = offset;
+            for rec in &recs[start_in_user..] {
+                if page.len() < limit {
+                    page.push(rec.clone());
+                } else {
+                    return Ok((page, true));
+                }
+            }
+        }
+        Ok((page, false))
+    }
+
+    /// Returns `true` if `domain` currently lists at least one member whose `UserControlState`
+    /// has not yet been hydrated locally (e.g. immediately after slim invitation admission).
+    pub fn domain_has_missing_member_user_controls(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<bool, NodeError> {
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(false);
+        };
+        Ok(dom.members().keys().any(|u| !guard.users.contains_key(u)))
+    }
+
+    /// Reads bounded `UserControlRecordV1`s only for the local user, explicitly specified
+    /// peer users, and up to 16 recently updated members of `domain` (O(1) steady-state
+    /// converged-head `SyncControls` without dumping full rosters).
+    pub fn domain_sync_user_controls_for_users(
+        &self,
+        domain: AccessDomainId,
+        users: &[UserId],
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<UserControlRecordV1>, bool), NodeError> {
+        let guard = self.lock_inner()?;
+        let unlocked = guard.unlocked()?;
+        let mut unique = BTreeSet::new();
+        unique.insert(unlocked.local_device.user_id());
+        for &u in users {
+            unique.insert(u);
+        }
+        if let Some(dom) = guard.domains.get(&domain) {
+            for &u in &guard.recent_uc_users {
+                if dom.members().contains_key(&u) {
+                    unique.insert(u);
+                }
+            }
+        }
+        let mut skipped = 0usize;
+        let mut page = Vec::with_capacity(limit);
+        for u in unique {
+            let Some(st) = guard.users.get(&u) else {
+                continue;
+            };
+            let recs = st.records();
+            if skipped.saturating_add(recs.len()) <= offset {
+                skipped = skipped.saturating_add(recs.len());
+                continue;
+            }
+            let start_in_user = offset.saturating_sub(skipped);
+            skipped = offset;
+            for rec in &recs[start_in_user..] {
+                if page.len() < limit {
+                    page.push(rec.clone());
+                } else {
+                    return Ok((page, true));
+                }
+            }
+        }
+        Ok((page, false))
     }
 
     /// Collects active `DeviceEndpointBeaconV1` entries for `domain`'s essential & member users
@@ -2129,5 +2282,647 @@ impl LocalNode {
         object: ObjectId,
     ) -> Result<Option<ObjectHeadStateV1>, NodeError> {
         self.load_object_head_cached(domain, object).await
+    }
+
+    /// Lightweight O(1) index existence probe for a single record in `domain` (avoids reading or
+    /// decrypting the full `NS_RECORDS` row).
+    pub async fn has_record_async(
+        &self,
+        domain: AccessDomainId,
+        record_id: RecordId,
+    ) -> Result<bool, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        Ok(self
+            .store
+            .get(NS_RECORD_INDEX, &record_index_key(domain, record_id))
+            .await?
+            .is_some())
+    }
+
+    /// Batched O(|record_ids|) `multi_get` existence probe against `NS_RECORD_INDEX`, returning
+    /// the subset of `record_ids` currently admitted in `domain`.
+    pub async fn domain_has_records_batch_async(
+        &self,
+        domain: AccessDomainId,
+        record_ids: &[RecordId],
+    ) -> Result<BTreeSet<RecordId>, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        if record_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let keys: Vec<Vec<u8>> = record_ids
+            .iter()
+            .map(|&rid| record_index_key(domain, rid))
+            .collect();
+        let vals = self.store.multi_get(NS_RECORD_INDEX, &keys).await?;
+        let mut present = BTreeSet::new();
+        for (&rid, val_opt) in record_ids.iter().zip(vals) {
+            if val_opt.is_some() {
+                present.insert(rid);
+            }
+        }
+        Ok(present)
+    }
+
+    /// Reads the persisted incremental range-fingerprint accumulator for `domain` in O(1) time
+    /// when `scope_objects` is `None` (full domain), or O(|scope_objects|) via a single `multi_get`
+    /// when `scope_objects` is `Some(subset)`.
+    pub async fn domain_scoped_reconcile_accumulator(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<ReconcileAccumulator, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        match scope_objects {
+            None => match self
+                .store
+                .get(NS_RECONCILE_INDEX, &reconcile_domain_total_key(domain))
+                .await?
+            {
+                Some(raw) => decode_reconcile_accumulator(&raw),
+                None => Ok(ReconcileAccumulator::ZERO),
+            },
+            Some(subset) => {
+                if subset.is_empty() {
+                    return Ok(ReconcileAccumulator::ZERO);
+                }
+                let keys: Vec<Vec<u8>> = subset
+                    .iter()
+                    .map(|&oid| reconcile_object_key(domain, oid))
+                    .collect();
+                let vals = self.store.multi_get(NS_RECONCILE_INDEX, &keys).await?;
+                let mut total = ReconcileAccumulator::ZERO;
+                for raw in vals.into_iter().flatten() {
+                    total = total.add_acc(decode_reconcile_accumulator(&raw)?);
+                }
+                Ok(total)
+            }
+        }
+    }
+
+    /// Loads a [`DomainReconcileStore`] backed by persisted incremental bucket accumulators
+    /// (`NS_RECONCILE_INDEX`) for full-domain reconciliation (O(256) startup, lazy narrow-bucket
+    /// loading on mismatch) or a scoped `ReconcileIndex` for subset AOIs.
+    pub async fn load_domain_reconcile_store(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<DomainReconcileStore, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        match scope_objects {
+            None => {
+                let rows = Self::scan_prefix_all(
+                    &self.store,
+                    NS_RECONCILE_INDEX,
+                    reconcile_bucket_prefix(domain),
+                )
+                .await?;
+                let mut buckets = [ReconcileAccumulator::ZERO; 256];
+                for (key, raw) in rows {
+                    if key.len() != 34 {
+                        return Err(NodeError::Hal(HalError::Corrupt(
+                            "corrupt reconcile bucket key length".into(),
+                        )));
+                    }
+                    let b = usize::from(key[33]);
+                    buckets[b] = decode_reconcile_accumulator(&raw)?;
+                }
+                Ok(DomainReconcileStore::Incremental(Box::new(
+                    IncrementalReconcileStore::new(domain, buckets),
+                )))
+            }
+            Some(subset) => {
+                let ids = self
+                    .domain_record_ids_in_scope_async(domain, Some(subset))
+                    .await?;
+                Ok(DomainReconcileStore::Subset(ReconcileIndex::from_ids(
+                    ids.into_iter().collect(),
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn load_record_index_bucket(
+        &self,
+        domain: AccessDomainId,
+        bucket: u8,
+    ) -> Result<Vec<RecordId>, NodeError> {
+        let rows = Self::scan_prefix_all(
+            &self.store,
+            NS_RECORD_INDEX,
+            record_index_bucket_prefix(domain, bucket),
+        )
+        .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            if key.len() != 64 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt record index key length".into(),
+                )));
+            }
+            let mut rid_bytes = [0u8; 32];
+            rid_bytes.copy_from_slice(&key[32..64]);
+            ids.push(RecordId::from_bytes(rid_bytes));
+        }
+        Ok(ids)
+    }
+}
+
+fn bucket_start_bound(bucket: u8) -> ReconcileBound {
+    let mut raw = [0u8; 32];
+    raw[0] = bucket;
+    ReconcileBound::Finite(RecordId::from_bytes(raw))
+}
+
+fn bucket_aligned_index(bound: ReconcileBound) -> Option<usize> {
+    match bound {
+        ReconcileBound::Infinity => Some(256),
+        ReconcileBound::Finite(id) => {
+            if id.as_bytes()[1..].iter().all(|&x| x == 0) {
+                Some(usize::from(id.as_bytes()[0]))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn bound_bucket_index(bound: ReconcileBound) -> usize {
+    match bound {
+        ReconcileBound::Infinity => 256,
+        ReconcileBound::Finite(id) => usize::from(id.as_bytes()[0]),
+    }
+}
+
+fn slice_in_bounds(ids: &[RecordId], lower: ReconcileBound, upper: ReconcileBound) -> &[RecordId] {
+    let lo = match lower {
+        ReconcileBound::Finite(id) => ids.partition_point(|x| *x < id),
+        ReconcileBound::Infinity => ids.len(),
+    };
+    let hi = match upper {
+        ReconcileBound::Finite(id) => ids.partition_point(|x| *x < id),
+        ReconcileBound::Infinity => ids.len(),
+    };
+    &ids[lo..hi.max(lo)]
+}
+
+fn acc_of_slice(ids: &[RecordId]) -> ReconcileAccumulator {
+    let mut acc = ReconcileAccumulator::ZERO;
+    for &id in ids {
+        acc.add_id(id);
+    }
+    acc
+}
+
+/// Persisted 256-bucket incremental range-fingerprint store with lazy narrow-bucket loading
+/// from `NS_RECORD_INDEX` on mismatch.
+#[derive(Clone, Debug)]
+pub struct IncrementalReconcileStore {
+    domain: AccessDomainId,
+    buckets: [ReconcileAccumulator; 256],
+    bucket_prefix: [ReconcileAccumulator; 257],
+    loaded_buckets: BTreeMap<u8, Vec<RecordId>>,
+}
+
+impl IncrementalReconcileStore {
+    fn new(domain: AccessDomainId, buckets: [ReconcileAccumulator; 256]) -> Self {
+        let mut bucket_prefix = [ReconcileAccumulator::ZERO; 257];
+        let mut acc = ReconcileAccumulator::ZERO;
+        for i in 0..256 {
+            acc = acc.add_acc(buckets[i]);
+            bucket_prefix[i + 1] = acc;
+        }
+        Self {
+            domain,
+            buckets,
+            bucket_prefix,
+            loaded_buckets: BTreeMap::new(),
+        }
+    }
+
+    async fn ensure_bucket_loaded(
+        &mut self,
+        node: &LocalNode,
+        bucket: u8,
+    ) -> Result<(), NodeError> {
+        if self.buckets[usize::from(bucket)].count() == 0
+            || self.loaded_buckets.contains_key(&bucket)
+        {
+            return Ok(());
+        }
+        let ids = node.load_record_index_bucket(self.domain, bucket).await?;
+        self.loaded_buckets.insert(bucket, ids);
+        Ok(())
+    }
+
+    fn bucket_span_inclusive(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+    ) -> Option<(usize, usize)> {
+        if lower >= upper {
+            return None;
+        }
+        let b_lo = bound_bucket_index(lower);
+        if b_lo >= 256 {
+            return None;
+        }
+        let b_hi_incl = match upper {
+            ReconcileBound::Infinity => 255usize,
+            ReconcileBound::Finite(id) => {
+                if id.as_bytes()[1..].iter().all(|&x| x == 0) {
+                    usize::from(id.as_bytes()[0]).checked_sub(1)?
+                } else {
+                    usize::from(id.as_bytes()[0])
+                }
+            }
+        };
+        (b_lo <= b_hi_incl).then_some((b_lo, b_hi_incl))
+    }
+
+    fn bucket_count_in_range(
+        &self,
+        bucket: usize,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+    ) -> u64 {
+        let full_count = self.buckets[bucket].count();
+        if full_count == 0 {
+            return 0;
+        }
+        let b_u8 = u8::try_from(bucket).unwrap_or(u8::MAX);
+        let b_start = bucket_start_bound(b_u8);
+        let b_end = if bucket == 255 {
+            ReconcileBound::Infinity
+        } else {
+            bucket_start_bound(b_u8.saturating_add(1))
+        };
+        if lower <= b_start && upper >= b_end {
+            return full_count;
+        }
+        self.loaded_buckets
+            .get(&b_u8)
+            .map_or(0, |ids| slice_in_bounds(ids, lower, upper).len() as u64)
+    }
+
+    fn range_acc(&self, lower: ReconcileBound, upper: ReconcileBound) -> ReconcileAccumulator {
+        if lower >= upper {
+            return ReconcileAccumulator::ZERO;
+        }
+        if let (Some(b_lo), Some(b_hi)) = (bucket_aligned_index(lower), bucket_aligned_index(upper))
+        {
+            return self.bucket_prefix[b_hi].sub_acc(self.bucket_prefix[b_lo]);
+        }
+        let b_lo = bound_bucket_index(lower);
+        let b_hi = bound_bucket_index(upper);
+        if b_lo >= 256 {
+            return ReconcileAccumulator::ZERO;
+        }
+        if b_lo == b_hi {
+            let b_u8 = u8::try_from(b_lo).unwrap_or(u8::MAX);
+            return self
+                .loaded_buckets
+                .get(&b_u8)
+                .map_or(ReconcileAccumulator::ZERO, |ids| {
+                    acc_of_slice(slice_in_bounds(ids, lower, upper))
+                });
+        }
+        let mut acc = ReconcileAccumulator::ZERO;
+        let mid_start = if bucket_aligned_index(lower).is_some() {
+            b_lo
+        } else {
+            let b_u8 = u8::try_from(b_lo).unwrap_or(u8::MAX);
+            if let Some(ids) = self.loaded_buckets.get(&b_u8) {
+                acc = acc.add_acc(acc_of_slice(slice_in_bounds(
+                    ids,
+                    lower,
+                    ReconcileBound::Infinity,
+                )));
+            }
+            b_lo.saturating_add(1)
+        };
+        let mid_end = b_hi.min(256);
+        if mid_start < mid_end {
+            acc = acc.add_acc(self.bucket_prefix[mid_end].sub_acc(self.bucket_prefix[mid_start]));
+        }
+        if b_hi < 256 && bucket_aligned_index(upper).is_none() {
+            let b_u8 = u8::try_from(b_hi).unwrap_or(u8::MAX);
+            if let Some(ids) = self.loaded_buckets.get(&b_u8) {
+                acc = acc.add_acc(acc_of_slice(slice_in_bounds(
+                    ids,
+                    ReconcileBound::ZERO,
+                    upper,
+                )));
+            }
+        }
+        acc
+    }
+
+    async fn load_non_empty_buckets_in_range(
+        &mut self,
+        node: &LocalNode,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+    ) -> Result<(), NodeError> {
+        let Some((b_lo, b_hi_incl)) = self.bucket_span_inclusive(lower, upper) else {
+            return Ok(());
+        };
+        for b in b_lo..=b_hi_incl {
+            if self.buckets[b].count() > 0 {
+                let b_u8 = u8::try_from(b).unwrap_or(u8::MAX);
+                self.ensure_bucket_loaded(node, b_u8).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_initial(&mut self, node: &LocalNode) -> Result<(), NodeError> {
+        if self.bucket_prefix[256].count() <= RECONCILE_ID_LIST_THRESHOLD as u64 {
+            self.load_non_empty_buckets_in_range(
+                node,
+                ReconcileBound::ZERO,
+                ReconcileBound::Infinity,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_for_incoming(
+        &mut self,
+        node: &LocalNode,
+        incoming: &ReconcileMessageV1,
+    ) -> Result<(), NodeError> {
+        let mut lower = ReconcileBound::ZERO;
+        for range in incoming.ranges() {
+            let upper = range.upper;
+            if bucket_aligned_index(lower).is_none() {
+                let b = bound_bucket_index(lower);
+                if b < 256 {
+                    let b_u8 = u8::try_from(b).unwrap_or(u8::MAX);
+                    self.ensure_bucket_loaded(node, b_u8).await?;
+                }
+            }
+            if bucket_aligned_index(upper).is_none() {
+                let b = bound_bucket_index(upper);
+                if b < 256 {
+                    let b_u8 = u8::try_from(b).unwrap_or(u8::MAX);
+                    self.ensure_bucket_loaded(node, b_u8).await?;
+                }
+            }
+            match &range.payload {
+                ReconcileRangePayload::Skip => {}
+                ReconcileRangePayload::Fingerprint(remote_fp) => {
+                    let (local_count, local_fp) = self.range_summary(lower, upper);
+                    if local_fp != *remote_fp {
+                        if local_count <= RECONCILE_ID_LIST_THRESHOLD as u64 {
+                            self.load_non_empty_buckets_in_range(node, lower, upper)
+                                .await?;
+                        } else if let Some((b_lo, b_hi_incl)) =
+                            self.bucket_span_inclusive(lower, upper)
+                        {
+                            let mut non_empty = Vec::new();
+                            for b in b_lo..=b_hi_incl {
+                                if self.bucket_count_in_range(b, lower, upper) > 0 {
+                                    non_empty.push(b);
+                                }
+                            }
+                            if non_empty.len() == 1 {
+                                let b_u8 = u8::try_from(non_empty[0]).unwrap_or(u8::MAX);
+                                self.ensure_bucket_loaded(node, b_u8).await?;
+                            } else if non_empty.len() >= 2 {
+                                for parts in 2..=RECONCILE_SPLIT_FACTOR {
+                                    let splits = self.split_points(lower, upper, parts);
+                                    let mut sub_lo = lower;
+                                    for sub_hi in splits.into_iter().chain(std::iter::once(upper)) {
+                                        if self.range_summary(sub_lo, sub_hi).0
+                                            <= RECONCILE_ID_LIST_THRESHOLD as u64
+                                        {
+                                            self.load_non_empty_buckets_in_range(
+                                                node, sub_lo, sub_hi,
+                                            )
+                                            .await?;
+                                        }
+                                        sub_lo = sub_hi;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ReconcileRangePayload::IdList(_) => {
+                    if let Some((b_lo, b_hi_incl)) = self.bucket_span_inclusive(lower, upper) {
+                        let need_ids = (MAX_RECONCILE_OFFER_IDS_PER_STEP as u64).saturating_add(1);
+                        let mut loaded_count = 0u64;
+                        for b in b_lo..=b_hi_incl {
+                            if self.buckets[b].count() == 0 {
+                                continue;
+                            }
+                            let b_u8 = u8::try_from(b).unwrap_or(u8::MAX);
+                            self.ensure_bucket_loaded(node, b_u8).await?;
+                            loaded_count = loaded_count
+                                .saturating_add(self.bucket_count_in_range(b, lower, upper));
+                            if loaded_count >= need_ids {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            lower = upper;
+        }
+        Ok(())
+    }
+}
+
+impl ReconcileStore for IncrementalReconcileStore {
+    fn range_summary(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+    ) -> (u64, RangeFingerprint) {
+        let acc = self.range_acc(lower, upper);
+        (acc.count(), acc.finalize())
+    }
+
+    fn split_points(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        parts: usize,
+    ) -> Vec<ReconcileBound> {
+        if parts < 2 || lower >= upper {
+            return Vec::new();
+        }
+        let Some((b_lo, b_hi_incl)) = self.bucket_span_inclusive(lower, upper) else {
+            return Vec::new();
+        };
+        let mut non_empty: Vec<(u8, u64)> = Vec::new();
+        for b in b_lo..=b_hi_incl {
+            let c = self.bucket_count_in_range(b, lower, upper);
+            if c > 0 {
+                non_empty.push((u8::try_from(b).unwrap_or(u8::MAX), c));
+            }
+        }
+        if non_empty.len() >= 2 {
+            let effective_parts = parts.min(non_empty.len());
+            let total_items: u64 = non_empty.iter().map(|(_, c)| *c).sum();
+            let mut splits = Vec::with_capacity(effective_parts - 1);
+            let mut idx = 0usize;
+            let mut remaining_items = total_items;
+            for remaining_groups in (2..=effective_parts).rev() {
+                let target = remaining_items / (remaining_groups as u64);
+                let max_end = non_empty.len().saturating_sub(remaining_groups - 1);
+                let mut acc = 0u64;
+                while idx < max_end {
+                    acc = acc.saturating_add(non_empty[idx].1);
+                    idx = idx.saturating_add(1);
+                    if acc >= target {
+                        break;
+                    }
+                }
+                remaining_items = remaining_items.saturating_sub(acc);
+                let bound = bucket_start_bound(non_empty[idx].0);
+                if bound > lower && bound < upper {
+                    splits.push(bound);
+                }
+            }
+            return splits;
+        }
+        if let Some(&(single_bucket, _)) = non_empty.first()
+            && let Some(ids) = self.loaded_buckets.get(&single_bucket)
+        {
+            let slice = slice_in_bounds(ids, lower, upper);
+            let effective_parts = parts.min(slice.len());
+            if effective_parts < 2 {
+                return Vec::new();
+            }
+            let base_step = slice.len() / effective_parts;
+            let extra = slice.len() % effective_parts;
+            let mut cur_lo = 0usize;
+            let mut splits = Vec::with_capacity(effective_parts - 1);
+            for p in 0..(effective_parts - 1) {
+                let part_len = base_step + usize::from(p < extra);
+                let cur_hi = cur_lo + part_len;
+                let bound = ReconcileBound::Finite(slice[cur_hi]);
+                if bound > lower && bound < upper {
+                    splits.push(bound);
+                }
+                cur_lo = cur_hi;
+            }
+            return splits;
+        }
+        Vec::new()
+    }
+
+    fn range_ids(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        limit: usize,
+    ) -> Vec<RecordId> {
+        if limit == 0 || lower >= upper {
+            return Vec::new();
+        }
+        let Some((b_lo, b_hi_incl)) = self.bucket_span_inclusive(lower, upper) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for b in b_lo..=b_hi_incl {
+            if self.buckets[b].count() == 0 {
+                continue;
+            }
+            let b_u8 = u8::try_from(b).unwrap_or(u8::MAX);
+            if let Some(ids) = self.loaded_buckets.get(&b_u8) {
+                let slice = slice_in_bounds(ids, lower, upper);
+                let rem = limit.saturating_sub(out.len());
+                if rem == 0 {
+                    break;
+                }
+                let take = slice.len().min(rem);
+                out.extend_from_slice(&slice[..take]);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Domain reconciliation store supporting both O(256)-startup incremental bucket indexes for full
+/// domains and exact in-memory `ReconcileIndex`es for narrow object-subset AOIs.
+#[derive(Clone, Debug)]
+pub enum DomainReconcileStore {
+    Incremental(Box<IncrementalReconcileStore>),
+    Subset(ReconcileIndex),
+}
+
+impl DomainReconcileStore {
+    pub async fn prepare_initial(&mut self, node: &LocalNode) -> Result<(), NodeError> {
+        match self {
+            Self::Incremental(store) => store.prepare_initial(node).await,
+            Self::Subset(_) => Ok(()),
+        }
+    }
+
+    pub async fn prepare_for_incoming(
+        &mut self,
+        node: &LocalNode,
+        incoming: &ReconcileMessageV1,
+    ) -> Result<(), NodeError> {
+        match self {
+            Self::Incremental(store) => store.prepare_for_incoming(node, incoming).await,
+            Self::Subset(_) => Ok(()),
+        }
+    }
+}
+
+impl ReconcileStore for DomainReconcileStore {
+    fn range_summary(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+    ) -> (u64, RangeFingerprint) {
+        match self {
+            Self::Incremental(s) => s.range_summary(lower, upper),
+            Self::Subset(s) => s.range_summary(lower, upper),
+        }
+    }
+
+    fn split_points(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        parts: usize,
+    ) -> Vec<ReconcileBound> {
+        match self {
+            Self::Incremental(s) => s.split_points(lower, upper, parts),
+            Self::Subset(s) => s.split_points(lower, upper, parts),
+        }
+    }
+
+    fn range_ids(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        limit: usize,
+    ) -> Vec<RecordId> {
+        match self {
+            Self::Incremental(s) => s.range_ids(lower, upper, limit),
+            Self::Subset(s) => s.range_ids(lower, upper, limit),
+        }
     }
 }

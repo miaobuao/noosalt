@@ -27,9 +27,9 @@ pub mod store_schema;
 
 pub use blob_store::{BlobStorageStats, BlobWriteSessionId};
 pub use gc::{
-    DomainStorageAccounting, GcMarkState, GcStepOutcome, LeaseId, MAX_RETENTION_PIN_CHUNKS,
-    NodeStorageAccounting, ObjectLease, RetentionPin, RetentionPinReceipt, RetentionPinRequest,
-    StorageReclaimReport, merge_retention_pin_ttl,
+    DomainRetentionPinRequest, DomainStorageAccounting, GcMarkState, GcStepOutcome, LeaseId,
+    MAX_RETENTION_PIN_CHUNKS, NodeStorageAccounting, ObjectLease, RetentionPin,
+    RetentionPinReceipt, RetentionPinRequest, StorageReclaimReport, merge_retention_pin_ttl,
 };
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, KeyHostSecurityTier, KeyPort, KeyRange,
@@ -42,11 +42,12 @@ pub use hal::{
 pub use lifecycle::{LocalNode, NodeError, NodeLifecycleStatus};
 pub use local_kv::{FabricKv, FabricKvOp};
 pub use queries::{
-    AdmittedObjectRecord, AdmittedObjectRecordPage, BlobSyncMode, DomainRosterPage,
-    DomainSyncSummary, EAGER_INLINE_BLOB_MAX_BYTES, HeadKeyDistKind, ObjectHeadSummary,
-    ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, RecordSummary, RecordSummaryPage,
-    RosterPageLimit, RosterPageQuery, SubkeyOriginPage, SubkeyOriginQuery, SubkeyOriginSummary,
-    TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
+    AdmittedObjectRecord, AdmittedObjectRecordPage, BlobSyncMode, DomainReconcileStore,
+    DomainRosterPage, DomainSyncSummary, EAGER_INLINE_BLOB_MAX_BYTES, HeadKeyDistKind,
+    IncrementalReconcileStore, ObjectHeadSummary, ObjectRecordCursor, ObjectRecordPageLimit,
+    ObjectRecordQuery, RecordSummary, RecordSummaryPage, RosterPageLimit, RosterPageQuery,
+    SubkeyOriginPage, SubkeyOriginQuery, SubkeyOriginSummary, TipsPageLimit, TipsQuery,
+    UserDeviceStatus, UserDeviceSummary,
 };
 pub use store_schema::CachePolicy;
 
@@ -84,27 +85,28 @@ pub use replica_kernel::{
     PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp, PeerHandshakeInitiator,
     PeerHandshakeResponder, PhaseFrontierSeal, PhaseSecret, ProtocolProfileId, RangeFingerprint,
     RangeNodeDigest, ReconcileAccumulator, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
-    ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, RecordAcceptDelta,
-    RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordId, RecordMetaV1, RecordPayloadV1,
-    RecordPlaintextV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes, RecoveryCardId,
-    RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase,
-    RecoveryPublicKey, RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope, RetentionRef,
-    Role, RotationContext, SchemaVersion, SealChunkCoord, SealChunkCount, SealedKeyDistribution,
-    SealedMembership, SignedRecordV1, SigningKeyPair, SpaceId, SubkeyClaimV1, SubkeyId,
-    SymmetricKey, TopicId, TopicScope, TypeId, USER_CONTROL_GENESIS_PREV_HASH, UserControlOp,
-    UserControlRecordV1, UserControlSigner, UserControlState, UserId, UserIdentity,
-    VerifiedPeerLink, WireValue, WritePolicy, aead_decrypt, aead_decrypt_detached, aead_encrypt,
-    build_key_shard_merkle_tree, can_manage_role_transition, can_user_edit_object,
-    certified_replay_prefix_ids, combine_range_merkle_children, compute_key_distribution_plan_root,
-    derive_content_hash, derive_grant_phase_access_aad, derive_history_seal_root,
-    derive_key_distribution_aad, derive_parents_digest, derive_phase_secret_commit,
-    derive_scoped_topic_keys, derive_topic_keys, domain_separated_hash,
-    harvest_sealed_frontier_witnesses, hpke_seal, open_chunk, open_grant_phase_access_envelope,
-    open_key_distribution_shard, open_manifest_branch, open_pairing_bootstrap,
-    partition_recipients_into_shards, plan_object_eviction, reconcile_step, seal_chunk,
-    seal_grant_phase_access_envelope, seal_manifest_branch, seal_pairing_bootstrap,
-    seal_sharded_key_distribution, split_fastcdc, validate_key_distribution_payload,
-    validate_phase_secret, verify_and_plan_accept, verify_ed25519,
+    ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, ReconcileStore,
+    RecordAcceptDelta, RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordId, RecordMetaV1,
+    RecordPayloadV1, RecordPlaintextV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes,
+    RecoveryCardId, RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding,
+    RecoveryPhrase, RecoveryPublicKey, RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope,
+    RetentionRef, Role, RotationContext, SchemaVersion, SealChunkCoord, SealChunkCount,
+    SealedKeyDistribution, SealedMembership, SignedRecordV1, SigningKeyPair, SpaceId,
+    SubkeyClaimV1, SubkeyId, SymmetricKey, TopicId, TopicScope, TypeId,
+    USER_CONTROL_GENESIS_PREV_HASH, UserControlOp, UserControlRecordV1, UserControlSigner,
+    UserControlState, UserId, UserIdentity, VerifiedPeerLink, WireValue, WritePolicy, aead_decrypt,
+    aead_decrypt_detached, aead_encrypt, build_key_shard_merkle_tree, can_manage_role_transition,
+    can_user_edit_object, certified_replay_prefix_ids, combine_range_merkle_children,
+    compute_key_distribution_plan_root, derive_content_hash, derive_grant_phase_access_aad,
+    derive_history_seal_root, derive_key_distribution_aad, derive_parents_digest,
+    derive_phase_secret_commit, derive_scoped_topic_keys, derive_topic_keys, domain_separated_hash,
+    harvest_sealed_frontier_witnesses, hpke_seal, initial_message_for_store, open_chunk,
+    open_grant_phase_access_envelope, open_key_distribution_shard, open_manifest_branch,
+    open_pairing_bootstrap, partition_recipients_into_shards, plan_object_eviction, reconcile_step,
+    reconcile_step_with_store, seal_chunk, seal_grant_phase_access_envelope, seal_manifest_branch,
+    seal_pairing_bootstrap, seal_sharded_key_distribution, split_fastcdc,
+    validate_key_distribution_payload, validate_phase_secret, verify_and_plan_accept,
+    verify_ed25519,
 };
 use zeroize::Zeroizing;
 

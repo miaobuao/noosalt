@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,17 +17,19 @@ use std::time::Duration;
 use bytes::Bytes;
 use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::{
-    AccessDomainId, AlpnId, BlobChunkId, ContentHash, DeviceRef, DomainControlId, Ed25519Signature,
-    EndpointId, FabricKvOp, GcStepOutcome, HalError, KernelError, LeaseId, LocalNode,
-    LocalWorkEntry, LocalWorkReason, NodeError, ObjectId, RawConnection, ReconcileIndex, RecordId,
-    STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId, TopicScope, WireValue,
-    encode_storage_version, evaluate_storage_gate, storage_gate_error_to_hal,
+    AccessDomainId, AlpnId, BlobChunkId, ContentHash, DeviceRef, DomainControlId,
+    DomainReconcileStore, Ed25519Signature, EndpointId, FabricKvOp, GcStepOutcome, HalError,
+    KernelError, LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason, NodeError, ObjectId,
+    RawConnection, RecordId, STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId,
+    TopicScope, WireValue, encode_storage_version, evaluate_storage_gate,
+    storage_gate_error_to_hal,
 };
 use tokio::sync::{
     Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock, Semaphore, broadcast, watch,
 };
 
 use crate::ceremonies::CeremonyRuntimeState;
+use crate::control_sync::CachedControlSyncUsers;
 use crate::direct::DirectStreamRegistry;
 use crate::drop::{BlindDropCustodianMode, BlindDropStreamKind, DropBucketId, DropSubsystemState};
 use crate::facade::FabricEvent;
@@ -120,9 +122,9 @@ pub(crate) const MAX_SYNC_RECORDS_PER_ROUND: usize = 256;
 pub(crate) const MAX_SYNC_RECORDS_BYTES: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_RBSR_ROUNDS: usize = 64;
 pub(crate) const MAX_CONTROL_SYNC_PAGES: usize = 512;
-const MAX_FRAMES_PER_PEER_STREAM: usize = 4_096;
+const MAX_FRAMES_PER_PEER_STREAM: usize = 65_536;
 pub(crate) const MAX_FETCH_CHUNKS_RESP_BYTES: usize = 6 * 1024 * 1024;
-pub(crate) const FETCH_CHUNKS_BATCH_SIZE: usize = 4;
+pub(crate) const FETCH_CHUNKS_BATCH_SIZE: usize = 16;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn drive_concurrent_tasks<Item, NextFut, MakeTask>(
@@ -784,7 +786,13 @@ pub(crate) struct EmittedDigestStamp {
     pub(crate) scoped_sync_root: ContentHash,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CompletedObligationStats {
+    pub(crate) meta_done: u64,
+    pub(crate) files_done: u64,
+    pub(crate) bytes_done: u64,
+}
+
 pub(crate) struct FabricRuntimeState {
     pub(crate) known_peers: BTreeSet<EndpointId>,
     pub(crate) peer_caps: BTreeMap<EndpointId, (DeviceRef, PeerCaps)>,
@@ -798,8 +806,11 @@ pub(crate) struct FabricRuntimeState {
     pub(crate) recent_peer_queries: BTreeMap<(AccessDomainId, PeerQueryTargetV1), u64>,
     pub(crate) aoi: BTreeMap<AccessDomainId, (u64, ObjectScope)>,
     pub(crate) converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
+    pub(crate) full_uc_synced_head: BTreeMap<(EndpointId, AccessDomainId), Option<DomainControlId>>,
     pub(crate) last_emitted_digest: BTreeMap<AccessDomainId, EmittedDigestStamp>,
     pub(crate) obligations: BTreeMap<RecordId, SyncObligationEntry>,
+    pub(crate) completed_obligations: BTreeMap<AccessDomainId, CompletedObligationStats>,
+    pub(crate) required_sync_replicas: NonZeroU8,
     pub(crate) pending_blob_leases: BTreeMap<Vec<BlobChunkId>, Vec<LeaseId>>,
     pub(crate) pending_object_leases: BTreeMap<(AccessDomainId, ObjectId), LeaseId>,
     pub(crate) next_session_id: u64,
@@ -812,6 +823,39 @@ pub(crate) struct FabricRuntimeState {
     pub(crate) in_flight_syncs_per_domain: BTreeMap<AccessDomainId, usize>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) in_flight_blob_fetches_per_domain: BTreeMap<AccessDomainId, usize>,
+}
+
+impl Default for FabricRuntimeState {
+    fn default() -> Self {
+        Self {
+            known_peers: BTreeSet::new(),
+            peer_caps: BTreeMap::new(),
+            topics: TopicRegistry::default(),
+            topic_bootstrapped_peers: BTreeMap::new(),
+            sparse_peers: SparsePeerCache::default(),
+            recent_peer_offers: BTreeMap::new(),
+            recent_peer_queries: BTreeMap::new(),
+            aoi: BTreeMap::new(),
+            converged_shared: BTreeMap::new(),
+            full_uc_synced_head: BTreeMap::new(),
+            last_emitted_digest: BTreeMap::new(),
+            obligations: BTreeMap::new(),
+            completed_obligations: BTreeMap::new(),
+            required_sync_replicas: NonZeroU8::MIN,
+            pending_blob_leases: BTreeMap::new(),
+            pending_object_leases: BTreeMap::new(),
+            next_session_id: 0,
+            preferred_sessions: BTreeMap::new(),
+            all_sessions: BTreeMap::new(),
+            inbound_streams_per_peer: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            in_flight_syncs: BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            in_flight_syncs_per_domain: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            in_flight_blob_fetches_per_domain: BTreeMap::new(),
+        }
+    }
 }
 
 /// RAII guard cancelling all live sessions, streams, and spawned stream child tasks when
@@ -958,6 +1002,7 @@ impl FabricNode {
         }
 
         let mut cursor = None;
+        let mut stale_satisfied_ops = Vec::new();
         loop {
             let (entries, next_cursor) = kv
                 .scan_prefix(
@@ -974,12 +1019,22 @@ impl FabricNode {
                         "corrupt sync obligation row during boot: {e:?}"
                     ))))
                 })?;
-                st.obligations.insert(entry.record_id, entry);
+                if entry.is_satisfied() {
+                    stale_satisfied_ops.push(FabricKvOp::Delete {
+                        bucket: FabricBucket::Obligations as u8,
+                        key: entry.record_id.as_bytes().to_vec(),
+                    });
+                } else {
+                    st.obligations.insert(entry.record_id, entry);
+                }
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
+        }
+        if !stale_satisfied_ops.is_empty() {
+            kv.commit(stale_satisfied_ops).await?;
         }
 
         let (session_shutdown_tx, _) = watch::channel(0u64);
@@ -1049,6 +1104,7 @@ impl FabricNode {
         self.node.recover_from_store().await?;
 
         let mut recovered_obligations = BTreeMap::new();
+        let mut stale_satisfied_ops = Vec::new();
         let kv = self.node.fabric_kv();
         let mut cursor = None;
         loop {
@@ -1067,12 +1123,22 @@ impl FabricNode {
                         "corrupt sync obligation row during store recovery: {e:?}"
                     ))))
                 })?;
-                recovered_obligations.insert(entry.record_id, entry);
+                if entry.is_satisfied() {
+                    stale_satisfied_ops.push(FabricKvOp::Delete {
+                        bucket: FabricBucket::Obligations as u8,
+                        key: entry.record_id.as_bytes().to_vec(),
+                    });
+                } else {
+                    recovered_obligations.insert(entry.record_id, entry);
+                }
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
+        }
+        if !stale_satisfied_ops.is_empty() {
+            kv.commit(stale_satisfied_ops).await?;
         }
 
         let stale_leases = {
@@ -2245,7 +2311,9 @@ impl FabricNode {
     ) -> Result<(), FabricError> {
         let mut shutdown_rx = self.session_shutdown_tx.subscribe();
         let start_gen = *shutdown_rx.borrow();
-        let mut cached_reconcile: Option<(AccessDomainId, ObjectScope, ReconcileIndex)> = None;
+        let mut cached_reconcile: Option<(AccessDomainId, ObjectScope, DomainReconcileStore)> =
+            None;
+        let mut cached_uc_users: Option<CachedControlSyncUsers> = None;
         for _ in 0..MAX_FRAMES_PER_PEER_STREAM {
             let Some(req_bytes) = (tokio::select! {
                 biased;
@@ -2270,7 +2338,7 @@ impl FabricNode {
                 cached_reconcile = None;
             }
             let resp = match self
-                .process_peer_request(peer, req, &mut cached_reconcile)
+                .process_peer_request(peer, req, &mut cached_reconcile, &mut cached_uc_users)
                 .await
             {
                 Ok(resp) => resp,
@@ -2320,13 +2388,13 @@ impl FabricNode {
             }
         };
         let preamble = ConnectionPreambleV1::Ceremony(kind);
-        if let Err(e) = stream
-            .send_frame(Bytes::from(preamble.to_canonical_bytes()))
+        if let Err(e) = self
+            .send_frame_timed(stream.as_ref(), Bytes::from(preamble.to_canonical_bytes()))
             .await
         {
             stream.close().await;
             conn.close().await;
-            return Err(FabricError::Transport(e.to_string()));
+            return Err(e);
         }
         Ok((conn, stream))
     }

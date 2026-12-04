@@ -457,6 +457,19 @@ async fn two_user_staggered_offline_sync_and_kick_rotation_instant_revocation() 
 
     // Alice removes Mallory -> mandatory phase rotation -> automatically fans out PhaseSecretUpdate
     // to Bob's OLD-phase user inbox on anchor (and NOT to Mallory!).
+    let initial_head = alice
+        .local
+        .domain_state(space_domain)
+        .expect("dom")
+        .expect("exists")
+        .head();
+    let initial_secret = alice
+        .local
+        .domain_phase_secret(space_domain, initial_head)
+        .expect("sec")
+        .expect("initial secret exists");
+    let bob_old_inbox =
+        peer_fabric::derive_user_drop_bucket(space_domain, &initial_secret, bob.user.user_id());
     let rotated_head = alice
         .fabric
         .apply_domain_control(
@@ -502,9 +515,10 @@ async fn two_user_staggered_offline_sync_and_kick_rotation_instant_revocation() 
                 .fabric
                 .custodian_stored_count(rotated_mailbox.mailbox_id)
                 >= 1
+                && anchor.fabric.custodian_stored_count(bob_old_inbox) >= 1
         })
         .await,
-        "Post-revocation record must replicate to rotated blind mailbox"
+        "Post-revocation record and PhaseSecretUpdate must replicate to blind mailboxes"
     );
 
     // Alice shuts down completely!

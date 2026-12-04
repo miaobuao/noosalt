@@ -72,6 +72,7 @@ fn retention_pin_monotonic_clock_and_non_truncation_safety() {
 
     let pin = RetentionPin {
         pin_id: RecordId::from_bytes([1; 32]),
+        domain: None,
         protected_chunks: BTreeSet::new(),
         remaining_ttl_ms,
         checkpoint_boot_epoch,

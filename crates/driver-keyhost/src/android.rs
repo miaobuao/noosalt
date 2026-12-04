@@ -6,7 +6,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use jni::errors::Error as JniError;
 use jni::objects::{GlobalRef, JByteArray, JClass, JString, JValue};
@@ -15,13 +16,14 @@ use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, RenameFlags, openat, renameat_with, statat, unlinkat,
 };
+use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
-use crate::InstallationId;
 use crate::android_blob::{
     ANDROID_GCM_IV_LEN, ANDROID_GCM_TAG_LEN, AndroidGcmSealed, MAX_SEALED_BLOB_LEN,
     decode_sealed_blob, encode_sealed_blob,
 };
+use crate::{InstallationId, run_blocking_key_io};
 
 const AAD_PREFIX: &[u8] = b"spacekernel-android-keyport-v1:";
 const JNI_LOCAL_FRAME_CAPACITY: i32 = 16;
@@ -88,16 +90,21 @@ pub fn init_android_keyhost(
     Ok(())
 }
 
-/// Android Keystore-backed master-key port sealing a 32-byte key via `AndroidKeystoreHelper`
-/// AES-256-GCM wrapping keys and atomic `0o600` files.
-/// Construction requires an initialized JNI runtime (`init_android_keyhost`).
-pub struct AndroidKeystoreKeyPort {
+struct AndroidKeyInner {
     runtime: &'static AndroidKeyHostRuntime,
     installation_id: InstallationId,
     dir_path: PathBuf,
     parent: File,
     file_name: String,
-    gate: Mutex<()>,
+    hardware_backed: AtomicBool,
+}
+
+/// Android Keystore-backed master-key port sealing a 32-byte key via `AndroidKeystoreHelper`
+/// AES-256-GCM wrapping keys and atomic `0o600` files.
+/// Construction requires an initialized JNI runtime (`init_android_keyhost`).
+pub struct AndroidKeystoreKeyPort {
+    inner: Arc<AndroidKeyInner>,
+    gate: AsyncMutex<()>,
 }
 
 impl AndroidKeystoreKeyPort {
@@ -116,16 +123,23 @@ impl AndroidKeystoreKeyPort {
             .map_err(|e| HalError::Key(format!("canonicalize android key dir: {e}")))?;
         let parent =
             File::open(&dir).map_err(|e| HalError::Key(format!("open android key dir: {e}")))?;
+        let alias = format!("spacekernel.master_key.v1.{}", installation_id.as_str());
+        let initial_hw = jni_probe_hardware_backed(runtime, &alias);
         Ok(Self {
-            runtime,
-            installation_id,
-            dir_path: dir,
-            parent,
-            file_name: "master.key.android-keystore".to_owned(),
-            gate: Mutex::new(()),
+            inner: Arc::new(AndroidKeyInner {
+                runtime,
+                installation_id,
+                dir_path: dir,
+                parent,
+                file_name: "master.key.android-keystore".to_owned(),
+                hardware_backed: AtomicBool::new(initial_hw),
+            }),
+            gate: AsyncMutex::new(()),
         })
     }
+}
 
+impl AndroidKeyInner {
     fn alias(&self) -> String {
         format!(
             "spacekernel.master_key.v1.{}",
@@ -172,14 +186,17 @@ impl AndroidKeystoreKeyPort {
         Ok(out)
     }
 
+    fn refresh_hardware_tier(&self) {
+        let hw = jni_probe_hardware_backed(self.runtime, &self.alias());
+        self.hardware_backed.store(hw, Ordering::Release);
+    }
+
     fn load_or_create_sync(&self) -> Result<Zeroizing<[u8; 32]>, HalError> {
-        let _guard = self
-            .gate
-            .lock()
-            .map_err(|_| HalError::Key("android keyhost lock poisoned".into()))?;
         self.check_dir()?;
         if let Some(bytes) = read_blob_file(&self.parent, OsStr::new(&self.file_name))? {
-            return self.unseal_blob(&bytes);
+            let key = self.unseal_blob(&bytes)?;
+            self.refresh_hardware_tier();
+            return Ok(key);
         }
         let key = crate::generate_master_key()?;
         let sealed = jni_encrypt(self.runtime, &self.alias(), &self.aad(), key.as_ref())?;
@@ -221,19 +238,28 @@ impl AndroidKeystoreKeyPort {
                 reason = "best-effort cleanup of staging file after rename failure"
             )]
             let _ = unlinkat(&self.parent, OsStr::new(&staging_name), AtFlags::empty());
+            if e == rustix::io::Errno::EXIST {
+                let bytes = read_blob_file(&self.parent, OsStr::new(&self.file_name))?.ok_or_else(
+                    || {
+                        HalError::Key(
+                            "android sealed blob vanished during concurrent creation".into(),
+                        )
+                    },
+                )?;
+                let existing = self.unseal_blob(&bytes)?;
+                self.refresh_hardware_tier();
+                return Ok(existing);
+            }
             return Err(HalError::Key(format!("publish android sealed blob: {e}")));
         }
         self.parent
             .sync_all()
             .map_err(|e| HalError::Key(format!("fsync key dir: {e}")))?;
+        self.refresh_hardware_tier();
         Ok(key)
     }
 
     fn wipe_sync(&self) -> Result<(), HalError> {
-        let _guard = self
-            .gate
-            .lock()
-            .map_err(|_| HalError::Key("android keyhost lock poisoned".into()))?;
         self.check_dir()?;
         // Unlink local sealed blob + fsync BEFORE deleting Keystore KEK so a crash mid-wipe
         // never leaves an unreadable orphan sealed blob.
@@ -245,21 +271,34 @@ impl AndroidKeystoreKeyPort {
             .sync_all()
             .map_err(|e| HalError::Key(format!("fsync key dir: {e}")))?;
         jni_delete(self.runtime, &self.alias())?;
+        self.hardware_backed.store(false, Ordering::Release);
         Ok(())
     }
 }
 
 impl KeyPort for AndroidKeystoreKeyPort {
     fn security_tier(&self) -> KeyHostSecurityTier {
-        KeyHostSecurityTier::HardwareBacked
+        if self.inner.hardware_backed.load(Ordering::Acquire) {
+            KeyHostSecurityTier::HardwareBacked
+        } else {
+            KeyHostSecurityTier::OsKeychain
+        }
     }
 
     fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
-        Box::pin(async move { self.load_or_create_sync() })
+        Box::pin(async move {
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || inner.load_or_create_sync()).await
+        })
     }
 
     fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>> {
-        Box::pin(async move { self.wipe_sync() })
+        Box::pin(async move {
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || inner.wipe_sync()).await
+        })
     }
 }
 
@@ -460,6 +499,40 @@ fn jni_decrypt(
         },
     )
     .map_err(|e| e.0)
+}
+
+fn jni_probe_hardware_backed(rt: &'static AndroidKeyHostRuntime, alias: &str) -> bool {
+    if rt.helper_class.as_obj().is_null() {
+        return false;
+    }
+    let Ok(mut env) = rt.jvm.attach_current_thread() else {
+        return false;
+    };
+    env.with_local_frame(
+        JNI_LOCAL_FRAME_CAPACITY,
+        |env| -> Result<bool, AndroidJniErr> {
+            let j_alias = env
+                .new_string(alias)
+                .map_err(|_| jni_err_clear(env, "jni new_string failed"))?;
+            match env.call_static_method(
+                &rt.helper_class,
+                "isHardwareBacked",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&j_alias)],
+            ) {
+                Ok(val) => Ok(val.z().unwrap_or(false)),
+                Err(_) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "clear optional hardware-backing probe JNI exception (e.g. NoSuchMethodError)"
+                    )]
+                    let _ = env.exception_clear();
+                    Ok(false)
+                }
+            }
+        },
+    )
+    .unwrap_or(false)
 }
 
 fn jni_delete(rt: &'static AndroidKeyHostRuntime, alias: &str) -> Result<(), HalError> {

@@ -1192,33 +1192,26 @@ impl FabricNode {
                         if scope != TopicScope::DomainRoot || rec.context.domain != domain {
                             return Ok(followups);
                         }
-                        if self
-                            .node
-                            .get_record_async(domain, rec.record_id())
-                            .await?
-                            .is_some()
-                        {
+                        if self.node.has_record_async(domain, rec.record_id()).await? {
                             return Ok(followups);
                         }
                         let obj_id = rec.context.object;
                         match self
                             .node
-                            .admit_record_with_fabric_ops(
-                                rec.clone(),
+                            .admit_record_with_fabric_ops_and_refs(
+                                rec,
                                 AdmissionOrigin::Remote,
                                 Vec::new(),
                             )
                             .await?
                         {
-                            AcceptOutcome::Admitted { record_id, .. } => {
-                                if let Some((_, pt, _, _)) =
-                                    self.node.get_record_async(domain, record_id).await?
-                                {
+                            (AcceptOutcome::Admitted { record_id, .. }, retained_refs_opt) => {
+                                if let Some(retained_refs) = retained_refs_opt {
                                     let mut missing = Vec::new();
-                                    for r in pt.retained_refs().iter() {
+                                    for r in retained_refs {
                                         if let RetentionRef::Blob(blob) = r {
                                             let ids = node_substrate::BlobSyncMode::SmallInlineAndRootsOnly
-                                                .eager_chunk_ids(blob);
+                                                .eager_chunk_ids(&blob);
                                             if ids.is_empty() {
                                                 continue;
                                             }
@@ -1255,23 +1248,21 @@ impl FabricNode {
                                     record_id,
                                 });
                             }
-                            AcceptOutcome::PendingDependency { .. } => {
+                            (AcceptOutcome::PendingDependency { .. }, _) => {
                                 followups.push(MeshFollowupAction::Sync { peer: from, domain });
                             }
-                            AcceptOutcome::RoutedToLocalWork(_)
-                            | AcceptOutcome::DeterministicallyRejected(_) => {}
+                            (
+                                AcceptOutcome::RoutedToLocalWork(_)
+                                | AcceptOutcome::DeterministicallyRejected(_),
+                                _,
+                            ) => {}
                         }
                     }
                     GossipFrameV1::RecordPushAnnounce { record_id, .. } => {
                         if scope != TopicScope::DomainRoot {
                             return Ok(followups);
                         }
-                        if self
-                            .node
-                            .get_record_async(domain, record_id)
-                            .await?
-                            .is_none()
-                        {
+                        if !self.node.has_record_async(domain, record_id).await? {
                             followups.push(MeshFollowupAction::Sync { peer: from, domain });
                         }
                     }
@@ -1553,6 +1544,7 @@ impl FabricNode {
                 }
             }
             MeshEvent::Lagged { topic } => {
+                const MAX_LAGGED_SYNC_FANOUT_PEERS: usize = 8;
                 if let Some((domain, scope, _, _)) = self
                     .state
                     .lock()
@@ -1560,15 +1552,78 @@ impl FabricNode {
                     .and_then(|st| st.topics.get_by_topic(topic))
                     && scope == TopicScope::DomainRoot
                 {
-                    if let Ok(mut st) = self.state.lock() {
-                        st.last_emitted_digest.remove(&domain);
-                    }
-                    let peers: Vec<EndpointId> = self
+                    let (preferred_sessions, topic_peers, known_with_user) = self
                         .state
                         .lock()
-                        .map(|st| st.known_peers.iter().copied().collect())
+                        .map(|mut st| {
+                            st.last_emitted_digest.remove(&domain);
+                            let pref: Vec<(EndpointId, node_substrate::UserId)> = st
+                                .preferred_sessions
+                                .iter()
+                                .map(|(&ep, sess)| (ep, sess.verified.peer().user))
+                                .collect();
+                            let t_peers: Vec<EndpointId> = st
+                                .topic_bootstrapped_peers
+                                .get(&topic)
+                                .map(|s| s.iter().copied().collect())
+                                .unwrap_or_default();
+                            let known: Vec<(EndpointId, Option<node_substrate::UserId>)> = st
+                                .known_peers
+                                .iter()
+                                .map(|&ep| (ep, st.peer_caps.get(&ep).map(|(dev, _)| dev.user)))
+                                .collect();
+                            (pref, t_peers, known)
+                        })
                         .unwrap_or_default();
-                    for p in peers {
+                    let self_ep = self.endpoint_id();
+                    let mut selected: Vec<EndpointId> =
+                        Vec::with_capacity(MAX_LAGGED_SYNC_FANOUT_PEERS);
+                    let mut seen: BTreeSet<EndpointId> = BTreeSet::new();
+                    seen.insert(self_ep);
+                    // 1. Prefer connected sessions belonging to active members of `domain`.
+                    for (ep, user) in preferred_sessions {
+                        if selected.len() >= MAX_LAGGED_SYNC_FANOUT_PEERS {
+                            break;
+                        }
+                        if self
+                            .node
+                            .effective_role(domain, user)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                            && seen.insert(ep)
+                        {
+                            selected.push(ep);
+                        }
+                    }
+                    // 2. Include gossip neighbors already bootstrapped on this domain's topic.
+                    for ep in topic_peers {
+                        if selected.len() >= MAX_LAGGED_SYNC_FANOUT_PEERS {
+                            break;
+                        }
+                        if seen.insert(ep) {
+                            selected.push(ep);
+                        }
+                    }
+                    // 3. Fallback to domain-relevant or not-yet-identified known peers up to cap.
+                    for (ep, user_opt) in known_with_user {
+                        if selected.len() >= MAX_LAGGED_SYNC_FANOUT_PEERS {
+                            break;
+                        }
+                        let relevant = match user_opt {
+                            Some(user) => self
+                                .node
+                                .effective_role(domain, user)
+                                .ok()
+                                .flatten()
+                                .is_some(),
+                            None => true,
+                        };
+                        if relevant && seen.insert(ep) {
+                            selected.push(ep);
+                        }
+                    }
+                    for p in selected {
                         followups.push(MeshFollowupAction::Sync { peer: p, domain });
                     }
                 }

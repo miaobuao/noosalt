@@ -5,12 +5,14 @@
 //! full-disk vacuum deadlocks (`unlink` immediately reclaims OS disk space).
 //!
 //! Durability & safety guarantees:
-//! - Atomic staging: writes to `.<hex>.tmp.<seq>` (mode `0o600`, `O_NOFOLLOW | O_CLOEXEC` on Unix),
-//!   calls `sync_all()`, atomically `rename()`s to `<64-hex>`, and `fsync()`s touched shard dirs.
+//! - Atomic staging: writes to `<blobs>/.staging/.<hex>.tmp.<pid>.<seq>` (mode `0o600`,
+//!   `O_NOFOLLOW | O_CLOEXEC` on Unix), calls `sync_all()`, atomically `rename()`s to
+//!   `<aa>/<bb>/<64-hex>`, and `fsync()`s touched shard dirs.
 //! - Rejects symlinks and non-regular files on read/write/scan (`O_NOFOLLOW` + `symlink_metadata`).
 //! - Lexicographic traversal over `00..=ff / 00..=ff / <64-hex>` matches exact ascending
-//!   `BlobChunkId` byte order for O(limit) paginated scanning (`list_page`).
-//! - Sweeps crash-orphaned `*.tmp.*` files on `open()`.
+//!   `BlobChunkId` byte order for O(limit) paginated scanning (`list_page`), pruning shards
+//!   against the cursor before descending.
+//! - Sweeps crash-orphaned staging files in `.staging/` on `open()` in O(in-flight crashes).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -23,9 +25,11 @@ use bytes::Bytes;
 use node_substrate::hal::{BlobChunkId, BlobChunkPage, HalError};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const STAGING_DIR_NAME: &str = ".staging";
 
 pub(crate) struct FsBlobStore {
     root: PathBuf,
+    staging_dir: PathBuf,
 }
 
 pub(crate) fn map_fs_io_err(context: &str, err: std::io::Error) -> HalError {
@@ -135,7 +139,12 @@ impl FsBlobStore {
         if created {
             sync_dir(store_dir)?;
         }
-        let store = Self { root };
+        let staging_dir = root.join(STAGING_DIR_NAME);
+        let staging_created = ensure_private_dir(&staging_dir)?;
+        if staging_created {
+            sync_dir(&root)?;
+        }
+        let store = Self { root, staging_dir };
         store.sweep_stale_temps()?;
         Ok(store)
     }
@@ -149,42 +158,24 @@ impl FsBlobStore {
     }
 
     fn sweep_stale_temps(&self) -> Result<(), HalError> {
-        let Ok(l1_iter) = std::fs::read_dir(&self.root) else {
+        let Ok(entries) = std::fs::read_dir(&self.staging_dir) else {
             return Ok(());
         };
-        for l1_entry in l1_iter.flatten() {
-            let l1_path = l1_entry.path();
-            if !l1_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
+        let mut swept = false;
+        for f in entries.flatten() {
+            if let Some(name) = f.file_name().to_str()
+                && is_staging_temp_name(name)
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of interrupted staging temp file on open"
+                )]
+                let _ = std::fs::remove_file(f.path());
+                swept = true;
             }
-            let Ok(l2_iter) = std::fs::read_dir(&l1_path) else {
-                continue;
-            };
-            for l2_entry in l2_iter.flatten() {
-                let l2_path = l2_entry.path();
-                if !l2_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let Ok(files) = std::fs::read_dir(&l2_path) else {
-                    continue;
-                };
-                let mut swept = false;
-                for f in files.flatten() {
-                    if let Some(name) = f.file_name().to_str()
-                        && is_staging_temp_name(name)
-                    {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort cleanup of interrupted staging temp file on open"
-                        )]
-                        let _ = std::fs::remove_file(f.path());
-                        swept = true;
-                    }
-                }
-                if swept {
-                    sync_dir(&l2_path)?;
-                }
-            }
+        }
+        if swept {
+            sync_dir(&self.staging_dir)?;
         }
         Ok(())
     }
@@ -196,6 +187,22 @@ impl FsBlobStore {
         let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
         for (id, bytes) in chunks {
             let (l1, l2, final_path, name) = self.shard_paths(*id);
+
+            // Refuse to overwrite a pre-planted symlink or non-regular file at the destination.
+            // Always stage + atomically rename on explicit puts so bit-rot healing and overwrites
+            // of same-length chunks succeed cleanly.
+            match std::fs::symlink_metadata(&final_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(HalError::Corrupt(
+                            "refusing symlink or non-regular file at blob chunk path".into(),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(map_fs_io_err("stat blob destination path", e)),
+            }
+
             if ensure_private_dir(&l1)? {
                 dirs_to_sync.insert(self.root.clone());
             }
@@ -203,17 +210,10 @@ impl FsBlobStore {
                 dirs_to_sync.insert(l1.clone());
             }
 
-            // Refuse to overwrite a pre-planted symlink at the destination path.
-            if let Ok(meta) = std::fs::symlink_metadata(&final_path)
-                && (meta.file_type().is_symlink() || !meta.is_file())
-            {
-                return Err(HalError::Corrupt(
-                    "refusing symlink or non-regular file at blob chunk path".into(),
-                ));
-            }
-
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = l2.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+            let tmp_path = self
+                .staging_dir
+                .join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
             let write_res = write_and_sync_temp_file(&tmp_path, bytes);
             if let Err(err) = write_res {
                 #[expect(
@@ -232,6 +232,7 @@ impl FsBlobStore {
                 return Err(map_fs_io_err("rename blob chunk into place", err));
             }
             dirs_to_sync.insert(l2);
+            dirs_to_sync.insert(self.staging_dir.clone());
         }
         for dir in dirs_to_sync {
             sync_dir(&dir)?;
@@ -371,13 +372,18 @@ impl FsBlobStore {
             let Some(name) = fname.to_str() else {
                 return Err(HalError::Corrupt("non-utf8 entry in blobs dir".into()));
             };
-            if is_staging_temp_name(name) {
+            if name == STAGING_DIR_NAME || is_staging_temp_name(name) {
                 continue;
             }
             if !is_two_hex_lower(name) {
                 return Err(HalError::Corrupt(format!(
                     "unexpected entry '{name}' in blobs root"
                 )));
+            }
+            if let Some(caa) = cursor_aa
+                && name < caa
+            {
+                continue;
             }
             let meta = std::fs::symlink_metadata(entry.path())
                 .map_err(|e| map_fs_io_err("stat blob l1 shard", e))?;
@@ -394,11 +400,6 @@ impl FsBlobStore {
         let mut has_more = false;
 
         'outer: for aa in l1_names {
-            if let Some(caa) = cursor_aa
-                && aa.as_str() < caa
-            {
-                continue;
-            }
             let l1_path = self.root.join(&aa);
             let mut l2_names = Vec::new();
             for entry in
@@ -417,6 +418,12 @@ impl FsBlobStore {
                         "unexpected entry '{name}' in blob shard {aa}"
                     )));
                 }
+                if let (Some(caa), Some(cbb)) = (cursor_aa, cursor_bb)
+                    && aa.as_str() == caa
+                    && name < cbb
+                {
+                    continue;
+                }
                 let meta = std::fs::symlink_metadata(entry.path())
                     .map_err(|e| map_fs_io_err("stat blob l2 shard", e))?;
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -429,12 +436,6 @@ impl FsBlobStore {
             l2_names.sort();
 
             for bb in l2_names {
-                if let (Some(caa), Some(cbb)) = (cursor_aa, cursor_bb)
-                    && aa.as_str() == caa
-                    && bb.as_str() < cbb
-                {
-                    continue;
-                }
                 let l2_path = l1_path.join(&bb);
                 let mut items: Vec<(BlobChunkId, u64)> = Vec::new();
                 for entry in std::fs::read_dir(&l2_path)

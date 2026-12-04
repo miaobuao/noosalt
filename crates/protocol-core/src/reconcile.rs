@@ -103,9 +103,18 @@ impl ReconcileAccumulator {
         count: 0,
     };
 
+    pub const fn from_parts(sum: [u64; 4], count: u64) -> Self {
+        Self { sum, count }
+    }
+
     pub const fn add_id(&mut self, id: RecordId) {
         self.sum = add_u256_mod(self.sum, record_id_to_u256(id));
         self.count = self.count.wrapping_add(1);
+    }
+
+    pub const fn sub_id(&mut self, id: RecordId) {
+        self.sum = sub_u256_mod(self.sum, record_id_to_u256(id));
+        self.count = self.count.wrapping_sub(1);
     }
 
     pub const fn add_acc(self, other: Self) -> Self {
@@ -424,6 +433,109 @@ impl ReconcileIndex {
     }
 }
 
+/// Read-only range-fingerprint and sorted-ID store backing synchronous RBSR steps.
+/// Implemented both by in-memory [`ReconcileIndex`] and by persisted incremental range indexes.
+pub trait ReconcileStore {
+    /// Returns `(count, fingerprint)` for all `RecordId`s strictly inside `[lower, upper)`.
+    fn range_summary(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+    ) -> (u64, RangeFingerprint);
+
+    /// Returns up to `parts.saturating_sub(1)` strictly ascending finite split boundaries strictly
+    /// inside `(lower, upper)` to partition `[lower, upper)` into up to `parts` sub-ranges.
+    fn split_points(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        parts: usize,
+    ) -> Vec<ReconcileBound>;
+
+    /// Returns up to `limit` strictly ascending `RecordId`s inside `[lower, upper)`.
+    fn range_ids(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        limit: usize,
+    ) -> Vec<RecordId>;
+}
+
+impl ReconcileStore for ReconcileIndex {
+    fn range_summary(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+    ) -> (u64, RangeFingerprint) {
+        let (lo, hi) = self.range_bounds(lower, upper);
+        (hi.saturating_sub(lo) as u64, self.fingerprint(lo, hi))
+    }
+
+    fn split_points(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        parts: usize,
+    ) -> Vec<ReconcileBound> {
+        if parts < 2 {
+            return Vec::new();
+        }
+        let (lo, hi) = self.range_bounds(lower, upper);
+        let len = hi.saturating_sub(lo);
+        let effective_parts = parts.min(len);
+        if effective_parts < 2 {
+            return Vec::new();
+        }
+        let base_step = len / effective_parts;
+        let extra = len % effective_parts;
+        let mut cur_lo = lo;
+        let mut splits = Vec::with_capacity(effective_parts - 1);
+        for p in 0..(effective_parts - 1) {
+            let part_len = base_step + usize::from(p < extra);
+            let cur_hi = cur_lo + part_len;
+            let bound = ReconcileBound::Finite(self.ids[cur_hi]);
+            if bound > lower && bound < upper {
+                splits.push(bound);
+            }
+            cur_lo = cur_hi;
+        }
+        splits
+    }
+
+    fn range_ids(
+        &self,
+        lower: ReconcileBound,
+        upper: ReconcileBound,
+        limit: usize,
+    ) -> Vec<RecordId> {
+        let (lo, hi) = self.range_bounds(lower, upper);
+        let end = hi.min(lo.saturating_add(limit));
+        self.ids[lo..end].to_vec()
+    }
+}
+
+/// Builds the initial RBSR frame for `[0, ∞)` from any [`ReconcileStore`]:
+/// - Small/empty sets (`<= RECONCILE_ID_LIST_THRESHOLD`): 1-RTT `IdList`.
+/// - Larger sets: single 30-byte `Fingerprint` (1-RTT convergence when already synced).
+pub fn initial_message_for_store<S: ReconcileStore>(store: &S) -> ReconcileMessageV1 {
+    let (count, fp) = store.range_summary(ReconcileBound::ZERO, ReconcileBound::Infinity);
+    let payload = if count <= RECONCILE_ID_LIST_THRESHOLD as u64 {
+        ReconcileRangePayload::IdList(store.range_ids(
+            ReconcileBound::ZERO,
+            ReconcileBound::Infinity,
+            RECONCILE_ID_LIST_THRESHOLD,
+        ))
+    } else {
+        ReconcileRangePayload::Fingerprint(fp)
+    };
+    ReconcileMessageV1 {
+        ranges: vec![ReconcileRangeV1 {
+            upper: ReconcileBound::Infinity,
+            payload,
+        }],
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReconcileStepOutput {
     /// `None` when every range has converged (`Skip`); `Some(msg)` to send in the next round.
@@ -515,11 +627,12 @@ pub(crate) fn plan_reconcile_offer_prefix(
     }
 }
 
-/// Pure deterministic RBSR reconciliation step against an incoming validated `ReconcileMessageV1`.
+/// Pure deterministic RBSR reconciliation step against an incoming validated `ReconcileMessageV1`,
+/// backed by any [`ReconcileStore`].
 /// Guarantees bounded output ranges (`<= MAX_RECONCILE_RANGES_PER_FRAME`), bounded wire `IdList`s,
 /// bounded `have_for_peer` per step, and strict monotonic convergence on every round.
-pub fn reconcile_step(
-    index: &ReconcileIndex,
+pub fn reconcile_step_with_store<S: ReconcileStore>(
+    store: &S,
     incoming: &ReconcileMessageV1,
 ) -> Result<ReconcileStepOutput, DecodeError> {
     let mut out_ranges: Vec<ReconcileRangeV1> = Vec::new();
@@ -543,8 +656,8 @@ pub fn reconcile_step(
             let tail_payload = if tail_all_skip {
                 ReconcileRangePayload::Skip
             } else {
-                let (tail_lo, tail_hi) = index.range_bounds(lower, ReconcileBound::Infinity);
-                ReconcileRangePayload::Fingerprint(index.fingerprint(tail_lo, tail_hi))
+                let (_, tail_fp) = store.range_summary(lower, ReconcileBound::Infinity);
+                ReconcileRangePayload::Fingerprint(tail_fp)
             };
             push_range_coalesced(
                 &mut out_ranges,
@@ -560,9 +673,6 @@ pub fn reconcile_step(
         let available_slots =
             compute_reconcile_available_slots(out_ranges.len(), remaining_incoming);
 
-        let (lo, hi) = index.range_bounds(lower, upper);
-        let local_slice = &index.ids()[lo..hi];
-
         match &range.payload {
             ReconcileRangePayload::Skip => {
                 push_range_coalesced(
@@ -574,7 +684,8 @@ pub fn reconcile_step(
                 );
             }
             ReconcileRangePayload::Fingerprint(remote_fp) => {
-                let local_fp = index.fingerprint(lo, hi);
+                let (local_count_u64, local_fp) = store.range_summary(lower, upper);
+                let local_len = usize::try_from(local_count_u64).unwrap_or(usize::MAX);
                 if local_fp == *remote_fp {
                     push_range_coalesced(
                         &mut out_ranges,
@@ -583,51 +694,65 @@ pub fn reconcile_step(
                             payload: ReconcileRangePayload::Skip,
                         },
                     );
-                } else if local_slice.len() <= RECONCILE_ID_LIST_THRESHOLD
-                    && emitted_wire_ids.saturating_add(local_slice.len())
+                } else if local_len <= RECONCILE_ID_LIST_THRESHOLD
+                    && emitted_wire_ids.saturating_add(local_len)
                         <= MAX_RECONCILE_TOTAL_IDS_PER_FRAME
                 {
-                    emitted_wire_ids = emitted_wire_ids.saturating_add(local_slice.len());
+                    let ids = store.range_ids(lower, upper, local_len);
+                    emitted_wire_ids = emitted_wire_ids.saturating_add(ids.len());
                     push_range_coalesced(
                         &mut out_ranges,
                         ReconcileRangeV1 {
                             upper,
-                            payload: ReconcileRangePayload::IdList(local_slice.to_vec()),
+                            payload: ReconcileRangePayload::IdList(ids),
                         },
                     );
-                } else if let Some(parts) =
-                    plan_reconcile_split_parts(available_slots, local_slice.len())
-                {
-                    // Split mismatched range into up to RECONCILE_SPLIT_FACTOR sub-ranges along
-                    // exact local RecordId boundaries (strictly monotonic since IDs are deduplicated!).
-                    let base_step = local_slice.len() / parts;
-                    let extra = local_slice.len() % parts;
-                    let mut cur_lo = lo;
-                    for p in 0..parts {
-                        let part_len = base_step + usize::from(p < extra);
-                        let cur_hi = cur_lo + part_len;
-                        let sub_upper = if p + 1 == parts {
-                            upper
-                        } else {
-                            ReconcileBound::Finite(index.ids()[cur_hi])
-                        };
-                        let sub_payload = if part_len <= RECONCILE_ID_LIST_THRESHOLD
-                            && emitted_wire_ids.saturating_add(part_len)
-                                <= MAX_RECONCILE_TOTAL_IDS_PER_FRAME
-                        {
-                            emitted_wire_ids = emitted_wire_ids.saturating_add(part_len);
-                            ReconcileRangePayload::IdList(index.ids()[cur_lo..cur_hi].to_vec())
-                        } else {
-                            ReconcileRangePayload::Fingerprint(index.fingerprint(cur_lo, cur_hi))
-                        };
+                } else if let Some(parts) = plan_reconcile_split_parts(available_slots, local_len) {
+                    let raw_splits = store.split_points(lower, upper, parts);
+                    let mut valid_splits: Vec<ReconcileBound> =
+                        Vec::with_capacity(parts.saturating_sub(1));
+                    let mut prev_bound = lower;
+                    for b in raw_splits {
+                        if valid_splits.len() + 1 >= parts {
+                            break;
+                        }
+                        if b > prev_bound && b < upper {
+                            valid_splits.push(b);
+                            prev_bound = b;
+                        }
+                    }
+                    if valid_splits.is_empty() {
                         push_range_coalesced(
                             &mut out_ranges,
                             ReconcileRangeV1 {
-                                upper: sub_upper,
-                                payload: sub_payload,
+                                upper,
+                                payload: ReconcileRangePayload::Fingerprint(local_fp),
                             },
                         );
-                        cur_lo = cur_hi;
+                    } else {
+                        let mut sub_lower = lower;
+                        for sub_upper in valid_splits.into_iter().chain(std::iter::once(upper)) {
+                            let (sub_count_u64, sub_fp) = store.range_summary(sub_lower, sub_upper);
+                            let sub_len = usize::try_from(sub_count_u64).unwrap_or(usize::MAX);
+                            let sub_payload = if sub_len <= RECONCILE_ID_LIST_THRESHOLD
+                                && emitted_wire_ids.saturating_add(sub_len)
+                                    <= MAX_RECONCILE_TOTAL_IDS_PER_FRAME
+                            {
+                                let ids = store.range_ids(sub_lower, sub_upper, sub_len);
+                                emitted_wire_ids = emitted_wire_ids.saturating_add(ids.len());
+                                ReconcileRangePayload::IdList(ids)
+                            } else {
+                                ReconcileRangePayload::Fingerprint(sub_fp)
+                            };
+                            push_range_coalesced(
+                                &mut out_ranges,
+                                ReconcileRangeV1 {
+                                    upper: sub_upper,
+                                    payload: sub_payload,
+                                },
+                            );
+                            sub_lower = sub_upper;
+                        }
                     }
                 } else {
                     // Frame slot budget tight: emit single Fingerprint so next round continues splitting.
@@ -641,11 +766,14 @@ pub fn reconcile_step(
                 }
             }
             ReconcileRangePayload::IdList(remote_ids) => {
+                let (local_count_u64, local_fp) = store.range_summary(lower, upper);
+                let local_len = usize::try_from(local_count_u64).unwrap_or(usize::MAX);
                 let offer_budget =
                     MAX_RECONCILE_OFFER_IDS_PER_STEP.saturating_sub(have_for_peer.len());
-                if local_slice.len() <= offer_budget {
+                if local_len <= offer_budget {
+                    let local_ids = store.range_ids(lower, upper, local_len);
                     diff_sorted_slices(
-                        local_slice,
+                        &local_ids,
                         remote_ids,
                         &mut need_from_peer,
                         &mut have_for_peer,
@@ -657,39 +785,54 @@ pub fn reconcile_step(
                             payload: ReconcileRangePayload::Skip,
                         },
                     );
-                } else if let Some(take_n) = plan_reconcile_offer_prefix(
-                    have_for_peer.len(),
-                    available_slots,
-                    local_slice.len(),
-                ) {
+                } else if let Some(take_n) =
+                    plan_reconcile_offer_prefix(have_for_peer.len(), available_slots, local_len)
+                {
                     // Local range exceeds remaining single-step offer budget (e.g., cold initial sync):
                     // consume a bounded non-empty prefix `[lower, split_id)` now (`1 <= take_n < len`,
                     // guaranteeing `split_id > local_slice[0] >= lower`) and emit a `Fingerprint` tail
                     // `[split_id, upper)` so the peer pulls the next slice cleanly on the next round.
-                    let split_id = local_slice[take_n];
-                    let remote_split = remote_ids.partition_point(|id| *id < split_id);
-                    diff_sorted_slices(
-                        &local_slice[..take_n],
-                        &remote_ids[..remote_split],
-                        &mut need_from_peer,
-                        &mut have_for_peer,
-                    );
-                    push_range_coalesced(
-                        &mut out_ranges,
-                        ReconcileRangeV1 {
-                            upper: ReconcileBound::Finite(split_id),
-                            payload: ReconcileRangePayload::Skip,
-                        },
-                    );
-                    push_range_coalesced(
-                        &mut out_ranges,
-                        ReconcileRangeV1 {
-                            upper,
-                            payload: ReconcileRangePayload::Fingerprint(
-                                index.fingerprint(lo + take_n, hi),
-                            ),
-                        },
-                    );
+                    let fetched = store.range_ids(lower, upper, take_n.saturating_add(1));
+                    if fetched.len() > take_n {
+                        let split_id = fetched[take_n];
+                        let remote_split = remote_ids.partition_point(|id| *id < split_id);
+                        diff_sorted_slices(
+                            &fetched[..take_n],
+                            &remote_ids[..remote_split],
+                            &mut need_from_peer,
+                            &mut have_for_peer,
+                        );
+                        push_range_coalesced(
+                            &mut out_ranges,
+                            ReconcileRangeV1 {
+                                upper: ReconcileBound::Finite(split_id),
+                                payload: ReconcileRangePayload::Skip,
+                            },
+                        );
+                        let (_, tail_fp) =
+                            store.range_summary(ReconcileBound::Finite(split_id), upper);
+                        push_range_coalesced(
+                            &mut out_ranges,
+                            ReconcileRangeV1 {
+                                upper,
+                                payload: ReconcileRangePayload::Fingerprint(tail_fp),
+                            },
+                        );
+                    } else {
+                        diff_sorted_slices(
+                            &fetched,
+                            remote_ids,
+                            &mut need_from_peer,
+                            &mut have_for_peer,
+                        );
+                        push_range_coalesced(
+                            &mut out_ranges,
+                            ReconcileRangeV1 {
+                                upper,
+                                payload: ReconcileRangePayload::Skip,
+                            },
+                        );
+                    }
                 } else {
                     // Remaining offer budget or output range slots are exhausted: defer this range
                     // via its exact `Fingerprint` so `have_for_peer` NEVER breaches single-step caps!
@@ -697,7 +840,7 @@ pub fn reconcile_step(
                         &mut out_ranges,
                         ReconcileRangeV1 {
                             upper,
-                            payload: ReconcileRangePayload::Fingerprint(index.fingerprint(lo, hi)),
+                            payload: ReconcileRangePayload::Fingerprint(local_fp),
                         },
                     );
                 }
@@ -714,6 +857,16 @@ pub fn reconcile_step(
         need_from_peer,
         have_for_peer,
     })
+}
+
+/// Pure deterministic RBSR reconciliation step against an incoming validated `ReconcileMessageV1`.
+/// Guarantees bounded output ranges (`<= MAX_RECONCILE_RANGES_PER_FRAME`), bounded wire `IdList`s,
+/// bounded `have_for_peer` per step, and strict monotonic convergence on every round.
+pub fn reconcile_step(
+    index: &ReconcileIndex,
+    incoming: &ReconcileMessageV1,
+) -> Result<ReconcileStepOutput, DecodeError> {
+    reconcile_step_with_store(index, incoming)
 }
 
 #[cfg(test)]

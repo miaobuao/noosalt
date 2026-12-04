@@ -54,8 +54,9 @@ pub use reconcile::{
     MAX_RECONCILE_IDS_PER_RANGE, MAX_RECONCILE_OFFER_IDS_PER_STEP, MAX_RECONCILE_RANGES_PER_FRAME,
     MAX_RECONCILE_TOTAL_IDS_PER_FRAME, RECONCILE_ID_LIST_THRESHOLD, RECONCILE_SPLIT_FACTOR,
     RangeFingerprint, ReconcileAccumulator, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
-    ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, add_u256_mod, reconcile_step,
-    record_id_to_u256, sub_u256_mod,
+    ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, ReconcileStore, add_u256_mod,
+    initial_message_for_store, reconcile_step, reconcile_step_with_store, record_id_to_u256,
+    sub_u256_mod,
 };
 pub use version::{
     STORAGE_VERSION_V1, StorageGateAction, StorageGateError, StorageVersionDecision,

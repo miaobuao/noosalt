@@ -1761,17 +1761,26 @@ impl FabricNode {
             candidate_beacon: Box::new(candidate_beacon),
             candidate_sig,
         };
-        stream
-            .send_frame(Bytes::from(req.to_canonical_bytes()))
+        if let Err(err) = self
+            .send_frame_timed(stream.as_ref(), Bytes::from(req.to_canonical_bytes()))
             .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let Some(resp_bytes) = stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-        else {
+        {
+            stream.close().await;
             conn.close().await;
-            return Err(FabricError::Transport("pairing stream closed early".into()));
+            return Err(err);
+        }
+        let resp_bytes = match self.recv_frame_timed(stream.as_ref()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(FabricError::Transport("pairing stream closed early".into()));
+            }
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(err);
+            }
         };
         stream.close().await;
         conn.close().await;
@@ -1857,11 +1866,11 @@ impl FabricNode {
             };
             let approver_ep = *approver_endpoint;
             let seed_copy = device_seed.clone();
-            let resp_opt = if stream
-                .send_frame(Bytes::from(req.to_canonical_bytes()))
+            let resp_opt = if self
+                .send_frame_timed(stream.as_ref(), Bytes::from(req.to_canonical_bytes()))
                 .await
                 .is_ok()
-                && let Ok(Some(resp_bytes)) = stream.recv_frame().await
+                && let Ok(Some(resp_bytes)) = self.recv_frame_timed(stream.as_ref()).await
             {
                 PairingWireResp::from_canonical_bytes(&resp_bytes).ok()
             } else {
@@ -2536,8 +2545,8 @@ impl FabricNode {
                 .open_ceremony_stream(target, CeremonyKindV1::Invitation)
                 .await
             {
-                if stream
-                    .send_frame(Bytes::from(req.to_canonical_bytes()))
+                if self
+                    .send_frame_timed(stream.as_ref(), Bytes::from(req.to_canonical_bytes()))
                     .await
                     .is_ok()
                 {
@@ -2546,6 +2555,7 @@ impl FabricNode {
                     let mut domain_controls = Vec::new();
                     let mut phase_secrets = BTreeMap::new();
                     let mut got_admitted = false;
+                    let mut completed_pages = false;
                     let mut stream_rejected = false;
                     for _ in 0..MAX_INVITATION_PAGES {
                         let Ok(Some(resp_bytes)) = self.recv_frame_timed(stream.as_ref()).await
@@ -2575,6 +2585,7 @@ impl FabricNode {
                                     phase_secrets.insert(cid, sec);
                                 }
                                 if !has_more {
+                                    completed_pages = true;
                                     break;
                                 }
                             }
@@ -2583,6 +2594,9 @@ impl FabricNode {
                                 break;
                             }
                         }
+                    }
+                    if got_admitted && !completed_pages {
+                        stream_rejected = true;
                     }
                     // Close the one-shot ceremony connection immediately once all pages are read
                     // so the issuer's drain completes right away before we open a Session for sync.
@@ -2766,8 +2780,7 @@ impl FabricNode {
         user_identity: &UserIdentity,
         assist: RecoveryAssistBundleV1,
     ) -> Result<DeviceRef, FabricError> {
-        self.recover_identity_from_peer_internal(user_identity, None, assist)
-            .await
+        Box::pin(self.recover_identity_from_peer_internal(user_identity, None, assist)).await
     }
 
     pub(crate) async fn recover_identity_from_peer_with_root_impl(
@@ -2778,8 +2791,12 @@ impl FabricNode {
         let phrase = node_substrate::RecoveryPhrase::from_entropy(root_entropy)
             .map_err(|_| FabricError::from(KernelError::InvalidControlChain))?;
         let user_identity = phrase.user_identity();
-        self.recover_identity_from_peer_internal(&user_identity, Some(root_entropy), assist)
-            .await
+        Box::pin(self.recover_identity_from_peer_internal(
+            &user_identity,
+            Some(root_entropy),
+            assist,
+        ))
+        .await
     }
 
     pub(crate) async fn recover_identity_standalone_impl(
@@ -2824,20 +2841,28 @@ impl FabricNode {
             user: user_identity.user_id(),
             assist_secret: assist.assist_secret,
         };
-        stream
-            .send_frame(Bytes::from(start.to_canonical_bytes()))
+        if let Err(err) = self
+            .send_frame_timed(stream.as_ref(), Bytes::from(start.to_canonical_bytes()))
             .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let Some(ch_bytes) = stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-        else {
+        {
             stream.close().await;
             conn.close().await;
-            return Err(FabricError::Transport(
-                "recovery stream closed early".into(),
-            ));
+            return Err(err);
+        }
+        let ch_bytes = match self.recv_frame_timed(stream.as_ref()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(FabricError::Transport(
+                    "recovery stream closed early".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(err);
+            }
         };
         let RecoveryWireResp::Challenge {
             nonce,
@@ -2895,19 +2920,28 @@ impl FabricNode {
             new_controls: vec![c0, c1],
             new_beacon: Box::new(new_beacon),
         };
-        stream
-            .send_frame(Bytes::from(prove.to_canonical_bytes()))
+        if let Err(err) = self
+            .send_frame_timed(stream.as_ref(), Bytes::from(prove.to_canonical_bytes()))
             .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let Some(final_bytes) = stream
-            .recv_frame()
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?
-        else {
+        {
+            stream.close().await;
             conn.close().await;
-            return Err(FabricError::Transport(
-                "recovery stream closed before completion".into(),
-            ));
+            return Err(err);
+        }
+        let final_bytes = match self.recv_frame_timed(stream.as_ref()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(FabricError::Transport(
+                    "recovery stream closed before completion".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(err);
+            }
         };
         stream.close().await;
         conn.close().await;

@@ -13,12 +13,13 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{Endpoint, EndpointAddr, PublicKey, TransportAddr};
 use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::hal::EndpointId;
 use tokio::net::UdpSocket;
 use web_time::{SystemTime, UNIX_EPOCH};
+
+use crate::BoundedMemoryLookup;
 
 const BEACON_MAGIC: &[u8; 8] = b"SKLAN01\0";
 const BEACON_SIGN_PREFIX: &[u8] = b"spacekernel/lan-beacon/v1";
@@ -146,7 +147,7 @@ pub(crate) fn spawn_lan_discovery(
     endpoint: Endpoint,
     secret_bytes: [u8; 32],
     local_id: EndpointId,
-    memory_lookup: MemoryLookup,
+    memory_lookup: BoundedMemoryLookup,
 ) -> AbortOnDropHandle<()> {
     AbortOnDropHandle::new(spawn(async move {
         let send_sock = match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await {

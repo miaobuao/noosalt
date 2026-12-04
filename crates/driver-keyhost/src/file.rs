@@ -15,24 +15,29 @@ use std::io::{Read, Write};
 use std::path::Path;
 #[cfg(not(unix))]
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
+use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
-use crate::{generate_master_key, random_staging_suffix};
+use crate::{generate_master_key, random_staging_suffix, run_blocking_key_io};
 
 const MAX_KEY_FILE_BYTES: u64 = 128;
 
-/// Explicit local `0o600` key file with non-following descriptor checks, atomic no-replace
-/// publish, and parent directory fsync.
-pub struct FileKeyPort {
+struct FileKeyInner {
     #[cfg(not(unix))]
     parent_path: PathBuf,
     file_name: OsString,
     #[cfg(unix)]
     parent_dir: File,
-    gate: Mutex<()>,
+}
+
+/// Explicit local `0o600` key file with non-following descriptor checks, atomic no-replace
+/// publish, and parent directory fsync.
+pub struct FileKeyPort {
+    inner: Arc<FileKeyInner>,
+    gate: AsyncMutex<()>,
 }
 
 enum PublishOutcome {
@@ -61,15 +66,29 @@ impl FileKeyPort {
         let parent_dir = File::open(&parent_path)
             .map_err(|e| HalError::Key(format!("open key parent dir: {e}")))?;
         Ok(Self {
-            #[cfg(not(unix))]
-            parent_path,
-            file_name,
-            #[cfg(unix)]
-            parent_dir,
-            gate: Mutex::new(()),
+            inner: Arc::new(FileKeyInner {
+                #[cfg(not(unix))]
+                parent_path,
+                file_name,
+                #[cfg(unix)]
+                parent_dir,
+            }),
+            gate: AsyncMutex::new(()),
         })
     }
 
+    #[cfg(test)]
+    fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
+        match self.inner.try_publish_new_key(key)? {
+            PublishOutcome::Published => Ok(()),
+            PublishOutcome::AlreadyExists => {
+                Err(HalError::Key("target key file already exists".into()))
+            }
+        }
+    }
+}
+
+impl FileKeyInner {
     fn unique_staging_name(&self) -> Result<OsString, HalError> {
         let suffix = random_staging_suffix()?;
         let mut name = self.file_name.clone();
@@ -380,13 +399,32 @@ impl FileKeyPort {
         }
     }
 
-    #[cfg(test)]
-    fn write_new_key(&self, key: &[u8; 32]) -> Result<(), HalError> {
-        match self.try_publish_new_key(key)? {
-            PublishOutcome::Published => Ok(()),
-            PublishOutcome::AlreadyExists => {
-                Err(HalError::Key("target key file already exists".into()))
+    fn wipe_sync(&self) -> Result<(), HalError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, unlinkat};
+            match unlinkat(
+                &self.parent_dir,
+                self.file_name.as_os_str(),
+                AtFlags::empty(),
+            ) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(HalError::Key(format!("unlink key file: {e}"))),
             }
+            self.parent_dir
+                .sync_all()
+                .map_err(|e| HalError::Key(format!("fsync key dir after wipe: {e}")))?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let p = self.parent_path.join(&self.file_name);
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(HalError::Key(format!("remove key file: {e}"))),
+            }
+            Ok(())
         }
     }
 }
@@ -409,55 +447,29 @@ impl KeyPort for FileKeyPort {
 
     fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>> {
         Box::pin(async move {
-            let _guard = self
-                .gate
-                .lock()
-                .map_err(|_| HalError::Key("file keyhost lock poisoned".into()))?;
-            if let Some(existing) = self.read_existing()? {
-                return Ok(existing);
-            }
-            let key = generate_master_key()?;
-            match self.try_publish_new_key(&key)? {
-                PublishOutcome::Published => Ok(key),
-                PublishOutcome::AlreadyExists => self.read_existing()?.ok_or_else(|| {
-                    HalError::Key("key file vanished during concurrent creation".into())
-                }),
-            }
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || {
+                if let Some(existing) = inner.read_existing()? {
+                    return Ok(existing);
+                }
+                let key = generate_master_key()?;
+                match inner.try_publish_new_key(&key)? {
+                    PublishOutcome::Published => Ok(key),
+                    PublishOutcome::AlreadyExists => inner.read_existing()?.ok_or_else(|| {
+                        HalError::Key("key file vanished during concurrent creation".into())
+                    }),
+                }
+            })
+            .await
         })
     }
 
     fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>> {
         Box::pin(async move {
-            let _guard = self
-                .gate
-                .lock()
-                .map_err(|_| HalError::Key("file keyhost lock poisoned".into()))?;
-            #[cfg(unix)]
-            {
-                use rustix::fs::{AtFlags, unlinkat};
-                match unlinkat(
-                    &self.parent_dir,
-                    self.file_name.as_os_str(),
-                    AtFlags::empty(),
-                ) {
-                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => return Err(HalError::Key(format!("unlink key file: {e}"))),
-                }
-                self.parent_dir
-                    .sync_all()
-                    .map_err(|e| HalError::Key(format!("fsync key dir after wipe: {e}")))?;
-                Ok(())
-            }
-            #[cfg(not(unix))]
-            {
-                let p = self.parent_path.join(&self.file_name);
-                match std::fs::remove_file(&p) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(HalError::Key(format!("remove key file: {e}"))),
-                }
-                Ok(())
-            }
+            let _guard = self.gate.lock().await;
+            let inner = Arc::clone(&self.inner);
+            run_blocking_key_io(move || inner.wipe_sync()).await
         })
     }
 }

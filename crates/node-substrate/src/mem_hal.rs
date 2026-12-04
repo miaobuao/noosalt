@@ -3,9 +3,12 @@
 //! (including silent Gossip drops with zero `Lagged`, network partitions, and crash/restart).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use replica_kernel::{BlobChunkId, EndpointId, TopicId, domain_separated_hash};
@@ -1421,6 +1424,30 @@ struct DetEnvState {
     monotonic_ms: u64,
     wall_clock_ms: u64,
     rng_state: u64,
+    next_timer_seq: u64,
+    /// Discrete-event timer queue keyed by `(deadline_monotonic_ms, registration_seq)`.
+    timers: BTreeMap<(u64, u64), Waker>,
+}
+
+impl DetEnvState {
+    fn drain_due_wakers(&mut self) -> Vec<Waker> {
+        let now = self.monotonic_ms;
+        let mut due_keys = Vec::new();
+        for &(deadline, seq) in self.timers.keys() {
+            if deadline <= now {
+                due_keys.push((deadline, seq));
+            } else {
+                break;
+            }
+        }
+        let mut wakers = Vec::with_capacity(due_keys.len());
+        for key in due_keys {
+            if let Some(w) = self.timers.remove(&key) {
+                wakers.push(w);
+            }
+        }
+        wakers
+    }
 }
 
 pub struct DeterministicEnv {
@@ -1434,22 +1461,101 @@ impl DeterministicEnv {
                 monotonic_ms: 1_000,
                 wall_clock_ms: initial_wall_ms,
                 rng_state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+                next_timer_seq: 1,
+                timers: BTreeMap::new(),
             }),
         }
     }
 
-    /// Advances BOTH monotonic and wall-clock time together (normal uptime progression).
+    /// Advances BOTH monotonic and wall-clock time together (normal uptime progression)
+    /// and wakes every queued timer whose deadline is now `<= monotonic_ms`.
     pub fn advance_ms(&self, delta_ms: u64) {
-        if let Ok(mut st) = self.state.lock() {
+        let wakers = if let Ok(mut st) = self.state.lock() {
             st.monotonic_ms = st.monotonic_ms.saturating_add(delta_ms);
             st.wall_clock_ms = st.wall_clock_ms.saturating_add(delta_ms);
+            st.drain_due_wakers()
+        } else {
+            Vec::new()
+        };
+        for w in wakers {
+            w.wake();
         }
+    }
+
+    /// Advances simulated time to the earliest pending discrete-event timer deadline (if any)
+    /// and wakes all timers due at that instant. Returns the new `monotonic_ms`.
+    pub fn advance_to_next_timer(&self) -> Option<u64> {
+        let (next_now, wakers) = if let Ok(mut st) = self.state.lock() {
+            let &(deadline, _) = st.timers.keys().next()?;
+            let delta = deadline.saturating_sub(st.monotonic_ms);
+            st.monotonic_ms = st.monotonic_ms.saturating_add(delta);
+            st.wall_clock_ms = st.wall_clock_ms.saturating_add(delta);
+            let due = st.drain_due_wakers();
+            (Some(st.monotonic_ms), due)
+        } else {
+            (None, Vec::new())
+        };
+        for w in wakers {
+            w.wake();
+        }
+        next_now
+    }
+
+    /// Returns the number of currently queued pending sleep timers.
+    pub fn pending_timer_count(&self) -> usize {
+        self.state.lock().map(|st| st.timers.len()).unwrap_or(0)
+    }
+
+    /// Returns the earliest queued timer deadline in `monotonic_ms`, if any.
+    pub fn next_timer_deadline_ms(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.timers.keys().next().map(|(deadline, _)| *deadline))
     }
 
     /// Jumps ONLY the untrusted wall clock (forward or backward) without touching `monotonic_ms`.
     pub fn jump_wall_clock_ms(&self, new_wall_ms: u64) {
         if let Ok(mut st) = self.state.lock() {
             st.wall_clock_ms = new_wall_ms;
+        }
+    }
+}
+
+struct DeterministicSleep<'a> {
+    env: &'a DeterministicEnv,
+    deadline: u64,
+    seq: u64,
+    registered: bool,
+}
+
+impl Future for DeterministicSleep<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Ok(mut st) = self.env.state.lock() else {
+            return Poll::Ready(());
+        };
+        if st.monotonic_ms >= self.deadline {
+            if self.registered {
+                st.timers.remove(&(self.deadline, self.seq));
+                self.registered = false;
+            }
+            return Poll::Ready(());
+        }
+        st.timers
+            .insert((self.deadline, self.seq), cx.waker().clone());
+        self.registered = true;
+        Poll::Pending
+    }
+}
+
+impl Drop for DeterministicSleep<'_> {
+    fn drop(&mut self) {
+        if self.registered
+            && let Ok(mut st) = self.env.state.lock()
+        {
+            st.timers.remove(&(self.deadline, self.seq));
         }
     }
 }
@@ -1481,19 +1587,101 @@ impl EnvPort for DeterministicEnv {
     }
 
     fn sleep_ms(&self, ms: u64) -> HalFuture<'_, ()> {
-        Box::pin(async move {
-            self.advance_ms(ms);
-            let mut yielded = false;
-            std::future::poll_fn(|cx| {
-                if yielded {
-                    std::task::Poll::Ready(())
-                } else {
-                    yielded = true;
-                    cx.waker().wake_by_ref();
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
+        let (deadline, seq) = if let Ok(mut st) = self.state.lock() {
+            let seq = st.next_timer_seq;
+            st.next_timer_seq = st.next_timer_seq.saturating_add(1);
+            (st.monotonic_ms.saturating_add(ms), seq)
+        } else {
+            (0, 0)
+        };
+        Box::pin(DeterministicSleep {
+            env: self,
+            deadline,
+            seq,
+            registered: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod deterministic_timer_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use super::*;
+
+    struct CountWaker(AtomicUsize);
+
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn deterministic_env_sleep_uses_discrete_event_queue_and_cancels_on_drop() {
+        let env = DeterministicEnv::new(42, 1_700_000_000_000);
+        let t0 = env.monotonic_ms();
+        let w1 = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let w2 = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let w3 = Arc::new(CountWaker(AtomicUsize::new(0)));
+
+        let mut f_late = env.sleep_ms(500);
+        let mut f_early = env.sleep_ms(100);
+        let mut f_drop = env.sleep_ms(250);
+
+        let waker1 = Waker::from(Arc::clone(&w1));
+        let waker2 = Waker::from(Arc::clone(&w2));
+        let waker3 = Waker::from(Arc::clone(&w3));
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut cx2 = Context::from_waker(&waker2);
+        let mut cx3 = Context::from_waker(&waker3);
+
+        assert!(matches!(
+            Pin::new(&mut f_late).poll(&mut cx1),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            Pin::new(&mut f_early).poll(&mut cx2),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            Pin::new(&mut f_drop).poll(&mut cx3),
+            Poll::Pending
+        ));
+        assert_eq!(env.pending_timer_count(), 3);
+        assert_eq!(env.next_timer_deadline_ms(), Some(t0 + 100));
+
+        // Dropping a pending timer future removes it cleanly from the queue.
+        drop(f_drop);
+        assert_eq!(env.pending_timer_count(), 2);
+
+        // Advancing to the next timer wakes ONLY the earliest timer without warping further.
+        assert_eq!(env.advance_to_next_timer(), Some(t0 + 100));
+        assert_eq!(w2.0.load(Ordering::SeqCst), 1);
+        assert_eq!(w1.0.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            Pin::new(&mut f_early).poll(&mut cx2),
+            Poll::Ready(())
+        ));
+        assert!(matches!(
+            Pin::new(&mut f_late).poll(&mut cx1),
+            Poll::Pending
+        ));
+        assert_eq!(env.pending_timer_count(), 1);
+        assert_eq!(env.next_timer_deadline_ms(), Some(t0 + 500));
+
+        // Advancing by 400ms completes the remaining timer at t0 + 500ms.
+        env.advance_ms(400);
+        assert_eq!(w1.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            Pin::new(&mut f_late).poll(&mut cx1),
+            Poll::Ready(())
+        ));
+        assert_eq!(env.pending_timer_count(), 0);
+        assert_eq!(env.advance_to_next_timer(), None);
     }
 }

@@ -35,14 +35,15 @@ use crate::store_schema::{
     META_KEY_SEALED_DEVICE, META_KEY_SEALED_ROOT, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS,
     NS_DEVICE_ENDPOINTS, NS_DOMAINS, NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS,
     NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX,
-    NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS,
-    NS_RETENTION_PINS, NS_SCOPE_ORIGIN_INDEX, NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1,
-    StoredRecordRowV1, decode_local_work, decode_u64_meta, device_endpoint_key, domain_control_key,
-    encode_retention_pin, encode_u64_meta, object_head_key, parse_object_active_ref_key,
-    phase_secret_key, record_object_prefix, record_row_key, seal_device_identity,
-    seal_phase_secret_row, seal_root_entropy, unseal_active_refs_row, unseal_device_identity,
-    unseal_object_head_row, unseal_phase_secret_row, unseal_root_entropy, user_control_key,
-    verify_object_genesis_mac, verify_object_tip_mac,
+    NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECONCILE_INDEX, NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX,
+    NS_RECORDS, NS_RETENTION_PINS, NS_SCOPE_ORIGIN_INDEX, NS_TREE_BLOB_OWNERS, NS_USERS,
+    StoredPendingDepV1, StoredRecordRowV1, decode_local_work, decode_u64_meta, device_endpoint_key,
+    domain_control_key, encode_retention_pin, encode_u64_meta, object_head_key,
+    parse_object_active_ref_key, phase_secret_key, record_index_key, record_object_prefix,
+    record_row_key, seal_device_identity, seal_phase_secret_row, seal_root_entropy,
+    unseal_active_refs_row, unseal_device_identity, unseal_object_head_row,
+    unseal_phase_secret_row, unseal_root_entropy, user_control_key, verify_object_genesis_mac,
+    verify_object_tip_mac,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -255,6 +256,9 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) handover_pending_seq: Option<u64>,
     pub(crate) recovery_backup_exported_at_ms: Option<u64>,
     pub(crate) users: BTreeMap<UserId, UserControlState>,
+    /// Bounded MRU ring (cap 16) of users whose `UserControlState` changed recently so steady-state
+    /// converged-head `SyncControls` propagates recent device authorizations/retirements in O(1).
+    pub(crate) recent_uc_users: VecDeque<UserId>,
     pub(crate) device_endpoints: DeviceEndpointDirectory,
     pub(crate) domains: BTreeMap<AccessDomainId, DomainState>,
     pub(crate) phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
@@ -272,6 +276,17 @@ pub(crate) struct NodeRuntimeState {
 }
 
 impl NodeRuntimeState {
+    pub(crate) fn record_recent_uc_user(&mut self, user: UserId) {
+        const MAX_RECENT_UC_USERS: usize = 16;
+        if let Some(pos) = self.recent_uc_users.iter().position(|&u| u == user) {
+            self.recent_uc_users.remove(pos);
+        }
+        if self.recent_uc_users.len() >= MAX_RECENT_UC_USERS {
+            self.recent_uc_users.pop_front();
+        }
+        self.recent_uc_users.push_back(user);
+    }
+
     pub(crate) fn unlocked(&self) -> Result<&UnlockedNodeState, NodeError> {
         match &self.lifecycle {
             NodeLifecycle::Unlocked(st) => Ok(st),
@@ -380,8 +395,8 @@ pub struct LocalNode {
     pub(crate) key_port: Arc<dyn KeyPort>,
     pub(crate) env: Arc<dyn EnvPort>,
     /// Linearizes state writes (`apply_*`, `admit_*`, `pin_retention`, `commit_blob_write`,
-    /// `forget_domain`, `recover_from_store`) against GC Sweep deletion.
-    pub(crate) write_sweep_gate: AsyncMutex<()>,
+    /// `forget_domain`, `recover_from_store`, `FabricKv::commit`) against GC Sweep deletion.
+    pub(crate) write_sweep_gate: Arc<AsyncMutex<()>>,
     pub(crate) admit_queue: Mutex<VecDeque<QueuedAdmitItem>>,
     pub(crate) commit_latch: Arc<Mutex<Option<String>>>,
     pub(crate) inner: Mutex<NodeRuntimeState>,
@@ -632,7 +647,7 @@ impl LocalNode {
             store,
             key_port,
             env,
-            write_sweep_gate: AsyncMutex::new(()),
+            write_sweep_gate: Arc::new(AsyncMutex::new(())),
             admit_queue: Mutex::new(VecDeque::new()),
             commit_latch: Arc::new(Mutex::new(None)),
             inner: Mutex::new(NodeRuntimeState {
@@ -644,6 +659,7 @@ impl LocalNode {
                 handover_pending_seq: root_reconcile.new_pending_seq,
                 recovery_backup_exported_at_ms,
                 users: hot.users,
+                recent_uc_users: VecDeque::new(),
                 device_endpoints: hot.device_endpoints,
                 domains: hot.domains,
                 phase_secrets: hot.phase_secrets,
@@ -2161,22 +2177,55 @@ impl LocalNode {
             let _ = guard.unlocked()?;
         }
 
-        let prefix = domain.as_bytes().to_vec();
-        let mut ops = Vec::new();
-        let mut domain_record_ids: BTreeSet<RecordId> = BTreeSet::new();
+        let start = domain.as_bytes().to_vec();
+        let mut end = Vec::with_capacity(32 + 160);
+        end.extend_from_slice(domain.as_bytes());
+        end.resize(32 + 160, 0xFF);
 
-        for (k, _) in Self::scan_prefix_all(&self.store, NS_RECORD_INDEX, prefix.clone()).await? {
-            if k.len() == 64 {
-                let mut r_bytes = [0u8; 32];
-                r_bytes.copy_from_slice(&k[32..64]);
-                domain_record_ids.insert(RecordId::from_bytes(r_bytes));
+        let (pending_to_drop, local_work_to_drop, mut pins_to_drop, candidate_untagged_pins) = {
+            let guard = self.lock_inner()?;
+            let pending: Vec<RecordId> = guard
+                .pending_deps
+                .iter()
+                .filter_map(|(&rid, dep)| (dep.domain == domain).then_some(rid))
+                .collect();
+            let lw: Vec<RecordId> = guard
+                .local_works
+                .iter()
+                .filter_map(|entry| {
+                    (entry.record.context.domain == domain).then_some(entry.record.record_id())
+                })
+                .collect();
+            let lw_set: BTreeSet<RecordId> = lw.iter().copied().collect();
+            let mut pins = Vec::new();
+            let mut untagged = Vec::new();
+            for (&pid, pin) in &guard.gc.retention_pins {
+                if pin.belongs_to_domain(domain) || lw_set.contains(&pid) {
+                    pins.push(pid);
+                } else if pin.domain().is_none() {
+                    untagged.push(pid);
+                }
             }
-            ops.push(KvWriteOp::Delete {
-                ns: NS_RECORD_INDEX,
-                key: k,
-            });
+            (pending, lw, pins, untagged)
+        };
+
+        if !candidate_untagged_pins.is_empty() {
+            let keys: Vec<Vec<u8>> = candidate_untagged_pins
+                .iter()
+                .map(|&pid| record_index_key(domain, pid))
+                .collect();
+            let vals = self.store.multi_get(NS_RECORD_INDEX, &keys).await?;
+            for (pid, val_opt) in candidate_untagged_pins.into_iter().zip(vals) {
+                if val_opt.is_some() {
+                    pins_to_drop.push(pid);
+                }
+            }
         }
+
+        // Purge every domain-prefixed kernel bucket via O(range) `delete_range` (zero full-space scans).
         for ns in [
+            NS_RECORD_INDEX,
+            NS_RECONCILE_INDEX,
             NS_DOMAINS,
             NS_PHASE_SECRETS,
             NS_OBJECTS,
@@ -2192,34 +2241,22 @@ impl LocalNode {
             NS_PENDING_MANIFEST_INDEX,
             NS_KEY_SHARDS,
         ] {
-            for (k, _) in Self::scan_prefix_all(&self.store, ns, prefix.clone()).await? {
-                ops.push(KvWriteOp::Delete { ns, key: k });
+            if let Err(err) = self
+                .store
+                .delete_range(ns, start.clone(), end.clone())
+                .await
+            {
+                let msg = format!("forget_domain delete_range indeterminate: {err}");
+                if let Ok(mut guard) = self.commit_latch.lock() {
+                    *guard = Some(msg.clone());
+                }
+                return Err(NodeError::IndeterminateCommit(msg));
             }
         }
 
-        let (pending_to_drop, local_work_to_drop, pins_to_drop) = {
-            let guard = self.lock_inner()?;
-            let pending: Vec<RecordId> = guard
-                .pending_deps
-                .iter()
-                .filter_map(|(&rid, dep)| (dep.domain == domain).then_some(rid))
-                .collect();
-            let lw: Vec<RecordId> = guard
-                .local_works
-                .iter()
-                .filter_map(|entry| {
-                    (entry.record.context.domain == domain).then_some(entry.record.record_id())
-                })
-                .collect();
-            let mut pins = Vec::new();
-            for &rid in domain_record_ids.iter().chain(lw.iter()) {
-                if guard.gc.retention_pins.contains_key(&rid) {
-                    pins.push(rid);
-                }
-            }
-            (pending, lw, pins)
-        };
-
+        let mut ops = Vec::with_capacity(
+            pending_to_drop.len() + local_work_to_drop.len() + pins_to_drop.len(),
+        );
         for rid in &pending_to_drop {
             ops.push(KvWriteOp::Delete {
                 ns: NS_PENDING_DEPS,
@@ -2239,7 +2276,15 @@ impl LocalNode {
             });
         }
 
-        self.persist_batch_durable(ops).await?;
+        if !ops.is_empty() {
+            self.persist_batch_durable(ops).await?;
+        } else if let Err(err) = self.store.flush_durable().await {
+            let msg = format!("forget_domain flush_durable indeterminate: {err}");
+            if let Ok(mut guard) = self.commit_latch.lock() {
+                *guard = Some(msg.clone());
+            }
+            return Err(NodeError::IndeterminateCommit(msg));
+        }
 
         {
             let mut guard = self.lock_inner()?;
@@ -2268,6 +2313,7 @@ impl LocalNode {
                     .record_meta_cache
                     .retain(|&(d, _, _), _| d != domain);
             }
+            guard.gc.invalidate_completed_mark();
             let _ = guard.gc.bump_generation();
             guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         }

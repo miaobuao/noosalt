@@ -516,20 +516,15 @@ async fn sqlite_corruption_foreign_db_and_truncated_wal_torture() {
                 .map(|(i, &id)| (id, Bytes::from(vec![0xAB; 16 + i])))
                 .collect();
             store.put_blob_chunks(batch).await.expect("put chunks");
-            // Plant a crash-orphaned staging temp file inside shard 00/00.
-            let stale_tmp = dir
-                .join("blobs")
-                .join("00")
-                .join("00")
-                .join(".000000.tmp.999.1");
+            // Plant a crash-orphaned staging temp file inside blobs/.staging.
+            let stale_tmp = dir.join("blobs").join(".staging").join(".000000.tmp.999.1");
             std::fs::write(&stale_tmp, b"partial-crash").expect("write stale tmp");
             assert!(stale_tmp.exists());
         }
         let reopened = SqliteRawStore::open(&dir).expect("reopen sweeps tmp");
         assert!(
             !dir.join("blobs")
-                .join("00")
-                .join("00")
+                .join(".staging")
                 .join(".000000.tmp.999.1")
                 .exists(),
             "reopen must sweep stale staging temp files"

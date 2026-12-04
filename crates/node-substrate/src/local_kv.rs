@@ -10,6 +10,8 @@ use replica_kernel::{
     aead_decrypt, aead_encrypt,
 };
 
+use tokio::sync::Mutex as AsyncMutex;
+
 use crate::hal::{KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor, RawStorePort};
 use crate::lifecycle::{LocalNode, NodeError};
 use crate::store_schema::{NS_SEALED_LOCAL_KV, local_kv_aad};
@@ -46,11 +48,13 @@ impl FabricKvOp {
 }
 
 /// Scoped KV handle restricting reads and writes to `KvNamespace::Fabric`.
-/// Shares `LocalNode`'s `commit_latch` so indeterminate commit state blocks all `FabricKv` writes too.
+/// Shares `LocalNode`'s `commit_latch` and `write_sweep_gate` so Fabric KV commits are linearized
+/// against `recover_from_store()`, `lock()`, and `forget_domain()`, and blocked when indeterminate.
 #[derive(Clone)]
 pub struct FabricKv {
     pub(crate) store: Arc<dyn RawStorePort>,
     pub(crate) commit_latch: Arc<Mutex<Option<String>>>,
+    pub(crate) write_sweep_gate: Arc<AsyncMutex<()>>,
 }
 
 impl FabricKv {
@@ -59,6 +63,7 @@ impl FabricKv {
     }
 
     pub async fn commit(&self, ops: Vec<FabricKvOp>) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
         {
             let guard = self.commit_latch.lock().map_err(|_| {
                 NodeError::Hal(crate::hal::HalError::Store(
@@ -111,6 +116,7 @@ impl LocalNode {
         FabricKv {
             store: Arc::clone(&self.store),
             commit_latch: Arc::clone(&self.commit_latch),
+            write_sweep_gate: Arc::clone(&self.write_sweep_gate),
         }
     }
 
@@ -214,6 +220,7 @@ mod tests {
         let kv = FabricKv {
             store: Arc::clone(&store) as Arc<dyn RawStorePort>,
             commit_latch: latch,
+            write_sweep_gate: Arc::new(AsyncMutex::new(())),
         };
         let err = block_on(kv.commit(vec![FabricKvOp::Put {
             bucket: 7,
