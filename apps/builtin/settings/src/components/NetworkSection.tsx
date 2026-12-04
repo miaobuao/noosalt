@@ -125,7 +125,10 @@ export function NetworkSection(props: NetworkSectionProps) {
     offlineSyncCacheMb: offlineSyncCacheMb(),
   }));
 
-  const isDirty = createMemo(() => !networkPrefsEqual(draft(), props.network));
+  const hasPendingRelayInput = createMemo(() => newRelayInput().trim().length > 0);
+  const isDirty = createMemo(
+    () => !networkPrefsEqual(draft(), props.network) || hasPendingRelayInput(),
+  );
 
   // Sync draft when persisted props change externally (e.g., first load or another tab),
   // without clobbering active unsaved edits.
@@ -163,26 +166,27 @@ export function NetworkSection(props: NetworkSectionProps) {
     return n.online ? props.dict.onlineStatus : props.dict.offlineStatus;
   });
 
-  function handleAddRelay() {
+  function handleAddRelay(): boolean {
     setRelayInputError(null);
     setSaveError(null);
     const normalized = normalizeRelayUrlInput(newRelayInput());
     if (!normalized) {
       setRelayInputError(props.dict.networkRelayErrorInvalid);
-      return;
+      return false;
     }
     const existing = customRelayUrls();
     if (existing.length >= MAX_CUSTOM_RELAYS) {
       setRelayInputError(props.dict.networkRelayErrorLimit);
-      return;
+      return false;
     }
     if (existing.includes(normalized)) {
       setRelayInputError(props.dict.networkRelayErrorDuplicate);
-      return;
+      return false;
     }
     setCustomRelayUrls([...existing, normalized]);
     setNewRelayInput("");
     setSavedNotice(false);
+    return true;
   }
 
   function handleRemoveRelay(url: string) {
@@ -207,6 +211,10 @@ export function NetworkSection(props: NetworkSectionProps) {
 
   async function handleSave() {
     if (saving() || !isDirty()) return;
+    if (hasPendingRelayInput()) {
+      if (!handleAddRelay()) return;
+    }
+    if (networkPrefsEqual(draft(), props.network)) return;
     setSaving(true);
     setSaveError(null);
     setSavedNotice(false);
