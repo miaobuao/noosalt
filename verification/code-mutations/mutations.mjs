@@ -2981,12 +2981,14 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-os',
     invariant: 'clear_host_asset MUST fail closed on StorageVersionTooNew and storage errors rather than silently deleting future-version metadata',
     file: 'crates/space-os/src/runtime_services/host_assets.rs',
-    before: `    let _guard = write_mutex().lock().await;
+    before: `    let slot_lock = write_mutex_for(fabric, &slot);
+    let _guard = slot_lock.lock().await;
     let prev = load_meta_for_mutation(fabric, &slot).await?;
     fabric
         .local_kv_delete(&meta_key(&slot))`,
-    after: `    let _guard = write_mutex().lock().await;
-    let prev = load_meta(fabric, &slot).await.ok().flatten();
+    after: `    let slot_lock = write_mutex_for(fabric, &slot);
+    let _guard = slot_lock.lock().await;
+    let prev = load_meta_for_mutation(fabric, &slot).await.ok().flatten();
     fabric
         .local_kv_delete(&meta_key(&slot))`,
     cargoArgs: [
@@ -2997,6 +2999,51 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'abi_security_hardening',
       'host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_errors',
+    ],
+  },
+  {
+    id: 'space-fs-subtree-root-mutation-bypass',
+    layer: 'space-fs',
+    invariant: 'SubtreeBackend MUST reject mutations targeting its own mount root path so jailed processes cannot remove or squat parent directory entries',
+    file: 'crates/space-fs/src/layers.rs',
+    before: `#[inline]
+const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
+    !(rel_bytes.len() == 1 && rel_bytes[0] == b'/')
+}`,
+    after: `#[inline]
+const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
+    let _ = rel_bytes;
+    true
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-fs',
+      '--locked',
+      '--lib',
+      'layers::tests::subtree_backend_forbids_root_mutations_and_parent_directory_squatting',
+    ],
+  },
+  {
+    id: 'cli-remote-command-policy-denied-bypass',
+    layer: 'space-cli',
+    invariant: 'Remote CLI host transport MUST enforce RemoteCommandPolicy::Denied so host-path export and node-lifecycle commands cannot execute remotely',
+    file: 'apps/cli/src/server.rs',
+    before: `    match cmd.remote_policy() {
+        RemoteCommandPolicy::Denied => Err((
+            ClientErrorCode::PermissionDenied,
+            format!("command '{command}' is disabled over remote host transport"),
+        )),`,
+    after: `    match cmd.remote_policy() {
+        RemoteCommandPolicy::Denied => Ok((cmd, params)),`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-cli',
+      '--locked',
+      '--bin',
+      'space-cli',
+      'server::tests::server_enforces_auth_rate_limit_csrf_and_root_dir_confinement',
     ],
   },
   {
