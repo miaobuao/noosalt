@@ -129,10 +129,11 @@ pub fn build_space_bash_with_policy_and_hook(
         Some(h) => AppCopyBuiltin::with_policy_and_hook(ns, policy, h),
         None => AppCopyBuiltin::with_policy(ns, policy),
     };
+    let home_dir = cwd.to_string_lossy().into_owned();
     Bash::builder()
         .fs(fs)
         .cwd(cwd)
-        .env("HOME", "/space")
+        .env("HOME", home_dir)
         .env("PATH", "/sys/bin:/bin")
         .username("space")
         .hostname("space")

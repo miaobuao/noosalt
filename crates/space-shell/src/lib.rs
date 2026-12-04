@@ -631,4 +631,21 @@ cat /space/docs/list.txt /space/docs/out.txt
         assert_eq!(allowed.exit_code, 0);
         assert_eq!(allowed.stdout, "pub");
     }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn home_env_matches_initial_cwd_so_cd_succeeds_under_spaces_root() {
+        let ns = Namespace::new();
+        let spaces = Arc::new(MemoryBackend::new());
+        ns.bind(FsPath::parse("/spaces").unwrap(), spaces, true, "spaces")
+            .unwrap();
+        let ns = Arc::new(ns);
+        let spaces_cwd = FsPath::parse("/spaces").unwrap();
+        let policy = ShellFsPolicyHandle::new(ShellFsPolicy::read_write());
+        let mut bash =
+            crate::session::build_space_bash_with_policy(ns, Some(&spaces_cwd), policy).build();
+        let res = bash.exec("cd && pwd").await.unwrap();
+        assert_eq!(res.exit_code, 0, "bare cd must succeed: {}", res.stderr);
+        assert_eq!(res.stdout.trim(), "/spaces");
+    }
 }
