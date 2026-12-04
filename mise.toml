@@ -95,6 +95,22 @@ run = [
 [tasks.check-host-bundle]
 description = "Build unified SolidJS host shell bundle"
 depends = ["build-sys-apps"]
+sources = [
+  "package.json",
+  "pnpm-lock.yaml",
+  "tsconfig*.json",
+  "apps/host/index.html",
+  "apps/host/package.json",
+  "apps/host/vite.config.*",
+  "apps/host/tsconfig*.json",
+  "apps/host/src/**/*",
+  "apps/host/public/**/*",
+  "packages/*/package.json",
+  "packages/*/src/**/*",
+]
+outputs = [
+  "apps/host/dist/index.html",
+]
 run = "pnpm --filter @spacekernel/host run build"
 
 [tasks.check-host]
@@ -114,7 +130,7 @@ run = [
 
 [tasks.check-rust]
 description = "Check Rust formatting, clippy, and native workspace tests"
-depends = ["build-sys-apps"]
+depends = ["check-host-bundle"]
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
@@ -127,7 +143,7 @@ depends = ["build-sys-apps", "check-rust", "check-static", "check-frontend", "ch
 
 [tasks.check-wasm]
 description = "Check WASM32 build, lazy sys-apps feature, tree purity (zero bashkit/space-shell/loro), and tests"
-depends = ["build-sys-apps"]
+depends = ["check-host-bundle"]
 run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
   "cargo clippy -p node-bootstrap -p host-wasm --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,host-wasm/web-lazy-sys-apps --locked -- -D warnings",
