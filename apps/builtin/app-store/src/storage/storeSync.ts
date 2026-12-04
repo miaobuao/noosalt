@@ -55,6 +55,12 @@ export type PublishPackageErrorCode =
   | "dir_limit_exceeded"
   | "file_limit_exceeded";
 
+export function wasPackageInstallCommitted(result: unknown): boolean {
+  if (!result || typeof result !== "object") return true;
+  const status = (result as { status?: unknown }).status;
+  return status !== "cancelled";
+}
+
 export class PublishPackageError extends Error {
   readonly code: PublishPackageErrorCode;
   readonly dirName?: string;

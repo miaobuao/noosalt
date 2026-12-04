@@ -55,6 +55,7 @@ import {
   recordDefaultClearedInDoc,
   recordInstalledInDoc,
   recordUninstalledInDoc,
+  wasPackageInstallCommitted,
 } from "./storage/storeSync";
 
 type StoreFilter = "all" | "updates" | "available" | "installed";
@@ -117,6 +118,12 @@ export function App() {
   const [pendingUninstall, setPendingUninstall] = createSignal<{
     appId: string;
     sourceSpaceHex: string | null;
+    displayName: string;
+  } | null>(null);
+  const [pendingPublishOverwrite, setPendingPublishOverwrite] = createSignal<{
+    pkg: PackageSummary;
+    targetSpaceHex: string;
+    targetSpaceName: string;
     displayName: string;
   } | null>(null);
 
@@ -449,11 +456,19 @@ export function App() {
     const pending = updatePkgs();
     if (pending.length === 0 || busy()) return;
     await runAction(async () => {
+      let lastError: unknown = null;
       for (const pkg of pending) {
-        await spacekernel.pkg.updateIfNotExpanded(
-          packageSourceLocator(pkg.appId, pkg.sourceSpaceHex ?? null),
-          pkg.sourceSpaceHex ? { sourceSpaceHex: pkg.sourceSpaceHex } : undefined,
-        );
+        try {
+          await spacekernel.pkg.updateIfNotExpanded(
+            packageSourceLocator(pkg.appId, pkg.sourceSpaceHex ?? null),
+            pkg.sourceSpaceHex ? { sourceSpaceHex: pkg.sourceSpaceHex } : undefined,
+          );
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      if (lastError !== null) {
+        throw lastError;
       }
     });
   }
@@ -531,21 +546,37 @@ export function App() {
   async function handlePublishToSpace(
     pkg: PackageSummary,
     targetSpaceHex: string,
+    overwrite = false,
   ): Promise<void> {
     if (!pkg.sourceSpaceHex) return;
     const segments = (pkg.sourcePath || pkg.appId).split("/").filter(Boolean);
     const dirName = segments[segments.length - 1] || pkg.appId;
+    const targetName =
+      spaceNames().get(targetSpaceHex.toLowerCase()) ??
+      `${targetSpaceHex.slice(0, 8)}…`;
     await runAction(async () => {
       setNoticeMsg(null);
-      await publishPackageBetweenSpaces(spacekernel.fs, {
-        sourceSpaceHex: pkg.sourceSpaceHex!,
-        sourceDirName: dirName,
-        targetSpaceHex,
-      });
-      const targetName =
-        spaceNames().get(targetSpaceHex.toLowerCase()) ??
-        `${targetSpaceHex.slice(0, 8)}…`;
-      setNoticeMsg(dict().publishedToSpace(targetName));
+      try {
+        await publishPackageBetweenSpaces(spacekernel.fs, {
+          sourceSpaceHex: pkg.sourceSpaceHex!,
+          sourceDirName: dirName,
+          targetSpaceHex,
+          overwrite,
+        });
+        setPendingPublishOverwrite(null);
+        setNoticeMsg(dict().publishedToSpace(targetName));
+      } catch (err) {
+        if (!overwrite && err instanceof PublishPackageError && err.code === "already_exists") {
+          setPendingPublishOverwrite({
+            pkg,
+            targetSpaceHex,
+            targetSpaceName: targetName,
+            displayName: resolveLocalizedText(pkg.name, locale(), pkg.appId),
+          });
+          return;
+        }
+        throw err;
+      }
     });
   }
 
@@ -637,10 +668,13 @@ export function App() {
         const pkg = catalog().find(
           (p) => p.appId === id && (p.sourceSpaceHex ?? null) === sourceSpaceHex,
         );
-        await spacekernel.pkg.installFromSource(
+        const res = await spacekernel.pkg.installFromSource(
           packageSourceLocator(id, sourceSpaceHex),
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         );
+        if (!wasPackageInstallCommitted(res)) {
+          return;
+        }
         const pHex = personalSpaceHex();
         if (pHex) {
           await mutateStoreSyncDocument(spacekernel.fs, pHex, (doc) =>
@@ -1056,6 +1090,50 @@ export function App() {
           void handlePublishToSpace(pkg, targetHex)
         }
       />
+
+      <NsDialog
+        open={pendingPublishOverwrite() !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingPublishOverwrite(null);
+        }}
+        title={dict().publishOverwriteTitle}
+        size="sm"
+        closeLabel={dict().close}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              onClick={() => setPendingPublishOverwrite(null)}
+            >
+              {dict().cancel}
+            </NsButton>
+            <NsButton
+              variant="primary"
+              size="sm"
+              data-testid="store-confirm-publish-overwrite-btn"
+              disabled={busy()}
+              onClick={() => {
+                const target = pendingPublishOverwrite();
+                if (!target) return;
+                setPendingPublishOverwrite(null);
+                void handlePublishToSpace(target.pkg, target.targetSpaceHex, true);
+              }}
+            >
+              {dict().publishOverwriteAction}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {pendingPublishOverwrite()
+            ? dict().publishOverwriteBody(
+                pendingPublishOverwrite()!.displayName,
+                pendingPublishOverwrite()!.targetSpaceName,
+              )
+            : ""}
+        </p>
+      </NsDialog>
 
       <NsDialog
         open={pendingUninstall() !== null}

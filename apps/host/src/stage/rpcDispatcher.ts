@@ -33,6 +33,7 @@ import {
   type FsMountInfo,
 } from "../transport/types.ts";
 import { validateExternalUrl } from "./externalUrl.ts";
+import { isUpdateInstallStatus, parsePackageSummary } from "./packageSummary.ts";
 import type { WebAudioCaptureController } from "./webAudioCapture.ts";
 import type { WebPickedFileStore } from "./webHostFiles.ts";
 import { effectiveHttpPort, parseSafeHttpRequest, type WebHostHttpProxy } from "./webHttpProxy.ts";
@@ -462,29 +463,6 @@ function requireAnyCapability(proc: LaunchedProcessSummary | null, caps: string[
 function resolveAppDisplayName(proc: LaunchedProcessSummary | null, pid: number): string {
   if (!proc) return `Process ${pid}`;
   return proc.name.en || Object.values(proc.name)[0] || proc.appId;
-}
-
-function parsePackageSummary(raw: Record<string, unknown>): PackageSummary {
-  const rawName = raw.name && typeof raw.name === "object" ? (raw.name as Record<string, string>) : {};
-  return {
-    appId: String(raw.appId ?? ""),
-    sourceSpaceHex: optionalTrimmedString(raw.sourceSpaceHex),
-    sourceSpaceName: optionalTrimmedString(raw.sourceSpaceName),
-    name: rawName,
-    iconDataUrl: optionalTrimmedString(raw.iconDataUrl),
-    requestedCapabilities: Array.isArray(raw.requestedCapabilities)
-      ? raw.requestedCapabilities.map(String)
-      : [],
-    grantedCapabilities: Array.isArray(raw.grantedCapabilities)
-      ? raw.grantedCapabilities.map(String)
-      : [],
-    installStatus: optionalTrimmedString(raw.installStatus) ?? undefined,
-    sourceHashHex: optionalTrimmedString(raw.sourceHashHex),
-    installedHashHex: optionalTrimmedString(raw.installedHashHex),
-    fileHandlers: Array.isArray(raw.fileHandlers) ? raw.fileHandlers : [],
-    services: Array.isArray(raw.services) ? raw.services : [],
-    units: Array.isArray(raw.units) ? raw.units : [],
-  };
 }
 
 export async function callKernelServiceRaw(
@@ -1346,7 +1324,7 @@ export async function dispatchKernelRpc(
       sourcePath,
       sourceSpaceHex,
       summary,
-      isUpdate: summary.installStatus === "updateAvailable" || summary.installStatus === "update_available",
+      isUpdate: isUpdateInstallStatus(summary.installStatus),
       approvalId: prep.pendingApproval.approvalId,
     });
   }
