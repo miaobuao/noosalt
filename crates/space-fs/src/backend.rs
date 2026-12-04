@@ -2,6 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -346,6 +347,28 @@ impl fmt::Display for FsError {
 
 impl std::error::Error for FsError {}
 
+/// Event emitted by an [`FsBackend`] when a watched relative path changes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FsBackendWatchEvent {
+    /// Path relative to the backend root (rebased onto `mount_point` by [`crate::Namespace`]).
+    pub rel_path: FsPath,
+    /// True when intermediate notifications were dropped and watchers must re-read state.
+    pub lagged: bool,
+}
+
+/// Non-blocking callback sink receiving backend-originated watch events.
+pub type FsWatchCallback = Arc<dyn Fn(FsBackendWatchEvent) + Send + Sync>;
+
+/// RAII handle representing an active watch subscription inside an [`FsBackend`].
+/// Dropping the guard immediately unregisters the watcher from the backend.
+pub trait FsWatchGuard: Send + Sync {
+    /// Returns `false` once the backend has invalidated this watch (for example,
+    /// after a dynamic capability revocation inside a synthetic backend).
+    fn is_alive(&self) -> bool {
+        true
+    }
+}
+
 /// Streaming write handle returned by [`FsBackend::begin_write_stream`].
 ///
 /// Consumes `Box<Self>` on [`Self::commit`] or [`Self::abort`] so a stream can never
@@ -633,6 +656,20 @@ pub trait FsBackend: Send + Sync {
         _limit: u32,
         _direction: FsLogReadDirection,
     ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
+        let _ = path;
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// Subscribes to change notifications for `path` (and descendants when `recursive` is true).
+    ///
+    /// Backends that do not expose direct path-change notifications return `Err(FsError::Unsupported)`.
+    /// Dropping the returned guard immediately unregisters the subscription.
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        _recursive: bool,
+        _on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
         let _ = path;
         Box::pin(async { Err(FsError::Unsupported) })
     }

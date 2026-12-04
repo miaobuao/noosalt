@@ -493,15 +493,32 @@ impl ProcessManager {
                                     | KernelContract::HostNode,
                                 ),
                             ) => {
-                                // Re-bind `/sys` so any open handles or stale mount generations
-                                // under revoked synthetic views are invalidated immediately.
-                                let sys_path = FsPath::parse("/sys")?;
-                                proc_ref.namespace.bind(
-                                    sys_path,
-                                    self.build_sys_backend(Arc::clone(&proc_ref.capabilities)),
-                                    false,
-                                    "sys",
-                                )?;
+                                // Evict any open handles beneath newly revoked `/sys/*` paths
+                                // without churning `/sys`'s mount generation for unrelated active
+                                // watches; live capability gates in `SysNamespaceBackend` and
+                                // `FsWatchGuard::is_alive()` take effect immediately.
+                                if !proc_ref.has_kernel_contract(KernelContract::PkgRead) {
+                                    proc_ref
+                                        .namespace
+                                        .evict_handles_under(&FsPath::parse("/sys/apps")?)?;
+                                    if !proc_ref.has_kernel_contract(KernelContract::Wm) {
+                                        proc_ref.namespace.evict_handles_under(&FsPath::parse(
+                                            "/sys/packages",
+                                        )?)?;
+                                    }
+                                }
+                                if !proc_ref.has_kernel_contract(KernelContract::SpacesRead) {
+                                    proc_ref
+                                        .namespace
+                                        .evict_handles_under(&FsPath::parse("/sys/spaces")?)?;
+                                }
+                                if !proc_ref.has_kernel_contract(KernelContract::HostNode) {
+                                    for p in ["/sys/node", "/sys/devices", "/sys/storage"] {
+                                        proc_ref
+                                            .namespace
+                                            .evict_handles_under(&FsPath::parse(p)?)?;
+                                    }
+                                }
                             }
                             _ => {}
                         }

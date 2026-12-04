@@ -22,7 +22,6 @@ use crate::runtime_services::manifest::{
     Actor, FsGrant, FsMountMode, GrantedCapability, IoGrant, KernelContract, PackageRef,
     SpaceMountGrant, UnitKind, UnitSubject,
 };
-use crate::runtime_services::sys_views::SysWatchTopic;
 
 pub struct AppProcess {
     pub pid: u64,
@@ -101,13 +100,6 @@ impl AppProcess {
 
     pub fn has_kernel_contract(&self, contract: KernelContract) -> bool {
         self.has_capability(&GrantedCapability::kernel_srv(contract))
-    }
-
-    pub fn can_read_sys_topic(&self, topic: SysWatchTopic) -> bool {
-        let Ok(caps) = self.capabilities.read() else {
-            return false;
-        };
-        topic.is_readable_with(&caps)
     }
 
     pub fn has_http_egress(&self) -> bool {

@@ -25,7 +25,6 @@ use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
-use crate::runtime_services::sys_views::SysWatchTopic;
 
 /// Best-effort startup sweep that forgets abandoned non-personal root Spaces
 /// created by the local founder before `SetDomainRoot` committed (e.g. crash or
@@ -449,14 +448,14 @@ pub fn subscribe_events(
         let mut fabric_rx = fabric.watch();
         let mut local_rx = service_bus.subscribe_local_events();
         let mut directive_rx = service_bus.subscribe_directives();
-        let mut sys_topic_rx = pm.subscribe_sys_topics();
+        let mut backend_watch_rx = fs_watches.subscribe_backend_events();
         loop {
             enum NextPoll {
                 Closed,
                 Fabric(Result<FabricEvent, tokio::sync::broadcast::error::RecvError>),
                 Local(Result<ServiceEvent, tokio::sync::broadcast::error::RecvError>),
                 Directive(Result<ServiceBusDirective, tokio::sync::broadcast::error::RecvError>),
-                SysTopic(Result<SysWatchTopic, tokio::sync::broadcast::error::RecvError>),
+                BackendWatch(Result<FsWatchEvent, tokio::sync::broadcast::error::RecvError>),
             }
 
             let next = tokio::select! {
@@ -465,20 +464,21 @@ pub fn subscribe_events(
                 res = fabric_rx.recv() => NextPoll::Fabric(res),
                 res = local_rx.recv() => NextPoll::Local(res),
                 res = directive_rx.recv() => NextPoll::Directive(res),
-                res = sys_topic_rx.recv() => NextPoll::SysTopic(res),
+                res = backend_watch_rx.recv() => NextPoll::BackendWatch(res),
             };
 
             match next {
                 NextPoll::Closed => break,
-                NextPoll::SysTopic(Ok(first)) => {
-                    let (topics, lagged) = drain_broadcast_batch(&mut sys_topic_rx, first, 64);
-                    let unique_topics: Vec<SysWatchTopic> = topics
-                        .into_iter()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    let mut fs_watch_events =
-                        fs_watches.match_synthetic_topics(&pm, &unique_topics);
+                NextPoll::BackendWatch(Ok(first)) => {
+                    let (raw_events, lagged) =
+                        drain_broadcast_batch(&mut backend_watch_rx, first, 128);
+                    let mut seen = BTreeSet::new();
+                    let mut fs_watch_events = Vec::new();
+                    for ev in raw_events {
+                        if seen.insert((ev.pid, ev.watch_id.clone(), ev.path.clone())) {
+                            fs_watch_events.push(ev);
+                        }
+                    }
                     if lagged {
                         fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
                     }
@@ -498,7 +498,9 @@ pub fn subscribe_events(
                         break;
                     }
                 }
-                NextPoll::SysTopic(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                NextPoll::BackendWatch(Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                    _,
+                ))) => {
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     let batch = WatchBatch {
                         events: Vec::new(),
@@ -513,7 +515,7 @@ pub fn subscribe_events(
                         break;
                     }
                 }
-                NextPoll::SysTopic(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                NextPoll::BackendWatch(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     break;
                 }
                 NextPoll::Directive(Ok(first)) => {
@@ -584,41 +586,15 @@ pub fn subscribe_events(
                         drain_broadcast_batch(&mut fabric_rx, first, 128);
                     let mut watch_events = Vec::new();
                     let mut service_events = Vec::new();
-                    let mut fs_watch_seen: BTreeSet<(u64, String)> = BTreeSet::new();
+                    let mut fs_watch_seen: BTreeSet<(u64, String, String)> = BTreeSet::new();
                     let mut fs_watch_events = Vec::new();
                     let mut fs_trigger_domains = BTreeSet::new();
-                    let mut sys_topics = BTreeSet::new();
                     for fev in &raw_events {
                         let cur = cursor_counter
                             .fetch_add(1, Ordering::Relaxed)
                             .wrapping_add(1);
                         if let Some(we) = map_fabric_event_to_watch(cur, fev) {
                             watch_events.push(we);
-                        }
-                        match fev {
-                            FabricEvent::DomainControlUpdated { .. } => {
-                                sys_topics.insert(SysWatchTopic::Spaces);
-                                sys_topics.insert(SysWatchTopic::Storage);
-                            }
-                            FabricEvent::InvitationUpdated => {
-                                sys_topics.insert(SysWatchTopic::Spaces);
-                            }
-                            FabricEvent::NetworkStateChanged => {
-                                sys_topics.insert(SysWatchTopic::Node);
-                                sys_topics.insert(SysWatchTopic::Spaces);
-                            }
-                            FabricEvent::HostChanged | FabricEvent::LocalRetired => {
-                                sys_topics.insert(SysWatchTopic::Node);
-                                sys_topics.insert(SysWatchTopic::Devices);
-                                sys_topics.insert(SysWatchTopic::Spaces);
-                            }
-                            FabricEvent::PairingUpdated => {
-                                sys_topics.insert(SysWatchTopic::Devices);
-                            }
-                            FabricEvent::RecordAccepted { .. } => {
-                                sys_topics.insert(SysWatchTopic::Storage);
-                            }
-                            _ => {}
                         }
                         // Refresh mounts & prune revoked watches/pubsub/streams IMMEDIATELY
                         // mid-batch on DomainControlUpdated / InvitationUpdated / LocalRetired
@@ -631,6 +607,7 @@ pub fn subscribe_events(
                         ) {
                             refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
                         }
+                        pm.notify_sys_fabric_event(fev);
                         let dead_resources = service_bus.reap_dead_pids(&pm);
                         crate::runtime_services::service_bus::release_bus_resources(
                             fabric.as_ref(),
@@ -644,17 +621,33 @@ pub fn subscribe_events(
                         }
                         service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
                         for vwe in fs_watches.match_fabric_event(&data_plane, &pm, fev).await {
-                            if fs_watch_seen.insert((vwe.pid, vwe.watch_id.clone())) {
+                            if fs_watch_seen.insert((
+                                vwe.pid,
+                                vwe.watch_id.clone(),
+                                vwe.path.clone(),
+                            )) {
                                 fs_watch_events.push(vwe);
                             }
                         }
                     }
-                    if !sys_topics.is_empty() {
-                        let topic_vec: Vec<SysWatchTopic> = sys_topics.into_iter().collect();
-                        for vwe in fs_watches.match_synthetic_topics(&pm, &topic_vec) {
-                            if fs_watch_seen.insert((vwe.pid, vwe.watch_id.clone())) {
-                                fs_watch_events.push(vwe);
+                    // Coalesce any backend-native watch events (e.g. /sys/*, /dev/mounts) emitted
+                    // synchronously while processing this fabric batch.
+                    loop {
+                        match backend_watch_rx.try_recv() {
+                            Ok(vwe) => {
+                                if fs_watch_seen.insert((
+                                    vwe.pid,
+                                    vwe.watch_id.clone(),
+                                    vwe.path.clone(),
+                                )) {
+                                    fs_watch_events.push(vwe);
+                                }
                             }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
+                                break;
+                            }
+                            Err(_) => break,
                         }
                     }
                     for domain in fs_trigger_domains {

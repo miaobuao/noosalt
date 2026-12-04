@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use crate::{
-    FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogFlags,
-    FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsSegment,
-    FsStat, FsWritePolicy, FsWriteStream, ScopedFuture,
+    FsBackend, FsBackendWatchEvent, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent,
+    FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath,
+    FsReadChunk, FsSegment, FsStat, FsWatchCallback, FsWatchGuard, FsWritePolicy, FsWriteStream,
+    ScopedFuture,
 };
 
 /// Enforces strict read-only semantics on any underlying backend.
@@ -196,6 +197,15 @@ impl FsBackend for ReadOnlyBackend {
         direction: FsLogReadDirection,
     ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         self.inner.read_log(path, cursor, limit, direction)
+    }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        self.inner.watch(path, recursive, on_event)
     }
 }
 
@@ -465,6 +475,27 @@ impl FsBackend for SubtreeBackend {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.read_log(&full, cursor, limit, direction).await
+        })
+    }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        Box::pin(async move {
+            let full = self.translate(path);
+            let root = self.root.clone();
+            let wrapped: FsWatchCallback = Arc::new(move |ev: FsBackendWatchEvent| {
+                if let Some(stripped) = ev.rel_path.strip_prefix(&root) {
+                    on_event(FsBackendWatchEvent {
+                        rel_path: stripped,
+                        lagged: ev.lagged,
+                    });
+                }
+            });
+            self.inner.watch(&full, recursive, wrapped).await
         })
     }
 }
@@ -870,6 +901,27 @@ impl FsBackend for SingleFileBackend {
             self.inner
                 .read_log(&self.target_path, cursor, limit, direction)
                 .await
+        })
+    }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        _recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        Box::pin(async move {
+            if !path.is_root() && !self.matches_file(path) {
+                return Err(FsError::NotFound);
+            }
+            let visible_path = FsPath::root().join(&self.file_name)?;
+            let wrapped: FsWatchCallback = Arc::new(move |ev: FsBackendWatchEvent| {
+                on_event(FsBackendWatchEvent {
+                    rel_path: visible_path.clone(),
+                    lagged: ev.lagged,
+                });
+            });
+            self.inner.watch(&self.target_path, false, wrapped).await
         })
     }
 }

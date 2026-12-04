@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use peer_fabric::{
-    ApproverPairingStateSnapshot, DomainSyncPhase, FabricDataPlane, FabricFacade,
+    ApproverPairingStateSnapshot, DomainSyncPhase, FabricDataPlane, FabricEvent, FabricFacade,
     KeyHostSecurityTier, NodeIdentityStatus, UserDeviceStatus,
 };
 use serde::Serialize;
 use space_fs::{
-    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
-    ScopedFuture, clamp_byte_range,
+    FsBackend, FsBackendWatchEvent, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk,
+    FsSegment, FsStat, FsWatchCallback, FsWatchGuard, ScopedFuture, clamp_byte_range,
 };
 
 use crate::fs::{LocalFsBackend, map_fabric_err};
@@ -33,14 +34,25 @@ pub enum SysWatchTopic {
 }
 
 impl SysWatchTopic {
-    /// Maps a canonical namespace path (`/sys/<entry>`) to its watchable synthetic topic.
-    pub fn from_fs_path(path: &FsPath) -> Option<Self> {
+    /// Relative path inside the `/sys` mount for this synthetic entry.
+    pub const fn rel_path(self) -> &'static str {
+        match self {
+            Self::Spaces => "/spaces",
+            Self::Node => "/node",
+            Self::Devices => "/devices",
+            Self::Storage => "/storage",
+            Self::Packages => "/packages",
+        }
+    }
+
+    /// Maps a `/sys`-relative path (`/spaces`, `/node`, ...) to its synthetic topic.
+    fn from_rel_path(path: &FsPath) -> Option<Self> {
         match path.as_str() {
-            "/sys/spaces" => Some(Self::Spaces),
-            "/sys/node" => Some(Self::Node),
-            "/sys/devices" => Some(Self::Devices),
-            "/sys/storage" => Some(Self::Storage),
-            "/sys/packages" => Some(Self::Packages),
+            "/spaces" => Some(Self::Spaces),
+            "/node" => Some(Self::Node),
+            "/devices" => Some(Self::Devices),
+            "/storage" => Some(Self::Storage),
+            "/packages" => Some(Self::Packages),
             _ => None,
         }
     }
@@ -54,6 +66,143 @@ impl SysWatchTopic {
             Self::Spaces => has(KernelContract::SpacesRead),
             Self::Node | Self::Devices | Self::Storage => has(KernelContract::HostNode),
             Self::Packages => has(KernelContract::PkgRead) || has(KernelContract::Wm),
+        }
+    }
+}
+
+struct SysWatchSubscriber {
+    /// `Some(topic)` watches a single entry (`/spaces`, `/node`, ...); `None` watches `/sys` itself.
+    filter: Option<SysWatchTopic>,
+    caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
+    on_event: FsWatchCallback,
+}
+
+struct SysWatchGuard {
+    id: u64,
+    subscribers: Weak<Mutex<BTreeMap<u64, SysWatchSubscriber>>>,
+    filter: Option<SysWatchTopic>,
+    caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
+}
+
+impl Drop for SysWatchGuard {
+    fn drop(&mut self) {
+        if let Some(map) = self.subscribers.upgrade()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+impl FsWatchGuard for SysWatchGuard {
+    fn is_alive(&self) -> bool {
+        if self.subscribers.strong_count() == 0 {
+            return false;
+        }
+        let Some(topic) = self.filter else {
+            return true;
+        };
+        self.caps
+            .read()
+            .ok()
+            .is_some_and(|caps| topic.is_readable_with(&caps))
+    }
+}
+
+/// Backend-internal watch notification hub shared by all [`SysNamespaceBackend`] instances on a
+/// node. Each watcher enforces live process capabilities at delivery time and self-unregisters on
+/// `Drop` with zero background polling tasks.
+#[derive(Default)]
+pub(crate) struct SysWatchHub {
+    next_id: AtomicU64,
+    subscribers: Arc<Mutex<BTreeMap<u64, SysWatchSubscriber>>>,
+}
+
+impl SysWatchHub {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn subscribe(
+        &self,
+        filter: Option<SysWatchTopic>,
+        caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
+        on_event: FsWatchCallback,
+    ) -> Result<Box<dyn FsWatchGuard>, FsError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .subscribers
+            .lock()
+            .map_err(|_| FsError::Backend("sys watch hub lock poisoned".into()))?;
+        guard.insert(
+            id,
+            SysWatchSubscriber {
+                filter,
+                caps: Arc::clone(&caps),
+                on_event,
+            },
+        );
+        Ok(Box::new(SysWatchGuard {
+            id,
+            subscribers: Arc::downgrade(&self.subscribers),
+            filter,
+            caps,
+        }))
+    }
+
+    pub(crate) fn notify(&self, topic: SysWatchTopic) {
+        let Ok(rel_path) = FsPath::parse(topic.rel_path()) else {
+            return;
+        };
+        let callbacks: Vec<FsWatchCallback> = match self.subscribers.lock() {
+            Ok(guard) => guard
+                .values()
+                .filter(|sub| {
+                    sub.filter.is_none_or(|f| f == topic)
+                        && sub
+                            .caps
+                            .read()
+                            .ok()
+                            .is_some_and(|caps| topic.is_readable_with(&caps))
+                })
+                .map(|sub| Arc::clone(&sub.on_event))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        for cb in callbacks {
+            cb(FsBackendWatchEvent {
+                rel_path: rel_path.clone(),
+                lagged: false,
+            });
+        }
+    }
+
+    /// Maps node-level fabric events to the affected synthetic `/sys` files.
+    pub(crate) fn notify_fabric_event(&self, event: &FabricEvent) {
+        match event {
+            FabricEvent::DomainControlUpdated { .. } => {
+                self.notify(SysWatchTopic::Spaces);
+                self.notify(SysWatchTopic::Storage);
+            }
+            FabricEvent::InvitationUpdated => {
+                self.notify(SysWatchTopic::Spaces);
+            }
+            FabricEvent::NetworkStateChanged => {
+                self.notify(SysWatchTopic::Node);
+                self.notify(SysWatchTopic::Spaces);
+            }
+            FabricEvent::HostChanged | FabricEvent::LocalRetired => {
+                self.notify(SysWatchTopic::Node);
+                self.notify(SysWatchTopic::Devices);
+                self.notify(SysWatchTopic::Spaces);
+            }
+            FabricEvent::PairingUpdated => {
+                self.notify(SysWatchTopic::Devices);
+            }
+            FabricEvent::RecordAccepted { .. } => {
+                self.notify(SysWatchTopic::Storage);
+            }
+            _ => {}
         }
     }
 }
@@ -287,6 +436,7 @@ pub struct SysNamespaceBackend {
     sys: Arc<SysTree>,
     local_fs: Arc<LocalFsBackend>,
     sys_runtime: Option<Arc<SysRuntimeContext>>,
+    watch_hub: Arc<SysWatchHub>,
     caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
     fallback_staged: Arc<StagedSpaceRegistry>,
 }
@@ -297,6 +447,7 @@ impl SysNamespaceBackend {
         sys: Arc<SysTree>,
         local_fs: Arc<LocalFsBackend>,
         sys_runtime: Option<Arc<SysRuntimeContext>>,
+        watch_hub: Arc<SysWatchHub>,
         caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
     ) -> Self {
         let static_sys = Arc::clone(sys.backend());
@@ -306,6 +457,7 @@ impl SysNamespaceBackend {
             sys,
             local_fs,
             sys_runtime,
+            watch_hub,
             caps,
             fallback_staged: Arc::new(StagedSpaceRegistry::default()),
         }
@@ -768,6 +920,37 @@ impl FsBackend for SysNamespaceBackend {
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async { Err(FsError::ReadOnly) })
     }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return self
+                    .watch_hub
+                    .subscribe(None, Arc::clone(&self.caps), on_event);
+            }
+            if let Some(topic) = SysWatchTopic::from_rel_path(path) {
+                if !self.can_read_topic(topic) {
+                    return Err(FsError::NotFound);
+                }
+                return self
+                    .watch_hub
+                    .subscribe(Some(topic), Arc::clone(&self.caps), on_event);
+            }
+            let first = path.segments().next();
+            if first == Some("apps") && !self.can_read_apps_tree() {
+                return Err(FsError::NotFound);
+            }
+            if matches!(first, Some("sdk" | "apps")) {
+                return self.static_sys.watch(path, recursive, on_event).await;
+            }
+            Err(FsError::NotFound)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1088,8 +1271,10 @@ mod tests {
                 .is_some_and(|a| !a.is_empty())
         );
 
-        // Synthetic fs.watch fires on topic update and stops immediately upon hot revocation.
+        // Backend-native fs.watch on `/sys/spaces`, `/sys/node`, `/sys` dir, and `/dev/mounts`
+        // flows uniformly through `Namespace::watch` with zero path hardcoding in `FsWatchRegistry`.
         let watches = FsWatchRegistry::new();
+        let mut backend_rx = watches.subscribe_backend_events();
         let w_spaces = watches
             .register_watch(
                 &data_plane,
@@ -1108,6 +1293,24 @@ mod tests {
             )
             .await
             .expect("watch /sys/node");
+        let w_sys_dir = watches
+            .register_watch(
+                &data_plane,
+                &wb_proc,
+                &FsPath::parse("/sys").expect("sys"),
+                false,
+            )
+            .await
+            .expect("watch /sys dir");
+        let w_mounts = watches
+            .register_watch(
+                &data_plane,
+                &wb_proc,
+                &FsPath::parse("/dev/mounts").expect("mounts"),
+                false,
+            )
+            .await
+            .expect("watch /dev/mounts");
         assert!(
             watches
                 .register_watch(
@@ -1121,9 +1324,21 @@ mod tests {
             "unprivileged watch on /sys/spaces must fail closed"
         );
 
-        let matched = watches.match_synthetic_topics(&pm, &[SysWatchTopic::Spaces]);
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].watch_id, w_spaces.watch_id);
+        // Open a read handle on `/sys/spaces` to verify hot-revoke evicts open handles too.
+        let open_spaces_h = wb_proc
+            .namespace
+            .open(&FsPath::parse("/sys/spaces").expect("spaces"), false)
+            .await
+            .expect("open /sys/spaces");
+
+        pm.notify_sys_topic(SysWatchTopic::Spaces);
+        let mut fired = Vec::new();
+        while let Ok(ev) = backend_rx.try_recv() {
+            fired.push((ev.watch_id, ev.path));
+        }
+        assert!(fired.contains(&(w_spaces.watch_id.clone(), "/sys/spaces".to_owned())));
+        assert!(fired.contains(&(w_sys_dir.watch_id.clone(), "/sys/spaces".to_owned())));
+        assert!(!fired.iter().any(|(id, _)| id == &w_node.watch_id));
 
         // Hot-revoke `kernel.spaces.read@1` while keeping `kernel.host.node@1`.
         let _ = pm
@@ -1141,21 +1356,46 @@ mod tests {
         watches.prune_for_pid(wb.pid, &pm);
 
         assert!(matches!(
+            wb_proc.namespace.handle_meta(open_spaces_h),
+            Err(FsError::NotFound)
+        ));
+        assert!(matches!(
             wb_proc
                 .namespace
                 .read(&FsPath::parse("/sys/spaces").expect("spaces"))
                 .await,
             Err(FsError::NotFound)
         ));
+
+        pm.notify_sys_topic(SysWatchTopic::Spaces);
         assert!(
-            watches
-                .match_synthetic_topics(&pm, &[SysWatchTopic::Spaces])
-                .is_empty(),
-            "revoked /sys/spaces watch must stop firing immediately"
+            backend_rx.try_recv().is_err(),
+            "revoked /sys/spaces watch and /sys dir watch must not leak revoked topic events"
         );
-        // Unrelated `/sys/node` watch remains alive across `/sys` re-bind!
-        let node_matched = watches.match_synthetic_topics(&pm, &[SysWatchTopic::Node]);
-        assert_eq!(node_matched.len(), 1);
-        assert_eq!(node_matched[0].watch_id, w_node.watch_id);
+
+        // Unrelated `/sys/node` watch remains alive and fires without mount-generation churn!
+        pm.notify_sys_topic(SysWatchTopic::Node);
+        let mut node_fired = Vec::new();
+        while let Ok(ev) = backend_rx.try_recv() {
+            node_fired.push((ev.watch_id, ev.path));
+        }
+        assert!(node_fired.contains(&(w_node.watch_id.clone(), "/sys/node".to_owned())));
+        assert!(node_fired.contains(&(w_sys_dir.watch_id.clone(), "/sys/node".to_owned())));
+
+        // Binding a mount in `wb_proc.namespace` automatically wakes `/dev/mounts` watchers!
+        wb_proc
+            .namespace
+            .bind(
+                FsPath::parse("/tmp/demo").expect("demo"),
+                Arc::new(space_fs::MemoryBackend::new()),
+                true,
+                "demo",
+            )
+            .expect("bind demo");
+        let mount_ev = backend_rx
+            .try_recv()
+            .expect("/dev/mounts watch must fire on namespace bind");
+        assert_eq!(mount_ev.watch_id, w_mounts.watch_id);
+        assert_eq!(mount_ev.path, "/dev/mounts");
     }
 }
