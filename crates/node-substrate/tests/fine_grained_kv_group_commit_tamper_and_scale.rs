@@ -22,13 +22,13 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
     BlobRef, BoundedCanonicalSet, CachePolicy, DagPolicy, DeviceIdentity, DomainControlId,
-    DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainIndexKey, DomainTopology,
-    EndpointId, FabricKvOp, InlinePayload, LocalNode, ManifestBranchNodeV1, MemoryReplica,
-    NodeError, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, ObjectRecordPageLimit,
-    ObjectRecordQuery, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RefScope, RetentionRef, ScanDirection, SignedRecordV1, SubkeyClaimV1, SubkeyOriginQuery,
-    TipsPageLimit, TipsQuery, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
-    WritePolicy, seal_chunk, seal_manifest_branch,
+    DomainControlRecordV1, DomainGenesisV1, DomainIndexKey, DomainTopology, EndpointId, FabricKvOp,
+    InlinePayload, LocalNode, ManifestBranchNodeV1, MemoryReplica, NodeError, ObjectFlags,
+    ObjectGenesisV1, ObjectId, ObjectNonce, ObjectRecordPageLimit, ObjectRecordQuery, PhaseSecret,
+    RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RefScope, RetentionRef,
+    ScanDirection, SignedRecordV1, SubkeyClaimV1, SubkeyOriginQuery, TipsPageLimit, TipsQuery,
+    TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy, seal_chunk,
+    seal_manifest_branch,
 };
 use replica_kernel::SealedChunk;
 
@@ -118,24 +118,19 @@ fn setup_fixture(seed: u8) -> NodeFixture {
     block_on(node.apply_user_control(uc)).expect("uc");
 
     let dom_id = AccessDomainId::from_bytes([seed.wrapping_add(4); 32]);
-    let dc_gen = DomainControlRecordV1::sign(
-        dom_id,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom_id,
-                topology: DomainTopology::Root,
-                founder: user.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let secret0 = PhaseSecret::from_bytes([seed.wrapping_add(5); 32]);
+    let dc_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom_id,
+            topology: DomainTopology::Root,
+            founder: user.user_id(),
         },
+        BTreeMap::new(),
+        node_substrate::derive_phase_secret_commit(dom_id, &secret0),
+        None,
         &device,
     );
     let phase0 = block_on(node.apply_domain_control(dc_gen)).expect("dc_gen");
-    let secret0 = PhaseSecret::from_bytes([seed.wrapping_add(5); 32]);
     block_on(node.register_phase_secret(dom_id, phase0, secret0.clone())).expect("phase secret");
 
     NodeFixture {
@@ -678,6 +673,7 @@ fn scale_independent_objects_have_no_checkpoint_ceiling_and_instant_cold_boot() 
 fn user_control_preemption_deletes_stale_tail_rows_so_cold_reboot_never_bricks() {
     let f = setup_fixture(0xA7);
     let stolen_dev = DeviceIdentity::from_seed(f.user.user_id(), [0xA8; 32]);
+    let decoy_dev = DeviceIdentity::from_seed(f.user.user_id(), [0xA9; 32]);
 
     let uc0 = f.node.user_control_records(f.user.user_id()).expect("ucs")[0].clone();
     let uc1 = UserControlRecordV1::sign_next(
@@ -688,54 +684,72 @@ fn user_control_preemption_deletes_stale_tail_rows_so_cold_reboot_never_bricks()
             hpke_pubkey: stolen_dev.hpke_public_key(),
         },
     );
-    let stolen_2 = UserControlRecordV1::sign_by_device_with_prev(
-        &stolen_dev,
-        2,
-        uc1.record_hash(),
-        UserControlOp::SetDeviceEndpoint {
+    let uc2_host = UserControlRecordV1::sign_next(
+        &f.user,
+        &uc1,
+        UserControlOp::SetManagementHost {
             device: stolen_dev.device_id(),
-            endpoint: EndpointId::from_bytes([0xE1; 32]),
         },
     );
     let stolen_3 = UserControlRecordV1::sign_by_device_with_prev(
         &stolen_dev,
         3,
-        stolen_2.record_hash(),
-        UserControlOp::SetDeviceEndpoint {
-            device: stolen_dev.device_id(),
-            endpoint: EndpointId::from_bytes([0xE2; 32]),
+        uc2_host.record_hash(),
+        UserControlOp::AuthorizeDevice {
+            device: decoy_dev.device_id(),
+            hpke_pubkey: decoy_dev.hpke_public_key(),
         },
     );
-    let root_preempt_2 = UserControlRecordV1::sign_next(
+    let root_preempt_3 = UserControlRecordV1::sign_next(
         &f.user,
-        &uc1,
+        &uc2_host,
         UserControlOp::RetireDevice {
             device: stolen_dev.device_id(),
         },
     );
+    let stolen_beacon = node_substrate::DeviceEndpointBeaconV1::sign(
+        &stolen_dev,
+        EndpointId::from_bytes([0xE1; 32]),
+        0,
+        Vec::new(),
+    )
+    .expect("beacon");
 
     block_on(f.node.apply_user_control(uc1)).expect("uc1");
-    block_on(f.node.apply_user_control(stolen_2)).expect("stolen_2");
+    block_on(f.node.apply_user_control(uc2_host)).expect("uc2_host");
+    assert!(block_on(f.node.apply_device_endpoint_beacon(stolen_beacon)).expect("apply beacon"));
+    assert_eq!(
+        f.node.device_endpoint(stolen_dev.device_ref()).expect("ep"),
+        Some(EndpointId::from_bytes([0xE1; 32]))
+    );
     block_on(f.node.apply_user_control(stolen_3)).expect("stolen_3");
-    assert_eq!(
+    assert!(
         f.node
-            .user_control_records(f.user.user_id())
-            .expect("ucs before preempt")
-            .len(),
-        4
+            .is_device_active(decoy_dev.device_ref())
+            .expect("decoy active before preempt")
     );
 
-    // RootKey preempts at seq=2, truncating seq=3 from both RAM and persisted NS_USERS.
-    block_on(f.node.apply_user_control(root_preempt_2)).expect("root preempt");
+    // RootKey retires stolen_dev concurrently at seq=3: preempts stolen_3's decoy authorization
+    // AND automatically prunes stolen_dev's mutable endpoint beacon from NS_DEVICE_ENDPOINTS!
+    block_on(f.node.apply_user_control(root_preempt_3)).expect("root preempt");
+    assert!(
+        !f.node
+            .is_device_active(stolen_dev.device_ref())
+            .expect("stolen retired")
+    );
+    assert!(
+        !f.node
+            .is_device_active(decoy_dev.device_ref())
+            .expect("decoy preempted")
+    );
     assert_eq!(
         f.node
-            .user_control_records(f.user.user_id())
-            .expect("ucs after preempt")
-            .len(),
-        3
+            .device_endpoint(stolen_dev.device_ref())
+            .expect("ep pruned"),
+        None
     );
 
-    // Cold reboot MUST replay only seq 0..=2 cleanly without tripping on orphaned seq=3!
+    // Cold reboot MUST replay the entire causal forest cleanly under (user, seq, record_hash) keys!
     let store_after = f.store.crash_and_recover();
     let net2 = f.net_hub.register_endpoint(f.endpoint);
     let rebooted = block_on(LocalNode::boot_from_store(
@@ -745,16 +759,27 @@ fn user_control_preemption_deletes_stale_tail_rows_so_cold_reboot_never_bricks()
         Arc::new(InMemoryKey::from_seed(f.key_seed)) as Arc<dyn KeyPort>,
         Arc::clone(&f.env) as Arc<dyn EnvPort>,
     ))
-    .expect("cold reboot after user control tail truncation MUST succeed");
+    .expect("cold reboot after user control root preemption MUST succeed");
 
     let reloaded = rebooted
         .user_control_records(f.user.user_id())
         .expect("reloaded ucs");
-    assert_eq!(reloaded.len(), 3);
+    assert_eq!(reloaded.len(), 5);
     assert!(
         !rebooted
             .is_device_active(stolen_dev.device_ref())
             .expect("active check")
+    );
+    assert!(
+        !rebooted
+            .is_device_active(decoy_dev.device_ref())
+            .expect("decoy check")
+    );
+    assert_eq!(
+        rebooted
+            .device_endpoint(stolen_dev.device_ref())
+            .expect("ep check"),
+        None
     );
 }
 
@@ -949,7 +974,7 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
         b"leaf-chunk-payload-bytes",
         BlobCompressionPolicy::Off,
         |_| None,
-        [0x51; 32],
+        node_substrate::ChunkKey::from_bytes([0x51; 32]),
         ObjectNonce::from_bytes([0x52; 24]),
     )
     .expect("seal leaf")
@@ -960,7 +985,7 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
     let (branch_obj, root_ref) = seal_manifest_branch(
         f.dom_id,
         &ManifestBranchNodeV1::Leaf(vec![leaf_desc.clone()]),
-        [0x53; 32],
+        node_substrate::ChunkKey::from_bytes([0x53; 32]),
         ObjectNonce::from_bytes([0x54; 24]),
     )
     .expect("seal branch");
@@ -1434,11 +1459,13 @@ fn scope_origin_index_handles_tail_mutations_out_of_order_roots_and_seal_evictio
 
     // 2. Retroactive HistorySeal evicting `s1_low` while preserving `gen_rid`, `s0_rid`, and `s1_high`
     //    MUST promote `s1`'s origin in `NS_SCOPE_ORIGIN_INDEX` from `(1, s1_low_rid)` to `(2, s1_high_rid)`!
-    let seal_allowed = BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(vec![
-        gen_rid,
-        s0_rid,
-        s1_high_rid,
-    ])
+    let seal_allowed = BoundedCanonicalSet::<
+        node_substrate::ObjectFrontierTipV1,
+        MAX_INLINE_SEAL_RECORDS,
+    >::singleton(node_substrate::ObjectFrontierTipV1 {
+        object: log_oid,
+        tip: s1_high_rid,
+    })
     .expect("seal set");
     let dc_seal = DomainControlRecordV1::sign_with_seal(
         f.dom_id,

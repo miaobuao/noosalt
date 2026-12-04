@@ -39,10 +39,11 @@ use node_substrate::{
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "test helper mirrors DomainControlRecordV1::sign_with_seal_commit_and_key_dist"
+    reason = "test helper mirrors DomainControlRecordV1::sign_rotation"
 )]
 fn sign_rotating_control(
     domain: AccessDomainId,
+    owner: node_substrate::UserId,
     parents: BoundedCanonicalSet<DomainControlId, { node_substrate::MAX_DOMAIN_CONTROL_PARENTS }>,
     depth: u64,
     owner_epoch: u64,
@@ -61,6 +62,7 @@ fn sign_rotating_control(
         .collect();
     let sealed = seal_sharded_key_distribution(
         domain,
+        owner,
         derive_parents_digest(parents.as_slice()),
         owner_epoch,
         secret,
@@ -69,7 +71,7 @@ fn sign_rotating_control(
         || eph_seed,
     )
     .expect("seal test key dist");
-    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+    DomainControlRecordV1::sign_rotation(
         domain,
         parents,
         depth,
@@ -77,8 +79,8 @@ fn sign_rotating_control(
         parent_control_anchor,
         op,
         history_seal,
-        Some(commit),
-        Some(sealed.payload),
+        commit,
+        sealed.payload,
         signer,
     )
 }
@@ -219,7 +221,7 @@ fn replay_memory_replica_to_fixpoint(
     }
 
     loop {
-        let mut progressed = false;
+        let mut progressed = k.harvest_sealed_witnesses(&pending_records) > 0;
         let mut remaining = Vec::new();
         for rec in pending_records.drain(..) {
             match k.accept_record(rec.clone(), AdmissionOrigin::Remote) {
@@ -321,24 +323,19 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
         let mut init_members = BTreeMap::new();
         init_members.insert(bob.user_id(), GrantableRole::Manager);
         init_members.insert(carol.user_id(), GrantableRole::Editor);
-        let dc_gen = DomainControlRecordV1::sign(
-            dom_id,
-            BoundedCanonicalSet::empty(),
-            0,
-            0,
-            None,
-            DomainControlOp::Genesis {
-                spec: DomainGenesisV1 {
-                    domain: dom_id,
-                    topology: DomainTopology::Root,
-                    founder: alice.user_id(),
-                },
-                initial_members: init_members,
+        let secret0 = PhaseSecret::from_bytes([seed_u8.wrapping_add(72); 32]);
+        let dc_gen = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: dom_id,
+                topology: DomainTopology::Root,
+                founder: alice.user_id(),
             },
+            init_members,
+            derive_phase_secret_commit(dom_id, &secret0),
+            None,
             &alice_d1,
         );
         let phase0 = dc_gen.control_id();
-        let secret0 = PhaseSecret::from_bytes([seed_u8.wrapping_add(72); 32]);
 
         replica_a
             .apply_domain_control(dc_gen.clone())
@@ -571,13 +568,14 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                     let dom = replica_a.domain(dom_id).expect("dom");
                     let (parents, depth) = dom.next_parents_and_depth();
                     let epoch = dom.owner_epoch();
-                    let unsealed = block_on(local_d.admitted_records_in_unsealed_phases_async(
-                        dom_id,
-                        Some(parents.as_slice()),
-                    ))
-                    .expect("unsealed");
+                    let unsealed =
+                        block_on(local_d.admitted_frontier_tips_in_unsealed_phases_async(
+                            dom_id,
+                            Some(parents.as_slice()),
+                        ))
+                        .expect("unsealed");
 
-                    // Occasionally drop 1 record from the seal to trigger retroactive eviction!
+                    // Occasionally drop 1 frontier tip from the seal to trigger retroactive eviction!
                     let mut sealed_set = unsealed;
                     if sealed_set.len() > 2 && rng.next_usize(2) == 0 {
                         sealed_set.pop();
@@ -597,9 +595,10 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                                 seal_root: root,
                                 coord: SealChunkCoord::new(0, SealChunkCount::new(1).expect("c"))
                                     .expect("coord"),
-                                records: BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(
-                                    sealed_set,
-                                )
+                                frontiers: BoundedCanonicalSet::<
+                                    node_substrate::ObjectFrontierTipV1,
+                                    MAX_INLINE_SEAL_RECORDS,
+                                >::try_new(sealed_set)
                                 .expect("bounded"),
                             },
                             &current_owner_dev,
@@ -615,9 +614,10 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                         }
                     } else {
                         HistorySealV1::Inline(
-                            BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(
-                                sealed_set,
-                            )
+                            BoundedCanonicalSet::<
+                                node_substrate::ObjectFrontierTipV1,
+                                MAX_INLINE_SEAL_RECORDS,
+                            >::try_new(sealed_set)
                             .expect("inline seal"),
                         )
                     };
@@ -643,11 +643,16 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                     } else {
                         dom2.owner_epoch()
                     };
+                    let post_owner = match &next_op {
+                        DomainControlOp::TransferOwnership { new_owner } => *new_owner,
+                        _ => current_owner_dev.user_id(),
+                    };
                     let mut eph_seed = [0u8; 32];
                     eph_seed[..8].copy_from_slice(&tag_counter.to_le_bytes());
                     eph_seed[8] = 0x6B;
                     let rot_dc = sign_rotating_control(
                         dom_id,
+                        post_owner,
                         parents2,
                         depth2,
                         next_epoch,
@@ -851,20 +856,15 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
     let mut p_init = BTreeMap::new();
     p_init.insert(mgr.user_id(), GrantableRole::Manager);
     p_init.insert(member.user_id(), GrantableRole::Editor);
-    let p_gen = DomainControlRecordV1::sign(
-        parent_dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: parent_dom,
-                topology: DomainTopology::Root,
-                founder: owner.user_id(),
-            },
-            initial_members: p_init,
+    let p_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: parent_dom,
+            topology: DomainTopology::Root,
+            founder: owner.user_id(),
         },
+        p_init,
+        derive_phase_secret_commit(parent_dom, &PhaseSecret::from_bytes([0xE0; 32])),
+        None,
         &owner_d,
     );
     let p0 = block_on(node.apply_domain_control(p_gen)).expect("p_gen");
@@ -872,27 +872,22 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
     // Parent Manager creates a private ManagedChild channel -> Parent Owner is automatically sovereign Owner!
     let mut c_init = BTreeMap::new();
     c_init.insert(member.user_id(), GrantableRole::Editor);
-    let c_gen = DomainControlRecordV1::sign(
-        child_dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        Some(p0),
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: child_dom,
-                topology: DomainTopology::ManagedChild {
-                    parent_domain: parent_dom,
-                    parent_control_anchor: p0,
-                },
-                founder: mgr.user_id(),
+    let c_sec0 = PhaseSecret::from_bytes([0xF0; 32]);
+    let c_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: child_dom,
+            topology: DomainTopology::ManagedChild {
+                parent_domain: parent_dom,
+                parent_control_anchor: p0,
             },
-            initial_members: c_init,
+            founder: mgr.user_id(),
         },
+        c_init,
+        derive_phase_secret_commit(child_dom, &c_sec0),
+        None,
         &mgr_d,
     );
     let c0 = block_on(node.apply_domain_control(c_gen)).expect("c_gen");
-    let c_sec0 = PhaseSecret::from_bytes([0xF0; 32]);
     block_on(node.register_phase_secret(child_dom, c0, c_sec0.clone())).expect("c_sec0");
     assert_eq!(
         node.effective_role(child_dom, owner.user_id())
@@ -989,6 +984,7 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
     // Parent removes `member` -> pre-rotation barrier activates on child_dom immediately!
     let p_rm = sign_rotating_control(
         parent_dom,
+        owner.user_id(),
         BoundedCanonicalSet::singleton(p0).expect("p"),
         1,
         0,
@@ -1015,13 +1011,18 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
     // Owner advances child_dom anchor sealing ONLY `r_gen` (evicting pending `r_leaf`!) -> barrier lifts & GC unblocks!
     let c_adv = sign_rotating_control(
         child_dom,
+        owner.user_id(),
         BoundedCanonicalSet::singleton(c0).expect("p"),
         1,
         0,
         Some(p1),
         DomainControlOp::AdvanceParentAnchor,
         Some(HistorySealV1::Inline(
-            BoundedCanonicalSet::singleton(r_gen.record_id()).expect("seal"),
+            BoundedCanonicalSet::singleton(node_substrate::ObjectFrontierTipV1 {
+                object: oid,
+                tip: r_gen.record_id(),
+            })
+            .expect("seal"),
         )),
         &PhaseSecret::from_bytes([0xC2; 32]),
         &[&owner_d, &mgr_d],
@@ -1118,41 +1119,32 @@ fn parent_preemption_refresh_atomically_evicts_managed_child_records_across_rebo
 
     let parent_dom = AccessDomainId::from_bytes([0xE3; 32]);
     let child_dom = AccessDomainId::from_bytes([0xE4; 32]);
-    let p_gen = DomainControlRecordV1::sign(
-        parent_dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: parent_dom,
-                topology: DomainTopology::Root,
-                founder: owner.user_id(),
-            },
-            initial_members: BTreeMap::from([(mgr.user_id(), GrantableRole::Manager)]),
+    let p_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: parent_dom,
+            topology: DomainTopology::Root,
+            founder: owner.user_id(),
         },
+        BTreeMap::from([(mgr.user_id(), GrantableRole::Manager)]),
+        derive_phase_secret_commit(parent_dom, &PhaseSecret::from_bytes([0xE1; 32])),
+        None,
         &owner_d,
     );
     let p0 = block_on(node.apply_domain_control(p_gen)).expect("p0");
 
-    let c_gen = DomainControlRecordV1::sign(
-        child_dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        Some(p0),
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: child_dom,
-                topology: DomainTopology::ManagedChild {
-                    parent_domain: parent_dom,
-                    parent_control_anchor: p0,
-                },
-                founder: owner.user_id(),
+    let c_sec = PhaseSecret::from_bytes([0xE5; 32]);
+    let c_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: child_dom,
+            topology: DomainTopology::ManagedChild {
+                parent_domain: parent_dom,
+                parent_control_anchor: p0,
             },
-            initial_members: BTreeMap::from([(mgr.user_id(), GrantableRole::Manager)]),
+            founder: owner.user_id(),
         },
+        BTreeMap::from([(mgr.user_id(), GrantableRole::Manager)]),
+        derive_phase_secret_commit(child_dom, &c_sec),
+        None,
         &owner_d,
     );
     let c0 = block_on(node.apply_domain_control(c_gen)).expect("c0");
@@ -1182,7 +1174,6 @@ fn parent_preemption_refresh_atomically_evicts_managed_child_records_across_rebo
         &mgr_d,
     );
     let c1 = block_on(node.apply_domain_control(c_mgr)).expect("c1");
-    let c_sec = PhaseSecret::from_bytes([0xE5; 32]);
     block_on(node.register_phase_secret(child_dom, c1, c_sec.clone())).expect("c_sec");
 
     let spec = ObjectGenesisV1 {
@@ -1224,6 +1215,7 @@ fn parent_preemption_refresh_atomically_evicts_managed_child_records_across_rebo
     // Applying `p2` MUST atomically refresh `child_dom` and evict `r_child` in the same KV commit!
     let p_rm = sign_rotating_control(
         parent_dom,
+        owner.user_id(),
         BoundedCanonicalSet::singleton(p0).expect("p"),
         1,
         0,

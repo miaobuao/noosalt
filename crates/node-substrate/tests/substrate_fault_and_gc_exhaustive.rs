@@ -18,10 +18,10 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
     BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen, CipherHeaderV1,
-    CipherKind, CipherObjectV1, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, KernelError,
-    LocalNode, MAX_RETENTION_PIN_CHUNKS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease,
-    ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    CipherKind, CipherObjectV1, DagPolicy, DeviceIdentity, DomainControlId, DomainControlRecordV1,
+    DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, KernelError, LocalNode,
+    MAX_RETENTION_PIN_CHUNKS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectNonce,
+    PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
     RetentionPinRequest, RetentionRef, SignedRecordV1, TypeId, UserControlOp, UserControlRecordV1,
     UserIdentity, WireValue, WritePolicy,
 };
@@ -95,24 +95,19 @@ fn setup_harness(seed: u8) -> TestHarness {
     block_on(node.apply_user_control(uc)).expect("uc");
 
     let dom_id = AccessDomainId::from_bytes([seed.wrapping_add(4); 32]);
-    let dc_gen = DomainControlRecordV1::sign(
-        dom_id,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom_id,
-                topology: DomainTopology::Root,
-                founder: user.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let secret0 = PhaseSecret::from_bytes([seed.wrapping_add(5); 32]);
+    let dc_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom_id,
+            topology: DomainTopology::Root,
+            founder: user.user_id(),
         },
+        BTreeMap::new(),
+        node_substrate::derive_phase_secret_commit(dom_id, &secret0),
+        None,
         &device,
     );
     let phase0 = block_on(node.apply_domain_control(dc_gen)).expect("dc_gen");
-    let secret0 = PhaseSecret::from_bytes([seed.wrapping_add(5); 32]);
     block_on(node.register_phase_secret(dom_id, phase0, secret0.clone())).expect("phase secret");
 
     TestHarness {
@@ -626,24 +621,19 @@ fn pending_deps_isolated_per_domain_and_cleared_on_register_phase_secret() {
     let healthy_dom = h.dom_id;
     let stalled_dom = AccessDomainId::from_bytes([0x89; 32]);
 
-    let stalled_gen = DomainControlRecordV1::sign(
-        stalled_dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: stalled_dom,
-                topology: DomainTopology::Root,
-                founder: h.user.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let stalled_secret = PhaseSecret::from_bytes([0x8A; 32]);
+    let stalled_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: stalled_dom,
+            topology: DomainTopology::Root,
+            founder: h.user.user_id(),
         },
+        BTreeMap::new(),
+        node_substrate::derive_phase_secret_commit(stalled_dom, &stalled_secret),
+        None,
         &h.device,
     );
     let stalled_phase = block_on(h.node.apply_domain_control(stalled_gen)).expect("stalled dom");
-    let stalled_secret = PhaseSecret::from_bytes([0x8A; 32]);
 
     // Put one unreferenced valid CipherObjectV1 chunk in `healthy_dom` and one in `stalled_dom`.
     let make_framed_chunk = |dom: AccessDomainId, tag: u8| -> (BlobChunkId, Bytes) {

@@ -20,19 +20,20 @@ use replica_kernel::{
     BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen, DagPolicy,
     DeviceIdentity, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
     DomainTopology, GrantableRole, GroupId, HistorySealV1, InlinePayload, MAX_INLINE_SEAL_RECORDS,
-    MAX_RETAINED_REFS_PER_RECORD, MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId,
-    ObjectNonce, PhaseSecret, RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, RetentionRef, Role, SignedRecordV1, SubkeyClaimV1, TypeId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
+    MAX_RETAINED_REFS_PER_RECORD, MemoryReplica, ObjectFlags, ObjectFrontierTipV1, ObjectGenesisV1,
+    ObjectId, ObjectNonce, PhaseSecret, RecordAdmissionState, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RetentionRef, Role, SignedRecordV1, SubkeyClaimV1, TypeId,
+    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
     derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "test helper mirrors DomainControlRecordV1::sign_with_seal_commit_and_key_dist"
+    reason = "test helper mirrors DomainControlRecordV1::sign_rotation"
 )]
 fn sign_rotating_control(
     domain: AccessDomainId,
+    owner: replica_kernel::UserId,
     parents: BoundedCanonicalSet<DomainControlId, { replica_kernel::MAX_DOMAIN_CONTROL_PARENTS }>,
     depth: u64,
     owner_epoch: u64,
@@ -51,6 +52,7 @@ fn sign_rotating_control(
         .collect();
     let sealed = seal_sharded_key_distribution(
         domain,
+        owner,
         derive_parents_digest(parents.as_slice()),
         owner_epoch,
         secret,
@@ -59,7 +61,7 @@ fn sign_rotating_control(
         || [eph_tag; 32],
     )
     .expect("seal test key dist");
-    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+    DomainControlRecordV1::sign_rotation(
         domain,
         parents,
         depth,
@@ -67,8 +69,8 @@ fn sign_rotating_control(
         parent_control_anchor,
         op,
         history_seal,
-        Some(commit),
-        Some(sealed.payload),
+        commit,
+        sealed.payload,
         signer,
     )
 }
@@ -217,6 +219,10 @@ fn deliver_order_to_fixpoint(
             }
             pending_controls = next_ctrls;
 
+            if replica.harvest_sealed_witnesses(&pending_records) > 0 {
+                progressed = true;
+            }
+
             let mut next_recs = Vec::new();
             for r in pending_records.drain(..) {
                 match replica.accept_record(r.clone(), AdmissionOrigin::Remote) {
@@ -260,24 +266,19 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
     );
 
     let dom_id = AccessDomainId::from_bytes([0x20; 32]);
-    let dc_gen = DomainControlRecordV1::sign(
-        dom_id,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom_id,
-                topology: DomainTopology::Root,
-                founder: owner.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let secret0 = PhaseSecret::from_bytes([0x21; 32]);
+    let dc_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom_id,
+            topology: DomainTopology::Root,
+            founder: owner.user_id(),
         },
+        BTreeMap::new(),
+        derive_phase_secret_commit(dom_id, &secret0),
+        None,
         &dev,
     );
     let phase0 = dc_gen.control_id();
-    let secret0 = PhaseSecret::from_bytes([0x21; 32]);
 
     let dir_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.dir@1").expect("tid"),
@@ -464,18 +465,26 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         0x65,
     );
 
-    let sealed_set = BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(vec![
-        dir_gen.record_id(),
-        s1a.record_id(),
-        s1b.record_id(),
-        s2a.record_id(),
-        g_a.record_id(),
-        g_b.record_id(),
-        o1.record_id(),
-    ])
-    .expect("seal set");
+    let other_gen = g_a.record_id().min(g_b.record_id());
+    let sealed_set =
+        BoundedCanonicalSet::<ObjectFrontierTipV1, MAX_INLINE_SEAL_RECORDS>::try_new(vec![
+            ObjectFrontierTipV1 {
+                object: dir_oid,
+                tip: s1b.record_id(),
+            },
+            ObjectFrontierTipV1 {
+                object: file_oid,
+                tip: other_gen,
+            },
+            ObjectFrontierTipV1 {
+                object: file_oid,
+                tip: o1.record_id(),
+            },
+        ])
+        .expect("seal set");
     let dc_seal = sign_rotating_control(
         dom_id,
+        owner.user_id(),
         BoundedCanonicalSet::singleton(dc_set_root.control_id()).expect("p"),
         2,
         0,
@@ -600,28 +609,23 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
     let dom = AccessDomainId::from_bytes([0xD1; 32]);
     let grp = GroupId::from_bytes([0xE1; 32]);
 
-    let dc_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: owner.user_id(),
-            },
-            initial_members: BTreeMap::from([
-                (mgr1.user_id(), GrantableRole::Manager),
-                (mgr2.user_id(), GrantableRole::Manager),
-                (bob.user_id(), GrantableRole::Editor),
-            ]),
+    let secret0 = PhaseSecret::from_bytes([0x50; 32]);
+    let dc_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: owner.user_id(),
         },
+        BTreeMap::from([
+            (mgr1.user_id(), GrantableRole::Manager),
+            (mgr2.user_id(), GrantableRole::Manager),
+            (bob.user_id(), GrantableRole::Editor),
+        ]),
+        derive_phase_secret_commit(dom, &secret0),
+        None,
         &o_dev,
     );
     let phase0 = dc_gen.control_id();
-    let secret0 = PhaseSecret::from_bytes([0x50; 32]);
 
     // Base object created at phase0.
     let obj_spec = ObjectGenesisV1 {
@@ -650,7 +654,11 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
     .expect("seal gen");
 
     let keep_gen_seal = Some(HistorySealV1::Inline(
-        BoundedCanonicalSet::singleton(obj_gen.record_id()).expect("seal"),
+        BoundedCanonicalSet::singleton(ObjectFrontierTipV1 {
+            object: oid,
+            tip: obj_gen.record_id(),
+        })
+        .expect("seal"),
     ));
 
     // 7 racing items across Owner + Manager 1 + Manager 2 + data records:
@@ -664,6 +672,7 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
     let m1_sec = PhaseSecret::from_bytes([0x51; 32]);
     let m1_kick_bob = sign_rotating_control(
         dom,
+        owner.user_id(),
         BoundedCanonicalSet::singleton(phase0).expect("p"),
         1,
         0,
@@ -706,7 +715,6 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
         &m2_dev,
     );
     let m2_p1 = m2_demote_b.control_id();
-    let m2_sec = PhaseSecret::from_bytes([0x52; 32]);
 
     let m2_group_b = DomainControlRecordV1::sign(
         dom,
@@ -724,6 +732,7 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
 
     let owner_fire_1 = sign_rotating_control(
         dom,
+        owner.user_id(),
         BoundedCanonicalSet::singleton(phase0).expect("p"),
         1,
         0,
@@ -772,7 +781,7 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
             BoundedCanonicalSet::empty(),
         )
         .expect("pt"),
-        &m2_sec,
+        &secret0,
         ObjectNonce::from_bytes([0x22; 24]),
         &m2_dev,
     )
@@ -806,7 +815,7 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
     let items = vec![
         ArrivalItem::Control(Box::new(m1_kick_bob), Some(m1_sec)),
         ArrivalItem::Control(Box::new(m1_add_c), None),
-        ArrivalItem::Control(Box::new(m2_demote_b), Some(m2_sec)),
+        ArrivalItem::Control(Box::new(m2_demote_b), None),
         ArrivalItem::Control(Box::new(m2_group_b), None),
         ArrivalItem::Control(Box::new(owner_fire_1), None),
         ArrivalItem::Record(Box::new(r_preempted.clone())),
@@ -921,28 +930,24 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
     let empty_seal = || Some(HistorySealV1::Inline(BoundedCanonicalSet::empty()));
 
     // Parent chain: p0 (gen) -> p1 (revoke bob) -> p2 (reinvite bob) -> p3 (transfer owner1 -> owner2)
-    let p0 = DomainControlRecordV1::sign(
-        parent_id,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: parent_id,
-                topology: DomainTopology::Root,
-                founder: owner1.user_id(),
-            },
-            initial_members: BTreeMap::from([
-                (owner2.user_id(), GrantableRole::Manager),
-                (mgr.user_id(), GrantableRole::Manager),
-                (bob.user_id(), GrantableRole::Editor),
-            ]),
+    let p0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: parent_id,
+            topology: DomainTopology::Root,
+            founder: owner1.user_id(),
         },
+        BTreeMap::from([
+            (owner2.user_id(), GrantableRole::Manager),
+            (mgr.user_id(), GrantableRole::Manager),
+            (bob.user_id(), GrantableRole::Editor),
+        ]),
+        derive_phase_secret_commit(parent_id, &PhaseSecret::from_bytes([0x70; 32])),
+        None,
         &o1_dev,
     );
     let p1 = sign_rotating_control(
         parent_id,
+        owner1.user_id(),
         BoundedCanonicalSet::singleton(p0.control_id()).expect("p"),
         1,
         0,
@@ -970,6 +975,7 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
     );
     let p3 = sign_rotating_control(
         parent_id,
+        owner2.user_id(),
         BoundedCanonicalSet::singleton(p2.control_id()).expect("p"),
         3,
         1,
@@ -987,27 +993,23 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
     // Child private channel created by Manager `mgr`: owner1 is automatically Owner;
     // then `owner2` (new parent sovereign Owner at p3!) advances anchor to p3 (epoch 1),
     // stripping `bob` (because bob was revoked in `(p0, p3]` despite reinvite!) and becoming child Owner.
-    let c0 = DomainControlRecordV1::sign(
-        child_id,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        Some(p0.control_id()),
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: child_id,
-                topology: DomainTopology::ManagedChild {
-                    parent_domain: parent_id,
-                    parent_control_anchor: p0.control_id(),
-                },
-                founder: mgr.user_id(),
+    let c0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: child_id,
+            topology: DomainTopology::ManagedChild {
+                parent_domain: parent_id,
+                parent_control_anchor: p0.control_id(),
             },
-            initial_members: BTreeMap::from([(bob.user_id(), GrantableRole::Editor)]),
+            founder: mgr.user_id(),
         },
+        BTreeMap::from([(bob.user_id(), GrantableRole::Editor)]),
+        derive_phase_secret_commit(child_id, &PhaseSecret::from_bytes([0x72; 32])),
+        None,
         &m_dev,
     );
     let c1 = sign_rotating_control(
         child_id,
+        owner2.user_id(),
         BoundedCanonicalSet::singleton(c0.control_id()).expect("p"),
         1,
         1,

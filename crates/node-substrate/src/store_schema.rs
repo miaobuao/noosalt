@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use replica_kernel::{
-    AccessDomainId, AeadBox, BlobChunkId, BoundedCanonicalSet, Decoder, DeviceIdentity,
-    DomainControlId, Encoder, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
-    LocalWorkReason, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ManifestBranchRef,
-    ObjectHeadCoreV1, ObjectId, ObjectNonce, PhaseSecret, RecordId, RecordMetaV1, RefScope,
-    RetentionRef, SchemaVersion, SignedRecordV1, SubkeyId, SymmetricKey, UserId, WireValue,
-    aead_decrypt, aead_encrypt, derive_content_hash, domain_separated_hash,
+    AccessDomainId, AeadBox, BlobChunkId, BoundedCanonicalSet, ContentHash, Decoder,
+    DeviceIdentity, DeviceRef, DomainControlId, Encoder, KernelError, KeyShardInclusionProofV1,
+    KeyShardV1, LocalWorkEntry, LocalWorkReason, MAX_MERGEABLE_PARENTS,
+    MAX_RETAINED_REFS_PER_RECORD, ManifestBranchRef, ObjectHeadCoreV1, ObjectId, ObjectNonce,
+    PhaseSecret, RecordId, RecordMetaV1, RefScope, RetentionRef, SchemaVersion, SignedRecordV1,
+    SubkeyId, SymmetricKey, UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash,
+    domain_separated_hash,
 };
 use zeroize::Zeroizing;
 
@@ -47,6 +48,7 @@ pub(crate) enum KernelBucket {
     PendingManifestIndex = 19,
     RecordScopeIndex = 20,
     ScopeOriginIndex = 21,
+    DeviceEndpoints = 22,
 }
 
 pub(crate) const NS_META: KvNamespace = KvNamespace::Kernel(KernelBucket::Meta as u8);
@@ -85,6 +87,8 @@ pub(crate) const NS_RECORD_SCOPE_INDEX: KvNamespace =
     KvNamespace::Kernel(KernelBucket::RecordScopeIndex as u8);
 pub(crate) const NS_SCOPE_ORIGIN_INDEX: KvNamespace =
     KvNamespace::Kernel(KernelBucket::ScopeOriginIndex as u8);
+pub(crate) const NS_DEVICE_ENDPOINTS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::DeviceEndpoints as u8);
 
 /// Exhaustive list of every kernel KV namespace checked by empty-store detection.
 pub(crate) const ALL_KERNEL_NAMESPACES: &[KvNamespace] = &[
@@ -110,6 +114,7 @@ pub(crate) const ALL_KERNEL_NAMESPACES: &[KvNamespace] = &[
     NS_PENDING_MANIFEST_INDEX,
     NS_RECORD_SCOPE_INDEX,
     NS_SCOPE_ORIGIN_INDEX,
+    NS_DEVICE_ENDPOINTS,
 ];
 
 pub(crate) const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
@@ -245,10 +250,18 @@ impl<K: Ord + Copy, V> BoundedLruCache<K, V> {
 
 // ==================== Deterministic Fixed-Width Key Encoders ====================
 
-pub(crate) fn user_control_key(user: UserId, seq: u64) -> Vec<u8> {
-    let mut k = Vec::with_capacity(40);
+pub(crate) fn user_control_key(user: UserId, seq: u64, record_hash: ContentHash) -> Vec<u8> {
+    let mut k = Vec::with_capacity(72);
     k.extend_from_slice(user.as_bytes());
     k.extend_from_slice(&seq.to_be_bytes());
+    k.extend_from_slice(record_hash.as_bytes());
+    k
+}
+
+pub(crate) fn device_endpoint_key(device: DeviceRef) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(device.user.as_bytes());
+    k.extend_from_slice(device.device.as_bytes());
     k
 }
 

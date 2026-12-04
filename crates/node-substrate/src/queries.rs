@@ -6,12 +6,13 @@ use std::num::{NonZeroU16, NonZeroU32};
 
 use bytes::Bytes;
 use replica_kernel::{
-    AccessDomainId, BlobChunkId, CanonicalSet, CipherObjectV1, DeviceId, DeviceRef, DeviceStatus,
-    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, EndpointId,
-    HpkePublicKey, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
-    ManifestBranchNodeV1, ManifestBranchRef, ObjectGenesisV1, ObjectHeadStateV1, ObjectId,
-    PhaseSecret, RecordId, RecordPlaintextV1, RefScope, Role, SignedRecordV1, SubkeyId,
-    UserControlRecordV1, UserId, WireValue, can_user_edit_object, open_manifest_branch,
+    AccessDomainId, BlobChunkId, CanonicalSet, CipherObjectV1, DeviceEndpointBeaconV1, DeviceId,
+    DeviceRef, DeviceStatus, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState,
+    EndpointId, HpkePublicKey, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectFrontierTipV1, ObjectGenesisV1,
+    ObjectHeadStateV1, ObjectId, PhaseSecret, RecordId, RecordMetaV1, RecordPlaintextV1, RefScope,
+    Role, SignedRecordV1, SubkeyId, UserControlRecordV1, UserId, WireValue, can_user_edit_object,
+    open_manifest_branch,
 };
 
 use crate::hal::{HalError, KeyRange, KvWriteOp, PageCursor, ScanDirection};
@@ -424,9 +425,11 @@ impl LocalNode {
             .devices()
             .iter()
             .map(|(&device, dev_status)| match dev_status {
-                DeviceStatus::Active { endpoint, .. } => UserDeviceSummary {
+                DeviceStatus::Active { .. } => UserDeviceSummary {
                     device,
-                    endpoint: *endpoint,
+                    endpoint: guard
+                        .device_endpoints
+                        .endpoint_for(DeviceRef { user, device }, st),
                     status: if mgmt_host == Some(device) {
                         UserDeviceStatus::ManagementHost
                     } else {
@@ -439,6 +442,66 @@ impl LocalNode {
                     status: UserDeviceStatus::Retired,
                 },
             })
+            .collect())
+    }
+
+    pub fn device_endpoint(&self, device: DeviceRef) -> Result<Option<EndpointId>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(st) = guard.users.get(&device.user) else {
+            return Ok(None);
+        };
+        Ok(guard.device_endpoints.endpoint_for(device, st))
+    }
+
+    pub fn device_endpoint_beacon(
+        &self,
+        device: DeviceRef,
+    ) -> Result<Option<DeviceEndpointBeaconV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(st) = guard.users.get(&device.user) else {
+            return Ok(None);
+        };
+        Ok(guard.device_endpoints.beacon_for(device, st).cloned())
+    }
+
+    pub fn user_endpoint_beacons(
+        &self,
+        user: UserId,
+    ) -> Result<Vec<DeviceEndpointBeaconV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(st) = guard.users.get(&user) else {
+            return Ok(Vec::new());
+        };
+        Ok(guard.device_endpoints.beacons_for_user(st))
+    }
+
+    pub fn endpoint_beacons_for_users(
+        &self,
+        users: &BTreeSet<UserId>,
+    ) -> Result<Vec<DeviceEndpointBeaconV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        let mut out = Vec::new();
+        for &user in users {
+            let Some(st) = guard.users.get(&user) else {
+                continue;
+            };
+            out.extend(guard.device_endpoints.beacons_for_user(st));
+        }
+        Ok(out)
+    }
+
+    pub fn all_endpoint_beacons(&self) -> Result<Vec<DeviceEndpointBeaconV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard
+            .device_endpoints
+            .all_beacons()
+            .filter(|b| {
+                guard
+                    .users
+                    .get(&b.user)
+                    .is_some_and(|st| st.is_device_active(b.device))
+            })
+            .cloned()
             .collect())
     }
 
@@ -565,7 +628,7 @@ impl LocalNode {
             let Some(sec) = guard.resolve_phase_secret(domain, cid) else {
                 continue;
             };
-            if let Some(commit) = dc.phase_secret_commit
+            if let Some(commit) = dom.effective_phase_secret_commit(cid)
                 && !seen_commits.insert(commit)
             {
                 continue;
@@ -653,6 +716,13 @@ impl LocalNode {
         out_users.insert(dom.current_owner());
         for rec in dom.control_records_topo() {
             out_users.insert(rec.author.user);
+            if let Some(replica_kernel::KeyDistributionPayloadV1::Inline { shard, .. }) =
+                rec.key_distribution()
+            {
+                for entry in shard.entries() {
+                    out_users.insert(entry.recipient.user);
+                }
+            }
             match &rec.op {
                 DomainControlOp::TransferOwnership { new_owner } => {
                     out_users.insert(*new_owner);
@@ -821,18 +891,56 @@ impl LocalNode {
         Ok((page, has_more))
     }
 
-    /// Returns whether every offered `(user, seq)` UCR is already stored identically locally.
+    /// Collects active `DeviceEndpointBeaconV1` entries for `domain`'s essential & member users
+    /// (up to `limit` beacons) for control-sync and ceremony bootstrap propagation.
+    pub fn domain_sync_endpoint_beacons(
+        &self,
+        domain: AccessDomainId,
+        extra_essential_users: &[UserId],
+        limit: usize,
+    ) -> Result<Vec<DeviceEndpointBeaconV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        let unlocked = guard.unlocked()?;
+        let mut users = BTreeSet::new();
+        users.insert(unlocked.local_device.user_id());
+        for &u in extra_essential_users {
+            users.insert(u);
+        }
+        if let Some(dom) = guard.domains.get(&domain) {
+            Self::collect_domain_control_chain_users(dom, &mut users);
+            if let Some(pdom) = guard.parent_domain_of(dom) {
+                Self::collect_domain_control_chain_users(pdom, &mut users);
+            }
+            for &u in dom.members().keys() {
+                users.insert(u);
+            }
+        }
+        let mut out = Vec::new();
+        for u in users {
+            let Some(st) = guard.users.get(&u) else {
+                continue;
+            };
+            for beacon in guard.device_endpoints.beacons_for_user(st) {
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+                out.push(beacon);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns whether every offered UCR is already stored identically locally (by content hash).
     pub fn has_all_user_controls(
         &self,
         records: &[UserControlRecordV1],
     ) -> Result<bool, NodeError> {
         let guard = self.lock_inner()?;
         Ok(records.iter().all(|r| {
-            guard.users.get(&r.user).is_some_and(|st| {
-                st.records()
-                    .get(usize::try_from(r.seq).unwrap_or(usize::MAX))
-                    .is_some_and(|existing| existing == r)
-            })
+            guard
+                .users
+                .get(&r.user)
+                .is_some_and(|st| st.has_record(r.record_hash()))
         }))
     }
 
@@ -873,7 +981,7 @@ impl LocalNode {
         let head = dom.head();
         let head_key_dist = dom
             .control_record_by_id(head)
-            .and_then(|dc| dc.key_distribution.as_deref())
+            .and_then(|dc| dc.key_distribution())
             .map(|kd| match kd {
                 replica_kernel::KeyDistributionPayloadV1::Inline { .. } => HeadKeyDistKind::Inline,
                 replica_kernel::KeyDistributionPayloadV1::External { .. } => {
@@ -1614,6 +1722,99 @@ impl LocalNode {
             }
         }
         Ok(rids.into_iter().collect())
+    }
+
+    /// Computes minimal per-object causal frontier tips covering all admitted records in unsealed
+    /// phases of `domain` (either across all currently unsealed phases when `up_to_parents` is
+    /// empty/None, or restricted to the exact unsealed ancestor cone of `up_to_parents`).
+    pub async fn admitted_frontier_tips_in_unsealed_phases_async(
+        &self,
+        domain: AccessDomainId,
+        up_to_parents: Option<&[DomainControlId]>,
+    ) -> Result<Vec<ObjectFrontierTipV1>, NodeError> {
+        let (store_id, master_key, target_phases) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            let Some(dom) = guard.domains.get(&domain) else {
+                return Ok(Vec::new());
+            };
+            let phases: Vec<DomainControlId> = match up_to_parents {
+                Some(parents) if !parents.is_empty() => {
+                    dom.unsealed_ancestor_phases(parents).into_iter().collect()
+                }
+                _ => dom
+                    .control_ids_topo()
+                    .into_iter()
+                    .filter(|cid| {
+                        !dom.sealed_phases().contains_key(cid) && !dom.is_phase_preempted(*cid)
+                    })
+                    .collect(),
+            };
+            (guard.store_id, unlocked.master_key.clone(), phases)
+        };
+        let mut by_obj: BTreeMap<ObjectId, BTreeSet<RecordId>> = BTreeMap::new();
+        for phase in target_phases {
+            let rows = Self::scan_prefix_all(
+                &self.store,
+                NS_PHASE_RECORDS,
+                phase_record_prefix(domain, phase),
+            )
+            .await?;
+            for (key, _) in rows {
+                let (d, p, oid, rid) = parse_phase_record_key(&key)?;
+                if d == domain && p == phase {
+                    by_obj.entry(oid).or_default().insert(rid);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (oid, rids) in by_obj {
+            let mut metas: BTreeMap<RecordId, RecordMetaV1> = BTreeMap::new();
+            let mut missing = Vec::new();
+            {
+                let mut guard = self.lock_inner()?;
+                let unlocked = guard.unlocked_mut()?;
+                for &rid in &rids {
+                    if let Some(m) = unlocked.record_meta_cache.get(&(domain, oid, rid)) {
+                        metas.insert(rid, m.clone());
+                    } else {
+                        missing.push(rid);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let keys: Vec<Vec<u8>> = missing
+                    .iter()
+                    .map(|&rid| record_row_key(domain, oid, rid))
+                    .collect();
+                let vals = self.store.multi_get(NS_RECORDS, &keys).await?;
+                for (rid, raw_opt) in missing.into_iter().zip(vals) {
+                    if let Some(raw) = raw_opt {
+                        let row = StoredRecordRowV1::from_canonical_bytes(&raw)
+                            .map_err(KernelError::from)?;
+                        row.verify_authenticated(&master_key, &store_id, domain, oid, rid)?;
+                        metas.insert(rid, row.meta);
+                    }
+                }
+            }
+            let mut referenced_parents = BTreeSet::new();
+            for meta in metas.values() {
+                for &p in meta.parents.iter() {
+                    referenced_parents.insert(p);
+                }
+            }
+            for rid in rids {
+                if !referenced_parents.contains(&rid) {
+                    out.push(ObjectFrontierTipV1 {
+                        object: oid,
+                        tip: rid,
+                    });
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
     pub async fn domain_owns_blob_chunk_async(

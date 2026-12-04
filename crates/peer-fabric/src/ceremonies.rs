@@ -6,15 +6,15 @@ use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use node_substrate::{
-    AccessDomainId, ByteStream, CeremonySecret, DeviceId, DeviceIdentity, DeviceRef,
-    DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1,
-    DomainInvitationV1, DomainTopology, EndpointId, FabricKvOp, GrantAudience, GrantableRole,
-    HpkePublicKey, InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq,
-    InvitationWireResp, JoinGrantSpec, KernelError, PairingBundleV1, PairingCeremonyId,
-    PairingOfferV1, PairingWireReq, PairingWireResp, PhaseSecret, RecoveryAssistBundleV1,
-    RecoveryWireReq, RecoveryWireResp, SigningKeyPair, SpaceId, SymmetricKey, UserControlOp,
-    UserControlRecordV1, UserControlState, UserId, UserIdentity, WireValue, open_pairing_bootstrap,
-    seal_pairing_bootstrap,
+    AccessDomainId, ByteStream, CeremonySecret, ContentHash, DeviceEndpointBeaconV1, DeviceId,
+    DeviceIdentity, DeviceRef, DomainBootstrapBundle, DomainControlId, DomainControlOp,
+    DomainControlRecordV1, DomainInvitationV1, DomainTopology, EndpointId, FabricKvOp,
+    GrantAudience, GrantableRole, HpkePublicKey, InvitationBundleV1, InvitationEntrypoint,
+    InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec, KernelError,
+    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp,
+    PhaseSecret, RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, SigningKeyPair,
+    SpaceId, SymmetricKey, UserControlOp, UserControlRecordV1, UserControlState, UserId,
+    UserIdentity, WireValue, open_pairing_bootstrap, seal_pairing_bootstrap,
 };
 use zeroize::Zeroizing;
 
@@ -28,18 +28,25 @@ use crate::facade::{
     ApproverPairingSnapshot, ApproverPairingStateSnapshot, EnrolleePairingPhase,
     EnrolleePairingSnapshot, FabricEvent, InvitationClaimPhase, PendingInvitationSnapshot,
 };
+
+type BootstrapCollection = (
+    Vec<UserControlRecordV1>,
+    Vec<DeviceEndpointBeaconV1>,
+    Vec<DomainBootstrapBundle>,
+);
 use crate::wire::{CeremonyKindV1, DropTtlMs};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PairingCandidate {
     pub user: UserId,
     pub device: DeviceId,
     pub hpke: HpkePublicKey,
     pub endpoint: EndpointId,
+    pub beacon: DeviceEndpointBeaconV1,
 }
 
 impl PairingCandidate {
-    pub const fn device_ref(self) -> DeviceRef {
+    pub const fn device_ref(&self) -> DeviceRef {
         DeviceRef {
             user: self.user,
             device: self.device,
@@ -57,7 +64,7 @@ pub(crate) enum PairingDeliveryState {
 
 /// Phase-carrying approver pairing state: makes missing candidate metadata on
 /// `Verified`/`Approving`/`Approved` or conflicting `(consumed, delivering)` booleans unrepresentable.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ApproverPairingState {
     Offered,
     Verified {
@@ -86,7 +93,7 @@ pub(crate) struct ApproverPairingEntry {
 
 impl ApproverPairingEntry {
     pub fn snapshot(&self) -> ApproverPairingSnapshot {
-        let state = match self.state {
+        let state = match &self.state {
             ApproverPairingState::Offered => ApproverPairingStateSnapshot::Offered,
             ApproverPairingState::Verified { candidate }
             | ApproverPairingState::Approving { candidate } => {
@@ -101,7 +108,7 @@ impl ApproverPairingEntry {
             }
             ApproverPairingState::Rejected { candidate } => {
                 ApproverPairingStateSnapshot::Rejected {
-                    candidate: candidate.map(PairingCandidate::device_ref),
+                    candidate: candidate.as_ref().map(PairingCandidate::device_ref),
                 }
             }
         };
@@ -205,6 +212,7 @@ impl PendingInvitationStatus {
 
 pub(crate) type OfflineInviteAdmissionPage = (
     Vec<UserControlRecordV1>,
+    Vec<DeviceEndpointBeaconV1>,
     Vec<DomainControlRecordV1>,
     BTreeMap<DomainControlId, PhaseSecret>,
 );
@@ -746,6 +754,13 @@ impl FabricNode {
             let Ok(claimer_user_controls) = self.node.user_control_records(dev.user_id()) else {
                 continue;
             };
+            let claimer_beacon = match self.node.device_endpoint_beacon(dev.device_ref()) {
+                Ok(Some(b)) if b.endpoint == local_ep => b,
+                _ => match DeviceEndpointBeaconV1::sign(&dev, local_ep, 0, Vec::new()) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                },
+            };
             let claimer_sig =
                 InvitationWireReq::sign_claim(&dev, &offline.bundle.invitation, local_ep);
             let req = InvitationWireReq {
@@ -753,6 +768,7 @@ impl FabricNode {
                 claimer_user_controls,
                 claimer_device: dev.device_ref(),
                 claimer_endpoint: local_ep,
+                claimer_beacon,
                 claimer_sig,
             };
             let reply_keys = offline.reply_mailbox_keys();
@@ -816,7 +832,7 @@ impl FabricNode {
     fn collect_bootstrap_state(
         &self,
         for_user: UserId,
-    ) -> Result<(Vec<UserControlRecordV1>, Vec<DomainBootstrapBundle>), FabricError> {
+    ) -> Result<BootstrapCollection, FabricError> {
         let mut root_domains = Vec::new();
         let mut child_domains = Vec::new();
         let mut included_domains = Vec::new();
@@ -889,9 +905,12 @@ impl FabricNode {
             }
         }
         let mut user_controls = Vec::new();
-        let mut seen_uc_keys: BTreeSet<(UserId, u64)> = BTreeSet::new();
+        let mut seen_uc_hashes: BTreeSet<ContentHash> = BTreeSet::new();
+        let mut included_users: BTreeSet<UserId> = BTreeSet::new();
+        included_users.insert(for_user);
         for uc in self.node.user_control_records(for_user)? {
-            if seen_uc_keys.insert((uc.user, uc.seq)) {
+            if seen_uc_hashes.insert(uc.record_hash()) {
+                included_users.insert(uc.user);
                 user_controls.push(uc);
             }
         }
@@ -902,13 +921,16 @@ impl FabricNode {
                 .node
                 .domain_essential_bootstrap_user_controls(domain, &[for_user])?
             {
-                if seen_uc_keys.insert((uc.user, uc.seq)) {
+                if seen_uc_hashes.insert(uc.record_hash()) {
+                    included_users.insert(uc.user);
                     user_controls.push(uc);
                 }
             }
         }
+        let mut endpoint_beacons = self.node.endpoint_beacons_for_users(&included_users)?;
+        endpoint_beacons.truncate(512);
         let domains = root_domains.into_iter().chain(child_domains).collect();
-        Ok((user_controls, domains))
+        Ok((user_controls, endpoint_beacons, domains))
     }
 
     pub(crate) fn arm_recovery_assist_secret(&self) -> Result<CeremonySecret, FabricError> {
@@ -968,6 +990,7 @@ impl FabricNode {
                 candidate_device,
                 candidate_hpke,
                 candidate_endpoint,
+                candidate_beacon,
                 candidate_sig,
             } => {
                 if candidate_endpoint != peer {
@@ -991,57 +1014,71 @@ impl FabricNode {
                     let Some(local_user) = self.node.local_user_opt() else {
                         return Err(FabricError::Unauthorized);
                     };
-                    let mut guard = self
-                        .ceremonies
-                        .lock()
-                        .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
-                    guard.approver_pairings.retain(|_, e| {
-                        now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS
-                    });
-                    match guard.approver_pairings.get_mut(&ceremony) {
-                        Some(entry)
-                            if ct_eq_32(entry.secret.expose_secret(), secret.expose_secret()) =>
-                        {
-                            match entry.state {
-                                ApproverPairingState::Offered => {
-                                    entry.state = ApproverPairingState::Verified {
-                                        candidate: PairingCandidate {
-                                            user: local_user,
-                                            device: candidate_device,
-                                            hpke: candidate_hpke,
-                                            endpoint: candidate_endpoint,
-                                        },
-                                    };
-                                    drop(guard);
-                                    self.add_peer(candidate_endpoint);
-                                    #[expect(
-                                        clippy::let_underscore_must_use,
-                                        reason = "watch channel may have no subscribers"
-                                    )]
-                                    let _ = self.events_tx.send(FabricEvent::PairingUpdated);
-                                    PairingWireResp::Pending
-                                }
-                                ApproverPairingState::Verified { candidate }
-                                    if candidate.device == candidate_device
-                                        && candidate.hpke == candidate_hpke
-                                        && candidate.endpoint == candidate_endpoint =>
-                                {
-                                    PairingWireResp::Pending
-                                }
-                                ApproverPairingState::Verified { .. }
-                                | ApproverPairingState::Approving { .. }
-                                | ApproverPairingState::Approved { .. }
-                                | ApproverPairingState::Rejected { .. } => {
-                                    PairingWireResp::Rejected {
-                                        reason: "pairing ceremony already bound or finalized"
-                                            .into(),
+                    if candidate_beacon.user != local_user
+                        || candidate_beacon.device != candidate_device
+                        || candidate_beacon.endpoint != candidate_endpoint
+                        || candidate_beacon.verify().is_err()
+                    {
+                        PairingWireResp::Rejected {
+                            reason: "invalid candidate endpoint beacon".into(),
+                        }
+                    } else {
+                        let mut guard = self
+                            .ceremonies
+                            .lock()
+                            .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                        guard.approver_pairings.retain(|_, e| {
+                            now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS
+                        });
+                        match guard.approver_pairings.get_mut(&ceremony) {
+                            Some(entry)
+                                if ct_eq_32(
+                                    entry.secret.expose_secret(),
+                                    secret.expose_secret(),
+                                ) =>
+                            {
+                                match &entry.state {
+                                    ApproverPairingState::Offered => {
+                                        entry.state = ApproverPairingState::Verified {
+                                            candidate: PairingCandidate {
+                                                user: local_user,
+                                                device: candidate_device,
+                                                hpke: candidate_hpke,
+                                                endpoint: candidate_endpoint,
+                                                beacon: *candidate_beacon,
+                                            },
+                                        };
+                                        drop(guard);
+                                        self.add_peer(candidate_endpoint);
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "watch channel may have no subscribers"
+                                        )]
+                                        let _ = self.events_tx.send(FabricEvent::PairingUpdated);
+                                        PairingWireResp::Pending
+                                    }
+                                    ApproverPairingState::Verified { candidate }
+                                        if candidate.device == candidate_device
+                                            && candidate.hpke == candidate_hpke
+                                            && candidate.endpoint == candidate_endpoint =>
+                                    {
+                                        PairingWireResp::Pending
+                                    }
+                                    ApproverPairingState::Verified { .. }
+                                    | ApproverPairingState::Approving { .. }
+                                    | ApproverPairingState::Approved { .. }
+                                    | ApproverPairingState::Rejected { .. } => {
+                                        PairingWireResp::Rejected {
+                                            reason: "pairing ceremony already bound or finalized"
+                                                .into(),
+                                        }
                                     }
                                 }
                             }
+                            _ => PairingWireResp::Rejected {
+                                reason: "unknown or mismatched pairing ceremony".into(),
+                            },
                         }
-                        _ => PairingWireResp::Rejected {
-                            reason: "unknown or mismatched pairing ceremony".into(),
-                        },
                     }
                 }
             }
@@ -1130,7 +1167,8 @@ impl FabricNode {
                             // RAII guard ensures `Delivering` resets to `Ready` on any early `?` error or cancel!
                             let guard = PairingDeliveryGuard::new(self, ceremony);
                             let user = self.node.local_device()?.user_id();
-                            let (user_controls, domains) = self.collect_bootstrap_state(user)?;
+                            let (user_controls, endpoint_beacons, domains) =
+                                self.collect_bootstrap_state(user)?;
                             let mut eph_seed = Zeroizing::new([0u8; 32]);
                             self.node.env().fill_random(&mut *eph_seed);
                             let sealed_bootstrap = seal_pairing_bootstrap(
@@ -1138,6 +1176,7 @@ impl FabricNode {
                                 candidate_device,
                                 &cand_hpke,
                                 &user_controls,
+                                &endpoint_beacons,
                                 &domains,
                                 *eph_seed,
                             )?;
@@ -1186,30 +1225,37 @@ impl FabricNode {
             return Ok(());
         };
         let req = InvitationWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
-        match self.process_inbound_invitation_claim(peer, req).await {
-            Ok((all_ucs, all_dcs, all_secrets)) => {
+        match Box::pin(self.process_inbound_invitation_claim(peer, req)).await {
+            Ok((all_ucs, all_beacons, all_dcs, all_secrets)) => {
                 let secrets_vec: Vec<_> = all_secrets.into_iter().collect();
                 let mut u_off = 0usize;
+                let mut b_off = 0usize;
                 let mut d_off = 0usize;
                 let mut s_off = 0usize;
                 loop {
                     let u_end = u_off
                         .saturating_add(INVITATION_PAGE_ITEMS)
                         .min(all_ucs.len());
+                    let b_end = b_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(all_beacons.len());
                     let d_end = d_off
                         .saturating_add(INVITATION_PAGE_ITEMS)
                         .min(all_dcs.len());
                     let s_end = s_off
                         .saturating_add(INVITATION_PAGE_ITEMS)
                         .min(secrets_vec.len());
-                    let has_more =
-                        u_end < all_ucs.len() || d_end < all_dcs.len() || s_end < secrets_vec.len();
+                    let has_more = u_end < all_ucs.len()
+                        || b_end < all_beacons.len()
+                        || d_end < all_dcs.len()
+                        || s_end < secrets_vec.len();
                     let page_secrets: BTreeMap<_, _> = secrets_vec[s_off..s_end]
                         .iter()
                         .map(|(cid, sec)| (*cid, sec.clone()))
                         .collect();
                     let resp = InvitationWireResp::Admitted {
                         member_user_controls: all_ucs[u_off..u_end].to_vec(),
+                        member_endpoint_beacons: all_beacons[b_off..b_end].to_vec(),
                         domain_controls: all_dcs[d_off..d_end].to_vec(),
                         phase_secrets: page_secrets,
                         has_more,
@@ -1217,6 +1263,7 @@ impl FabricNode {
                     self.send_frame_timed(stream.as_ref(), Bytes::from(resp.to_canonical_bytes()))
                         .await?;
                     u_off = u_end;
+                    b_off = b_end;
                     d_off = d_end;
                     s_off = s_end;
                     if !has_more {
@@ -1248,6 +1295,7 @@ impl FabricNode {
     ) -> Result<
         (
             Vec<UserControlRecordV1>,
+            Vec<DeviceEndpointBeaconV1>,
             Vec<node_substrate::DomainControlRecordV1>,
             BTreeMap<node_substrate::DomainControlId, node_substrate::PhaseSecret>,
         ),
@@ -1265,6 +1313,7 @@ impl FabricNode {
     ) -> Result<
         (
             Vec<UserControlRecordV1>,
+            Vec<DeviceEndpointBeaconV1>,
             Vec<node_substrate::DomainControlRecordV1>,
             BTreeMap<node_substrate::DomainControlId, node_substrate::PhaseSecret>,
         ),
@@ -1274,6 +1323,13 @@ impl FabricNode {
         // Cryptographically authenticate the claimer device over the invitation & endpoint
         // BEFORE accepting any user controls or admitting the claimer.
         req.verify_claim()?;
+        if req.claimer_beacon.user != req.claimer_device.user
+            || req.claimer_beacon.device != req.claimer_device.device
+            || req.claimer_beacon.endpoint != req.claimer_endpoint
+            || req.claimer_beacon.verify().is_err()
+        {
+            return Err(FabricError::Unauthorized);
+        }
         let grant_id = req.invitation.grant.grant_id;
         let domain = req.invitation.domain;
         let secret_ok = self
@@ -1349,6 +1405,10 @@ impl FabricNode {
         if !self.node.is_device_active(req.claimer_device)? {
             return Err(FabricError::Unauthorized);
         }
+        let _ = self
+            .node
+            .apply_device_endpoint_beacon(req.claimer_beacon)
+            .await?;
         // Admit member via DomainControlOp::AdmitByGrant!
         let _admitted_head = self
             .apply_domain_control_unlocked(
@@ -1384,7 +1444,18 @@ impl FabricNode {
         let member_user_controls = self
             .node
             .domain_essential_bootstrap_user_controls(domain, &[req.claimer_device.user])?;
-        Ok((member_user_controls, domain_controls, phase_secrets))
+        let beacon_users: BTreeSet<UserId> = member_user_controls
+            .iter()
+            .map(|uc| uc.user)
+            .chain(std::iter::once(req.claimer_device.user))
+            .collect();
+        let member_endpoint_beacons = self.node.endpoint_beacons_for_users(&beacon_users)?;
+        Ok((
+            member_user_controls,
+            member_endpoint_beacons,
+            domain_controls,
+            phase_secrets,
+        ))
     }
 
     pub(crate) async fn handle_inbound_recovery_stream(
@@ -1502,6 +1573,7 @@ impl FabricNode {
                 nonce: echoed,
                 root_signature,
                 new_controls,
+                new_beacon,
             } if prove_user == user && echoed == nonce => {
                 match RecoveryWireReq::verify_challenge(user, &nonce, &root_signature) {
                     Ok(()) => {
@@ -1509,6 +1581,10 @@ impl FabricNode {
                             RecoveryWireResp::Rejected {
                                 reason: "recovery controls must belong strictly to target user"
                                     .into(),
+                            }
+                        } else if new_beacon.user != user || new_beacon.verify().is_err() {
+                            RecoveryWireResp::Rejected {
+                                reason: "invalid recovery device endpoint beacon".into(),
                             }
                         } else {
                             // Consume single-use assist secret atomically (constant-time match + expiry check) before disclosing bundles.
@@ -1550,6 +1626,12 @@ impl FabricNode {
                                         break;
                                     }
                                 }
+                                if apply_err.is_none()
+                                    && let Err(e) =
+                                        self.node.apply_device_endpoint_beacon(*new_beacon).await
+                                {
+                                    apply_err = Some(e);
+                                }
                                 for retired in retired_candidates {
                                     if !self.node.is_device_active(retired).unwrap_or(false) {
                                         self.enforce_retired_device_teardown(retired).await;
@@ -1560,10 +1642,11 @@ impl FabricNode {
                                         reason: err.to_string(),
                                     }
                                 } else {
-                                    let (user_controls, domains) =
+                                    let (user_controls, endpoint_beacons, domains) =
                                         self.collect_bootstrap_state(user)?;
                                     RecoveryWireResp::Recovered {
                                         user_controls,
+                                        endpoint_beacons,
                                         domains,
                                     }
                                 }
@@ -1662,6 +1745,7 @@ impl FabricNode {
         let (conn, stream) = self
             .open_ceremony_stream(bundle.offer.approver_endpoint, CeremonyKindV1::Pairing)
             .await?;
+        let candidate_beacon = DeviceEndpointBeaconV1::sign(&candidate, local_ep, 0, Vec::new())?;
         let candidate_sig = PairingWireReq::sign_join(
             &candidate,
             bundle.offer.ceremony,
@@ -1674,6 +1758,7 @@ impl FabricNode {
             candidate_device: candidate.device_id(),
             candidate_hpke: candidate.hpke_public_key(),
             candidate_endpoint: local_ep,
+            candidate_beacon: Box::new(candidate_beacon),
             candidate_sig,
         };
         stream
@@ -1699,10 +1784,14 @@ impl FabricNode {
             },
             PairingWireResp::Rejected { .. } => EnrolleePairingState::Rejected,
             PairingWireResp::Approved { sealed_bootstrap } => {
-                let (user_controls, domains) =
+                let (user_controls, endpoint_beacons, domains) =
                     open_pairing_bootstrap(bundle.offer.ceremony, &candidate, &sealed_bootstrap)?;
                 self.node
                     .adopt_device_identity(target_user, *dev_seed, user_controls, domains)
+                    .await?;
+                let _ = self
+                    .node
+                    .apply_device_endpoint_beacons_batch(endpoint_beacons)
                     .await?;
                 self.add_peer(bundle.offer.approver_endpoint);
                 self.sync_all_domains_with_peer(bundle.offer.approver_endpoint)
@@ -1791,10 +1880,14 @@ impl FabricNode {
                         changed = true;
                     }
                     PairingWireResp::Approved { sealed_bootstrap } => {
-                        let (user_controls, domains) =
+                        let (user_controls, endpoint_beacons, domains) =
                             open_pairing_bootstrap(entry.ceremony, &candidate, &sealed_bootstrap)?;
                         self.node
                             .adopt_device_identity(entry.user, *seed_copy, user_controls, domains)
+                            .await?;
+                        let _ = self
+                            .node
+                            .apply_device_endpoint_beacons_batch(endpoint_beacons)
                             .await?;
                         self.add_peer(approver_ep);
                         self.sync_all_domains_with_peer(approver_ep).await;
@@ -1834,10 +1927,13 @@ impl FabricNode {
                 .approver_pairings
                 .get_mut(&ceremony)
                 .ok_or(FabricError::Unauthorized)?;
-            match entry.state {
+            match &entry.state {
                 ApproverPairingState::Verified { candidate } => {
-                    entry.state = ApproverPairingState::Approving { candidate };
-                    candidate
+                    let cand = candidate.clone();
+                    entry.state = ApproverPairingState::Approving {
+                        candidate: cand.clone(),
+                    };
+                    cand
                 }
                 ApproverPairingState::Offered
                 | ApproverPairingState::Approving { .. }
@@ -1864,10 +1960,7 @@ impl FabricNode {
         }
         let _ = self
             .node
-            .apply_local_user_control(UserControlOp::SetDeviceEndpoint {
-                device: candidate.device,
-                endpoint: candidate.endpoint,
-            })
+            .apply_device_endpoint_beacon(candidate.beacon.clone())
             .await?;
         self.add_peer(candidate.endpoint);
 
@@ -1880,11 +1973,11 @@ impl FabricNode {
                 .approver_pairings
                 .get_mut(&ceremony)
                 .ok_or(FabricError::Unauthorized)?;
-            let ApproverPairingState::Approving { candidate } = entry.state else {
+            let ApproverPairingState::Approving { candidate } = &entry.state else {
                 return Err(FabricError::Unauthorized);
             };
             entry.state = ApproverPairingState::Approved {
-                candidate,
+                candidate: candidate.clone(),
                 delivery: PairingDeliveryState::Ready,
             };
             entry.snapshot()
@@ -2003,6 +2096,7 @@ impl FabricNode {
         &self,
         bundle: &InvitationBundleV1,
         member_user_controls: Vec<UserControlRecordV1>,
+        member_endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
         domain_controls: Vec<DomainControlRecordV1>,
         phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
     ) -> Result<bool, FabricError> {
@@ -2040,6 +2134,12 @@ impl FabricNode {
             if !self.node.is_device_active(retired)? {
                 self.enforce_retired_device_teardown(retired).await;
             }
+        }
+        if !member_endpoint_beacons.is_empty() {
+            let _ = self
+                .node
+                .apply_device_endpoint_beacons_batch(member_endpoint_beacons)
+                .await?;
         }
         let mut last_head = None;
         for dc in domain_controls {
@@ -2121,7 +2221,7 @@ impl FabricNode {
             .admit_verified_invitation_claim(offline_claim.claim)
             .await
         {
-            Ok((all_ucs, all_dcs, all_secrets)) => {
+            Ok((all_ucs, all_beacons, all_dcs, all_secrets)) => {
                 // Persist updated secret map in case single-use / max_uses grant was evicted.
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -2131,12 +2231,16 @@ impl FabricNode {
                 let secrets_vec: Vec<_> = all_secrets.into_iter().collect();
                 let mut chunks = Vec::new();
                 let mut u_off = 0usize;
+                let mut b_off = 0usize;
                 let mut d_off = 0usize;
                 let mut s_off = 0usize;
                 loop {
                     let u_end = u_off
                         .saturating_add(INVITATION_PAGE_ITEMS)
                         .min(all_ucs.len());
+                    let b_end = b_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(all_beacons.len());
                     let d_end = d_off
                         .saturating_add(INVITATION_PAGE_ITEMS)
                         .min(all_dcs.len());
@@ -2149,13 +2253,16 @@ impl FabricNode {
                         .collect();
                     chunks.push((
                         all_ucs[u_off..u_end].to_vec(),
+                        all_beacons[b_off..b_end].to_vec(),
                         all_dcs[d_off..d_end].to_vec(),
                         page_secrets,
                     ));
                     u_off = u_end;
+                    b_off = b_end;
                     d_off = d_end;
                     s_off = s_end;
                     if u_off >= all_ucs.len()
+                        && b_off >= all_beacons.len()
                         && d_off >= all_dcs.len()
                         && s_off >= secrets_vec.len()
                     {
@@ -2168,16 +2275,17 @@ impl FabricNode {
                     .into_iter()
                     .enumerate()
                     .take(usize::from(total_pages))
-                    .map(
-                        |(idx, (ucs, dcs, secs))| OfflineInviteAdmissionV1::AdmittedPage {
+                    .map(|(idx, (ucs, beacons, dcs, secs))| {
+                        OfflineInviteAdmissionV1::AdmittedPage {
                             invitation_id: grant_id,
                             page_index: u16::try_from(idx).unwrap_or(u16::MAX),
                             total_pages,
                             member_user_controls: ucs,
+                            member_endpoint_beacons: beacons,
                             domain_controls: dcs,
                             phase_secrets: secs,
-                        },
-                    )
+                        }
+                    })
                     .collect()
             }
             Err(err) => vec![OfflineInviteAdmissionV1::Rejected {
@@ -2260,6 +2368,7 @@ impl FabricNode {
                 page_index,
                 total_pages,
                 member_user_controls,
+                member_endpoint_beacons,
                 domain_controls,
                 phase_secrets,
             } => {
@@ -2280,24 +2389,35 @@ impl FabricNode {
                         {
                             off.received_pages.insert(
                                 page_index,
-                                (member_user_controls, domain_controls, phase_secrets),
+                                (
+                                    member_user_controls,
+                                    member_endpoint_beacons,
+                                    domain_controls,
+                                    phase_secrets,
+                                ),
                             );
                             if off.received_pages.len() == usize::from(total_pages)
                                 && (0..total_pages).all(|idx| off.received_pages.contains_key(&idx))
                             {
                                 let bundle = off.bundle.clone();
                                 let mut all_ucs = Vec::new();
+                                let mut all_beacons = Vec::new();
                                 let mut all_dcs = Vec::new();
                                 let mut all_secs = BTreeMap::new();
                                 for idx in 0..total_pages {
-                                    if let Some((ucs, dcs, secs)) = off.received_pages.remove(&idx)
+                                    if let Some((ucs, beacons, dcs, secs)) =
+                                        off.received_pages.remove(&idx)
                                     {
                                         all_ucs.extend(ucs);
+                                        all_beacons.extend(beacons);
                                         all_dcs.extend(dcs);
                                         all_secs.extend(secs);
                                     }
                                 }
-                                (Some((bundle, all_ucs, all_dcs, all_secs)), false)
+                                (
+                                    Some((bundle, all_ucs, all_beacons, all_dcs, all_secs)),
+                                    false,
+                                )
                             } else {
                                 (None, true)
                             }
@@ -2310,9 +2430,16 @@ impl FabricNode {
                         // crash replays all pages cleanly on reboot.
                         advance_cursor = false;
                     }
-                    if let Some((bundle, all_ucs, all_dcs, all_secs)) = maybe_complete {
+                    if let Some((bundle, all_ucs, all_beacons, all_dcs, all_secs)) = maybe_complete
+                    {
                         let admitted = self
-                            .apply_admitted_invitation_payload(&bundle, all_ucs, all_dcs, all_secs)
+                            .apply_admitted_invitation_payload(
+                                &bundle,
+                                all_ucs,
+                                all_beacons,
+                                all_dcs,
+                                all_secs,
+                            )
                             .await?;
                         if let Ok(mut guard) = self.ceremonies.lock() {
                             if admitted {
@@ -2389,12 +2516,17 @@ impl FabricNode {
         }
         let dial_targets = vec![issuer_ep];
         let local_ep = net.local_endpoint_id();
+        let claimer_beacon = match self.node.device_endpoint_beacon(dev.device_ref())? {
+            Some(b) if b.endpoint == local_ep => b,
+            _ => DeviceEndpointBeaconV1::sign(&dev, local_ep, 0, Vec::new())?,
+        };
         let claimer_sig = InvitationWireReq::sign_claim(&dev, &bundle.invitation, local_ep);
         let req = InvitationWireReq {
             invitation: bundle.invitation.clone(),
             claimer_user_controls: self.node.user_control_records(dev.user_id())?,
             claimer_device: dev.device_ref(),
             claimer_endpoint: local_ep,
+            claimer_beacon,
             claimer_sig,
         };
 
@@ -2410,6 +2542,7 @@ impl FabricNode {
                     .is_ok()
                 {
                     let mut member_user_controls = Vec::new();
+                    let mut member_endpoint_beacons = Vec::new();
                     let mut domain_controls = Vec::new();
                     let mut phase_secrets = BTreeMap::new();
                     let mut got_admitted = false;
@@ -2429,12 +2562,14 @@ impl FabricNode {
                         match resp {
                             InvitationWireResp::Admitted {
                                 member_user_controls: page_ucs,
+                                member_endpoint_beacons: page_beacons,
                                 domain_controls: page_dcs,
                                 phase_secrets: page_secs,
                                 has_more,
                             } => {
                                 got_admitted = true;
                                 member_user_controls.extend(page_ucs);
+                                member_endpoint_beacons.extend(page_beacons);
                                 domain_controls.extend(page_dcs);
                                 for (cid, sec) in page_secs {
                                     phase_secrets.insert(cid, sec);
@@ -2462,6 +2597,7 @@ impl FabricNode {
                             .apply_admitted_invitation_payload(
                                 &bundle,
                                 member_user_controls,
+                                member_endpoint_beacons,
                                 domain_controls,
                                 phase_secrets,
                             )
@@ -2745,24 +2881,19 @@ impl FabricNode {
         let c1 = UserControlRecordV1::sign_next(
             user_identity,
             &c0,
-            UserControlOp::SetDeviceEndpoint {
-                device: new_dev.device_id(),
-                endpoint: net.local_endpoint_id(),
-            },
-        );
-        let c2 = UserControlRecordV1::sign_next(
-            user_identity,
-            &c1,
             UserControlOp::SetManagementHost {
                 device: new_dev.device_id(),
             },
         );
+        let new_beacon =
+            DeviceEndpointBeaconV1::sign(&new_dev, net.local_endpoint_id(), 0, Vec::new())?;
         let root_signature = RecoveryWireReq::sign_challenge(user_identity, &nonce);
         let prove = RecoveryWireReq::Prove {
             user: user_identity.user_id(),
             nonce,
             root_signature,
-            new_controls: vec![c0, c1, c2],
+            new_controls: vec![c0, c1],
+            new_beacon: Box::new(new_beacon),
         };
         stream
             .send_frame(Bytes::from(prove.to_canonical_bytes()))
@@ -2782,6 +2913,7 @@ impl FabricNode {
         conn.close().await;
         let RecoveryWireResp::Recovered {
             user_controls,
+            endpoint_beacons,
             domains,
         } = RecoveryWireResp::from_canonical_bytes(&final_bytes).map_err(KernelError::from)?
         else {
@@ -2796,6 +2928,10 @@ impl FabricNode {
                 user_controls,
                 domains,
             )
+            .await?;
+        let _ = self
+            .node
+            .apply_device_endpoint_beacons_batch(endpoint_beacons)
             .await?;
         #[expect(
             clippy::let_underscore_must_use,
@@ -3040,6 +3176,9 @@ mod ceremony_security_tests {
         let invitation =
             DomainInvitationV1::sign(grant, domain, Some(space), secret, &alice_dev, alice_ep)
                 .expect("sign invitation");
+        let claimer_beacon =
+            node_substrate::DeviceEndpointBeaconV1::sign(&bob_dev, bob_ep, 0, Vec::new())
+                .expect("beacon");
         let claimer_sig = InvitationWireReq::sign_claim(&bob_dev, &invitation, bob_ep);
         let req = InvitationWireReq {
             invitation,
@@ -3048,6 +3187,7 @@ mod ceremony_security_tests {
                 .expect("uc"),
             claimer_device: bob_dev.device_ref(),
             claimer_endpoint: bob_ep,
+            claimer_beacon,
             claimer_sig,
         };
 

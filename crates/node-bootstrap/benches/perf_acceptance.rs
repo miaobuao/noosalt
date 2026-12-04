@@ -55,7 +55,7 @@ mod native {
         derive_phase_secret_commit, hpke_seal,
     };
     use replica_kernel::{
-        BaseWritePolicy, BlobRef, CipherObjectV1, DagPolicy, DomainControlOp,
+        BaseWritePolicy, BlobRef, ChunkKey, CipherObjectV1, DagPolicy, DomainControlOp,
         DomainControlRecordV1, DomainGenesisV1, DomainTopology, KeyDistributionPayloadV1,
         ManifestBranchNodeV1, MemoryReplica, ObjectId, RefScope, RetentionRef, SealedChunk,
         derive_parents_digest, open_chunk, open_key_distribution_shard, seal_chunk,
@@ -244,7 +244,7 @@ mod native {
                 &comp_buf,
                 BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced),
                 |_| None,
-                seed32(10, i),
+                ChunkKey::from_bytes(seed32(10, i)),
                 ObjectNonce::from_bytes([i as u8; 24]),
             )
             .expect("seal compressible");
@@ -283,7 +283,7 @@ mod native {
                 &rand_buf,
                 BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced),
                 |_| None,
-                seed32(20, i),
+                ChunkKey::from_bytes(seed32(20, i)),
                 ObjectNonce::from_bytes([i as u8; 24]),
             )
             .expect("seal random");
@@ -358,18 +358,11 @@ mod native {
             founder: owner.user_id(),
         };
         let phase_secret = PhaseSecret::from_bytes([88; 32]);
-        let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
-            domain,
-            BoundedCanonicalSet::empty(),
-            0,
-            0,
+        let dc0 = DomainControlRecordV1::sign_genesis(
+            genesis,
+            BTreeMap::new(),
+            derive_phase_secret_commit(domain, &phase_secret),
             None,
-            DomainControlOp::Genesis {
-                spec: genesis,
-                initial_members: BTreeMap::new(),
-            },
-            None,
-            Some(derive_phase_secret_commit(domain, &phase_secret)),
             &owner_dev,
         );
         let mut head = kernel.apply_domain_control(dc0).expect("dc0").control_id;
@@ -439,18 +432,11 @@ mod native {
                     founder: owner.user_id(),
                 };
                 let child_secret = PhaseSecret::from_bytes([89; 32]);
-                let child_dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
-                    child_domain,
-                    BoundedCanonicalSet::empty(),
-                    0,
-                    0,
-                    Some(parent_head),
-                    DomainControlOp::Genesis {
-                        spec: child_genesis,
-                        initial_members: child_members,
-                    },
+                let child_dc0 = DomainControlRecordV1::sign_genesis(
+                    child_genesis,
+                    child_members,
+                    derive_phase_secret_commit(child_domain, &child_secret),
                     None,
-                    Some(derive_phase_secret_commit(child_domain, &child_secret)),
                     &owner_dev,
                 );
                 let child_head = kernel
@@ -620,18 +606,11 @@ mod native {
                 founder: owner.user_id(),
             };
             let secret = PhaseSecret::from_bytes([6; 32]);
-            let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
-                domain,
-                BoundedCanonicalSet::empty(),
-                0,
-                0,
+            let dc0 = DomainControlRecordV1::sign_genesis(
+                dom_genesis,
+                BTreeMap::new(),
+                derive_phase_secret_commit(domain, &secret),
                 None,
-                DomainControlOp::Genesis {
-                    spec: dom_genesis,
-                    initial_members: BTreeMap::new(),
-                },
-                None,
-                Some(derive_phase_secret_commit(domain, &secret)),
                 &dev,
             );
             let head = node.apply_domain_control(dc0).await.expect("dc0");
@@ -837,18 +816,11 @@ mod native {
                 founder: owner.user_id(),
             };
             let secret = PhaseSecret::from_bytes([7; 32]);
-            let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
-                domain,
-                BoundedCanonicalSet::empty(),
-                0,
-                0,
+            let dc0 = DomainControlRecordV1::sign_genesis(
+                dom_genesis,
+                BTreeMap::new(),
+                derive_phase_secret_commit(domain, &secret),
                 None,
-                DomainControlOp::Genesis {
-                    spec: dom_genesis,
-                    initial_members: BTreeMap::new(),
-                },
-                None,
-                Some(derive_phase_secret_commit(domain, &secret)),
                 &dev,
             );
             let head = node.apply_domain_control(dc0).await.expect("dc0");
@@ -1605,22 +1577,15 @@ mod native {
             node.apply_user_control(uc).await.expect("uc");
             let domain = AccessDomainId::from_bytes([0xB1; 32]);
             let secret = PhaseSecret::from_bytes([0xB2; 32]);
-            let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
-                domain,
-                BoundedCanonicalSet::empty(),
-                0,
-                0,
-                None,
-                DomainControlOp::Genesis {
-                    spec: DomainGenesisV1 {
-                        domain,
-                        topology: DomainTopology::Root,
-                        founder: owner.user_id(),
-                    },
-                    initial_members: BTreeMap::new(),
+            let dc0 = DomainControlRecordV1::sign_genesis(
+                DomainGenesisV1 {
+                    domain,
+                    topology: DomainTopology::Root,
+                    founder: owner.user_id(),
                 },
+                BTreeMap::new(),
+                derive_phase_secret_commit(domain, &secret),
                 None,
-                Some(derive_phase_secret_commit(domain, &secret)),
                 &dev,
             );
             let phase = node.apply_domain_control(dc0).await.expect("dc0");
@@ -1820,7 +1785,7 @@ mod native {
                 &chunk_plain,
                 BlobCompressionPolicy::Off,
                 |_| None,
-                [0xC4; 32],
+                ChunkKey::from_bytes([0xC4; 32]),
                 ObjectNonce::from_bytes([0xC5; 24]),
             )
             .expect("seal data chunk")
@@ -1834,7 +1799,7 @@ mod native {
             let (leaf1_obj, leaf1_ref) = seal_manifest_branch(
                 domain,
                 &leaf1_node,
-                seed32(0xC6, 1),
+                ChunkKey::from_bytes(seed32(0xC6, 1)),
                 ObjectNonce::from_bytes([1; 24]),
             )
             .expect("seal leaf1");
@@ -1844,7 +1809,7 @@ mod native {
             let (leaf2_obj, leaf2_ref) = seal_manifest_branch(
                 domain,
                 &leaf2_node,
-                seed32(0xC6, 2),
+                ChunkKey::from_bytes(seed32(0xC6, 2)),
                 ObjectNonce::from_bytes([2; 24]),
             )
             .expect("seal leaf2");
@@ -1854,7 +1819,7 @@ mod native {
             let (root_obj, root_ref) = seal_manifest_branch(
                 domain,
                 &root_node,
-                seed32(0xC6, 3),
+                ChunkKey::from_bytes(seed32(0xC6, 3)),
                 ObjectNonce::from_bytes([3; 24]),
             )
             .expect("seal root");
@@ -1867,10 +1832,11 @@ mod native {
             let t0 = Instant::now();
             for i in 0..reads {
                 let offset = ((i * 37) % 140) * (64 * 1024) + 1024;
-                let slice = replica_kernel::read_blob_range(&blob_ref, offset, 4096, |cid| {
-                    store.get(&cid).cloned()
-                })
-                .expect("btree read");
+                let slice =
+                    replica_kernel::read_blob_range(domain, &blob_ref, offset, 4096, |cid| {
+                        store.get(&cid).cloned()
+                    })
+                    .expect("btree read");
                 std::hint::black_box(slice.len());
             }
             rows.push(BenchRow::from_ops(
@@ -1934,22 +1900,15 @@ mod native {
             let secret = PhaseSecret::from_bytes([0xD2; 32]);
             let mut init_members = BTreeMap::new();
             init_members.insert(bob_u.user_id(), GrantableRole::Editor);
-            let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
-                domain,
-                BoundedCanonicalSet::empty(),
-                0,
-                0,
-                None,
-                DomainControlOp::Genesis {
-                    spec: DomainGenesisV1 {
-                        domain,
-                        topology: DomainTopology::Root,
-                        founder: alice_u.user_id(),
-                    },
-                    initial_members: init_members,
+            let dc0 = DomainControlRecordV1::sign_genesis(
+                DomainGenesisV1 {
+                    domain,
+                    topology: DomainTopology::Root,
+                    founder: alice_u.user_id(),
                 },
+                init_members,
+                derive_phase_secret_commit(domain, &secret),
                 None,
-                Some(derive_phase_secret_commit(domain, &secret)),
                 &alice_d,
             );
             let phase = dc0.control_id();
@@ -2083,6 +2042,7 @@ mod native {
             let t0 = Instant::now();
             let sealed = seal_sharded_key_distribution(
                 dom,
+                recipients[0].0.user,
                 parents_digest,
                 0,
                 &secret,

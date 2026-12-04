@@ -1036,7 +1036,7 @@ pub fn seal_chunk<F>(
     plaintext: &[u8],
     policy: BlobCompressionPolicy,
     dedup_lookup: F,
-    dek_bytes: [u8; 32],
+    chunk_key: ChunkKey,
     nonce: ObjectNonce,
 ) -> Result<SealedChunk, KernelError>
 where
@@ -1074,7 +1074,6 @@ where
         nonce,
     )?;
     let aad = header.to_canonical_bytes();
-    let chunk_key = ChunkKey::from_bytes(dek_bytes);
     let sym_key = chunk_key.to_symmetric_key();
     let boxed = aead_encrypt(&sym_key, nonce, &aad, compressed.as_bytes())?;
     let (_, ciphertext) = boxed.into_parts();
@@ -1178,7 +1177,7 @@ pub fn verify_manifest_branch_header_binding(
 pub fn seal_manifest_branch(
     domain: AccessDomainId,
     node: &ManifestBranchNodeV1,
-    dek_bytes: [u8; 32],
+    chunk_key: ChunkKey,
     nonce: ObjectNonce,
 ) -> Result<(CipherObjectV1, ManifestBranchRef), KernelError> {
     let (height, subtree_logical, subtree_physical, all_uncompressed) = node.summarize(domain)?;
@@ -1191,7 +1190,6 @@ pub fn seal_manifest_branch(
     }
     let header = CipherHeaderV1::new(CipherKind::ManifestBranch, domain, encoded_len, nonce)?;
     let aad = cipher_header_aad(&header);
-    let chunk_key = ChunkKey::from_bytes(dek_bytes);
     let sym_key = chunk_key.to_symmetric_key();
     let boxed = aead_encrypt(&sym_key, nonce, &aad, &encoded)?;
     let (_, ciphertext) = boxed.into_parts();
@@ -1259,6 +1257,9 @@ pub fn open_manifest_branch(
     if branch_ref.all_uncompressed() && !actual_all_uncompressed {
         return Err(KernelError::CompressionForbiddenForObject);
     }
+    if !branch_ref.all_uncompressed() && actual_all_uncompressed {
+        return Err(KernelError::InvalidBlobRange);
+    }
     Ok(node)
 }
 
@@ -1294,10 +1295,11 @@ pub fn plan_internal_branch_children_reverse(
     Ok(child_spans)
 }
 
-/// Reads an arbitrary logical byte range `[offset, offset + len)` by traversing ONLY
-/// intersecting Merkle B-tree manifest branches (when `Tree`) and decrypting/decompressing
-/// ONLY intersecting FastCDC data chunks.
+/// Reads an arbitrary logical byte range `[offset, offset + len)` within `expected_domain` by
+/// traversing ONLY intersecting Merkle B-tree manifest branches (when `Tree`) and
+/// decrypting/decompressing ONLY intersecting FastCDC data chunks.
 pub fn read_blob_range<F>(
+    expected_domain: AccessDomainId,
     blob: &BlobRef,
     offset: u64,
     len: u64,
@@ -1306,6 +1308,11 @@ pub fn read_blob_range<F>(
 where
     F: FnMut(BlobChunkId) -> Option<CipherObjectV1>,
 {
+    if blob.domain() != expected_domain {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }
     blob.validate()?;
     let end = offset
         .checked_add(len)
@@ -1344,7 +1351,7 @@ where
                         return Err(KernelError::QuotaExceeded);
                     }
                     let obj = fetch(chunk.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
-                    let plain = open_chunk(blob.domain(), chunk, &obj)?;
+                    let plain = open_chunk(expected_domain, chunk, &obj)?;
                     let slice = plain
                         .get(sel_start..sel_end)
                         .ok_or(KernelError::InvalidBlobRange)?;
@@ -1375,7 +1382,7 @@ where
                 }
                 let obj =
                     fetch_chunk(branch_ref.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
-                let node = open_manifest_branch(blob.domain(), &branch_ref, &obj)?;
+                let node = open_manifest_branch(expected_domain, &branch_ref, &obj)?;
                 match node {
                     ManifestBranchNodeV1::Leaf(chunks) => {
                         read_leaf_slice(node_start, &chunks, &mut fetch_chunk)?;
@@ -1414,7 +1421,7 @@ mod tests {
             &plaintext,
             BlobCompressionPolicy::default(),
             |_| None,
-            [1; 32],
+            ChunkKey::from_bytes([1; 32]),
             ObjectNonce::from_bytes([2; 24]),
         )
         .expect("seal compressed");
@@ -1439,7 +1446,7 @@ mod tests {
             &plaintext,
             BlobCompressionPolicy::Off,
             |_| Some(compressed.descriptor().clone()),
-            [3; 32],
+            ChunkKey::from_bytes([3; 32]),
             ObjectNonce::from_bytes([4; 24]),
         )
         .expect("seal off fresh");
@@ -1528,5 +1535,74 @@ mod tests {
 
         // Zstd with 0 encoded_length is rejected at construction and on wire.
         assert!(ChunkEncoding::compressed(len64, 0).is_err());
+    }
+
+    #[test]
+    fn read_blob_range_rejects_domain_mismatch_and_open_manifest_branch_checks_all_uncompressed_symmetrically()
+     {
+        let domain_a = AccessDomainId::from_bytes([0x11; 32]);
+        let domain_b = AccessDomainId::from_bytes([0x22; 32]);
+        let phase_secret = PhaseSecret::from_bytes([0x55; 32]);
+        let index_a = DomainIndexKey::derive_from_phase_secret(domain_a, &phase_secret);
+        let plaintext = b"deterministic-blob-range-test-payload".to_vec();
+
+        let sealed = seal_chunk(
+            &index_a,
+            &plaintext,
+            BlobCompressionPolicy::Off,
+            |_| None,
+            ChunkKey::from_bytes([0x33; 32]),
+            ObjectNonce::from_bytes([0x44; 24]),
+        )
+        .expect("seal uncompressed chunk");
+        let (Some(chunk_obj), desc) = sealed.into_parts() else {
+            panic!("expected fresh chunk");
+        };
+        let blob = BlobRef::new(domain_a, vec![desc.clone()]).expect("inline blob");
+
+        // Same-domain read succeeds.
+        let read_ok = read_blob_range(domain_a, &blob, 0, plaintext.len() as u64, |cid| {
+            (cid == chunk_obj.id()).then(|| chunk_obj.clone())
+        })
+        .expect("same-domain read");
+        assert_eq!(read_ok, plaintext);
+
+        // Cross-domain read MUST fail closed before fetching any chunk.
+        let cross_err = read_blob_range(domain_b, &blob, 0, plaintext.len() as u64, |_| {
+            panic!("cross-domain read_blob_range must fail before fetching chunks")
+        });
+        assert_eq!(
+            cross_err,
+            Err(KernelError::Core(
+                protocol_core::CoreError::AeadDecryptFailed
+            ))
+        );
+
+        // Symmetric all_uncompressed check: a ManifestBranchRef claiming `all_uncompressed = false`
+        // for a Leaf whose chunks are actually all uncompressed MUST be rejected.
+        let leaf_node = ManifestBranchNodeV1::Leaf(vec![desc]);
+        let (branch_obj, valid_ref) = seal_manifest_branch(
+            domain_a,
+            &leaf_node,
+            ChunkKey::from_bytes([0x66; 32]),
+            ObjectNonce::from_bytes([0x77; 24]),
+        )
+        .expect("seal leaf");
+        assert!(valid_ref.all_uncompressed());
+        let lying_false_ref = ManifestBranchRef::new(
+            valid_ref.chunk_id(),
+            valid_ref.domain_id(),
+            valid_ref.height(),
+            valid_ref.encoded_length(),
+            valid_ref.subtree_logical_length(),
+            valid_ref.subtree_physical_length(),
+            false,
+            valid_ref.key().clone(),
+        )
+        .expect("build ref");
+        assert_eq!(
+            open_manifest_branch(domain_a, &lying_false_ref, &branch_obj),
+            Err(KernelError::InvalidBlobRange)
+        );
     }
 }

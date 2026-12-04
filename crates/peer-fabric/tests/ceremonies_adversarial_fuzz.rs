@@ -108,21 +108,14 @@ impl NodeRig {
                 hpke_pubkey: dev.hpke_public_key(),
             },
         );
+        local.apply_user_control(uc0).await.expect("auth dev");
         local
-            .apply_user_control(uc0.clone())
+            .apply_device_endpoint_beacon(
+                node_substrate::DeviceEndpointBeaconV1::sign(&dev, ep, 0, Vec::new())
+                    .expect("beacon"),
+            )
             .await
-            .expect("auth dev");
-        local
-            .apply_user_control(UserControlRecordV1::sign_next(
-                &user,
-                &uc0,
-                UserControlOp::SetDeviceEndpoint {
-                    device: dev.device_id(),
-                    endpoint: ep,
-                },
-            ))
-            .await
-            .expect("set ep");
+            .expect("set ep beacon");
         let caps = PeerCaps::new(
             StorageClass::Durable,
             NonZeroU32::new(256 * 1024).expect("nz"),
@@ -407,6 +400,9 @@ async fn pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz() {
                 &offer.offer.secret,
                 spoof_ep,
             );
+            let spoof_beacon =
+                node_substrate::DeviceEndpointBeaconV1::sign(&fake_cand, spoof_ep, 0, Vec::new())
+                    .expect("spoof beacon");
             let spoof_resp = raw_pairing_rpc(
                 intruder.local.raw_net(),
                 approver.ep,
@@ -416,6 +412,7 @@ async fn pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz() {
                     candidate_device: fake_cand.device_id(),
                     candidate_hpke: fake_cand.hpke_public_key(),
                     candidate_endpoint: spoof_ep,
+                    candidate_beacon: Box::new(spoof_beacon),
                     candidate_sig: spoof_sig,
                 },
             )
@@ -429,6 +426,13 @@ async fn pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz() {
                 &offer.offer.secret,
                 intruder.ep,
             );
+            let hijack_beacon = node_substrate::DeviceEndpointBeaconV1::sign(
+                &fake_cand,
+                intruder.ep,
+                0,
+                Vec::new(),
+            )
+            .expect("hijack beacon");
             let hijack_resp = raw_pairing_rpc(
                 intruder.local.raw_net(),
                 approver.ep,
@@ -438,6 +442,7 @@ async fn pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz() {
                     candidate_device: fake_cand.device_id(),
                     candidate_hpke: fake_cand.hpke_public_key(),
                     candidate_endpoint: intruder.ep,
+                    candidate_beacon: Box::new(hijack_beacon),
                     candidate_sig: hijack_sig,
                 },
             )
@@ -472,8 +477,8 @@ async fn pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz() {
                 .len();
             assert_eq!(
                 uc_after - uc_before,
-                2,
-                "concurrent approve_pairing MUST write exactly 2 UserControl ops (AuthorizeDevice + SetDeviceEndpoint), never duplicates (seed={seed})"
+                1,
+                "concurrent approve_pairing MUST write exactly 1 UserControl op (AuthorizeDevice), never duplicates (seed={seed})"
             );
 
             // Enrollee polls -> becomes Enrolled with BOTH root + child domains!
@@ -675,6 +680,13 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
             )
             .expect("forged sign");
             let claim_sig = InvitationWireReq::sign_claim(mallory_dev, &forged_inv, mallory.ep);
+            let mallory_beacon = node_substrate::DeviceEndpointBeaconV1::sign(
+                mallory_dev,
+                mallory.ep,
+                0,
+                Vec::new(),
+            )
+            .expect("beacon");
             let resp = raw_invitation_rpc(
                 mallory.local.raw_net(),
                 host.ep,
@@ -686,6 +698,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                         .expect("uc"),
                     claimer_device: mallory_dev.device_ref(),
                     claimer_endpoint: mallory.ep,
+                    claimer_beacon: mallory_beacon,
                     claimer_sig: claim_sig,
                 },
             )
@@ -715,6 +728,9 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
             .expect("alice forged sign");
             let alice_claim_sig =
                 InvitationWireReq::sign_claim(alice_dev, &alice_forged_inv, alice.ep);
+            let alice_beacon =
+                node_substrate::DeviceEndpointBeaconV1::sign(alice_dev, alice.ep, 0, Vec::new())
+                    .expect("beacon");
             let alice_forged_resp = raw_invitation_rpc(
                 alice.local.raw_net(),
                 host.ep,
@@ -723,6 +739,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                     claimer_user_controls: alice.local.user_control_records(alice_uid).expect("uc"),
                     claimer_device: alice_dev.device_ref(),
                     claimer_endpoint: alice.ep,
+                    claimer_beacon: alice_beacon,
                     claimer_sig: alice_claim_sig,
                 },
             )
@@ -737,6 +754,9 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
         {
             let fake_ep = EndpointId::from_bytes(rng.next_bytes32());
             let spoof_sig = InvitationWireReq::sign_claim(alice_dev, &bundle.invitation, fake_ep);
+            let spoof_beacon =
+                node_substrate::DeviceEndpointBeaconV1::sign(alice_dev, fake_ep, 0, Vec::new())
+                    .expect("beacon");
             let resp = raw_invitation_rpc(
                 alice.local.raw_net(),
                 host.ep,
@@ -745,6 +765,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                     claimer_user_controls: alice.local.user_control_records(alice_uid).expect("uc"),
                     claimer_device: alice_dev.device_ref(),
                     claimer_endpoint: fake_ep,
+                    claimer_beacon: spoof_beacon,
                     claimer_sig: spoof_sig,
                 },
             )
@@ -760,6 +781,9 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
             let mut smuggled = alice.local.user_control_records(alice_uid).expect("uc");
             smuggled.extend(bob.local.user_control_records(bob_uid).expect("bob uc"));
             let sig = InvitationWireReq::sign_claim(alice_dev, &bundle.invitation, alice.ep);
+            let alice_beacon =
+                node_substrate::DeviceEndpointBeaconV1::sign(alice_dev, alice.ep, 0, Vec::new())
+                    .expect("beacon");
             let resp = raw_invitation_rpc(
                 alice.local.raw_net(),
                 host.ep,
@@ -768,6 +792,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                     claimer_user_controls: smuggled,
                     claimer_device: alice_dev.device_ref(),
                     claimer_endpoint: alice.ep,
+                    claimer_beacon: alice_beacon,
                     claimer_sig: sig,
                 },
             )
@@ -925,6 +950,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                     let _ = stream.recv_frame().await; // request
                     let resp = InvitationWireResp::Admitted {
                         member_user_controls: foreign_ucs,
+                        member_endpoint_beacons: Vec::new(),
                         domain_controls: foreign_dcs,
                         phase_secrets: BTreeMap::new(),
                         has_more: false,
@@ -1259,12 +1285,20 @@ async fn recovery_ceremony_single_use_replay_existing_identity_and_malicious_hel
                     hpke_pubkey: foreign_dev.hpke_public_key(),
                 },
             );
+            let foreign_beacon = node_substrate::DeviceEndpointBeaconV1::sign(
+                &foreign_dev,
+                EndpointId::from_bytes(rng.next_bytes32()),
+                0,
+                Vec::new(),
+            )
+            .expect("beacon");
             let sig = RecoveryWireReq::sign_challenge(&user_ident, &nonce);
             let prove = RecoveryWireReq::Prove {
                 user: user_ident.user_id(),
                 nonce,
                 root_signature: sig,
                 new_controls: vec![foreign_uc],
+                new_beacon: Box::new(foreign_beacon),
             };
             stream
                 .send_frame(Bytes::from(prove.to_canonical_bytes()))

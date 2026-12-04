@@ -6,10 +6,11 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use node_substrate::{
-    AccessDomainId, BlobChunkId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceIdentity,
-    DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HandshakeAuth,
-    HpkeBox, KeyShardInclusionProofV1, KeyShardV1, ObjectId, ReconcileMessageV1, RecordId,
-    SchemaVersion, SignedRecordV1, UserControlRecordV1, UserId, WireValue, verify_ed25519,
+    AccessDomainId, BlobChunkId, CanonicalSet, ContentHash, DecodeError, Decoder,
+    DeviceEndpointBeaconV1, DeviceIdentity, DeviceRef, DomainControlId, DomainControlRecordV1,
+    Ed25519Signature, Encoder, HandshakeAuth, HpkeBox, KeyShardInclusionProofV1, KeyShardV1,
+    ObjectId, ReconcileMessageV1, RecordId, SchemaVersion, SignedRecordV1, UserControlRecordV1,
+    UserId, WireValue, verify_ed25519,
 };
 
 use crate::drop::{BlindDropStreamKind, DEFAULT_DROP_TTL_MS, DropBucketId, MAX_DROP_TTL_MS};
@@ -1350,6 +1351,7 @@ pub enum PeerLinkReq {
         push_only: bool,
         offered_domain_controls: Vec<DomainControlRecordV1>,
         offered_user_controls: Vec<UserControlRecordV1>,
+        offered_endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
     },
     FetchChunks {
         domain: AccessDomainId,
@@ -1432,8 +1434,9 @@ impl WireValue for PeerLinkReq {
                 push_only,
                 offered_domain_controls,
                 offered_user_controls,
+                offered_endpoint_beacons,
             } => {
-                encoder.array(11);
+                encoder.array(12);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 domain.encode(encoder);
@@ -1450,6 +1453,10 @@ impl WireValue for PeerLinkReq {
                 encoder.array(offered_user_controls.len() as u64);
                 for u in offered_user_controls {
                     u.encode(encoder);
+                }
+                encoder.array(offered_endpoint_beacons.len() as u64);
+                for b in offered_endpoint_beacons {
+                    b.encode(encoder);
                 }
             }
             Self::FetchChunks { domain, chunk_ids } => {
@@ -1545,11 +1552,11 @@ impl WireValue for PeerLinkReq {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(11)?;
+        let len = decoder.bounded_array_len_max(12)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 11) => {
+            (0, 12) => {
                 let domain = AccessDomainId::decode(decoder)?;
                 let aoi = ObjectScope::decode(decoder)?;
                 let known_domain_head = decoder.option()?;
@@ -1567,6 +1574,11 @@ impl WireValue for PeerLinkReq {
                 for _ in 0..nu {
                     offered_user_controls.push(UserControlRecordV1::decode(decoder)?);
                 }
+                let nb = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
+                let mut offered_endpoint_beacons = Vec::new();
+                for _ in 0..nb {
+                    offered_endpoint_beacons.push(DeviceEndpointBeaconV1::decode(decoder)?);
+                }
                 Ok(Self::SyncControls {
                     domain,
                     aoi,
@@ -1577,6 +1589,7 @@ impl WireValue for PeerLinkReq {
                     push_only,
                     offered_domain_controls,
                     offered_user_controls,
+                    offered_endpoint_beacons,
                 })
             }
             (1, 4) => {
@@ -1654,6 +1667,8 @@ pub struct SyncControlsResponsePayload {
     pub remote_aoi_version: u64,
     /// HPKE-sealed `PhaseSecret` envelopes bound strictly to `(domain, phase, recipient_device)`.
     pub phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
+    /// Signed mutable `DeviceEndpointBeaconV1` updates for active domain/user devices.
+    pub endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1709,7 +1724,7 @@ impl WireValue for PeerLinkResp {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::SyncControls(payload) => {
-                encoder.array(10);
+                encoder.array(11);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 encoder.array(payload.user_controls.len() as u64);
@@ -1730,6 +1745,10 @@ impl WireValue for PeerLinkResp {
                     encoder.array(2);
                     cid.encode(encoder);
                     boxed.encode(encoder);
+                }
+                encoder.array(payload.endpoint_beacons.len() as u64);
+                for b in &payload.endpoint_beacons {
+                    b.encode(encoder);
                 }
             }
             Self::FetchChunks { chunks } => {
@@ -1856,11 +1875,11 @@ impl WireValue for PeerLinkResp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(10)?;
+        let len = decoder.bounded_array_len_max(11)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 10) => {
+            (0, 11) => {
                 let nu = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
                 let mut user_controls = Vec::new();
                 for _ in 0..nu {
@@ -1887,6 +1906,11 @@ impl WireValue for PeerLinkResp {
                     }
                     phase_secret_envelopes.push((cid, boxed));
                 }
+                let nb = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
+                let mut endpoint_beacons = Vec::new();
+                for _ in 0..nb {
+                    endpoint_beacons.push(DeviceEndpointBeaconV1::decode(decoder)?);
+                }
                 Ok(Self::SyncControls(Box::new(SyncControlsResponsePayload {
                     user_controls,
                     has_more_user_controls,
@@ -1896,6 +1920,7 @@ impl WireValue for PeerLinkResp {
                     shared_objects,
                     remote_aoi_version,
                     phase_secret_envelopes,
+                    endpoint_beacons,
                 })))
             }
             (1, 3) => {

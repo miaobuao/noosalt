@@ -1,6 +1,8 @@
-//! L1 Identity primitive & pure synchronous bidirectional Ed25519 device handshake state machine.
+//! Identity authority state machine, device-signed endpoint beacons, and pure synchronous
+//! bidirectional Ed25519 peer handshake state machine.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_core::{
     ContentHash, DecodeError, Decoder, DeviceId, DeviceRef, Ed25519Signature, Encoder, EndpointId,
@@ -13,10 +15,18 @@ use crate::error::KernelError;
 
 const PURPOSE_USER_CONTROL: &[u8] = b"spacekernel/user-control/v1";
 const PURPOSE_USER_CONTROL_HASH: &[u8] = b"spacekernel/user-control-hash/v1";
+const PURPOSE_DEVICE_ENDPOINT_BEACON: &[u8] = b"spacekernel/device-endpoint-beacon/v1";
+const PURPOSE_DEVICE_ENDPOINT_BEACON_HASH: &[u8] = b"spacekernel/device-endpoint-beacon-hash/v1";
 const PURPOSE_PEER_HANDSHAKE: &[u8] = b"spacekernel/peer-handshake/v1";
 
 /// Fixed previous-record anchor hash required for genesis (`seq == 0`) user control records.
 pub const USER_CONTROL_GENESIS_PREV_HASH: ContentHash = ContentHash::from_bytes([0_u8; 32]);
+
+/// Maximum number of direct/relay transport address hints carried by a single `DeviceEndpointBeaconV1`.
+pub const MAX_ENDPOINT_BEACON_ADDRS: usize = 16;
+
+/// Maximum UTF-8 byte length of a single address hint inside `DeviceEndpointBeaconV1`.
+pub const MAX_ENDPOINT_BEACON_ADDR_BYTES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct UserIdentity {
@@ -106,10 +116,6 @@ pub enum UserControlOp {
     RetireDevice {
         device: DeviceId,
     },
-    SetDeviceEndpoint {
-        device: DeviceId,
-        endpoint: EndpointId,
-    },
     SetManagementHost {
         device: DeviceId,
     },
@@ -132,15 +138,9 @@ impl WireValue for UserControlOp {
                 encoder.unsigned(1);
                 device.encode(encoder);
             }
-            Self::SetDeviceEndpoint { device, endpoint } => {
-                encoder.array(3);
-                encoder.unsigned(2);
-                device.encode(encoder);
-                endpoint.encode(encoder);
-            }
             Self::SetManagementHost { device } => {
                 encoder.array(2);
-                encoder.unsigned(3);
+                encoder.unsigned(2);
                 device.encode(encoder);
             }
         }
@@ -156,11 +156,7 @@ impl WireValue for UserControlOp {
             (1, 2) => Ok(Self::RetireDevice {
                 device: DeviceId::decode(decoder)?,
             }),
-            (2, 3) => Ok(Self::SetDeviceEndpoint {
-                device: DeviceId::decode(decoder)?,
-                endpoint: EndpointId::decode(decoder)?,
-            }),
-            (3, 2) => Ok(Self::SetManagementHost {
+            (2, 2) => Ok(Self::SetManagementHost {
                 device: DeviceId::decode(decoder)?,
             }),
             _ => Err(DecodeError::InvalidValue),
@@ -324,15 +320,273 @@ impl WireValue for UserControlRecordV1 {
     }
 }
 
+/// Mutable network endpoint advertisement signed directly by an active device's own Ed25519 key.
+/// Decoupled from immutable `UserControlState` authority history so IP/relay/endpoint churn never
+/// bloats or forks user authority chains; resolved deterministically per device by latest
+/// `(monotonic_seq, beacon_hash)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceEndpointBeaconV1 {
+    pub user: UserId,
+    pub device: DeviceId,
+    pub endpoint: EndpointId,
+    pub monotonic_seq: u64,
+    addrs: Vec<String>,
+    pub signature: Ed25519Signature,
+}
+
+impl DeviceEndpointBeaconV1 {
+    fn validate_addrs(addrs: &[String]) -> Result<(), DecodeError> {
+        if addrs.len() > MAX_ENDPOINT_BEACON_ADDRS {
+            return Err(DecodeError::LimitExceeded);
+        }
+        for addr in addrs {
+            if addr.len() > MAX_ENDPOINT_BEACON_ADDR_BYTES {
+                return Err(DecodeError::LimitExceeded);
+            }
+        }
+        Ok(())
+    }
+
+    fn signable_bytes(
+        user: UserId,
+        device: DeviceId,
+        endpoint: EndpointId,
+        monotonic_seq: u64,
+        addrs: &[String],
+    ) -> Vec<u8> {
+        let mut enc = Encoder::default();
+        enc.array(6);
+        SchemaVersion.encode(&mut enc);
+        user.encode(&mut enc);
+        device.encode(&mut enc);
+        endpoint.encode(&mut enc);
+        enc.unsigned(monotonic_seq);
+        enc.array(addrs.len() as u64);
+        for addr in addrs {
+            enc.text(addr);
+        }
+        enc.into_bytes()
+    }
+
+    pub fn sign(
+        device: &DeviceIdentity,
+        endpoint: EndpointId,
+        monotonic_seq: u64,
+        addrs: Vec<String>,
+    ) -> Result<Self, KernelError> {
+        Self::validate_addrs(&addrs)?;
+        let payload = Self::signable_bytes(
+            device.user_id,
+            device.device_id,
+            endpoint,
+            monotonic_seq,
+            &addrs,
+        );
+        let signature = device
+            .signing_key
+            .sign(PURPOSE_DEVICE_ENDPOINT_BEACON, &payload);
+        Ok(Self {
+            user: device.user_id,
+            device: device.device_id,
+            endpoint,
+            monotonic_seq,
+            addrs,
+            signature,
+        })
+    }
+
+    pub fn verify(&self) -> Result<(), KernelError> {
+        Self::validate_addrs(&self.addrs)?;
+        let payload = Self::signable_bytes(
+            self.user,
+            self.device,
+            self.endpoint,
+            self.monotonic_seq,
+            &self.addrs,
+        );
+        verify_ed25519(
+            &self.device,
+            PURPOSE_DEVICE_ENDPOINT_BEACON,
+            &payload,
+            &self.signature,
+        )?;
+        Ok(())
+    }
+
+    pub fn beacon_hash(&self) -> ContentHash {
+        ContentHash::from_bytes(domain_separated_hash(
+            PURPOSE_DEVICE_ENDPOINT_BEACON_HASH,
+            &[&self.to_canonical_bytes()],
+        ))
+    }
+
+    pub const fn device_ref(&self) -> DeviceRef {
+        DeviceRef {
+            user: self.user,
+            device: self.device,
+        }
+    }
+
+    pub fn addrs(&self) -> &[String] {
+        &self.addrs
+    }
+}
+
+impl WireValue for DeviceEndpointBeaconV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(7);
+        SchemaVersion.encode(encoder);
+        self.user.encode(encoder);
+        self.device.encode(encoder);
+        self.endpoint.encode(encoder);
+        encoder.unsigned(self.monotonic_seq);
+        encoder.array(self.addrs.len() as u64);
+        for addr in &self.addrs {
+            encoder.text(addr);
+        }
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(7)?;
+        SchemaVersion::decode(decoder)?;
+        let user = UserId::decode(decoder)?;
+        let device = DeviceId::decode(decoder)?;
+        let endpoint = EndpointId::decode(decoder)?;
+        let monotonic_seq = decoder.unsigned()?;
+        let len = decoder.bounded_array_len_max(MAX_ENDPOINT_BEACON_ADDRS)?;
+        let mut addrs = Vec::new();
+        for _ in 0..len {
+            addrs.push(decoder.text(MAX_ENDPOINT_BEACON_ADDR_BYTES)?);
+        }
+        let signature = Ed25519Signature::decode(decoder)?;
+        Ok(Self {
+            user,
+            device,
+            endpoint,
+            monotonic_seq,
+            addrs,
+            signature,
+        })
+    }
+}
+
+/// Deterministic latest-seq-wins directory of verified `DeviceEndpointBeaconV1` hints.
+/// Completely decoupled from `UserControlState`, gated on active device authorization.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeviceEndpointDirectory {
+    beacons: BTreeMap<DeviceRef, DeviceEndpointBeaconV1>,
+}
+
+impl DeviceEndpointDirectory {
+    /// Verifies and merges a device-signed endpoint beacon against `user_state`.
+    /// Returns `Ok(true)` if the directory was updated with a newer beacon, `Ok(false)` if
+    /// duplicate/stale, or an error if the user is unknown, the device is inactive/retired, or
+    /// the signature is invalid.
+    pub fn apply(
+        &mut self,
+        beacon: DeviceEndpointBeaconV1,
+        user_state: &UserControlState,
+    ) -> Result<bool, KernelError> {
+        if user_state.user() != Some(beacon.user) {
+            return Err(KernelError::UnknownUser);
+        }
+        if !user_state.is_device_active(beacon.device) {
+            return Err(KernelError::DeviceRetired);
+        }
+        beacon.verify()?;
+        let key = beacon.device_ref();
+        if let Some(existing) = self.beacons.get(&key) {
+            if existing == &beacon {
+                return Ok(false);
+            }
+            let incoming_rank = (beacon.monotonic_seq, beacon.beacon_hash());
+            let existing_rank = (existing.monotonic_seq, existing.beacon_hash());
+            if incoming_rank <= existing_rank {
+                return Ok(false);
+            }
+        }
+        self.beacons.insert(key, beacon);
+        Ok(true)
+    }
+
+    /// Removes beacons belonging to devices that are no longer active in `user_state`.
+    /// Returns the pruned `DeviceRef`s so persistent stores can delete stale rows.
+    pub fn prune_inactive_for_user(&mut self, user_state: &UserControlState) -> Vec<DeviceRef> {
+        let Some(user) = user_state.user() else {
+            return Vec::new();
+        };
+        let to_remove: Vec<DeviceRef> = self
+            .beacons
+            .keys()
+            .copied()
+            .filter(|k| k.user == user && !user_state.is_device_active(k.device))
+            .collect();
+        for key in &to_remove {
+            self.beacons.remove(key);
+        }
+        to_remove
+    }
+
+    pub fn endpoint_for(
+        &self,
+        device: DeviceRef,
+        user_state: &UserControlState,
+    ) -> Option<EndpointId> {
+        self.beacon_for(device, user_state).map(|b| b.endpoint)
+    }
+
+    pub fn beacon_for(
+        &self,
+        device: DeviceRef,
+        user_state: &UserControlState,
+    ) -> Option<&DeviceEndpointBeaconV1> {
+        if user_state.user() != Some(device.user) || !user_state.is_device_active(device.device) {
+            return None;
+        }
+        self.beacons.get(&device)
+    }
+
+    pub fn endpoints_for_user(&self, user_state: &UserControlState) -> Vec<(DeviceId, EndpointId)> {
+        let Some(user) = user_state.user() else {
+            return Vec::new();
+        };
+        self.beacons
+            .iter()
+            .filter_map(|(k, b)| {
+                (k.user == user && user_state.is_device_active(k.device))
+                    .then_some((k.device, b.endpoint))
+            })
+            .collect()
+    }
+
+    pub fn beacons_for_user(&self, user_state: &UserControlState) -> Vec<DeviceEndpointBeaconV1> {
+        let Some(user) = user_state.user() else {
+            return Vec::new();
+        };
+        self.beacons
+            .iter()
+            .filter(|(k, _)| k.user == user && user_state.is_device_active(k.device))
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    pub fn all_beacons(&self) -> impl Iterator<Item = &DeviceEndpointBeaconV1> {
+        self.beacons.values()
+    }
+
+    pub fn next_seq_for(&self, device: DeviceRef) -> u64 {
+        self.beacons
+            .get(&device)
+            .map_or(0, |b| b.monotonic_seq.saturating_add(1))
+    }
+}
+
 /// Lifecycle state of an authorized device in a user's `UserControlState`.
-/// Active devices ALWAYS carry their `HpkePublicKey`; retired devices automatically drop both
-/// `hpke_pubkey` and `endpoint` so stale endpoints or HPKE-less active devices are unrepresentable.
+/// Active devices ALWAYS carry their `HpkePublicKey`; retired devices drop it irreversibly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceStatus {
-    Active {
-        hpke_pubkey: HpkePublicKey,
-        endpoint: Option<EndpointId>,
-    },
+    Active { hpke_pubkey: HpkePublicKey },
     Retired,
 }
 
@@ -402,11 +656,94 @@ impl<'a> IntoIterator for &'a UserDeviceTable {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct UserControlState {
-    user: Option<UserId>,
-    records: Vec<UserControlRecordV1>,
+struct LinearUserPrefix {
     devices: UserDeviceTable,
     management_host: Option<DeviceId>,
+}
+
+impl LinearUserPrefix {
+    fn is_device_active(&self, device: DeviceId) -> bool {
+        matches!(self.devices.get(&device), Some(DeviceStatus::Active { .. }))
+    }
+
+    fn apply_verified(&mut self, record: &UserControlRecordV1) -> Result<(), KernelError> {
+        if let UserControlSigner::ManagementDevice(dev) = record.signer {
+            if !self.is_device_active(dev) {
+                return Err(KernelError::DeviceRetired);
+            }
+            if self.management_host != Some(dev) {
+                return Err(KernelError::Unauthorized);
+            }
+        }
+        match record.op {
+            UserControlOp::AuthorizeDevice {
+                device,
+                hpke_pubkey,
+            } => {
+                if matches!(self.devices.get(&device), Some(DeviceStatus::Retired)) {
+                    return Err(KernelError::DeviceRetired);
+                }
+                self.devices
+                    .insert(device, DeviceStatus::Active { hpke_pubkey });
+                if record.seq == 0 {
+                    self.management_host = Some(device);
+                }
+            }
+            UserControlOp::RetireDevice { device } => {
+                if !self.devices.contains_key(&device) {
+                    return Err(KernelError::Unauthorized);
+                }
+                self.devices.insert(device, DeviceStatus::Retired);
+                if self.management_host == Some(device) {
+                    self.management_host = None;
+                }
+            }
+            UserControlOp::SetManagementHost { device } => {
+                if !self.is_device_active(device) {
+                    return Err(KernelError::DeviceRetired);
+                }
+                self.management_host = Some(device);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_user_control_ancestor_or_eq(
+    nodes: &BTreeMap<ContentHash, UserControlRecordV1>,
+    ancestor: ContentHash,
+    descendant: ContentHash,
+) -> bool {
+    let Some(anc_seq) = nodes.get(&ancestor).map(|r| r.seq) else {
+        return false;
+    };
+    let mut cur = descendant;
+    loop {
+        if cur == ancestor {
+            return true;
+        }
+        let Some(rec) = nodes.get(&cur) else {
+            return false;
+        };
+        if rec.seq <= anc_seq {
+            return false;
+        }
+        cur = rec.prev_hash;
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UserControlState {
+    user: Option<UserId>,
+    /// Arrival-order-independent causal forest of verified user control records keyed by
+    /// canonical `record_hash()`. Concurrent branches are never truncated, so every arrival
+    /// permutation converges to the exact same state.
+    nodes: BTreeMap<ContentHash, UserControlRecordV1>,
+    /// Deterministic topological export order sorted by `(seq, record_hash)`.
+    ordered_records: Vec<UserControlRecordV1>,
+    devices: UserDeviceTable,
+    management_host: Option<DeviceId>,
+    canonical_tip: Option<ContentHash>,
 }
 
 impl UserControlState {
@@ -418,15 +755,16 @@ impl UserControlState {
                 dev,
                 DeviceStatus::Active {
                     hpke_pubkey: HpkePublicKey::from_bytes(*dev.as_bytes()),
-                    endpoint: None,
                 },
             );
         }
         Self {
             user: Some(user),
-            records: Vec::new(),
+            nodes: BTreeMap::new(),
+            ordered_records: Vec::new(),
             management_host: devices.first().copied(),
             devices: map,
+            canonical_tip: None,
         }
     }
 
@@ -435,18 +773,21 @@ impl UserControlState {
     }
 
     pub fn records(&self) -> &[UserControlRecordV1] {
-        &self.records
+        &self.ordered_records
+    }
+
+    pub fn has_record(&self, record_hash: ContentHash) -> bool {
+        self.nodes.contains_key(&record_hash)
     }
 
     pub fn next_seq(&self) -> u64 {
-        self.records.len() as u64
+        self.canonical_tip
+            .and_then(|h| self.nodes.get(&h))
+            .map_or(0, |r| r.seq.saturating_add(1))
     }
 
     pub fn head_hash(&self) -> ContentHash {
-        self.records.last().map_or(
-            USER_CONTROL_GENESIS_PREV_HASH,
-            UserControlRecordV1::record_hash,
-        )
+        self.canonical_tip.unwrap_or(USER_CONTROL_GENESIS_PREV_HASH)
     }
 
     pub const fn devices(&self) -> &UserDeviceTable {
@@ -457,28 +798,224 @@ impl UserControlState {
         self.management_host
     }
 
-    pub fn device_endpoint(&self, device: DeviceId) -> Option<EndpointId> {
-        match self.devices.get(&device) {
-            Some(DeviceStatus::Active { endpoint, .. }) => *endpoint,
-            _ => None,
+    fn collect_linear_past(
+        &self,
+        mut cursor: ContentHash,
+    ) -> Result<Vec<&UserControlRecordV1>, KernelError> {
+        let mut chain = Vec::new();
+        loop {
+            let Some(rec) = self.nodes.get(&cursor) else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            chain.push(rec);
+            if rec.seq == 0 {
+                break;
+            }
+            cursor = rec.prev_hash;
         }
+        chain.reverse();
+        Ok(chain)
     }
 
-    pub fn device_endpoints(&self) -> impl Iterator<Item = (DeviceId, EndpointId)> + '_ {
-        self.devices.iter().filter_map(|(&dev, st)| match st {
-            DeviceStatus::Active {
-                endpoint: Some(ep), ..
-            } => Some((dev, *ep)),
-            _ => None,
-        })
-    }
+    fn rebuild_derived(&mut self) {
+        let mut sorted: Vec<(u64, ContentHash)> =
+            self.nodes.iter().map(|(&h, rec)| (rec.seq, h)).collect();
+        sorted.sort_unstable();
 
-    fn signer_authority_rank(signer: UserControlSigner, management_host: Option<DeviceId>) -> u8 {
-        match signer {
-            UserControlSigner::RootKey => 3,
-            UserControlSigner::ManagementDevice(dev) if management_host == Some(dev) => 2,
-            UserControlSigner::ManagementDevice(_) => 1,
+        self.ordered_records.clear();
+        self.ordered_records.reserve(sorted.len());
+        for &(_, h) in &sorted {
+            if let Some(rec) = self.nodes.get(&h) {
+                self.ordered_records.push(rec.clone());
+            }
         }
+
+        // 1. Identify Tier-1 (`RootKey`) nodes and compute preempted non-retire Tier-2 nodes.
+        //    A Tier-2 `AuthorizeDevice` or `SetManagementHost` signed by `ManagementDevice(dev)`
+        //    is preempted when a concurrent `RootKey` record retires `dev` or transfers management
+        //    away from `dev`, and preemption propagates down non-RootKey descendants.
+        let root_nodes: Vec<(ContentHash, &UserControlRecordV1)> = sorted
+            .iter()
+            .filter_map(|&(_, h)| {
+                let rec = self.nodes.get(&h)?;
+                (rec.signer == UserControlSigner::RootKey).then_some((h, rec))
+            })
+            .collect();
+
+        let mut preempted: BTreeSet<ContentHash> = BTreeSet::new();
+        for &(_, h) in &sorted {
+            let Some(rec) = self.nodes.get(&h) else {
+                continue;
+            };
+            if rec.seq > 0
+                && preempted.contains(&rec.prev_hash)
+                && rec.signer != UserControlSigner::RootKey
+            {
+                preempted.insert(h);
+                continue;
+            }
+            if let UserControlSigner::ManagementDevice(dev) = rec.signer
+                && !matches!(rec.op, UserControlOp::RetireDevice { .. })
+            {
+                let revoked_concurrently = root_nodes.iter().any(|&(rh, rrec)| {
+                    let concurrent = !is_user_control_ancestor_or_eq(&self.nodes, h, rh)
+                        && !is_user_control_ancestor_or_eq(&self.nodes, rh, h);
+                    let revokes_dev = match rrec.op {
+                        UserControlOp::RetireDevice { device } => device == dev,
+                        UserControlOp::SetManagementHost { device } => device != dev,
+                        UserControlOp::AuthorizeDevice { .. } => false,
+                    };
+                    concurrent && revokes_dev
+                });
+                if revoked_concurrently {
+                    preempted.insert(h);
+                }
+            }
+        }
+
+        // 2. Collect all non-preempted `AuthorizeDevice` records and select causal-maximal
+        //    `HpkePublicKey` per device with deterministic `(is_root desc, seq desc, hash asc)` tie-break.
+        let mut auth_candidates: BTreeMap<DeviceId, Vec<(ContentHash, u64, bool, HpkePublicKey)>> =
+            BTreeMap::new();
+        for &(_, h) in &sorted {
+            if preempted.contains(&h) {
+                continue;
+            }
+            let Some(rec) = self.nodes.get(&h) else {
+                continue;
+            };
+            if let UserControlOp::AuthorizeDevice {
+                device,
+                hpke_pubkey,
+            } = rec.op
+            {
+                auth_candidates.entry(device).or_default().push((
+                    h,
+                    rec.seq,
+                    rec.signer == UserControlSigner::RootKey,
+                    hpke_pubkey,
+                ));
+            }
+        }
+
+        let mut authorized_devices: BTreeMap<DeviceId, HpkePublicKey> = BTreeMap::new();
+        for (device, cands) in &auth_candidates {
+            let best = cands
+                .iter()
+                .filter(|&&(h, _, _, _)| {
+                    !cands.iter().any(|&(other_h, _, _, _)| {
+                        other_h != h && is_user_control_ancestor_or_eq(&self.nodes, h, other_h)
+                    })
+                })
+                .max_by_key(|&&(h, seq, is_root, _)| (is_root, seq, Reverse(h)));
+            if let Some(&(_, _, _, hpke_pubkey)) = best {
+                authorized_devices.insert(*device, hpke_pubkey);
+            }
+        }
+
+        // 3. Monotonic, irreversible `RetireDevice` join across ALL concurrent branches:
+        //    any legitimately authorized device retired by `RootKey` or any non-preempted
+        //    authorized `ManagementDevice` stays permanently `Retired` regardless of concurrent
+        //    RootKey or manager operations on other branches.
+        let mut retired_devices: BTreeSet<DeviceId> = BTreeSet::new();
+        for &(_, h) in &sorted {
+            let Some(rec) = self.nodes.get(&h) else {
+                continue;
+            };
+            if let UserControlOp::RetireDevice { device } = rec.op {
+                let signer_authorized = match rec.signer {
+                    UserControlSigner::RootKey => true,
+                    UserControlSigner::ManagementDevice(dev) => {
+                        authorized_devices.contains_key(&dev)
+                    }
+                };
+                if signer_authorized && authorized_devices.contains_key(&device) {
+                    retired_devices.insert(device);
+                }
+            }
+        }
+
+        let mut devices = UserDeviceTable::default();
+        for (&device, &hpke_pubkey) in &authorized_devices {
+            if retired_devices.contains(&device) {
+                devices.insert(device, DeviceStatus::Retired);
+            } else {
+                devices.insert(device, DeviceStatus::Active { hpke_pubkey });
+            }
+        }
+
+        // 4. Resolve `management_host` strictly from explicit `SetManagementHost` (falling back
+        //    only to the initial `seq == 0` genesis device when no explicit transfer exists).
+        //    If the designated host is retired, `management_host` becomes `None` — NEVER silently
+        //    auto-promoting an arbitrary lexicographically smallest remaining device.
+        let explicit_hosts: Vec<(ContentHash, u64, bool, DeviceId)> = sorted
+            .iter()
+            .filter_map(|&(_, h)| {
+                if preempted.contains(&h) {
+                    return None;
+                }
+                let rec = self.nodes.get(&h)?;
+                if let UserControlOp::SetManagementHost { device } = rec.op {
+                    Some((h, rec.seq, rec.signer == UserControlSigner::RootKey, device))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let (winning_host_node, designated_host) = if !explicit_hosts.is_empty() {
+            let best = explicit_hosts
+                .iter()
+                .filter(|&&(h, _, _, _)| {
+                    !explicit_hosts.iter().any(|&(other_h, _, _, _)| {
+                        other_h != h && is_user_control_ancestor_or_eq(&self.nodes, h, other_h)
+                    })
+                })
+                .max_by_key(|&&(h, seq, is_root, _)| (is_root, seq, Reverse(h)));
+            match best {
+                Some(&(h, _, _, dev)) => (Some(h), Some(dev)),
+                None => (None, None),
+            }
+        } else {
+            let genesis_host = sorted.iter().find_map(|&(seq, h)| {
+                if seq != 0 {
+                    return None;
+                }
+                let rec = self.nodes.get(&h)?;
+                if let UserControlOp::AuthorizeDevice { device, .. } = rec.op {
+                    Some((h, device))
+                } else {
+                    None
+                }
+            });
+            match genesis_host {
+                Some((h, dev)) => (Some(h), Some(dev)),
+                None => (None, None),
+            }
+        };
+
+        let management_host = designated_host
+            .filter(|dev| matches!(devices.get(dev), Some(DeviceStatus::Active { .. })));
+
+        // 5. Choose canonical tip deterministically among non-preempted nodes, preferring branches
+        //    that causally include the winning management host designation so subsequent local
+        //    management operations chain cleanly onto the active host authority path.
+        let canonical_tip = sorted
+            .iter()
+            .filter(|&&(_, h)| !preempted.contains(&h))
+            .filter_map(|&(seq, h)| {
+                let rec = self.nodes.get(&h)?;
+                let on_host_branch = winning_host_node
+                    .is_some_and(|wh| is_user_control_ancestor_or_eq(&self.nodes, wh, h));
+                let is_root = rec.signer == UserControlSigner::RootKey;
+                Some((on_host_branch, seq, is_root, Reverse(h), h))
+            })
+            .max_by_key(|&(on_host, seq, is_root, rev_h, _)| (on_host, seq, is_root, rev_h))
+            .map(|(_, _, _, _, h)| h);
+
+        self.devices = devices;
+        self.management_host = management_host;
+        self.canonical_tip = canonical_tip;
     }
 
     pub fn apply(&mut self, record: UserControlRecordV1) -> Result<(), KernelError> {
@@ -487,146 +1024,42 @@ impl UserControlState {
         {
             return Err(KernelError::InvalidControlChain);
         }
-        let expected_seq = self.records.len() as u64;
-        if record.seq < expected_seq {
-            // Fast idempotent duplicate check before Ed25519 verification: exact equality
-            // against an already-verified historical record needs no signature re-check.
-            let idx = usize::try_from(record.seq).map_err(|_| KernelError::InvalidControlChain)?;
-            let Some(existing_at_idx) = self.records.get(idx) else {
-                return Err(KernelError::InvalidControlChain);
-            };
-            if existing_at_idx == &record {
-                return Ok(());
-            }
-            let expected_prev_hash = if idx == 0 {
-                USER_CONTROL_GENESIS_PREV_HASH
-            } else {
-                self.records[idx - 1].record_hash()
-            };
-            if record.prev_hash != expected_prev_hash {
-                return Err(KernelError::InvalidControlChain);
-            }
-            record.verify()?;
-            // Deterministic authority preemption and same-rank tie-break:
-            // 1. Higher-authority signers (`RootKey > management_host > non-management device`)
-            //    strictly preempt lower-authority conflicting tails at `seq`.
-            // 2. Concurrent same-rank records at the exact same `(seq, prev_hash)` resolve by
-            //    strictly smaller canonical `record_hash()` when no strictly higher-rank signer
-            //    ratified the existing tail, guaranteeing arrival-order-independent convergence.
-            let mut prefix = Self::default();
-            for prev_rec in &self.records[..idx] {
-                prefix.apply(prev_rec.clone())?;
-            }
-            let incoming_rank = Self::signer_authority_rank(record.signer, prefix.management_host);
-            let existing_rank =
-                Self::signer_authority_rank(existing_at_idx.signer, prefix.management_host);
-            let mut probe = prefix.clone();
-            let mut max_tail_rank = 0_u8;
-            for tail_rec in &self.records[idx..] {
-                let tail_rank = Self::signer_authority_rank(tail_rec.signer, probe.management_host);
-                max_tail_rank = max_tail_rank.max(tail_rank);
-                if probe.apply(tail_rec.clone()).is_err() {
-                    return Err(KernelError::InvalidControlChain);
-                }
-            }
-            let strict_preempt = incoming_rank > max_tail_rank;
-            let same_rank_wins = incoming_rank == existing_rank
-                && max_tail_rank <= incoming_rank
-                && record.record_hash() < existing_at_idx.record_hash();
-            if strict_preempt || same_rank_wins {
-                let mut candidate = prefix;
-                candidate.apply(record)?;
-                *self = candidate;
-                return Ok(());
-            }
-            return Err(KernelError::InvalidControlChain);
+        let rec_hash = record.record_hash();
+        // Fast idempotent duplicate check before Ed25519 verification: exact content hash equality
+        // against an already-verified canonical node needs no signature re-check.
+        if self.nodes.contains_key(&rec_hash) {
+            return Ok(());
         }
         record.verify()?;
-        if record.seq != expected_seq || record.prev_hash != self.head_hash() {
-            return Err(KernelError::InvalidControlChain);
-        }
-        if let UserControlSigner::ManagementDevice(dev) = record.signer {
-            if !self.is_device_active(dev) {
-                return Err(KernelError::DeviceRetired);
+
+        let mut past_prefix = LinearUserPrefix::default();
+        if record.seq == 0 {
+            if record.prev_hash != USER_CONTROL_GENESIS_PREV_HASH {
+                return Err(KernelError::InvalidControlChain);
             }
-            let allowed_for_device = match record.op {
-                UserControlOp::SetDeviceEndpoint { device, .. } => {
-                    device == dev || self.management_host == Some(dev)
-                }
-                UserControlOp::SetManagementHost { .. } => self.management_host == Some(dev),
-                UserControlOp::AuthorizeDevice { .. } | UserControlOp::RetireDevice { .. } => {
-                    self.management_host == Some(dev)
-                }
-            };
-            if !allowed_for_device {
+            if record.signer != UserControlSigner::RootKey {
                 return Err(KernelError::Unauthorized);
             }
-        }
-        match record.op {
-            UserControlOp::AuthorizeDevice {
-                device,
-                hpke_pubkey,
-            } => {
-                // Once retired, a device key can never be re-authorized.
-                match self.devices.get(&device) {
-                    Some(DeviceStatus::Retired) => return Err(KernelError::DeviceRetired),
-                    Some(DeviceStatus::Active { endpoint, .. }) => {
-                        let ep = *endpoint;
-                        self.devices.insert(
-                            device,
-                            DeviceStatus::Active {
-                                hpke_pubkey,
-                                endpoint: ep,
-                            },
-                        );
-                    }
-                    None => {
-                        self.devices.insert(
-                            device,
-                            DeviceStatus::Active {
-                                hpke_pubkey,
-                                endpoint: None,
-                            },
-                        );
-                    }
-                }
-                if self.management_host.is_none() {
-                    self.management_host = Some(device);
-                }
+            if !matches!(record.op, UserControlOp::AuthorizeDevice { .. }) {
+                return Err(KernelError::Unauthorized);
             }
-            UserControlOp::RetireDevice { device } => {
-                // Only legitimately authorized devices may be retired; never insert an unknown
-                // device as `Retired` (which would poison `was_device_ever_authorized`).
-                if !self.devices.contains_key(&device) {
-                    return Err(KernelError::Unauthorized);
-                }
-                self.devices.insert(device, DeviceStatus::Retired);
-                if self.management_host == Some(device) {
-                    self.management_host = self.devices.iter().find_map(|(&d, st)| {
-                        matches!(st, DeviceStatus::Active { .. }).then_some(d)
-                    });
-                }
+        } else {
+            let Some(parent) = self.nodes.get(&record.prev_hash) else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            if record.seq != parent.seq.saturating_add(1) {
+                return Err(KernelError::InvalidControlChain);
             }
-            UserControlOp::SetDeviceEndpoint { device, endpoint } => {
-                let Some(DeviceStatus::Active { endpoint: slot, .. }) =
-                    self.devices.get_mut(&device)
-                else {
-                    return Err(KernelError::DeviceRetired);
-                };
-                *slot = Some(endpoint);
-            }
-            UserControlOp::SetManagementHost { device } => {
-                if !self.is_device_active(device) {
-                    return Err(KernelError::DeviceRetired);
-                }
-                self.management_host = Some(device);
+            let ancestors = self.collect_linear_past(record.prev_hash)?;
+            for anc in ancestors {
+                past_prefix.apply_verified(anc)?;
             }
         }
+        past_prefix.apply_verified(&record)?;
+
         self.user = Some(record.user);
-        if self.records.len() == self.records.capacity() && self.records.len() < 4 {
-            self.records.reserve_exact(1);
-        }
-        self.records.push(record);
+        self.nodes.insert(rec_hash, record);
+        self.rebuild_derived();
         Ok(())
     }
 
@@ -634,9 +1067,9 @@ impl UserControlState {
         matches!(self.devices.get(&device), Some(DeviceStatus::Active { .. }))
     }
 
-    /// Returns `true` iff `device` was legitimately authorized in this user's control chain
+    /// Returns `true` iff `device` was legitimately authorized in this user's control state
     /// (whether currently active or subsequently retired). Used to admit historical records
-    /// explicitly covered by an authoritative `HistorySeal` even after device retirement (D6).
+    /// covered by an authoritative `HistorySeal` even after device retirement.
     pub fn was_device_ever_authorized(&self, device: DeviceId) -> bool {
         self.devices.contains_key(&device)
     }
@@ -645,7 +1078,7 @@ impl UserControlState {
         self.devices
             .iter()
             .filter_map(|(&dev, st)| match st {
-                DeviceStatus::Active { hpke_pubkey, .. } => Some((dev, *hpke_pubkey)),
+                DeviceStatus::Active { hpke_pubkey } => Some((dev, *hpke_pubkey)),
                 DeviceStatus::Retired => None,
             })
             .collect()
@@ -653,7 +1086,7 @@ impl UserControlState {
 
     pub fn active_device_hpke_key(&self, device: DeviceId) -> Option<HpkePublicKey> {
         match self.devices.get(&device) {
-            Some(DeviceStatus::Active { hpke_pubkey, .. }) => Some(*hpke_pubkey),
+            Some(DeviceStatus::Active { hpke_pubkey }) => Some(*hpke_pubkey),
             Some(DeviceStatus::Retired) | None => None,
         }
     }
@@ -848,13 +1281,13 @@ impl PeerHandshakeInitiator {
         self,
         local: &DeviceIdentity,
         server_auth: &HandshakeAuth,
-        users: &BTreeMap<UserId, UserControlState>,
+        peer_user: Option<&UserControlState>,
     ) -> Result<(VerifiedPeerLink, Ed25519Signature), KernelError> {
         if server_auth.hello.endpoint != self.expected_server_endpoint {
             return Err(KernelError::InvalidHandshake);
         }
-        let user_state = users
-            .get(&server_auth.hello.device.user)
+        let user_state = peer_user
+            .filter(|u| u.user() == Some(server_auth.hello.device.user))
             .ok_or(KernelError::UnknownUser)?;
         if !user_state.is_device_active(server_auth.hello.device.device) {
             return Err(KernelError::DeviceRetired);
@@ -923,13 +1356,17 @@ impl PeerHandshakeResponder {
         ))
     }
 
+    pub const fn client_device(&self) -> DeviceRef {
+        self.client_hello.device
+    }
+
     pub fn verify_client_finish(
         self,
         client_sig: &Ed25519Signature,
-        users: &BTreeMap<UserId, UserControlState>,
+        peer_user: Option<&UserControlState>,
     ) -> Result<VerifiedPeerLink, KernelError> {
-        let user_state = users
-            .get(&self.client_hello.device.user)
+        let user_state = peer_user
+            .filter(|u| u.user() == Some(self.client_hello.device.user))
             .ok_or(KernelError::UnknownUser)?;
         let device_active = user_state.is_device_active(self.client_hello.device.device);
         self.verify_client_finish_checked(client_sig, true, device_active)
@@ -1096,9 +1533,11 @@ mod tests {
         let u2 = UserIdentity::from_seed([2; 32]);
         let d1 = DeviceIdentity::from_seed(u1.user_id(), [11; 32]);
         let d2 = DeviceIdentity::from_seed(u2.user_id(), [22; 32]);
-        let ep = EndpointId::from_bytes([9; 32]);
+        let ep1 = EndpointId::from_bytes([9; 32]);
+        let ep2 = EndpointId::from_bytes([10; 32]);
 
         let mut st = UserControlState::default();
+        let mut dir = DeviceEndpointDirectory::default();
         let u1_uc0 = UserControlRecordV1::sign_genesis(
             &u1,
             UserControlOp::AuthorizeDevice {
@@ -1120,35 +1559,40 @@ mod tests {
             )),
             Err(KernelError::InvalidControlChain)
         );
-        // Set endpoint, then retire device -> endpoint MUST be dropped automatically.
-        let u1_uc1 = UserControlRecordV1::sign_next(
-            &u1,
-            &u1_uc0,
-            UserControlOp::SetDeviceEndpoint {
-                device: d1.device_id(),
-                endpoint: ep,
-            },
-        );
-        st.apply(u1_uc1.clone()).unwrap();
-        assert_eq!(st.device_endpoint(d1.device_id()), Some(ep));
+        // Device-signed endpoint beacons update latest-seq-wins without mutating UserControlState.
+        let b0 =
+            DeviceEndpointBeaconV1::sign(&d1, ep1, 0, vec!["https://a.example".into()]).unwrap();
+        let b1 =
+            DeviceEndpointBeaconV1::sign(&d1, ep2, 1, vec!["https://b.example".into()]).unwrap();
+        assert_eq!(dir.apply(b1.clone(), &st), Ok(true));
+        assert_eq!(dir.apply(b0, &st), Ok(false)); // stale seq ignored
+        assert_eq!(dir.endpoint_for(d1.device_ref(), &st), Some(ep2));
+        assert_eq!(st.records().len(), 1); // authority chain untouched!
+
+        // Retiring device drops endpoint visibility and rejects subsequent beacons.
         st.apply(UserControlRecordV1::sign_next(
             &u1,
-            &u1_uc1,
+            &u1_uc0,
             UserControlOp::RetireDevice {
                 device: d1.device_id(),
             },
         ))
         .unwrap();
-        assert_eq!(st.device_endpoint(d1.device_id()), None);
+        assert_eq!(dir.endpoint_for(d1.device_ref(), &st), None);
+        assert_eq!(dir.prune_inactive_for_user(&st), vec![d1.device_ref()]);
+        let b2 = DeviceEndpointBeaconV1::sign(&d1, ep1, 2, vec![]).unwrap();
+        assert_eq!(dir.apply(b2, &st), Err(KernelError::DeviceRetired));
         assert!(st.was_device_ever_authorized(d1.device_id()));
         assert!(!st.is_device_active(d1.device_id()));
     }
 
     #[test]
-    fn root_key_retirement_deterministically_preempts_compromised_device_endpoint_fork() {
+    fn root_key_retirement_deterministically_preempts_compromised_device_fork_and_rejects_splicing()
+    {
         let u1 = UserIdentity::from_seed([0x21; 32]);
         let d_mgmt = DeviceIdentity::from_seed(u1.user_id(), [0x22; 32]);
         let d_stolen = DeviceIdentity::from_seed(u1.user_id(), [0x23; 32]);
+        let d_evil = DeviceIdentity::from_seed(u1.user_id(), [0x24; 32]);
 
         let uc0 = UserControlRecordV1::sign_genesis(
             &u1,
@@ -1165,46 +1609,57 @@ mod tests {
                 hpke_pubkey: d_stolen.hpke_public_key(),
             },
         );
-        let stolen_ep = UserControlRecordV1::sign_by_device_with_prev(
-            &d_stolen,
-            2,
-            uc1.record_hash(),
-            UserControlOp::SetDeviceEndpoint {
+        let uc2_handover = UserControlRecordV1::sign_next(
+            &u1,
+            &uc1,
+            UserControlOp::SetManagementHost {
                 device: d_stolen.device_id(),
-                endpoint: EndpointId::from_bytes([0xEE; 32]),
+            },
+        );
+        // Compromised host attempts to authorize an attacker device concurrently with RootKey retiring it.
+        let stolen_auth_evil = UserControlRecordV1::sign_by_device_with_prev(
+            &d_stolen,
+            3,
+            uc2_handover.record_hash(),
+            UserControlOp::AuthorizeDevice {
+                device: d_evil.device_id(),
+                hpke_pubkey: d_evil.hpke_public_key(),
             },
         );
         let root_retire = UserControlRecordV1::sign_next(
             &u1,
-            &uc1,
+            &uc2_handover,
             UserControlOp::RetireDevice {
                 device: d_stolen.device_id(),
             },
         );
 
-        // Order A: stolen device races seq=2 first, then RootKey retires it at seq=2.
+        // Order A: stolen device races seq=3 first, then RootKey retires it at seq=3.
         let mut st_a = UserControlState::default();
         st_a.apply(uc0.clone()).unwrap();
         st_a.apply(uc1.clone()).unwrap();
-        st_a.apply(stolen_ep.clone()).unwrap();
+        st_a.apply(uc2_handover.clone()).unwrap();
+        st_a.apply(stolen_auth_evil.clone()).unwrap();
         st_a.apply(root_retire.clone()).unwrap();
 
-        // Order B: RootKey retires at seq=2 first, then stolen device arrives at seq=2.
+        // Order B: RootKey retires at seq=3 first, then stolen device fork arrives at seq=3.
         let mut st_b = UserControlState::default();
         st_b.apply(uc0.clone()).unwrap();
         st_b.apply(uc1.clone()).unwrap();
+        st_b.apply(uc2_handover.clone()).unwrap();
         st_b.apply(root_retire.clone()).unwrap();
-        assert_eq!(
-            st_b.apply(stolen_ep.clone()),
-            Err(KernelError::InvalidControlChain)
-        );
+        st_b.apply(stolen_auth_evil.clone()).unwrap();
 
         assert_eq!(st_a, st_b);
         assert!(!st_a.is_device_active(d_stolen.device_id()));
+        assert!(!st_a.is_device_active(d_evil.device_id()));
+        assert!(!st_a.was_device_ever_authorized(d_evil.device_id()));
+        // Retiring the designated host leaves management_host as None (no silent auto-promotion!).
+        assert_eq!(st_a.management_host(), None);
 
-        // Splicing attack: attacker cannot graft a legitimate RootKey seq=3 record signed on top
-        // of `root_retire` onto `stolen_ep` to block RootKey preemption!
-        let root_seq3_on_retire = UserControlRecordV1::sign_next(
+        // Splicing attack: attacker cannot graft a legitimate RootKey seq=4 record signed on top
+        // of `root_retire` before `root_retire` is present!
+        let root_seq4_on_retire = UserControlRecordV1::sign_next(
             &u1,
             &root_retire,
             UserControlOp::SetManagementHost {
@@ -1214,22 +1669,26 @@ mod tests {
         let mut st_splice = UserControlState::default();
         st_splice.apply(uc0).unwrap();
         st_splice.apply(uc1).unwrap();
-        st_splice.apply(stolen_ep).unwrap();
+        st_splice.apply(uc2_handover).unwrap();
+        st_splice.apply(stolen_auth_evil).unwrap();
         assert_eq!(
-            st_splice.apply(root_seq3_on_retire),
+            st_splice.apply(root_seq4_on_retire.clone()),
             Err(KernelError::InvalidControlChain)
         );
-        // RootKey preemption at seq=2 still succeeds cleanly.
+        // Once `root_retire` arrives, `root_seq4_on_retire` chains cleanly and restores `d_mgmt`.
         st_splice.apply(root_retire).unwrap();
+        st_splice.apply(root_seq4_on_retire).unwrap();
         assert!(!st_splice.is_device_active(d_stolen.device_id()));
+        assert!(!st_splice.is_device_active(d_evil.device_id()));
+        assert_eq!(st_splice.management_host(), Some(d_mgmt.device_id()));
     }
 
     #[test]
-    fn same_rank_concurrent_user_control_forks_converge_order_independently() {
+    fn retire_device_is_irreversible_across_concurrent_root_and_manager_branches_in_all_orders() {
         let u1 = UserIdentity::from_seed([0x41; 32]);
         let d_mgmt = DeviceIdentity::from_seed(u1.user_id(), [0x42; 32]);
-        let d_sub1 = DeviceIdentity::from_seed(u1.user_id(), [0x43; 32]);
-        let d_sub2 = DeviceIdentity::from_seed(u1.user_id(), [0x44; 32]);
+        let d_stolen = DeviceIdentity::from_seed(u1.user_id(), [0x43; 32]);
+        let d_new = DeviceIdentity::from_seed(u1.user_id(), [0x44; 32]);
 
         let uc0 = UserControlRecordV1::sign_genesis(
             &u1,
@@ -1242,77 +1701,92 @@ mod tests {
             &u1,
             &uc0,
             UserControlOp::AuthorizeDevice {
-                device: d_sub1.device_id(),
-                hpke_pubkey: d_sub1.hpke_public_key(),
+                device: d_stolen.device_id(),
+                hpke_pubkey: d_stolen.hpke_public_key(),
             },
         );
-        let uc2 = UserControlRecordV1::sign_next(
+        // Branch A: active management_host retires `d_stolen` at seq=2.
+        let mgr_retire = UserControlRecordV1::sign_by_device_with_prev(
+            &d_mgmt,
+            2,
+            uc1.record_hash(),
+            UserControlOp::RetireDevice {
+                device: d_stolen.device_id(),
+            },
+        );
+        // Branch B: concurrently, RootKey authorizes `d_new` at seq=2 and sets `d_new` as host at seq=3.
+        let root_auth_new = UserControlRecordV1::sign_next(
             &u1,
             &uc1,
             UserControlOp::AuthorizeDevice {
-                device: d_sub2.device_id(),
-                hpke_pubkey: d_sub2.hpke_public_key(),
+                device: d_new.device_id(),
+                hpke_pubkey: d_new.hpke_public_key(),
             },
         );
-        // Two same-rank (non-management, rank=1) concurrent endpoint updates at seq=3 on uc2.
-        let fork_a = UserControlRecordV1::sign_by_device_with_prev(
-            &d_sub1,
-            3,
-            uc2.record_hash(),
-            UserControlOp::SetDeviceEndpoint {
-                device: d_sub1.device_id(),
-                endpoint: EndpointId::from_bytes([0xAA; 32]),
+        let root_set_host = UserControlRecordV1::sign_next(
+            &u1,
+            &root_auth_new,
+            UserControlOp::SetManagementHost {
+                device: d_new.device_id(),
             },
         );
-        let fork_b = UserControlRecordV1::sign_by_device_with_prev(
-            &d_sub2,
-            3,
-            uc2.record_hash(),
-            UserControlOp::SetDeviceEndpoint {
-                device: d_sub2.device_id(),
-                endpoint: EndpointId::from_bytes([0xBB; 32]),
-            },
-        );
-        // Same-rank successor on top of whichever fork loses the tie-break.
-        let (winner, loser) = if fork_a.record_hash() < fork_b.record_hash() {
-            (fork_a, fork_b)
-        } else {
-            (fork_b, fork_a)
-        };
-        let loser_child = UserControlRecordV1::sign_by_device_with_prev(
-            &d_sub1,
-            4,
-            loser.record_hash(),
-            UserControlOp::SetDeviceEndpoint {
-                device: d_sub1.device_id(),
-                endpoint: EndpointId::from_bytes([0xCC; 32]),
+        // Even if RootKey concurrently re-keys `d_stolen` on Branch B, retirement stays irreversible!
+        let root_rekey_stolen = UserControlRecordV1::sign_next(
+            &u1,
+            &root_set_host,
+            UserControlOp::AuthorizeDevice {
+                device: d_stolen.device_id(),
+                hpke_pubkey: HpkePublicKey::from_bytes([0x99; 32]),
             },
         );
 
-        // Order 1: loser + loser_child arrive first, then winner arrives and deterministically preempts.
-        let mut st1 = UserControlState::default();
-        st1.apply(uc0.clone()).unwrap();
-        st1.apply(uc1.clone()).unwrap();
-        st1.apply(uc2.clone()).unwrap();
-        st1.apply(loser.clone()).unwrap();
-        st1.apply(loser_child.clone()).unwrap();
-        st1.apply(winner.clone()).unwrap();
+        let orders = [
+            vec![
+                mgr_retire.clone(),
+                root_auth_new.clone(),
+                root_set_host.clone(),
+                root_rekey_stolen.clone(),
+            ],
+            vec![
+                root_auth_new.clone(),
+                mgr_retire.clone(),
+                root_set_host.clone(),
+                root_rekey_stolen.clone(),
+            ],
+            vec![
+                root_auth_new.clone(),
+                root_set_host.clone(),
+                root_rekey_stolen.clone(),
+                mgr_retire.clone(),
+            ],
+            vec![root_auth_new, root_set_host, mgr_retire, root_rekey_stolen],
+        ];
 
-        // Order 2: winner arrives first, then loser and loser_child are rejected.
-        let mut st2 = UserControlState::default();
-        st2.apply(uc0).unwrap();
-        st2.apply(uc1).unwrap();
-        st2.apply(uc2).unwrap();
-        st2.apply(winner.clone()).unwrap();
-        assert_eq!(st2.apply(loser), Err(KernelError::InvalidControlChain));
-        assert_eq!(
-            st2.apply(loser_child),
-            Err(KernelError::InvalidControlChain)
-        );
-
-        assert_eq!(st1, st2);
-        assert_eq!(st1.records().len(), 4);
-        assert_eq!(st1.records()[3], winner);
+        let mut reference: Option<UserControlState> = None;
+        for tail in orders {
+            let mut st = UserControlState::default();
+            st.apply(uc0.clone()).unwrap();
+            st.apply(uc1.clone()).unwrap();
+            for rec in tail {
+                st.apply(rec).unwrap();
+            }
+            assert!(
+                !st.is_device_active(d_stolen.device_id()),
+                "retired device MUST NEVER be un-retired by concurrent RootKey ops"
+            );
+            assert!(st.was_device_ever_authorized(d_stolen.device_id()));
+            assert!(st.is_device_active(d_mgmt.device_id()));
+            assert!(st.is_device_active(d_new.device_id()));
+            assert_eq!(st.management_host(), Some(d_new.device_id()));
+            if let Some(ref expected) = reference {
+                assert_eq!(
+                    &st, expected,
+                    "all arrival orders must converge identically"
+                );
+            } else {
+                reference = Some(st);
+            }
+        }
     }
 
     #[test]
@@ -1325,7 +1799,6 @@ mod tests {
         let ep_s = EndpointId::from_bytes([0x51; 32]);
         let ep_mitm = EndpointId::from_bytes([0x6D; 32]);
 
-        let mut users = BTreeMap::new();
         let mut st_c = UserControlState::default();
         st_c.apply(UserControlRecordV1::sign_genesis(
             &u_c,
@@ -1335,7 +1808,6 @@ mod tests {
             },
         ))
         .unwrap();
-        users.insert(u_c.user_id(), st_c);
         let mut st_s = UserControlState::default();
         st_s.apply(UserControlRecordV1::sign_genesis(
             &u_s,
@@ -1345,7 +1817,6 @@ mod tests {
             },
         ))
         .unwrap();
-        users.insert(u_s.user_id(), st_s);
 
         // Client dials MitM endpoint, MitM relays ClientHello to real server -> responder MUST reject!
         let (init, client_hello) =
@@ -1363,23 +1834,40 @@ mod tests {
             PeerHandshakeResponder::respond(&d_s, ep_s, ep_c, [4u8; 32], vec![], hello_ok).unwrap();
         // Initiator expecting MitM endpoint rejects ServerAuth bound to ep_s.
         assert_eq!(
-            init.verify_server_and_finish(&d_c, &auth_ok, &users).err(),
+            init.verify_server_and_finish(&d_c, &auth_ok, Some(&st_s))
+                .err(),
             Some(KernelError::InvalidHandshake)
         );
+        // Passing the wrong user's UserControlState fails closed with UnknownUser.
+        let (init_wrong, hello_wrong) =
+            PeerHandshakeInitiator::start(&d_c, ep_c, ep_s, [5u8; 32], vec![]).unwrap();
+        let (_resp_wrong, auth_wrong) =
+            PeerHandshakeResponder::respond(&d_s, ep_s, ep_c, [6u8; 32], vec![], hello_wrong)
+                .unwrap();
+        assert_eq!(
+            init_wrong
+                .verify_server_and_finish(&d_c, &auth_wrong, Some(&st_c))
+                .err(),
+            Some(KernelError::UnknownUser)
+        );
+
         let (verified_s, client_sig) = init_ok
-            .verify_server_and_finish(&d_c, &auth_ok, &users)
+            .verify_server_and_finish(&d_c, &auth_ok, Some(&st_s))
             .unwrap();
-        let verified_c = resp_ok.verify_client_finish(&client_sig, &users).unwrap();
+        assert_eq!(resp_ok.client_device(), d_c.device_ref());
+        let verified_c = resp_ok
+            .verify_client_finish(&client_sig, Some(&st_c))
+            .unwrap();
         assert_eq!(verified_s.peer(), d_s.device_ref());
         assert_eq!(verified_c.peer(), d_c.device_ref());
     }
 
     #[test]
-    fn user_device_table_capacity_ordering_retirement_and_permutation_laws() {
+    fn user_device_table_capacity_ordering_retirement_and_no_silent_host_promotion() {
         let user = UserIdentity::from_seed([0x41; 32]);
         // Authorize 12 devices in reverse DeviceId order to stress exact-capacity growth (1..=4 -> 12)
-        // and verify strict sorted order, endpoint preservation on HPKE update, retirement rejection,
-        // and deterministic `management_host` fallback to smallest active `DeviceId`.
+        // and verify strict sorted order, HPKE update, retirement rejection, and NO silent
+        // lexicographic auto-promotion when the designated `management_host` is retired.
         let mut devs: Vec<DeviceIdentity> = (0u8..12)
             .map(|i| DeviceIdentity::from_seed(user.user_id(), [0x50 + i; 32]))
             .collect();
@@ -1420,20 +1908,7 @@ mod tests {
             "UserDeviceTable MUST preserve strict sorted order matching BTreeMap"
         );
 
-        // Set endpoint on smallest device, then update its HPKE key -> endpoint MUST be preserved!
         let d0 = devs[0].device_id();
-        let ep0 = EndpointId::from_bytes([0xE0; 32]);
-        let r_ep = UserControlRecordV1::sign_next(
-            &user,
-            prev_rec.as_ref().expect("prev"),
-            UserControlOp::SetDeviceEndpoint {
-                device: d0,
-                endpoint: ep0,
-            },
-        );
-        st.apply(r_ep.clone()).expect("set endpoint");
-        prev_rec = Some(r_ep);
-
         let new_pk = HpkePublicKey::from_bytes([0xAA; 32]);
         let r_rekey = UserControlRecordV1::sign_next(
             &user,
@@ -1445,14 +1920,10 @@ mod tests {
         );
         st.apply(r_rekey.clone()).expect("update active hpke");
         prev_rec = Some(r_rekey);
-        assert_eq!(
-            st.device_endpoints().find(|&(d, _)| d == d0),
-            Some((d0, ep0))
-        );
         assert_eq!(st.active_device_hpke_key(d0), Some(new_pk));
 
-        // Promote d0 to management_host, then retire d0 -> fallback MUST pick smallest remaining (devs[1]),
-        // and re-authorizing retired d0 MUST fail closed!
+        // Promote d0 to management_host, then retire d0 -> management_host MUST become None
+        // (never silently promoting devs[1]) until an explicit SetManagementHost is signed!
         let r_host = UserControlRecordV1::sign_next(
             &user,
             prev_rec.as_ref().expect("prev"),
@@ -1471,7 +1942,19 @@ mod tests {
         prev_rec = Some(r_retire);
         assert!(!st.is_device_active(d0));
         assert!(st.was_device_ever_authorized(d0));
-        assert_eq!(st.management_host(), Some(devs[1].device_id()));
+        assert_eq!(st.management_host(), None);
+
+        // Explicit handover via RootKey restores management_host cleanly.
+        let r_explicit = UserControlRecordV1::sign_next(
+            &user,
+            prev_rec.as_ref().expect("prev"),
+            UserControlOp::SetManagementHost {
+                device: devs[3].device_id(),
+            },
+        );
+        st.apply(r_explicit.clone()).expect("explicit host");
+        prev_rec = Some(r_explicit);
+        assert_eq!(st.management_host(), Some(devs[3].device_id()));
 
         let r_reauth = UserControlRecordV1::sign_next(
             &user,

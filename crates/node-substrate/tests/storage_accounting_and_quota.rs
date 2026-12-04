@@ -11,12 +11,11 @@ use node_substrate::hal::{EnvPort, KeyPort, KvNamespace, KvWriteOp, RawStorePort
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy, BoundedCanonicalSet,
-    DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
-    DomainTopology, EndpointId, HalError, LocalNode, MAX_MERGEABLE_PARENTS,
-    MAX_RETAINED_REFS_PER_RECORD, NodeError, ObjectFlags, ObjectGenesisV1, ObjectNonce,
-    PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RetentionPinRequest, RetentionRef, SignedRecordV1, TypeId, UserIdentity, WritePolicy,
-    derive_phase_secret_commit,
+    DagPolicy, DeviceIdentity, DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId,
+    HalError, LocalNode, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, NodeError,
+    ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RetentionPinRequest, RetentionRef, SignedRecordV1, TypeId,
+    UserIdentity, WritePolicy, derive_phase_secret_commit,
 };
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -63,22 +62,15 @@ async fn setup_root_domain(
 ) -> (node_substrate::DomainControlId, PhaseSecret) {
     let secret = PhaseSecret::from_bytes([phase_seed; 32]);
     let commit = derive_phase_secret_commit(domain, &secret);
-    let genesis = DomainControlRecordV1::sign_with_seal_and_commit(
-        domain,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain,
-                topology: DomainTopology::Root,
-                founder: dev.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let genesis = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain,
+            topology: DomainTopology::Root,
+            founder: dev.user_id(),
         },
+        BTreeMap::new(),
+        commit,
         None,
-        Some(commit),
         dev,
     );
     let head = node

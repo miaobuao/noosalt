@@ -75,8 +75,22 @@ fn sign_rotating_control(
         .iter()
         .map(|d| (d.device_ref(), d.hpke_public_key()))
         .collect();
+    let owner = match op {
+        DomainControlOp::TransferOwnership { new_owner }
+            if recipients.iter().any(|d| d.user_id() == new_owner) =>
+        {
+            new_owner
+        }
+        DomainControlOp::AdvanceParentAnchor
+            if recipients.iter().any(|d| d.user_id() == signer.user_id()) =>
+        {
+            signer.user_id()
+        }
+        _ => recipients[0].user_id(),
+    };
     let sealed = seal_sharded_key_distribution(
         domain,
+        owner,
         derive_parents_digest(parents.as_slice()),
         owner_epoch,
         secret,
@@ -85,7 +99,7 @@ fn sign_rotating_control(
         || [eph_tag; 32],
     )
     .expect("seal test key dist");
-    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+    DomainControlRecordV1::sign_rotation(
         domain,
         parents,
         depth,
@@ -93,8 +107,8 @@ fn sign_rotating_control(
         parent_control_anchor,
         op,
         history_seal,
-        Some(commit),
-        Some(sealed.payload),
+        commit,
+        sealed.payload,
         signer,
     )
 }
@@ -327,6 +341,8 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     // 1. Mallory attempts to impersonate Bob using Bob's user controls + device_ref, but signing
     //    with Mallory's key -> MUST be rejected fail-closed!
     let forged_sig = InvitationWireReq::sign_claim(&mallory_dev, &invitation, bob_ep);
+    let bob_beacon = node_substrate::DeviceEndpointBeaconV1::sign(&bob_dev, bob_ep, 0, Vec::new())
+        .expect("beacon");
     let forged_req = InvitationWireReq {
         invitation: invitation.clone(),
         claimer_user_controls: bob_local
@@ -334,6 +350,7 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
             .expect("uc"),
         claimer_device: bob_dev.device_ref(),
         claimer_endpoint: bob_ep,
+        claimer_beacon: bob_beacon.clone(),
         claimer_sig: forged_sig,
     };
     let (_c1, s1) = open_ceremony_test_stream(
@@ -363,6 +380,7 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
             .expect("uc"),
         claimer_device: bob_dev.device_ref(),
         claimer_endpoint: bob_ep,
+        claimer_beacon: bob_beacon,
         claimer_sig: valid_sig,
     };
     let (_c2, s2) = open_ceremony_test_stream(
@@ -409,23 +427,18 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
         .expect("initialize identity");
 
     let domain = AccessDomainId::from_bytes([9u8; 32]);
-    let genesis = DomainControlRecordV1::sign(
-        domain,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain,
-                topology: DomainTopology::Root,
-                founder: user.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let phase = PhaseSecret::from_bytes([0x55; 32]);
+    let genesis = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain,
+            topology: DomainTopology::Root,
+            founder: user.user_id(),
         },
+        BTreeMap::new(),
+        derive_phase_secret_commit(domain, &phase),
+        None,
         &device,
     );
-    let phase = PhaseSecret::from_bytes([0x55; 32]);
     let head = node
         .apply_domain_control(genesis)
         .await
@@ -678,24 +691,19 @@ async fn phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
         .await
         .expect("init");
     let domain = AccessDomainId::from_bytes([0x71; 32]);
-    let genesis = DomainControlRecordV1::sign(
-        domain,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain,
-                topology: DomainTopology::Root,
-                founder: user.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let secret_bytes = [0xA5; 32];
+    let genesis = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain,
+            topology: DomainTopology::Root,
+            founder: user.user_id(),
         },
+        BTreeMap::new(),
+        derive_phase_secret_commit(domain, &PhaseSecret::from_bytes(secret_bytes)),
+        None,
         &dev,
     );
     let head = node.apply_domain_control(genesis).await.expect("genesis");
-    let secret_bytes = [0xA5; 32];
     node.register_phase_secret(domain, head, PhaseSecret::from_bytes(secret_bytes))
         .await
         .expect("register secret");
@@ -1247,12 +1255,16 @@ async fn pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption() 
     );
 
     // 2. Mallory attempts to hijack the already-bound ceremony with a signed Join -> MUST be Rejected!
+    let hijack_beacon =
+        node_substrate::DeviceEndpointBeaconV1::sign(&mallory_dev, mallory_ep, 0, Vec::new())
+            .expect("hijack beacon");
     let hijack_join = PairingWireReq::Join {
         ceremony: offer.offer.ceremony,
         secret: offer.offer.secret.clone(),
         candidate_device: mallory_dev.device_id(),
         candidate_hpke: mallory_dev.hpke_public_key(),
         candidate_endpoint: mallory_ep,
+        candidate_beacon: Box::new(hijack_beacon),
         candidate_sig: PairingWireReq::sign_join(
             &mallory_dev,
             offer.offer.ceremony,
@@ -1898,17 +1910,17 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
         creation_nonce: [0x5A; 32],
         initial_content_root: None,
     };
-    let (d3_obj, mut last_rid) = d3_fab
+    let (d3_obj, root_rid) = d3_fab
         .create_object(d3_dom, d3_spec, None, BoundedCanonicalSet::default())
         .await
         .expect("chunked obj");
-    let total_records = MAX_INLINE_SEAL_RECORDS + 40; // 4136 > 4096!
+    let total_records = MAX_INLINE_SEAL_RECORDS + 40; // 4136 records -> 4135 distinct frontier tips > 4096!
     for i in 1..total_records {
-        last_rid = d3_fab
+        let _ = d3_fab
             .append_record(AppendRecordRequest {
                 domain: d3_dom,
                 object: d3_obj,
-                parents: BoundedCanonicalSet::singleton(last_rid).expect("s"),
+                parents: BoundedCanonicalSet::singleton(root_rid).expect("s"),
                 subkey: None,
                 payload: RecordPayloadV1::Inline(
                     InlinePayload::new((i as u64).to_le_bytes().to_vec()).expect("p"),
@@ -2008,71 +2020,57 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
 
         let p_dom = AccessDomainId::from_bytes([0xD1; 32]);
         let c_dom = AccessDomainId::from_bytes([0xD2; 32]);
-        let p_gen = DomainControlRecordV1::sign(
-            p_dom,
-            BoundedCanonicalSet::default(),
-            0,
-            0,
-            None,
-            DomainControlOp::Genesis {
-                spec: DomainGenesisV1 {
-                    domain: p_dom,
-                    topology: DomainTopology::Root,
-                    founder: u_parent.user_id(),
-                },
-                initial_members: BTreeMap::from([
-                    (u_mgr.user_id(), GrantableRole::Manager),
-                    (u_ed.user_id(), GrantableRole::Editor),
-                    (u_new_owner.user_id(), GrantableRole::Manager),
-                ]),
+        let p_sec = PhaseSecret::from_bytes([0xDD; 32]);
+        let p_gen = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: p_dom,
+                topology: DomainTopology::Root,
+                founder: u_parent.user_id(),
             },
+            BTreeMap::from([
+                (u_mgr.user_id(), GrantableRole::Manager),
+                (u_ed.user_id(), GrantableRole::Editor),
+                (u_new_owner.user_id(), GrantableRole::Manager),
+            ]),
+            derive_phase_secret_commit(p_dom, &p_sec),
+            None,
             &d_parent,
         );
         let p0 = p_gen.control_id();
 
         // Editor MUST NOT be allowed to create a ManagedChild private channel under p_dom!
-        let bad_editor_child = DomainControlRecordV1::sign(
-            AccessDomainId::from_bytes([0xD9; 32]),
-            BoundedCanonicalSet::default(),
-            0,
-            0,
-            Some(p0),
-            DomainControlOp::Genesis {
-                spec: DomainGenesisV1 {
-                    domain: AccessDomainId::from_bytes([0xD9; 32]),
-                    topology: DomainTopology::ManagedChild {
-                        parent_domain: p_dom,
-                        parent_control_anchor: p0,
-                    },
-                    founder: u_ed.user_id(),
+        let bad_editor_child = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: AccessDomainId::from_bytes([0xD9; 32]),
+                topology: DomainTopology::ManagedChild {
+                    parent_domain: p_dom,
+                    parent_control_anchor: p0,
                 },
-                initial_members: BTreeMap::new(),
+                founder: u_ed.user_id(),
             },
+            BTreeMap::new(),
+            node_substrate::ContentHash::from_bytes([0xD9; 32]),
+            None,
             &d_ed,
         );
 
         // Parent Manager u_mgr creates ManagedChild c_dom; parent Owner u_parent automatically
         // holds sovereign Role::Owner while u_mgr is Role::Manager!
-        let c_gen = DomainControlRecordV1::sign(
-            c_dom,
-            BoundedCanonicalSet::default(),
-            0,
-            0,
-            Some(p0),
-            DomainControlOp::Genesis {
-                spec: DomainGenesisV1 {
-                    domain: c_dom,
-                    topology: DomainTopology::ManagedChild {
-                        parent_domain: p_dom,
-                        parent_control_anchor: p0,
-                    },
-                    founder: u_mgr.user_id(),
+        let c_gen = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: c_dom,
+                topology: DomainTopology::ManagedChild {
+                    parent_domain: p_dom,
+                    parent_control_anchor: p0,
                 },
-                initial_members: BTreeMap::from([
-                    (u_ed.user_id(), GrantableRole::Editor),
-                    (u_new_owner.user_id(), GrantableRole::Editor),
-                ]),
+                founder: u_mgr.user_id(),
             },
+            BTreeMap::from([
+                (u_ed.user_id(), GrantableRole::Editor),
+                (u_new_owner.user_id(), GrantableRole::Editor),
+            ]),
+            derive_phase_secret_commit(c_dom, &p_sec),
+            None,
             &d_mgr,
         );
         let c0 = c_gen.control_id();
@@ -2089,8 +2087,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             &d_parent,
         );
         let c1 = c_meta.control_id();
-
-        let p_sec = PhaseSecret::from_bytes([0xDD; 32]);
         let o_spec = ObjectGenesisV1 {
             type_id: TypeId::new("core.file@1").expect("t"),
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -2147,9 +2143,12 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
         )
         .expect("r_out");
 
-        // Sovereign Owner rotates & seals c0..=c1 with HistorySeal({r0, r_in}), excluding r_out.
-        let seal_set =
-            BoundedCanonicalSet::try_new(vec![r0.record_id(), r_in.record_id()]).expect("seal");
+        // Sovereign Owner rotates & seals c0..=c1 with HistorySeal({r_in}), covering {r0, r_in} and excluding r_out.
+        let seal_set = BoundedCanonicalSet::try_new(vec![node_substrate::ObjectFrontierTipV1 {
+            object: r_in.context.object,
+            tip: r_in.record_id(),
+        }])
+        .expect("seal");
         let c_seal = sign_rotating_control(
             c_dom,
             BoundedCanonicalSet::singleton(c1).expect("s"),
@@ -2399,19 +2398,21 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             .await
             .expect("s");
         k2.register_phase_secret(c_dom, c1, p_sec).await.expect("s");
+        // Before frontier tip `r_in` is witnessed, `r0` alone is unresolved (PendingTransient);
+        // once `[r0, r_in]` arrive together (`r_in` from now-retired `d_ed` witnesses `r0`), BOTH replay cleanly!
         assert!(matches!(
-            k2.admit_record_with_fabric_ops(r0, AdmissionOrigin::Remote, Vec::new())
+            k2.admit_record_with_fabric_ops(r0.clone(), AdmissionOrigin::Remote, Vec::new())
                 .await
-                .expect("k2 r0"),
-            AcceptOutcome::Admitted { .. }
+                .expect("k2 unwitnessed r0"),
+            AcceptOutcome::PendingDependency { .. }
         ));
-        // r_in from now-retired d_ed is inside HistorySeal -> MUST still replay cleanly.
-        assert!(matches!(
-            k2.admit_record_with_fabric_ops(r_in.clone(), AdmissionOrigin::Remote, Vec::new())
-                .await
-                .expect("k2 r_in"),
-            AcceptOutcome::Admitted { .. }
-        ));
+        let k2_batch = k2
+            .admit_record_batch(vec![r0, r_in.clone()], AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("k2 sealed frontier batch");
+        assert_eq!(k2_batch.len(), 2);
+        assert!(matches!(k2_batch[0], AcceptOutcome::Admitted { .. }));
+        assert!(matches!(k2_batch[1], AcceptOutcome::Admitted { .. }));
         // r_out NOT in HistorySeal -> MUST be rejected.
         assert_eq!(
             k2.admit_record_with_fabric_ops(r_out, AdmissionOrigin::Remote, Vec::new())
@@ -2507,28 +2508,23 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
     }
 
     let dom = AccessDomainId::from_bytes([0xA6; 32]);
+    let phase_sec = PhaseSecret::from_bytes([0xCC; 32]);
     let initial_members = BTreeMap::from([
         (mgr_u.user_id(), GrantableRole::Manager),
         (peer_mgr_u.user_id(), GrantableRole::Manager),
     ]);
-    let dc0 = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: owner_u.user_id(),
-            },
-            initial_members,
+    let dc0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: owner_u.user_id(),
         },
+        initial_members,
+        derive_phase_secret_commit(dom, &phase_sec),
+        None,
         &owner_d,
     );
     let c0 = node.apply_domain_control(dc0.clone()).await.expect("dc0");
-    let phase_sec = PhaseSecret::from_bytes([0xCC; 32]);
     node.register_phase_secret(dom, c0, phase_sec.clone())
         .await
         .expect("sec c0");
@@ -2743,7 +2739,11 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
             user: mgr_u.user_id(),
         },
         Some(HistorySealV1::Inline(
-            BoundedCanonicalSet::singleton(r_owner.record_id()).expect("s"),
+            BoundedCanonicalSet::singleton(node_substrate::ObjectFrontierTipV1 {
+                object: r_owner.context.object,
+                tip: r_owner.record_id(),
+            })
+            .expect("s"),
         )),
         &PhaseSecret::from_bytes([0xE1; 32]),
         &[&owner_d, &peer_mgr_d],
@@ -2829,10 +2829,11 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
         .register_phase_secret(dom, c0, phase_sec.clone())
         .await
         .expect("rev sec c0");
-    node_rev
-        .register_phase_secret(dom, c1_mgr, phase_sec)
-        .await
-        .expect("rev sec c1_mgr");
+    // Preempted Manager phase `c1_mgr` has no valid effective phase secret commit -> MUST reject registration!
+    assert!(matches!(
+        node_rev.register_phase_secret(dom, c1_mgr, phase_sec).await,
+        Err(NodeError::Kernel(KernelError::Unauthorized))
+    ));
     assert!(matches!(
         node_rev
             .admit_record_with_fabric_ops(r_owner.clone(), AdmissionOrigin::Remote, Vec::new())

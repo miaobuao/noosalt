@@ -1734,7 +1734,7 @@ impl FabricNode {
             };
             let fabric = Arc::clone(&self);
             let task = spawn(async move {
-                let res = fabric.handle_inbound_connection(conn, preauth_permit).await;
+                let res = Box::pin(fabric.handle_inbound_connection(conn, preauth_permit)).await;
                 drop(fabric);
                 if let Ok(Some((weak, shutdown_rx, session))) = res {
                     Self::run_session_accept_loop(weak, shutdown_rx, session).await;
@@ -1821,7 +1821,7 @@ impl FabricNode {
                             .await
                     }
                     CeremonyKindV1::Invitation => {
-                        self.handle_inbound_invitation_stream(peer_endpoint, stream0)
+                        Box::pin(self.handle_inbound_invitation_stream(peer_endpoint, stream0))
                             .await
                     }
                     CeremonyKindV1::Recovery => {

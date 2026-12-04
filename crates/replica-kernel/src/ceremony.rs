@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::authority::{DomainControlRecordV1, GrantableRole, Role};
 use crate::error::KernelError;
-use crate::identity::{DeviceIdentity, UserControlRecordV1};
+use crate::identity::{DeviceEndpointBeaconV1, DeviceIdentity, UserControlRecordV1};
 
 const PURPOSE_PAIRING_OFFER: &[u8] = b"spacekernel/pairing-offer/v1";
 const PURPOSE_PAIRING_JOIN: &[u8] = b"spacekernel/pairing-join/v1";
@@ -747,6 +747,7 @@ pub enum PairingWireReq {
         candidate_device: DeviceId,
         candidate_hpke: HpkePublicKey,
         candidate_endpoint: EndpointId,
+        candidate_beacon: Box<DeviceEndpointBeaconV1>,
         candidate_sig: Ed25519Signature,
     },
     Poll {
@@ -860,9 +861,10 @@ impl WireValue for PairingWireReq {
                 candidate_device,
                 candidate_hpke,
                 candidate_endpoint,
+                candidate_beacon,
                 candidate_sig,
             } => {
-                encoder.array(8);
+                encoder.array(9);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 ceremony.encode(encoder);
@@ -870,6 +872,7 @@ impl WireValue for PairingWireReq {
                 candidate_device.encode(encoder);
                 candidate_hpke.encode(encoder);
                 candidate_endpoint.encode(encoder);
+                candidate_beacon.encode(encoder);
                 candidate_sig.encode(encoder);
             }
             Self::Poll {
@@ -892,15 +895,16 @@ impl WireValue for PairingWireReq {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(8)?;
+        let len = decoder.bounded_array_len_max(9)?;
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, len) {
-            (0, 8) => Ok(Self::Join {
+            (0, 9) => Ok(Self::Join {
                 ceremony: PairingCeremonyId::decode(decoder)?,
                 secret: CeremonySecret::decode(decoder)?,
                 candidate_device: DeviceId::decode(decoder)?,
                 candidate_hpke: HpkePublicKey::decode(decoder)?,
                 candidate_endpoint: EndpointId::decode(decoder)?,
+                candidate_beacon: Box::new(DeviceEndpointBeaconV1::decode(decoder)?),
                 candidate_sig: Ed25519Signature::decode(decoder)?,
             }),
             (1, 7) => Ok(Self::Poll {
@@ -1002,21 +1006,26 @@ fn pairing_bootstrap_aad(ceremony: PairingCeremonyId, candidate_device: DeviceId
     )
 }
 
-/// HPKE-seals pairing bootstrap bundles exclusively to the approved candidate device's `HpkePublicKey` (S4).
+/// HPKE-seals pairing bootstrap bundles exclusively to the approved candidate device's `HpkePublicKey`.
 pub fn seal_pairing_bootstrap(
     ceremony: PairingCeremonyId,
     candidate_device: DeviceId,
     candidate_hpke: &HpkePublicKey,
     user_controls: &[UserControlRecordV1],
+    endpoint_beacons: &[DeviceEndpointBeaconV1],
     domains: &[DomainBootstrapBundle],
     ephemeral_seed: [u8; 32],
 ) -> Result<HpkeBox, KernelError> {
     let mut enc = Encoder::default();
-    enc.array(3);
+    enc.array(4);
     SchemaVersion.encode(&mut enc);
     enc.array(user_controls.len() as u64);
     for uc in user_controls {
         uc.encode(&mut enc);
+    }
+    enc.array(endpoint_beacons.len() as u64);
+    for beacon in endpoint_beacons {
+        beacon.encode(&mut enc);
     }
     enc.array(domains.len() as u64);
     for bundle in domains {
@@ -1034,24 +1043,36 @@ pub fn seal_pairing_bootstrap(
     Ok(boxed)
 }
 
-/// Opens an HPKE-sealed pairing bootstrap payload on the exact approved candidate device (S4).
+/// Decoded pairing bootstrap bundle components for an approved candidate device.
+pub type PairingBootstrapPayload = (
+    Vec<UserControlRecordV1>,
+    Vec<DeviceEndpointBeaconV1>,
+    Vec<DomainBootstrapBundle>,
+);
+
+/// Opens an HPKE-sealed pairing bootstrap payload on the exact approved candidate device.
 pub fn open_pairing_bootstrap(
     ceremony: PairingCeremonyId,
     candidate: &DeviceIdentity,
     sealed_bootstrap: &HpkeBox,
-) -> Result<(Vec<UserControlRecordV1>, Vec<DomainBootstrapBundle>), KernelError> {
+) -> Result<PairingBootstrapPayload, KernelError> {
     let aad = pairing_bootstrap_aad(ceremony, candidate.device_id());
     let plain =
         candidate
             .hpke_key()
             .open(sealed_bootstrap, PURPOSE_PAIRING_BOOTSTRAP_INFO, &aad)?;
     let mut decoder = Decoder::new(&plain);
-    decoder.array(3)?;
+    decoder.array(4)?;
     SchemaVersion::decode(&mut decoder)?;
     let ulen = decoder.bounded_array_len_max(512)?;
     let mut user_controls = Vec::new();
     for _ in 0..ulen {
         user_controls.push(UserControlRecordV1::decode(&mut decoder)?);
+    }
+    let blen = decoder.bounded_array_len_max(512)?;
+    let mut endpoint_beacons = Vec::new();
+    for _ in 0..blen {
+        endpoint_beacons.push(DeviceEndpointBeaconV1::decode(&mut decoder)?);
     }
     let dlen = decoder.bounded_array_len_max(512)?;
     let mut domains = Vec::new();
@@ -1059,7 +1080,7 @@ pub fn open_pairing_bootstrap(
         domains.push(DomainBootstrapBundle::decode(&mut decoder)?);
     }
     decoder.finish()?;
-    Ok((user_controls, domains))
+    Ok((user_controls, endpoint_beacons, domains))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1116,6 +1137,7 @@ pub struct InvitationWireReq {
     pub claimer_user_controls: Vec<UserControlRecordV1>,
     pub claimer_device: DeviceRef,
     pub claimer_endpoint: EndpointId,
+    pub claimer_beacon: DeviceEndpointBeaconV1,
     pub claimer_sig: Ed25519Signature,
 }
 
@@ -1163,7 +1185,7 @@ impl InvitationWireReq {
 
 impl WireValue for InvitationWireReq {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(6);
+        encoder.array(7);
         SchemaVersion.encode(encoder);
         self.invitation.encode(encoder);
         encoder.array(self.claimer_user_controls.len() as u64);
@@ -1172,11 +1194,12 @@ impl WireValue for InvitationWireReq {
         }
         self.claimer_device.encode(encoder);
         self.claimer_endpoint.encode(encoder);
+        self.claimer_beacon.encode(encoder);
         self.claimer_sig.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(6)?;
+        decoder.array(7)?;
         SchemaVersion::decode(decoder)?;
         let invitation = DomainInvitationV1::decode(decoder)?;
         let ulen = decoder.bounded_array_len_max(512)?;
@@ -1186,12 +1209,14 @@ impl WireValue for InvitationWireReq {
         }
         let claimer_device = DeviceRef::decode(decoder)?;
         let claimer_endpoint = EndpointId::decode(decoder)?;
+        let claimer_beacon = DeviceEndpointBeaconV1::decode(decoder)?;
         let claimer_sig = Ed25519Signature::decode(decoder)?;
         Ok(Self {
             invitation,
             claimer_user_controls,
             claimer_device,
             claimer_endpoint,
+            claimer_beacon,
             claimer_sig,
         })
     }
@@ -1201,6 +1226,7 @@ impl WireValue for InvitationWireReq {
 pub enum InvitationWireResp {
     Admitted {
         member_user_controls: Vec<UserControlRecordV1>,
+        member_endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
         domain_controls: Vec<DomainControlRecordV1>,
         phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
         has_more: bool,
@@ -1215,16 +1241,21 @@ impl WireValue for InvitationWireResp {
         match self {
             Self::Admitted {
                 member_user_controls,
+                member_endpoint_beacons,
                 domain_controls,
                 phase_secrets,
                 has_more,
             } => {
-                encoder.array(6);
+                encoder.array(7);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 encoder.array(member_user_controls.len() as u64);
                 for uc in member_user_controls {
                     uc.encode(encoder);
+                }
+                encoder.array(member_endpoint_beacons.len() as u64);
+                for beacon in member_endpoint_beacons {
+                    beacon.encode(encoder);
                 }
                 encoder.array(domain_controls.len() as u64);
                 for dc in domain_controls {
@@ -1248,14 +1279,19 @@ impl WireValue for InvitationWireResp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(6)?;
+        let len = decoder.bounded_array_len_max(7)?;
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, len) {
-            (0, 6) => {
+            (0, 7) => {
                 let ulen = decoder.bounded_array_len_max(512)?;
                 let mut member_user_controls = Vec::new();
                 for _ in 0..ulen {
                     member_user_controls.push(UserControlRecordV1::decode(decoder)?);
+                }
+                let blen = decoder.bounded_array_len_max(512)?;
+                let mut member_endpoint_beacons = Vec::new();
+                for _ in 0..blen {
+                    member_endpoint_beacons.push(DeviceEndpointBeaconV1::decode(decoder)?);
                 }
                 let clen = decoder.bounded_array_len_max(2048)?;
                 let mut domain_controls = Vec::new();
@@ -1278,6 +1314,7 @@ impl WireValue for InvitationWireResp {
                 let has_more = decoder.boolean()?;
                 Ok(Self::Admitted {
                     member_user_controls,
+                    member_endpoint_beacons,
                     domain_controls,
                     phase_secrets,
                     has_more,
@@ -1302,6 +1339,7 @@ pub enum RecoveryWireReq {
         nonce: [u8; 32],
         root_signature: Ed25519Signature,
         new_controls: Vec<UserControlRecordV1>,
+        new_beacon: Box<DeviceEndpointBeaconV1>,
     },
 }
 
@@ -1358,8 +1396,9 @@ impl WireValue for RecoveryWireReq {
                 nonce,
                 root_signature,
                 new_controls,
+                new_beacon,
             } => {
-                encoder.array(6);
+                encoder.array(7);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 user.encode(encoder);
@@ -1369,19 +1408,20 @@ impl WireValue for RecoveryWireReq {
                 for uc in new_controls {
                     uc.encode(encoder);
                 }
+                new_beacon.encode(encoder);
             }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(6)?;
+        let len = decoder.bounded_array_len_max(7)?;
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, len) {
             (0, 4) => Ok(Self::Start {
                 user: UserId::decode(decoder)?,
                 assist_secret: CeremonySecret::decode(decoder)?,
             }),
-            (1, 6) => {
+            (1, 7) => {
                 let user = UserId::decode(decoder)?;
                 let nonce: [u8; 32] = decoder.fixed_bytes()?;
                 let root_signature = Ed25519Signature::decode(decoder)?;
@@ -1390,11 +1430,13 @@ impl WireValue for RecoveryWireReq {
                 for _ in 0..n {
                     new_controls.push(UserControlRecordV1::decode(decoder)?);
                 }
+                let new_beacon = Box::new(DeviceEndpointBeaconV1::decode(decoder)?);
                 Ok(Self::Prove {
                     user,
                     nonce,
                     root_signature,
                     new_controls,
+                    new_beacon,
                 })
             }
             _ => Err(DecodeError::InvalidValue),
@@ -1410,6 +1452,7 @@ pub enum RecoveryWireResp {
     },
     Recovered {
         user_controls: Vec<UserControlRecordV1>,
+        endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
         domains: Vec<DomainBootstrapBundle>,
     },
     Rejected {
@@ -1435,14 +1478,19 @@ impl WireValue for RecoveryWireResp {
             }
             Self::Recovered {
                 user_controls,
+                endpoint_beacons,
                 domains,
             } => {
-                encoder.array(4);
+                encoder.array(5);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 encoder.array(user_controls.len() as u64);
                 for uc in user_controls {
                     uc.encode(encoder);
+                }
+                encoder.array(endpoint_beacons.len() as u64);
+                for beacon in endpoint_beacons {
+                    beacon.encode(encoder);
                 }
                 encoder.array(domains.len() as u64);
                 for bundle in domains {
@@ -1459,7 +1507,7 @@ impl WireValue for RecoveryWireResp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(4)?;
+        let len = decoder.bounded_array_len_max(5)?;
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, len) {
             (0, 4) => {
@@ -1474,11 +1522,16 @@ impl WireValue for RecoveryWireResp {
                     existing_user_controls,
                 })
             }
-            (1, 4) => {
+            (1, 5) => {
                 let ulen = decoder.bounded_array_len_max(512)?;
                 let mut user_controls = Vec::new();
                 for _ in 0..ulen {
                     user_controls.push(UserControlRecordV1::decode(decoder)?);
+                }
+                let blen = decoder.bounded_array_len_max(512)?;
+                let mut endpoint_beacons = Vec::new();
+                for _ in 0..blen {
+                    endpoint_beacons.push(DeviceEndpointBeaconV1::decode(decoder)?);
                 }
                 let dlen = decoder.bounded_array_len_max(512)?;
                 let mut domains = Vec::new();
@@ -1487,6 +1540,7 @@ impl WireValue for RecoveryWireResp {
                 }
                 Ok(Self::Recovered {
                     user_controls,
+                    endpoint_beacons,
                     domains,
                 })
             }

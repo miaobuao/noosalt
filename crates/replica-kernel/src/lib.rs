@@ -26,9 +26,11 @@ pub mod recovery;
 
 pub use authority::{
     ControlApplyDelta, DomainControlOp, DomainControlRecordV1, DomainFeatureFlags, DomainGenesisV1,
-    DomainState, DomainTopology, GrantableRole, HistorySealV1, MAX_DOMAIN_APP_TAG_BYTES,
-    MAX_DOMAIN_CONTROL_PARENTS, MAX_HISTORY_SEAL_CHUNKS, MAX_INITIAL_MEMBERS,
-    MAX_INLINE_SEAL_RECORDS, Role, SealChunkCoord, SealChunkCount, can_manage_role_transition,
+    DomainState, DomainTopology, GrantableRole, HistorySealV1, KeyEpochTransition,
+    MAX_DOMAIN_APP_TAG_BYTES, MAX_DOMAIN_CONTROL_PARENTS, MAX_DOMAIN_LABEL_BYTES,
+    MAX_GRANT_PHASE_ACCESS_ENVELOPE_BYTES, MAX_HISTORY_SEAL_CHUNKS, MAX_INITIAL_MEMBERS,
+    MAX_INLINE_SEAL_RECORDS, ObjectFrontierEvaluation, ObjectFrontierTipV1, PhaseFrontierSeal,
+    Role, SealChunkCoord, SealChunkCount, SealedMembership, can_manage_role_transition,
     certified_replay_prefix_ids, derive_history_seal_root,
 };
 pub use blob::{
@@ -47,9 +49,9 @@ pub use causal::{
     ObjectHeadStateV1, RecordAcceptDelta, RecordAdmissionState, RecordBodyV1, RecordContextV1,
     RecordMetaV1, RecordPayloadV1, RecordPlaintextV1, RefScope, RetentionRef, SignedRecordV1,
     SubkeyClaimV1, WritePolicy, can_user_edit_object, check_base_write_policy,
-    evaluate_base_write_policy, plan_object_eviction, validate_external_payload_retention,
-    validate_genesis_retention_refs, validate_no_compression_flag, validate_phase_secret,
-    verify_and_plan_accept,
+    evaluate_base_write_policy, harvest_sealed_frontier_witnesses, plan_object_eviction,
+    validate_external_payload_retention, validate_genesis_retention_refs,
+    validate_no_compression_flag, validate_phase_secret, verify_and_plan_accept,
 };
 pub use ceremony::{
     CeremonySecret, DomainBootstrapBundle, DomainInvitationV1, GrantAudience, InvitationBundleV1,
@@ -60,10 +62,11 @@ pub use ceremony::{
 };
 pub use error::KernelError;
 pub use identity::{
-    DeviceIdentity, DeviceStatus, HandshakeAuth, HandshakeHello, MAX_HANDSHAKE_META_BYTES,
-    PeerHandshakeInitiator, PeerHandshakeResponder, USER_CONTROL_GENESIS_PREV_HASH, UserControlOp,
-    UserControlRecordV1, UserControlSigner, UserControlState, UserDeviceTable, UserIdentity,
-    VerifiedPeerLink,
+    DeviceEndpointBeaconV1, DeviceEndpointDirectory, DeviceIdentity, DeviceStatus, HandshakeAuth,
+    HandshakeHello, MAX_ENDPOINT_BEACON_ADDR_BYTES, MAX_ENDPOINT_BEACON_ADDRS,
+    MAX_HANDSHAKE_META_BYTES, PeerHandshakeInitiator, PeerHandshakeResponder,
+    USER_CONTROL_GENESIS_PREV_HASH, UserControlOp, UserControlRecordV1, UserControlSigner,
+    UserControlState, UserDeviceTable, UserIdentity, VerifiedPeerLink,
 };
 pub use key_distribution::{
     KEY_DIST_INLINE_MAX_RECIPIENTS, KEY_SHARD_MERKLE_FANOUT, KEY_SHARD_TARGET_RECIPIENTS,

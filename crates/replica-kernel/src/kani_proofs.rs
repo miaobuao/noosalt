@@ -700,6 +700,17 @@ fn read_blob_range_multi_chunk_conservation_and_domain_isolation() {
     };
 
     // Partition the full 2^64 x 2^64 `(offset, len)` domain into two exhaustive complementary branches:
+    // 0. Cross-domain read MUST fail closed before touching any chunk store.
+    let other_dom = AccessDomainId::from_bytes([8; 32]);
+    assert_eq!(
+        read_blob_range(other_dom, &blob, 0, 1, |_cid| {
+            unreachable!("cross-domain read must fail before chunk fetch")
+        }),
+        Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed
+        ))
+    );
+
     // 1. Out-of-bounds / overflowing `(offset, len)` MUST fail closed with `InvalidBlobRange` before
     //    touching any chunk store.
     let oob_offset: u64 = kani::any();
@@ -708,7 +719,7 @@ fn read_blob_range_multi_chunk_conservation_and_domain_isolation() {
         .checked_add(oob_len)
         .is_none_or(|e| e > blob.total_logical_length())
     {
-        let res = read_blob_range(&blob, oob_offset, oob_len, |_cid| {
+        let res = read_blob_range(dom, &blob, oob_offset, oob_len, |_cid| {
             unreachable!("OOB range must fail before chunk fetch")
         });
         assert_eq!(res, Err(KernelError::InvalidBlobRange));
@@ -719,7 +730,7 @@ fn read_blob_range_multi_chunk_conservation_and_domain_isolation() {
     let offset: u64 = kani::any();
     let len: u64 = kani::any();
     kani::assume(offset <= 4 && len <= 4 - offset);
-    let res = read_blob_range(&blob, offset, len, |_cid| Some(dummy_obj.clone()));
+    let res = read_blob_range(dom, &blob, offset, len, |_cid| Some(dummy_obj.clone()));
     if let Ok(out) = res {
         assert_eq!(out.len() as u64, len);
     }
@@ -1415,7 +1426,7 @@ fn read_blob_range_tree_oob_fail_closed() {
             .checked_add(len)
             .is_none_or(|e| e > blob.total_logical_length()),
     );
-    let res = read_blob_range(&blob, offset, len, |_cid| {
+    let res = read_blob_range(dom, &blob, offset, len, |_cid| {
         unreachable!("OOB tree read must fail before chunk fetch")
     });
     assert_eq!(res, Err(KernelError::InvalidBlobRange));
@@ -1536,7 +1547,7 @@ fn read_blob_range_tree_manifest_conservation_and_bounds() {
     let offset: u64 = kani::any();
     let len: u64 = kani::any();
     kani::assume(offset <= 4 && len <= 4 - offset);
-    let res = read_blob_range(&blob, offset, len, |_cid| Some(dummy_obj.clone()));
+    let res = read_blob_range(dom, &blob, offset, len, |_cid| Some(dummy_obj.clone()));
     let expected_full = [0x11u8, 0x11, 0x22, 0x22];
     if let Ok(out) = res {
         assert_eq!(out.len() as u64, len);
@@ -1694,17 +1705,41 @@ fn key_shard_inclusion_verify_and_external_payload_bounds() {
 #[kani::unwind(2)]
 fn key_distribution_external_payload_count_bounds() {
     use crate::key_distribution::{
-        KeyDistributionPayloadV1, MAX_KEY_SHARDS, MAX_RECIPIENTS_PER_KEY_SHARD,
+        KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardV1,
+        MAX_KEY_SHARDS, MAX_RECIPIENTS_PER_KEY_SHARD,
     };
-    use protocol_core::ContentHash;
+    use protocol_core::{ContentHash, DeviceId, DeviceRef, HpkeBox, UserId};
 
     let sc: u32 = kani::any();
     let rc: u32 = kani::any();
+    let u = UserId::from_bytes([0x33; 32]);
+    let Ok(hpke_box) = HpkeBox::from_parts([0xAA; 32], vec![0xBB; 16]) else {
+        return;
+    };
+    let Ok(owner_shard) = KeyShardV1::new(
+        0,
+        u,
+        u,
+        vec![KeyShardEntryV1 {
+            recipient: DeviceRef {
+                user: u,
+                device: DeviceId::from_bytes([0x44; 32]),
+            },
+            envelope: hpke_box,
+        }],
+    ) else {
+        return;
+    };
+    let Ok(owner_proof) = KeyShardInclusionProofV1::new(Vec::new()) else {
+        return;
+    };
     let res = KeyDistributionPayloadV1::new_external(
         ContentHash::from_bytes([0x11; 32]),
         ContentHash::from_bytes([0x22; 32]),
         sc,
         rc,
+        owner_shard,
+        owner_proof,
     );
     let max_recips = u64::from(sc).saturating_mul(MAX_RECIPIENTS_PER_KEY_SHARD as u64);
     let expected_valid = sc >= 1 && sc <= MAX_KEY_SHARDS && rc >= sc && u64::from(rc) <= max_recips;
