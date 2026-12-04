@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, DomainGenesisSpec, FabricDataPlane, InvitationBundleV1,
-    InvitationId, SpaceId, UserId,
+    AccessDomainId, BaseWritePolicy, DomainGenesisSpec, FabricDataPlane, FabricFacade,
+    InvitationBundleV1, InvitationId, SpaceId, UserId,
 };
 use space_fs::{FsError, FsPath};
 
@@ -17,6 +17,7 @@ use super::{
 use crate::fs::{SpaceFsBackend, commit_domain_root, create_staged_domain_root};
 use crate::runtime_services::driver::platform_driver;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
+use crate::runtime_services::manifest::KernelContract;
 use crate::runtime_services::model::*;
 use crate::runtime_services::sys_views::SysWatchTopic;
 
@@ -281,6 +282,64 @@ pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientE
         pm.notify_sys_topic(SysWatchTopic::Spaces);
         pm.notify_sys_topic(SysWatchTopic::Storage);
         Ok(())
+    })
+    .await
+}
+
+async fn touch_space_hot_inner(
+    fabric: &Arc<dyn FabricFacade>,
+    staged_spaces: &StagedSpaceRegistry,
+    space: SpaceId,
+) -> Result<(), ClientError> {
+    let local_user = fabric
+        .local_user()
+        .await
+        .map_err(|e| ClientError::from_fabric("touch space hot local_user", &e))?;
+    let domain = space.default_domain();
+    let Some(info) = fabric
+        .domain_info(domain)
+        .await
+        .map_err(|e| ClientError::from_fabric("touch space hot domain_info", &e))?
+    else {
+        return Err(ClientError::not_found("space not found"));
+    };
+    if info.local_role.is_none() || !is_space_visible(Some(local_user), staged_spaces, &info) {
+        return Err(ClientError::not_found("space not found"));
+    }
+    fabric
+        .touch_domain_hot(domain)
+        .await
+        .map_err(|e| ClientError::from_fabric("touch space hot", &e))
+}
+
+pub async fn touch_space_hot(node_id: u64, space_hex: String) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
+        let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
+        touch_space_hot_inner(&fabric, &staged_spaces, space).await
+    })
+    .await
+}
+
+pub async fn touch_space_hot_for_pid(
+    node_id: u64,
+    caller_pid: u64,
+    space_hex: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
+        let (fabric, pm) = get_node_fs(node_id)?;
+        let caller = pm
+            .process(caller_pid)
+            .map_err(|e| ClientError::from_fs("touch space hot caller", &e))?;
+        if !caller.has_kernel_contract(KernelContract::SpacesRead) {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "kernel.spaces.read@1 is required to warm a space",
+            ));
+        }
+        let (_, staged_spaces) = get_node_staged_spaces(node_id)?;
+        touch_space_hot_inner(&fabric, &staged_spaces, space).await
     })
     .await
 }

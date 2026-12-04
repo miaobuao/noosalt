@@ -26,6 +26,7 @@ use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 /// Best-effort startup sweep that forgets abandoned non-personal root Spaces
 /// created by the local founder before `SetDomainRoot` committed (e.g. crash or
@@ -306,6 +307,7 @@ pub async fn unlock_node(node_id: u64) -> Result<(), ClientError> {
                 reason = "best-effort explicit boot seeding immediately after node unlock"
             )]
             let _ = pm.ensure_boot_seeded().await;
+            pm.notify_sys_topic(SysWatchTopic::Node);
         }
         Ok(())
     })
@@ -706,12 +708,12 @@ fn spawn_node_event_pump(
                     if let Ok(local_user) = fabric.local_user().await
                         && fs_trigger_domains
                             .contains(&SpaceId::personal(local_user).default_domain())
+                        && matches!(
+                            sync_dedicated_blind_nodes_from_personal_space(&fabric).await,
+                            Ok(true)
+                        )
                     {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort background dedicated blind nodes sync on personal domain updates; VersionTooNew/Corrupt errors leave local state untouched"
-                        )]
-                        let _ = sync_dedicated_blind_nodes_from_personal_space(&fabric).await;
+                        pm.notify_sys_topic(SysWatchTopic::Node);
                     }
                     for domain in fs_trigger_domains {
                         if let Ok(Some(info)) = fabric.domain_info(domain).await
@@ -749,11 +751,12 @@ fn spawn_node_event_pump(
                             Some(streaming.as_ref()),
                         )
                         .await;
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort background dedicated blind nodes sync after lagged fabric events"
-                        )]
-                        let _ = sync_dedicated_blind_nodes_from_personal_space(&fabric).await;
+                        if matches!(
+                            sync_dedicated_blind_nodes_from_personal_space(&fabric).await,
+                            Ok(true)
+                        ) {
+                            pm.notify_sys_topic(SysWatchTopic::Node);
+                        }
                         pm.notify_space_watches_lagged();
                         fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
                     }
@@ -783,11 +786,12 @@ fn spawn_node_event_pump(
                         Some(streaming.as_ref()),
                     )
                     .await;
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort background dedicated blind nodes sync after lagged fabric events"
-                    )]
-                    let _ = sync_dedicated_blind_nodes_from_personal_space(&fabric).await;
+                    if matches!(
+                        sync_dedicated_blind_nodes_from_personal_space(&fabric).await,
+                        Ok(true)
+                    ) {
+                        pm.notify_sys_topic(SysWatchTopic::Node);
+                    }
                     pm.notify_space_watches_lagged();
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     publish_batch(WatchBatch {

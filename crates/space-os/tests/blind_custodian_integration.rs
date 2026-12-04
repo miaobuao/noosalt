@@ -17,9 +17,9 @@ use peer_fabric::{
     AppendRecordRequest, BlindAccessTokenPair, BlindClientRoutingPolicy,
     BlindCustodianAccessPolicy, BlindDropCustodianMode, BlobChunkId, BlobRef, BoundedCanonicalSet,
     ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen, ContentHash,
-    DedicatedBlindNodeConfig, DropQuotaPolicy, FabricDataPlane, FabricFacade, FabricFuture,
-    FabricNode, InlinePayload, ObjectId, PeerCaps, ProtocolFlags, RecordPayloadV1, RetentionRef,
-    SpaceId, StorageClass, SubkeyClaimV1, WireValue,
+    DedicatedBlindNodeConfig, DropQuotaPolicy, FabricCeremonies, FabricDataPlane, FabricFacade,
+    FabricFuture, FabricNode, InlinePayload, ObjectId, PeerCaps, ProtocolFlags, RecordPayloadV1,
+    RetentionRef, SpaceId, StorageClass, SubkeyClaimV1, WireValue,
 };
 use serde_json::json;
 use space_fs::{FsBackend, FsError, FsPath, FsSegment, FsWritePolicy};
@@ -134,6 +134,80 @@ const TEST_FSPROBE_MANIFEST: &[u8] = br#"{
   }
 }"#;
 
+const TEST_NODEADMIN_MANIFEST: &[u8] = br#"{
+  "name": "org.test.nodeadmin",
+  "version": "1.0.0",
+  "spaceApp": {
+    "schemaVersion": 1,
+    "displayName": { "en": "Node Admin" },
+    "icon": "assets/icon.webp",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "capabilities": [
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.host.node@1",
+                "kernel.spaces.read@1",
+                "kernel.portal.security.account@1",
+                "kernel.pkg.read@1",
+                "kernel.pkg.manage@1"
+              ]
+            },
+            "reason": { "en": "Inspect node state and open account security portals" }
+          }
+        ]
+      }
+    ]
+  }
+}"#;
+
+const TEST_SPACESEC_MANIFEST: &[u8] = br#"{
+  "name": "org.test.spacesec",
+  "version": "1.0.0",
+  "spaceApp": {
+    "schemaVersion": 1,
+    "displayName": { "en": "Space Security" },
+    "icon": "assets/icon.webp",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "capabilities": [
+          {
+            "id": "srv:connect",
+            "arguments": { "contracts": ["kernel.portal.security.space@1"] },
+            "reason": { "en": "Open space security actions only" }
+          }
+        ]
+      }
+    ]
+  }
+}"#;
+
+const TEST_MINIMAL_MANIFEST: &[u8] = br#"{
+  "name": "org.test.minimal",
+  "version": "1.0.0",
+  "spaceApp": {
+    "schemaVersion": 1,
+    "displayName": { "en": "Minimal App" },
+    "icon": "assets/icon.webp",
+    "units": [
+      {
+        "id": "main",
+        "kind": "surface",
+        "entry": "index.html",
+        "capabilities": []
+      }
+    ]
+  }
+}"#;
+
 const TEST_SYS_ASSETS: &[(&str, &[u8])] = &[
     ("/apps/sys.workbench/package.json", TEST_WORKBENCH_MANIFEST),
     ("/apps/sys.workbench/assets/icon.webp", TEST_ICON_WEBP),
@@ -141,6 +215,24 @@ const TEST_SYS_ASSETS: &[(&str, &[u8])] = &[
     ("/apps/org.test.fsprobe/package.json", TEST_FSPROBE_MANIFEST),
     ("/apps/org.test.fsprobe/assets/icon.webp", TEST_ICON_WEBP),
     ("/apps/org.test.fsprobe/index.html", b"<html>probe</html>"),
+    (
+        "/apps/org.test.nodeadmin/package.json",
+        TEST_NODEADMIN_MANIFEST,
+    ),
+    ("/apps/org.test.nodeadmin/assets/icon.webp", TEST_ICON_WEBP),
+    ("/apps/org.test.nodeadmin/index.html", b"<html>admin</html>"),
+    (
+        "/apps/org.test.spacesec/package.json",
+        TEST_SPACESEC_MANIFEST,
+    ),
+    ("/apps/org.test.spacesec/assets/icon.webp", TEST_ICON_WEBP),
+    (
+        "/apps/org.test.spacesec/index.html",
+        b"<html>spacesec</html>",
+    ),
+    ("/apps/org.test.minimal/package.json", TEST_MINIMAL_MANIFEST),
+    ("/apps/org.test.minimal/assets/icon.webp", TEST_ICON_WEBP),
+    ("/apps/org.test.minimal/index.html", b"<html>minimal</html>"),
 ];
 
 static TEST_DRIVER_STATE: OnceLock<Mutex<TestDriverState>> = OnceLock::new();
@@ -2824,4 +2916,1036 @@ async fn partial_update_client_preferences_preserves_new_blind_fields() {
         .await
         .expect("close workspace");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// =============================================================================
+// 10. Zero-Secret Blind Hosting Snapshot & Live Watch Notifications on `/sys/node`
+// =============================================================================
+
+async fn wait_for_counter_advance(counter: &AtomicUsize, prev: usize, label: &str) -> usize {
+    for _ in 0..100 {
+        let now = counter.load(Ordering::SeqCst);
+        if now > prev {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for /sys/node watch notification: {label}");
+}
+
+#[tokio::test]
+async fn sys_node_exposes_zero_secret_blind_hosting_snapshot_and_notifies_on_mutations() {
+    ensure_test_driver();
+
+    let root = unique_temp_root("sys-node-blind-snapshot");
+    let root_str = root.to_string_lossy().into_owned();
+    let ws = accounts::open_accounts_workspace(root_str.clone(), None, None, true)
+        .await
+        .expect("open workspace");
+    let node_id = match ws.accounts[0].node_state {
+        AccountNodeState::Open { node_id } => node_id,
+        ref other => panic!("expected Open node, got {other:?}"),
+    };
+    let created = host::create_node_identity(node_id)
+        .await
+        .expect("create identity");
+    let user_id = node_substrate::UserId::from_hex(&created.user_hex).expect("user id");
+    let personal = SpaceId::personal(user_id);
+    let staged = host::begin_create_space(node_id, Some(hex::encode(personal.as_bytes())))
+        .await
+        .expect("begin personal space");
+    let _ = host::commit_create_space(node_id, staged.staging_id)
+        .await
+        .expect("commit personal space");
+
+    let wb = host::proc_spawn_workbench(node_id, TargetKindInfo::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let admin_pid = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        None,
+        "org.test.nodeadmin".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn nodeadmin")
+    .launched
+    .expect("nodeadmin launched")
+    .pid;
+    let min_pid = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        None,
+        "org.test.minimal".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn minimal")
+    .launched
+    .expect("minimal launched")
+    .pid;
+
+    // Unprivileged process without `kernel.host.node@1` MUST NOT read `/sys/node`.
+    assert_eq!(
+        host::fs_read(node_id, min_pid, "/sys/node".to_owned())
+            .await
+            .expect_err("minimal app must not read /sys/node")
+            .code,
+        ClientErrorCode::NotFound
+    );
+
+    // Register a watch on `/sys/node` to verify immediate invalidation & notification on updates.
+    let watch = host::fs_watch(node_id, admin_pid, "/sys/node".to_owned(), false)
+        .await
+        .expect("watch /sys/node");
+    let node_watch_id = watch.watch_id;
+    let watch_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&watch_hits);
+    host::subscribe_events(node_id, 0, move |batch| {
+        for ev in &batch.fs_watch_events {
+            if ev.pid == admin_pid && ev.watch_id == node_watch_id {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        true
+    })
+    .expect("subscribe watch events");
+
+    let read_sys_node = || async {
+        let bytes = host::fs_read(node_id, admin_pid, "/sys/node".to_owned())
+            .await
+            .expect("read /sys/node");
+        let raw = String::from_utf8(bytes).expect("utf-8 /sys/node");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse /sys/node");
+        (raw, parsed)
+    };
+
+    // 1. Initial unlocked snapshot includes zero-secret blind hosting fields with schemaVersion 1.
+    let (_raw0, doc0) = read_sys_node().await;
+    assert_eq!(doc0["schemaVersion"], json!(1));
+    assert_eq!(doc0["blindCustodian"]["mode"], json!("off"));
+    assert_eq!(doc0["blindCustodian"]["whitelistOnly"], json!(false));
+    assert_eq!(doc0["blindCustodian"]["publicDhtActive"], json!(false));
+    assert_eq!(doc0["blindCustodian"]["activeAccessTokenCount"], json!(0));
+    assert!(
+        doc0["blindCustodian"]["selfConnectionUri"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("blind://v1/"))
+    );
+    assert_eq!(doc0["dedicatedBlindNodes"], json!([]));
+    assert_eq!(doc0["blindAccessTokens"], json!([]));
+
+    // 2. Updating network preferences reconciles live blind custodian policy and notifies `/sys/node`.
+    let mut prev_hits = watch_hits.load(Ordering::SeqCst);
+    dispatch_host_command(
+        "update_client_preferences",
+        json!({
+            "rootDir": root_str,
+            "preferences": {
+                "network": {
+                    "assistOfflineSync": true,
+                    "offlineSyncCacheMb": 1024,
+                    "blindFileCacheMb": 2048,
+                    "blindCustodianWhitelistOnly": true
+                }
+            }
+        }),
+        None,
+    )
+    .await
+    .expect("enable whitelist-only blind custodian");
+    prev_hits = wait_for_counter_advance(&watch_hits, prev_hits, "preferences update").await;
+
+    let (_raw1, doc1) = read_sys_node().await;
+    assert_eq!(doc1["blindCustodian"]["mode"], json!("active"));
+    assert_eq!(doc1["blindCustodian"]["whitelistOnly"], json!(true));
+    assert_eq!(doc1["blindCustodian"]["publicDhtActive"], json!(false));
+    assert_eq!(
+        doc1["blindCustodian"]["messagePoolCapBytes"],
+        json!(1024_u64 * 1024 * 1024)
+    );
+    assert_eq!(
+        doc1["blindCustodian"]["filePoolCapBytes"],
+        json!(2048_u64 * 1024 * 1024)
+    );
+
+    // 3. Issuing a blind access token updates `/sys/node` with ZERO secrets leaked.
+    let issued = host::blind_create_access_token(node_id, "Friend NAS".to_owned(), Some(512))
+        .await
+        .expect("create blind access token");
+    let issued_parsed = DedicatedBlindNodeConfig::from_connection_uri(&issued.connection_uri)
+        .expect("parse issued connection URI");
+    let issued_secret_hex = hex::encode(
+        *issued_parsed
+            .token
+            .expect("issued URI contains token pair")
+            .token_secret,
+    );
+    prev_hits = wait_for_counter_advance(&watch_hits, prev_hits, "create access token").await;
+
+    let (raw2, doc2) = read_sys_node().await;
+    assert_eq!(doc2["blindCustodian"]["activeAccessTokenCount"], json!(1));
+    assert_eq!(doc2["blindAccessTokens"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        doc2["blindAccessTokens"][0]["tokenIdHex"],
+        json!(issued.token_id_hex)
+    );
+    assert_eq!(doc2["blindAccessTokens"][0]["label"], json!("Friend NAS"));
+    assert_eq!(doc2["blindAccessTokens"][0]["quotaMb"], json!(512));
+    assert_eq!(doc2["blindAccessTokens"][0]["revoked"], json!(false));
+    assert!(
+        !raw2.contains("tokenSecret")
+            && !raw2.contains(&issued_secret_hex)
+            && !raw2.contains(&issued.connection_uri),
+        "/sys/node MUST NEVER expose access token secrets or issued connectionUri"
+    );
+
+    // 4. Updating access token quota updates `/sys/node` and triggers notification.
+    assert!(
+        host::blind_update_access_token_quota(node_id, issued.token_id_hex.clone(), Some(1024))
+            .await
+            .expect("update token quota")
+    );
+    prev_hits = wait_for_counter_advance(&watch_hits, prev_hits, "update token quota").await;
+    let (_raw3, doc3) = read_sys_node().await;
+    assert_eq!(doc3["blindAccessTokens"][0]["quotaMb"], json!(1024));
+
+    // 5. Revoking access token updates `/sys/node` and drops `activeAccessTokenCount` to 0.
+    assert!(
+        host::blind_revoke_access_token(node_id, issued.token_id_hex.clone())
+            .await
+            .expect("revoke token")
+    );
+    prev_hits = wait_for_counter_advance(&watch_hits, prev_hits, "revoke token").await;
+    let (_raw4, doc4) = read_sys_node().await;
+    assert_eq!(doc4["blindAccessTokens"][0]["revoked"], json!(true));
+    assert_eq!(doc4["blindCustodian"]["activeAccessTokenCount"], json!(0));
+
+    // 6. Adding a dedicated blind node with a secret token updates `/sys/node` with ZERO secrets.
+    let ded_secret = [0xAB_u8; 32];
+    let ded_secret_hex = hex::encode(ded_secret);
+    let ded_ep = EndpointId::from_bytes([0xD5; 32]);
+    let ded_ep_hex = hex::encode(ded_ep.as_bytes());
+    let ded_token_id = [0x42_u8; 16];
+    let ded_cfg = DedicatedBlindNodeConfig {
+        endpoint: ded_ep,
+        addrs: vec!["203.0.114.88:4433".to_owned()],
+        token: Some(BlindAccessTokenPair {
+            token_id: ded_token_id,
+            token_secret: Zeroizing::new(ded_secret),
+        }),
+        label: Some("Home Vault".to_owned()),
+    };
+    let ded_uri = ded_cfg.to_connection_uri();
+    host::blind_add_dedicated_node(node_id, ded_uri.clone())
+        .await
+        .expect("add dedicated blind node");
+    prev_hits = wait_for_counter_advance(&watch_hits, prev_hits, "add dedicated node").await;
+
+    let (raw5, doc5) = read_sys_node().await;
+    assert_eq!(
+        doc5["dedicatedBlindNodes"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        doc5["dedicatedBlindNodes"][0]["endpointHex"],
+        json!(ded_ep_hex)
+    );
+    assert_eq!(doc5["dedicatedBlindNodes"][0]["label"], json!("Home Vault"));
+    assert_eq!(doc5["dedicatedBlindNodes"][0]["hasToken"], json!(true));
+    assert_eq!(
+        doc5["dedicatedBlindNodes"][0]["tokenIdHex"],
+        json!(hex::encode(ded_token_id))
+    );
+    assert!(
+        !raw5.contains("tokenSecret")
+            && !raw5.contains(&ded_secret_hex)
+            && !raw5.contains(&ded_uri)
+            && !raw5.contains(&issued_secret_hex)
+            && !raw5.contains(&issued.connection_uri),
+        "/sys/node MUST NEVER expose dedicated node tokenSecret or connectionUri"
+    );
+
+    // 7. Removing the dedicated blind node updates `/sys/node` back to empty.
+    host::blind_remove_dedicated_node(node_id, ded_ep_hex)
+        .await
+        .expect("remove dedicated blind node");
+    let _ = wait_for_counter_advance(&watch_hits, prev_hits, "remove dedicated node").await;
+    let (_raw6, doc6) = read_sys_node().await;
+    assert_eq!(doc6["dedicatedBlindNodes"], json!([]));
+
+    accounts::close_accounts_workspace(root_str)
+        .await
+        .expect("close workspace");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 8. Cross-device Personal Space sync (`sync_dedicated_blind_nodes_from_personal_space`)
+    //    must also invalidate and notify `/sys/node` on peer devices.
+    let hub = Arc::new(InMemoryNetHub::new());
+    let env = Arc::new(DeterministicEnv::new(1_000, 1_750_000_000_000));
+    let sync_user = UserIdentity::from_seed([0x91; 32]);
+    let dev_a = DeviceIdentity::from_seed(sync_user.user_id(), [0x92; 32]);
+    let dev_b = DeviceIdentity::from_seed(sync_user.user_id(), [0x93; 32]);
+    let uc1 = UserControlRecordV1::sign_genesis(
+        &sync_user,
+        UserControlOp::AuthorizeDevice {
+            device: dev_a.device_id(),
+            hpke_pubkey: dev_a.hpke_public_key(),
+        },
+    );
+    let uc2 = UserControlRecordV1::sign_next(
+        &sync_user,
+        &uc1,
+        UserControlOp::AuthorizeDevice {
+            device: dev_b.device_id(),
+            hpke_pubkey: dev_b.hpke_public_key(),
+        },
+    );
+    let ep_a = EndpointId::from_bytes([0x94; 32]);
+    let ep_b = EndpointId::from_bytes([0x95; 32]);
+    let dir_a = "mem://sys-node-sync-dev-a";
+    let dir_b = "mem://sys-node-sync-dev-b";
+    register_provision(
+        dir_a,
+        NodeProvision {
+            hub: Arc::clone(&hub),
+            endpoint: ep_a,
+            store: InMemoryRawStore::new(),
+            key_seed: [0x96; 32],
+            env: Arc::clone(&env),
+            pre_boot_identity: Some((
+                UserIdentity::from_seed([0x91; 32]),
+                dev_a,
+                vec![uc1.clone(), uc2.clone()],
+            )),
+            live_fabric: None,
+        },
+    );
+    register_provision(
+        dir_b,
+        NodeProvision {
+            hub: Arc::clone(&hub),
+            endpoint: ep_b,
+            store: InMemoryRawStore::new(),
+            key_seed: [0x97; 32],
+            env: Arc::clone(&env),
+            pre_boot_identity: Some((UserIdentity::from_seed([0x91; 32]), dev_b, vec![uc1, uc2])),
+            live_fabric: None,
+        },
+    );
+
+    let node_a = host::open_node(dir_a.to_owned(), None, None, true)
+        .await
+        .expect("open sync node A");
+    let node_b = host::open_node(dir_b.to_owned(), None, None, true)
+        .await
+        .expect("open sync node B");
+    let _fabric_a = take_live_fabric(dir_a);
+    let fabric_b = take_live_fabric(dir_b);
+
+    let sync_personal = SpaceId::personal(sync_user.user_id());
+    let staged_sync = host::begin_create_space(node_a, Some(hex::encode(sync_personal.as_bytes())))
+        .await
+        .expect("begin sync personal space");
+    let _ = host::commit_create_space(node_a, staged_sync.staging_id)
+        .await
+        .expect("commit sync personal space");
+
+    fabric_b
+        .sync_with_peer(ep_a, sync_personal.default_domain())
+        .await
+        .expect("initial personal sync A -> B");
+
+    let wb_b = host::proc_spawn_workbench(node_b, TargetKindInfo::SessionGraphical)
+        .await
+        .expect("spawn workbench B");
+    let admin_b = host::proc_spawn_instance(
+        node_b,
+        wb_b.pid,
+        None,
+        "org.test.nodeadmin".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn nodeadmin B")
+    .launched
+    .expect("nodeadmin B launched")
+    .pid;
+    let watch_b = host::fs_watch(node_b, admin_b, "/sys/node".to_owned(), false)
+        .await
+        .expect("watch /sys/node on B");
+    let watch_b_id = watch_b.watch_id;
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let hits_b_clone = Arc::clone(&hits_b);
+    host::subscribe_events(node_b, 0, move |batch| {
+        for ev in &batch.fs_watch_events {
+            if ev.pid == admin_b && ev.watch_id == watch_b_id {
+                hits_b_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        true
+    })
+    .expect("subscribe B watch events");
+
+    // Prime `/sys/node` cache on Device B before syncing a new dedicated node from Device A.
+    let pre_sync_bytes = host::fs_read(node_b, admin_b, "/sys/node".to_owned())
+        .await
+        .expect("read /sys/node B before sync");
+    let pre_sync_doc: serde_json::Value =
+        serde_json::from_slice(&pre_sync_bytes).expect("parse B pre-sync /sys/node");
+    assert_eq!(pre_sync_doc["dedicatedBlindNodes"], json!([]));
+
+    let prev_b_hits = hits_b.load(Ordering::SeqCst);
+    let synced_secret = [0xCD_u8; 32];
+    let synced_secret_hex = hex::encode(synced_secret);
+    let synced_ep = EndpointId::from_bytes([0xD9; 32]);
+    let synced_cfg = DedicatedBlindNodeConfig {
+        endpoint: synced_ep,
+        addrs: vec!["203.0.114.99:4433".to_owned()],
+        token: Some(BlindAccessTokenPair {
+            token_id: [0x73; 16],
+            token_secret: Zeroizing::new(synced_secret),
+        }),
+        label: Some("Synced Vault".to_owned()),
+    };
+    let synced_uri = synced_cfg.to_connection_uri();
+    host::blind_add_dedicated_node(node_a, synced_uri.clone())
+        .await
+        .expect("add dedicated node on A");
+    fabric_b
+        .sync_with_peer(ep_a, sync_personal.default_domain())
+        .await
+        .expect("sync dedicated node A -> B");
+
+    let _ = wait_for_counter_advance(&hits_b, prev_b_hits, "cross-device sync on B").await;
+    let post_sync_raw = String::from_utf8(
+        host::fs_read(node_b, admin_b, "/sys/node".to_owned())
+            .await
+            .expect("read /sys/node B after sync"),
+    )
+    .expect("utf-8 /sys/node B");
+    let post_sync_doc: serde_json::Value =
+        serde_json::from_str(&post_sync_raw).expect("parse B post-sync /sys/node");
+    assert_eq!(
+        post_sync_doc["dedicatedBlindNodes"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        post_sync_doc["dedicatedBlindNodes"][0]["endpointHex"],
+        json!(hex::encode(synced_ep.as_bytes()))
+    );
+    assert!(
+        !post_sync_raw.contains("tokenSecret")
+            && !post_sync_raw.contains(&synced_secret_hex)
+            && !post_sync_raw.contains(&synced_uri),
+        "synced /sys/node on Device B MUST NOT leak token secrets"
+    );
+
+    // 9. Locking a node degrades ALL `/sys/node` blind fields cleanly without leaking prior
+    //    unlocked state, and `FabricNode::lock()` clears in-memory dedicated blind nodes.
+    fabric_b.lock().await.expect("lock node B");
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let locked_bytes = host::fs_read(node_b, admin_b, "/sys/node".to_owned())
+        .await
+        .expect("read /sys/node while locked");
+    let locked_doc: serde_json::Value =
+        serde_json::from_slice(&locked_bytes).expect("parse locked /sys/node");
+    assert_eq!(locked_doc["blindCustodian"], json!(null));
+    assert_eq!(locked_doc["blindAccessTokens"], json!([]));
+    assert_eq!(locked_doc["dedicatedBlindNodes"], json!([]));
+    assert!(
+        fabric_b
+            .blind_client_routing_policy()
+            .dedicated_nodes
+            .is_empty(),
+        "FabricNode::lock() must clear in-memory dedicated blind nodes"
+    );
+
+    host::close_node(node_a).await.expect("close node A");
+    host::close_node(node_b).await.expect("close node B");
+
+    // 10. Full lock -> `host::unlock_node` roundtrip on a sealed-identity node clears
+    //     `dedicatedBlindNodes` while locked and restores them on unlock.
+    let dir_lu = "mem://sys-node-lock-unlock-roundtrip";
+    let node_lu = host::open_node(dir_lu.to_owned(), None, None, true)
+        .await
+        .expect("open lock/unlock node");
+    let fabric_lu = take_live_fabric(dir_lu);
+    let created_lu = host::create_node_identity(node_lu)
+        .await
+        .expect("create identity for lock/unlock");
+    let user_lu = node_substrate::UserId::from_hex(&created_lu.user_hex).expect("user lu");
+    let personal_lu = SpaceId::personal(user_lu);
+    let staged_lu = host::begin_create_space(node_lu, Some(hex::encode(personal_lu.as_bytes())))
+        .await
+        .expect("begin personal lu");
+    let _ = host::commit_create_space(node_lu, staged_lu.staging_id)
+        .await
+        .expect("commit personal lu");
+    host::blind_add_dedicated_node(node_lu, synced_uri.clone())
+        .await
+        .expect("add dedicated node before lock");
+    let wb_lu = host::proc_spawn_workbench(node_lu, TargetKindInfo::SessionGraphical)
+        .await
+        .expect("spawn wb lu");
+    let admin_lu = host::proc_spawn_instance(
+        node_lu,
+        wb_lu.pid,
+        None,
+        "org.test.nodeadmin".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn admin lu")
+    .launched
+    .expect("admin lu launched")
+    .pid;
+    let lu_watch = host::fs_watch(node_lu, admin_lu, "/sys/node".to_owned(), false)
+        .await
+        .expect("watch /sys/node lu");
+    let lu_watch_id = lu_watch.watch_id;
+    let lu_hits = Arc::new(AtomicUsize::new(0));
+    let lu_hits_clone = Arc::clone(&lu_hits);
+    host::subscribe_events(node_lu, 0, move |batch| {
+        for ev in &batch.fs_watch_events {
+            if ev.pid == admin_lu && ev.watch_id == lu_watch_id {
+                lu_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        true
+    })
+    .expect("subscribe lu events");
+
+    fabric_lu.lock().await.expect("lock sealed node");
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let locked_lu_doc: serde_json::Value = serde_json::from_slice(
+        &host::fs_read(node_lu, admin_lu, "/sys/node".to_owned())
+            .await
+            .expect("read locked /sys/node lu"),
+    )
+    .expect("parse locked lu");
+    assert_eq!(locked_lu_doc["dedicatedBlindNodes"], json!([]));
+    assert!(
+        fabric_lu
+            .blind_client_routing_policy()
+            .dedicated_nodes
+            .is_empty()
+    );
+
+    let hits_before_unlock = lu_hits.load(Ordering::SeqCst);
+    host::unlock_node(node_lu)
+        .await
+        .expect("unlock sealed node");
+    let _ = wait_for_counter_advance(&lu_hits, hits_before_unlock, "unlock_node").await;
+    let unlocked_lu_doc: serde_json::Value = serde_json::from_slice(
+        &host::fs_read(node_lu, admin_lu, "/sys/node".to_owned())
+            .await
+            .expect("read unlocked /sys/node lu"),
+    )
+    .expect("parse unlocked lu");
+    assert_eq!(
+        unlocked_lu_doc["dedicatedBlindNodes"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        unlocked_lu_doc["dedicatedBlindNodes"][0]["endpointHex"],
+        json!(hex::encode(synced_ep.as_bytes()))
+    );
+
+    host::close_node(node_lu).await.expect("close node lu");
+}
+
+// =============================================================================
+// 11. Trusted Security Portal Authorization for Blind Hosting Actions
+// =============================================================================
+
+#[tokio::test]
+async fn portal_security_account_authorizes_blind_hosting_actions_and_blocks_unauthorized() {
+    ensure_test_driver();
+
+    let dir = "mem://portal-security-blind-actions";
+    let node_id = host::open_node(dir.to_owned(), None, None, true)
+        .await
+        .expect("open node");
+    let created = host::create_node_identity(node_id)
+        .await
+        .expect("create identity");
+    let user_id = node_substrate::UserId::from_hex(&created.user_hex).expect("user id");
+    let personal = SpaceId::personal(user_id);
+    let staged = host::begin_create_space(node_id, Some(hex::encode(personal.as_bytes())))
+        .await
+        .expect("begin personal space");
+    let _ = host::commit_create_space(node_id, staged.staging_id)
+        .await
+        .expect("commit personal space");
+
+    let wb = host::proc_spawn_workbench(node_id, TargetKindInfo::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let admin_pid = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        None,
+        "org.test.nodeadmin".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn nodeadmin")
+    .launched
+    .expect("nodeadmin launched")
+    .pid;
+    let spacesec_pid = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        None,
+        "org.test.spacesec".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn spacesec")
+    .launched
+    .expect("spacesec launched")
+    .pid;
+    let min_pid = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        None,
+        "org.test.minimal".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn minimal")
+    .launched
+    .expect("minimal launched")
+    .pid;
+
+    // Authorized `kernel.portal.security.account@1` caller succeeds for both blind actions.
+    let acct_conn = host::srv_connect(
+        node_id,
+        admin_pid,
+        "kernel.portal.security.account@1".to_owned(),
+        None,
+    )
+    .await
+    .expect("connect kernel.portal.security.account@1");
+    for action in ["blind_dedicated_nodes", "blind_access_tokens"] {
+        let resp = host::srv_call(
+            node_id,
+            admin_pid,
+            acct_conn.connection_id.clone(),
+            "check".to_owned(),
+            json!({ "action": action }).to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("account security portal check must authorize blind hosting action");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&resp.result_json).expect("parse portal response");
+        assert_eq!(parsed["authorized"], json!(true));
+    }
+
+    // Wrong contract (`kernel.portal.security.space@1`) MUST reject account blind hosting actions.
+    assert_eq!(
+        host::srv_connect(
+            node_id,
+            spacesec_pid,
+            "kernel.portal.security.account@1".to_owned(),
+            None,
+        )
+        .await
+        .expect_err("spacesec must not connect to account security portal")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+    let space_conn = host::srv_connect(
+        node_id,
+        spacesec_pid,
+        "kernel.portal.security.space@1".to_owned(),
+        None,
+    )
+    .await
+    .expect("spacesec connects to space security portal");
+    for action in ["blind_dedicated_nodes", "blind_access_tokens"] {
+        assert_eq!(
+            host::srv_call(
+                node_id,
+                spacesec_pid,
+                space_conn.connection_id.clone(),
+                "check".to_owned(),
+                json!({ "action": action }).to_string(),
+                None,
+                None,
+            )
+            .await
+            .expect_err("space security portal must reject blind hosting actions")
+            .code,
+            ClientErrorCode::InvalidInput
+        );
+    }
+
+    // Unprivileged process MUST be denied connecting to either security portal contract.
+    assert_eq!(
+        host::srv_connect(
+            node_id,
+            min_pid,
+            "kernel.portal.security.account@1".to_owned(),
+            None,
+        )
+        .await
+        .expect_err("minimal app must be denied account security portal")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        host::srv_connect(
+            node_id,
+            min_pid,
+            "kernel.portal.security.space@1".to_owned(),
+            None,
+        )
+        .await
+        .expect_err("minimal app must be denied space security portal")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+
+    host::close_node(node_id).await.expect("close node");
+}
+
+// =============================================================================
+// 12. Space Hot-Set Promotion (`touch_space_hot` & `proc_spawn_instance`)
+// =============================================================================
+
+#[tokio::test]
+async fn touch_space_hot_and_proc_spawn_instance_promote_cold_spaces() {
+    ensure_test_driver();
+
+    let dir = "mem://space-hot-set-promotion";
+    let node_id = host::open_node(dir.to_owned(), None, None, true)
+        .await
+        .expect("open node");
+    let fabric = take_live_fabric(dir);
+
+    let created = host::create_node_identity(node_id)
+        .await
+        .expect("create identity");
+    let user_id = node_substrate::UserId::from_hex(&created.user_hex).expect("user id");
+    let personal = SpaceId::personal(user_id);
+    let staged_personal = host::begin_create_space(node_id, Some(hex::encode(personal.as_bytes())))
+        .await
+        .expect("begin personal space");
+    let _ = host::commit_create_space(node_id, staged_personal.staging_id)
+        .await
+        .expect("commit personal space");
+
+    // Create 35 user Spaces (> default 32-domain hot limit) so the earliest Spaces become cold.
+    let mut created_spaces: Vec<(SpaceId, String)> = Vec::new();
+    for idx in 0..35usize {
+        let stg = host::begin_create_space(node_id, None)
+            .await
+            .expect("begin space");
+        let committed = host::commit_create_space(node_id, stg.staging_id)
+            .await
+            .expect("commit space");
+        let sp = SpaceId::from_hex(&committed.space_hex).expect("parse space hex");
+        if idx == 0 {
+            // Seed a valid Space-hosted app inside `space_0` BEFORE later Spaces push it cold.
+            let target = HostSpaceFsTarget::Space {
+                space_hex: committed.space_hex.clone(),
+            };
+            for dir_path in [
+                "/data",
+                "/data/apps",
+                "/data/apps/org.test.spaceapp",
+                "/data/apps/org.test.spaceapp/assets",
+            ] {
+                host::host_space_fs_mkdir(node_id, target.clone(), dir_path.to_owned(), None)
+                    .await
+                    .expect("mkdir space app dir");
+            }
+            let manifest = json!({
+                "name": "org.test.spaceapp",
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": "Cold Space App" },
+                    "icon": "assets/icon.webp",
+                    "entry": "index.html",
+                    "capabilities": []
+                }
+            })
+            .to_string();
+            host::host_space_fs_write(
+                node_id,
+                target.clone(),
+                "/data/apps/org.test.spaceapp/package.json".to_owned(),
+                manifest.into_bytes(),
+                None,
+            )
+            .await
+            .expect("write space app manifest");
+            host::host_space_fs_write(
+                node_id,
+                target.clone(),
+                "/data/apps/org.test.spaceapp/assets/icon.webp".to_owned(),
+                TEST_ICON_WEBP.to_vec(),
+                None,
+            )
+            .await
+            .expect("write space app icon");
+            host::host_space_fs_write(
+                node_id,
+                target,
+                "/data/apps/org.test.spaceapp/index.html".to_owned(),
+                b"<html>cold-space-app</html>".to_vec(),
+                None,
+            )
+            .await
+            .expect("write space app index");
+        }
+        created_spaces.push((sp, committed.space_hex));
+    }
+
+    let (space_0, ref space_0_hex) = created_spaces[0];
+    let (space_1, ref space_1_hex) = created_spaces[1];
+    let (space_2, ref space_2_hex) = created_spaces[2];
+
+    let wb = host::proc_spawn_workbench(node_id, TargetKindInfo::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let admin_pid = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        None,
+        "org.test.nodeadmin".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn nodeadmin")
+    .launched
+    .expect("nodeadmin launched")
+    .pid;
+    let min_pid = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        None,
+        "org.test.minimal".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn minimal")
+    .launched
+    .expect("minimal launched")
+    .pid;
+
+    // Install `org.test.spaceapp` from `space_0` (read-only inspection of `space_0` does NOT warm it).
+    let pkg_conn = host::srv_connect(node_id, admin_pid, "kernel.pkg.manage@1".to_owned(), None)
+        .await
+        .expect("connect kernel.pkg.manage@1");
+    let prep = host::srv_call(
+        node_id,
+        admin_pid,
+        pkg_conn.connection_id.clone(),
+        "installFromSource".to_owned(),
+        json!({
+            "sourcePath": "/data/apps/org.test.spaceapp",
+            "sourceSpaceHex": space_0_hex,
+        })
+        .to_string(),
+        None,
+        None,
+    )
+    .await
+    .expect("prepare installFromSource");
+    let pending = prep.pending_approval.expect("pending approval");
+    let details: serde_json::Value =
+        serde_json::from_str(&pending.details_json).expect("parse approval details");
+    let source_hash_hex = details["summary"]["sourceHashHex"]
+        .as_str()
+        .expect("sourceHashHex")
+        .to_owned();
+    let _ = host::srv_call(
+        node_id,
+        admin_pid,
+        pkg_conn.connection_id,
+        "installFromSource".to_owned(),
+        json!({
+            "sourcePath": "/data/apps/org.test.spaceapp",
+            "sourceSpaceHex": space_0_hex,
+            "expectedSourceHashHex": source_hash_hex,
+            "approvedCapabilities": [],
+            "spaceBindings": [],
+        })
+        .to_string(),
+        None,
+        Some(pending.approval_id),
+    )
+    .await
+    .expect("commit installFromSource");
+
+    // Verify all three earliest Spaces (`space_0`, `space_1`, `space_2`) are currently COLD.
+    let hot_initial = fabric.hot_domains_snapshot().expect("initial hot snapshot");
+    let cold_initial = fabric
+        .cold_domains_snapshot()
+        .expect("initial cold snapshot");
+    assert!(hot_initial.contains(&personal.default_domain()));
+    for sp in [space_0, space_1, space_2] {
+        assert!(
+            !hot_initial.contains(&sp.default_domain())
+                && cold_initial.contains(&sp.default_domain()),
+            "expected earliest Space to be evicted to cold set"
+        );
+    }
+
+    // 1. Caller lacking `kernel.spaces.read@1` MUST be rejected with PermissionDenied and NOT warm the Space.
+    let denied = dispatch_host_command(
+        "touch_space_hot",
+        json!({
+            "nodeId": node_id,
+            "spaceHex": space_1_hex,
+            "callerPid": min_pid,
+        }),
+        None,
+    )
+    .await
+    .expect_err("caller without kernel.spaces.read@1 must be rejected");
+    assert_eq!(denied.code, ClientErrorCode::PermissionDenied);
+    assert!(
+        !fabric
+            .hot_domains_snapshot()
+            .expect("hot snapshot after denied")
+            .contains(&space_1.default_domain())
+    );
+
+    // 2. Nonexistent and uncommitted staged Spaces MUST fail closed with NotFound.
+    let missing = dispatch_host_command(
+        "touch_space_hot",
+        json!({
+            "nodeId": node_id,
+            "spaceHex": "ee".repeat(32),
+            "callerPid": admin_pid,
+        }),
+        None,
+    )
+    .await
+    .expect_err("nonexistent space must return NotFound");
+    assert_eq!(missing.code, ClientErrorCode::NotFound);
+
+    let missing_pid = dispatch_host_command(
+        "touch_space_hot",
+        json!({
+            "nodeId": node_id,
+            "spaceHex": space_1_hex,
+        }),
+        None,
+    )
+    .await
+    .expect_err("touch_space_hot without mandatory callerPid must fail closed");
+    assert_eq!(missing_pid.code, ClientErrorCode::InvalidInput);
+
+    let uncommitted = host::begin_create_space(node_id, None)
+        .await
+        .expect("stage uncommitted space");
+    let staged_err = dispatch_host_command(
+        "host_touch_space_hot",
+        json!({
+            "nodeId": node_id,
+            "spaceHex": uncommitted.space_hex,
+        }),
+        None,
+    )
+    .await
+    .expect_err("staged space must return NotFound");
+    assert_eq!(staged_err.code, ClientErrorCode::NotFound);
+    host::abort_create_space(node_id, uncommitted.staging_id)
+        .await
+        .expect("abort uncommitted space");
+
+    // 3. Caller holding `kernel.spaces.read@1` promotes `space_1` from cold -> hot via `touch_space_hot`.
+    dispatch_host_command(
+        "touch_space_hot",
+        json!({
+            "nodeId": node_id,
+            "spaceHex": space_1_hex,
+            "callerPid": admin_pid,
+        }),
+        None,
+    )
+    .await
+    .expect("authorized caller promotes space_1");
+    let hot_after_pid = fabric.hot_domains_snapshot().expect("hot after pid touch");
+    assert!(hot_after_pid.contains(&space_1.default_domain()));
+    assert!(!hot_after_pid.contains(&space_2.default_domain()));
+
+    // 4. Trusted host admin `host_touch_space_hot` promotes `space_2` from cold -> hot.
+    dispatch_host_command(
+        "host_touch_space_hot",
+        json!({
+            "nodeId": node_id,
+            "spaceHex": space_2_hex,
+        }),
+        None,
+    )
+    .await
+    .expect("trusted host promotes space_2");
+    let hot_after_host = fabric.hot_domains_snapshot().expect("hot after host touch");
+    assert!(hot_after_host.contains(&space_2.default_domain()));
+    assert!(!hot_after_host.contains(&space_0.default_domain()));
+
+    // 5. Launching an app from cold `space_0` via `proc_spawn_instance` automatically promotes `space_0` to hot!
+    let spawned_app = host::proc_spawn_instance(
+        node_id,
+        wb.pid,
+        Some(space_0_hex.clone()),
+        "org.test.spaceapp".to_owned(),
+        LaunchOriginKind::Launcher,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn app from cold space_0");
+    assert!(spawned_app.launched.is_some());
+    let hot_after_spawn = fabric.hot_domains_snapshot().expect("hot after spawn");
+    let cold_after_spawn = fabric.cold_domains_snapshot().expect("cold after spawn");
+    assert!(
+        hot_after_spawn.contains(&space_0.default_domain())
+            && !cold_after_spawn.contains(&space_0.default_domain()),
+        "proc_spawn_instance with source_space_hex must warm the target Space into the hot set"
+    );
+
+    host::close_node(node_id).await.expect("close node");
 }

@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use peer_fabric::{
     BlindAccessTokenPair, BlindClientRoutingPolicy, BlindCustodianAccessPolicy,
     BlindDropCustodianMode, DedicatedBlindNodeConfig, DropQuotaPolicy, EndpointId, FabricDataPlane,
-    FabricFacade, MAX_BLIND_TOKEN_LABEL_BYTES, MAX_DEDICATED_NODE_ADDR_BYTES,
+    FabricFacade, FabricNodeStatus, MAX_BLIND_TOKEN_LABEL_BYTES, MAX_DEDICATED_NODE_ADDR_BYTES,
     MAX_DEDICATED_NODE_ADDRS, is_non_public_ip,
 };
 use serde::{Deserialize, Serialize};
 use space_fs::{FsBackend, FsError, FsPath, FsWritePolicy};
 use tokio::sync::Mutex;
 
-use super::{get_node, parse_id_hex, run_on_runtime};
+use super::{get_node, get_node_fs, parse_id_hex, run_on_runtime};
 use crate::fs::{
     KERNEL_RESERVED_ROOT_DIR, QuarantineReason, SpaceFsBackend, VersionedJson,
     ensure_managers_only_dir,
@@ -34,6 +34,7 @@ use crate::runtime_services::model::{
 };
 use crate::runtime_services::package::ready_personal_space;
 use crate::runtime_services::process::is_loopback_or_private_literal;
+use crate::runtime_services::sys_views::SysWatchTopic;
 
 pub const DEDICATED_BLIND_NODES_SPACE_DIR: &str = "/.spacekernel";
 pub const DEDICATED_BLIND_NODES_SPACE_PATH: &str = "/.spacekernel/dedicated_blind_nodes.json";
@@ -350,12 +351,10 @@ fn live_routing_matches_doc(
         })
 }
 
-fn summarize_dedicated_nodes(
+pub(in crate::runtime_services) fn summarize_dedicated_node_entries(
     nodes: &[DedicatedBlindNodeConfig],
-    dedicated_only: bool,
-    auto_blind_file_max_mb: u32,
-) -> DedicatedBlindNodesView {
-    let summaries = nodes
+) -> Vec<DedicatedBlindNodeSummary> {
+    nodes
         .iter()
         .map(|node| DedicatedBlindNodeSummary {
             endpoint_hex: hex::encode(node.endpoint.as_bytes()),
@@ -364,12 +363,71 @@ fn summarize_dedicated_nodes(
             has_token: node.token.is_some(),
             token_id_hex: node.token.as_ref().map(|t| hex::encode(t.token_id)),
         })
-        .collect();
+        .collect()
+}
+
+fn summarize_dedicated_nodes(
+    nodes: &[DedicatedBlindNodeConfig],
+    dedicated_only: bool,
+    auto_blind_file_max_mb: u32,
+) -> DedicatedBlindNodesView {
     DedicatedBlindNodesView {
-        nodes: summaries,
+        nodes: summarize_dedicated_node_entries(nodes),
         dedicated_only,
         auto_blind_file_max_mb,
     }
+}
+
+pub(in crate::runtime_services) async fn build_blind_custodian_status_from_fabric(
+    fabric: &dyn FabricFacade,
+    status: &FabricNodeStatus,
+) -> Result<BlindCustodianStatusInfo, ClientError> {
+    let policy = fabric
+        .blind_custodian_policy()
+        .await
+        .map_err(|e| ClientError::from_fabric("blind custodian policy", &e))?;
+    let stats = fabric
+        .blind_custodian_stats()
+        .await
+        .map_err(|e| ClientError::from_fabric("blind custodian stats", &e))?;
+    let whitelist_only = stats.access_policy == BlindCustodianAccessPolicy::WhitelistOnly;
+    let public_dht_active = status.is_unlocked()
+        && stats.mode == BlindDropCustodianMode::Active
+        && stats.access_policy == BlindCustodianAccessPolicy::Public;
+    let self_connection_uri = build_self_blind_connection_uri(status.endpoint, &status.addrs);
+    Ok(BlindCustodianStatusInfo {
+        mode: map_custodian_mode(stats.mode),
+        whitelist_only,
+        public_dht_active,
+        message_pool_used_bytes: stats.message_pool_bytes,
+        message_pool_cap_bytes: message_quota_cap_bytes(policy.message_quota),
+        message_pool_item_count: stats.message_pool_count,
+        file_pool_used_bytes: stats.file_chunk_pool_bytes,
+        file_pool_cap_bytes: policy.file_chunk_quota.max_total_bytes,
+        file_pool_chunk_count: stats.file_chunk_pool_count,
+        active_access_token_count: stats.active_access_token_count,
+        self_connection_uri,
+    })
+}
+
+pub(in crate::runtime_services) async fn list_blind_access_token_summaries(
+    fabric: &dyn FabricFacade,
+) -> Result<Vec<BlindAccessTokenSummary>, ClientError> {
+    let tokens = fabric
+        .list_blind_access_tokens()
+        .await
+        .map_err(|e| ClientError::from_fabric("list blind access tokens", &e))?;
+    Ok(tokens
+        .into_iter()
+        .map(|t| BlindAccessTokenSummary {
+            token_id_hex: hex::encode(t.token_id),
+            label: t.label,
+            quota_mb: t.quota_bytes.map(|b| b / BYTES_PER_MIB),
+            used_bytes: t.used_bytes,
+            revoked: t.revoked,
+            created_at_ms: t.created_at_ms,
+        })
+        .collect())
 }
 
 const fn map_custodian_mode(mode: BlindDropCustodianMode) -> BlindCustodianModeKind {
@@ -739,32 +797,7 @@ pub async fn blind_custodian_status(node_id: u64) -> Result<BlindCustodianStatus
             .status()
             .await
             .map_err(|e| ClientError::from_fabric("blind custodian node status", &e))?;
-        let policy = fabric
-            .blind_custodian_policy()
-            .await
-            .map_err(|e| ClientError::from_fabric("blind custodian policy", &e))?;
-        let stats = fabric
-            .blind_custodian_stats()
-            .await
-            .map_err(|e| ClientError::from_fabric("blind custodian stats", &e))?;
-        let whitelist_only = stats.access_policy == BlindCustodianAccessPolicy::WhitelistOnly;
-        let public_dht_active = status.is_unlocked()
-            && stats.mode == BlindDropCustodianMode::Active
-            && stats.access_policy == BlindCustodianAccessPolicy::Public;
-        let self_connection_uri = build_self_blind_connection_uri(status.endpoint, &status.addrs);
-        Ok(BlindCustodianStatusInfo {
-            mode: map_custodian_mode(stats.mode),
-            whitelist_only,
-            public_dht_active,
-            message_pool_used_bytes: stats.message_pool_bytes,
-            message_pool_cap_bytes: message_quota_cap_bytes(policy.message_quota),
-            message_pool_item_count: stats.message_pool_count,
-            file_pool_used_bytes: stats.file_chunk_pool_bytes,
-            file_pool_cap_bytes: policy.file_chunk_quota.max_total_bytes,
-            file_pool_chunk_count: stats.file_chunk_pool_count,
-            active_access_token_count: stats.active_access_token_count,
-            self_connection_uri,
-        })
+        build_blind_custodian_status_from_fabric(fabric.as_ref(), &status).await
     })
     .await
 }
@@ -782,6 +815,9 @@ pub async fn blind_create_access_token(
             .create_blind_access_token(valid_label, quota_bytes)
             .await
             .map_err(|e| ClientError::from_fabric("create blind access token", &e))?;
+        if let Ok((_, pm)) = get_node_fs(node_id) {
+            pm.notify_sys_topic(SysWatchTopic::Node);
+        }
         Ok(IssuedBlindAccessTokenInfo {
             token_id_hex: hex::encode(issued.info.token_id),
             label: issued.info.label,
@@ -798,21 +834,7 @@ pub async fn blind_list_access_tokens(
 ) -> Result<Vec<BlindAccessTokenSummary>, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        let tokens = fabric
-            .list_blind_access_tokens()
-            .await
-            .map_err(|e| ClientError::from_fabric("list blind access tokens", &e))?;
-        Ok(tokens
-            .into_iter()
-            .map(|t| BlindAccessTokenSummary {
-                token_id_hex: hex::encode(t.token_id),
-                label: t.label,
-                quota_mb: t.quota_bytes.map(|b| b / BYTES_PER_MIB),
-                used_bytes: t.used_bytes,
-                revoked: t.revoked,
-                created_at_ms: t.created_at_ms,
-            })
-            .collect())
+        list_blind_access_token_summaries(fabric.as_ref()).await
     })
     .await
 }
@@ -824,10 +846,14 @@ pub async fn blind_revoke_access_token(
     let token_id = parse_token_id_hex(&token_id_hex)?;
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        fabric
+        let revoked = fabric
             .revoke_blind_access_token(token_id)
             .await
-            .map_err(|e| ClientError::from_fabric("revoke blind access token", &e))
+            .map_err(|e| ClientError::from_fabric("revoke blind access token", &e))?;
+        if revoked && let Ok((_, pm)) = get_node_fs(node_id) {
+            pm.notify_sys_topic(SysWatchTopic::Node);
+        }
+        Ok(revoked)
     })
     .await
 }
@@ -841,10 +867,14 @@ pub async fn blind_update_access_token_quota(
     let quota_bytes = validate_blind_quota_mb(quota_mb)?;
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        fabric
+        let updated = fabric
             .update_blind_access_token_quota(token_id, quota_bytes)
             .await
-            .map_err(|e| ClientError::from_fabric("update blind access token quota", &e))
+            .map_err(|e| ClientError::from_fabric("update blind access token quota", &e))?;
+        if updated && let Ok((_, pm)) = get_node_fs(node_id) {
+            pm.notify_sys_topic(SysWatchTopic::Node);
+        }
+        Ok(updated)
     })
     .await
 }
@@ -894,6 +924,9 @@ pub async fn blind_list_dedicated_nodes(
                     .map_err(|e| {
                         ClientError::from_fabric("apply blind client routing policy", &e)
                     })?;
+                if let Ok((_, pm)) = get_node_fs(node_id) {
+                    pm.notify_sys_topic(SysWatchTopic::Node);
+                }
             }
         }
         Ok(summarize_dedicated_nodes(
@@ -937,6 +970,9 @@ pub async fn blind_add_dedicated_node(
             })
             .await
             .map_err(|e| ClientError::from_fabric("apply blind client routing policy", &e))?;
+        if let Ok((_, pm)) = get_node_fs(node_id) {
+            pm.notify_sys_topic(SysWatchTopic::Node);
+        }
 
         Ok(summarize_dedicated_nodes(
             doc.nodes(),
@@ -979,6 +1015,9 @@ pub async fn blind_remove_dedicated_node(
                 })
                 .await
                 .map_err(|e| ClientError::from_fabric("apply blind client routing policy", &e))?;
+            if let Ok((_, pm)) = get_node_fs(node_id) {
+                pm.notify_sys_topic(SysWatchTopic::Node);
+            }
         }
 
         Ok(summarize_dedicated_nodes(

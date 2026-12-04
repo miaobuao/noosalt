@@ -4053,4 +4053,41 @@ fn is_access_token_active(record: &BlindAccessTokenRecord) -> bool {
       'cold_patrol_malicious_custodian_unsubscribed_watermarks_replay_and_item_cap',
     ],
   },
+  {
+    id: 'space-os-spacekernel-resource-guard-bypass',
+    layer: 'space-os',
+    invariant:
+      'SpaceResourceBackend::ensure_not_kernel_reserved MUST fail closed with PermissionDenied on objects under /.spacekernel',
+    file: 'crates/space-os/src/fs/backends.rs',
+    before: `    pub(crate) async fn ensure_not_kernel_reserved(&self) -> Result<(), FsError> {
+        if self
+            .helper_backend()
+            .is_kernel_reserved_object(self.object)
+            .await?
+        {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(())
+    }`,
+    after: `    pub(crate) async fn ensure_not_kernel_reserved(&self) -> Result<(), FsError> {
+        if false
+            && self
+                .helper_backend()
+                .is_kernel_reserved_object(self.object)
+                .await?
+        {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(())
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'blind_custodian_integration',
+      'kernel_reserved_spacekernel_isolated_from_userland_portals_manifests_and_watches',
+    ],
+  },
 ];

@@ -17,9 +17,13 @@ use web_time::Instant;
 
 use crate::fs::map_fabric_err;
 use crate::runtime_services::accounts::{AccountBinding, read_account_summary};
-use crate::runtime_services::host::{StagedSpaceRegistry, build_space_info, is_space_visible};
+use crate::runtime_services::host::{
+    StagedSpaceRegistry, build_blind_custodian_status_from_fabric, build_space_info,
+    is_space_visible, list_blind_access_token_summaries, summarize_dedicated_node_entries,
+};
 use crate::runtime_services::manifest::{GrantedCapability, KernelContract};
 use crate::runtime_services::model::{
+    BlindAccessTokenSummary, BlindCustodianStatusInfo, DedicatedBlindNodeSummary,
     DomainSyncPhaseKind, DomainSyncProgressInfo, KeySecurityTierKind, MemberRole, StorageOverview,
 };
 use crate::runtime_services::package::{PackageRegistryStore, PackageSummary};
@@ -583,6 +587,9 @@ pub struct SysNodeDoc {
     pub has_sealed_root: bool,
     pub recovery_backup_exported_at_ms: Option<u64>,
     pub can_assist_offline_sync: bool,
+    pub blind_custodian: Option<BlindCustodianStatusInfo>,
+    pub dedicated_blind_nodes: Vec<DedicatedBlindNodeSummary>,
+    pub blind_access_tokens: Vec<BlindAccessTokenSummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -938,6 +945,29 @@ impl SysNamespaceBackend {
             .as_ref()
             .map(|b| b.root_dir.clone())
             .unwrap_or_else(|| rt.data_dir.clone());
+        let blind_access_tokens = if status.is_unlocked() {
+            list_blind_access_token_summaries(rt.fabric.as_ref())
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let blind_custodian = if status.is_unlocked() {
+            build_blind_custodian_status_from_fabric(rt.fabric.as_ref(), &status)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let dedicated_blind_nodes = if status.is_unlocked() {
+            rt.fabric
+                .blind_client_routing_policy()
+                .await
+                .map(|policy| summarize_dedicated_node_entries(&policy.dedicated_nodes))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let doc = SysNodeDoc {
             schema_version: 1,
             account_label,
@@ -959,6 +989,9 @@ impl SysNamespaceBackend {
             has_sealed_root: status.has_sealed_root,
             recovery_backup_exported_at_ms: status.recovery_backup_exported_at_ms,
             can_assist_offline_sync: can_assist_offline_sync(),
+            blind_custodian,
+            dedicated_blind_nodes,
+            blind_access_tokens,
         };
         serde_json::to_vec(&doc).map_err(|e| FsError::Backend(format!("encode /sys/node: {e}")))
     }

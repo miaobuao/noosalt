@@ -631,7 +631,7 @@ pub async fn proc_spawn_instance(
     seat_epoch: Option<u64>,
 ) -> Result<LaunchedInstanceResultInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_fs(node_id)?;
+        let (fabric, pm) = get_node_fs(node_id)?;
         let origin = unmap_launch_origin(launch_origin);
         let (launched, ev) = pm
             .spawn_instance(
@@ -645,6 +645,26 @@ pub async fn proc_spawn_instance(
             )
             .await
             .map_err(|e| ClientError::from_fs("spawn instance", &e))?;
+        let target_space_hex = source_space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                launched
+                    .as_ref()
+                    .and_then(|l| l.source_space_hex.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(raw) = target_space_hex
+            && let Ok(space) = SpaceId::from_hex(raw)
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort hot-set promotion of source Space after instance spawn"
+            )]
+            let _ = fabric.touch_domain_hot(space.default_domain()).await;
+        }
         let event_json =
             serde_json::to_string(&ev).map_err(|e| ClientError::internal(e.to_string()))?;
         Ok(LaunchedInstanceResultInfo {

@@ -66,6 +66,10 @@ pub use blind::{
     blind_revoke_access_token, blind_update_access_token_quota, validate_blind_quota_mb,
     validate_blind_token_label, validate_dedicated_blind_uri,
 };
+pub(in crate::runtime_services) use blind::{
+    build_blind_custodian_status_from_fabric, list_blind_access_token_summaries,
+    summarize_dedicated_node_entries,
+};
 pub use fs_ops::{
     fs_abort_write, fs_append_log, fs_begin_write, fs_close, fs_commit_write, fs_create_log,
     fs_file_history, fs_handle_meta, fs_merge_write, fs_mkdir, fs_mutate_log, fs_open, fs_read,
@@ -90,6 +94,7 @@ pub use space_fs::{FsHandleMeta, parse_http_byte_range};
 pub use spaces::{
     abort_create_space, begin_create_space, cancel_pending_invitation, claim_invitation,
     commit_create_space, list_pending_invitations, list_spaces, read_sys_asset, remove_space,
+    touch_space_hot, touch_space_hot_for_pid,
 };
 pub(in crate::runtime_services) use spaces::{build_space_info, is_space_visible};
 
