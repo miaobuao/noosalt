@@ -1,7 +1,7 @@
 //! End-to-end security & transport tests for single-ALPN connection pooling (`spacekernel/1`),
 //! handshake identity-oracle suppression, symmetric bidirectional `Direct` streams, 3-tier
 //! real-time revocation teardown, multiplexed `DropSubscribe`, multi-topic gossip sub-topics,
-//! bootstrap peer capping, and `BlobWant`/`BlobHave` cross-domain chunk oracle isolation.
+//! bootstrap peer capping, and unified `PeerQuery`/`PeerOffer` sparse discovery & oracle guards.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
@@ -28,8 +28,8 @@ use peer_fabric::{
     DirectStreamSpec, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropTtlMs,
     EphemeralChannel, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies,
     FabricDataPlane, FabricError, FabricEvent, FabricNode, GossipFrameV1,
-    MAX_DIRECT_STREAM_FRAME_BYTES, PeerCaps, PeerLinkServerHandshake, ProtocolFlags,
-    SPACEKERNEL_ALPN, StorageClass, derive_domain_blind_mailbox,
+    MAX_DIRECT_STREAM_FRAME_BYTES, PeerCaps, PeerLinkServerHandshake, PeerQueryTargetV1,
+    ProtocolFlags, SPACEKERNEL_ALPN, StorageClass, derive_domain_blind_mailbox,
 };
 
 type JoinedBootstrapLog = Arc<Mutex<Vec<(TopicId, Vec<EndpointId>)>>>;
@@ -1404,15 +1404,17 @@ async fn multiplexed_drop_subscribe_single_stream_per_custodian_and_live_revocat
 }
 
 /// Verifies:
-/// 1. `TopicScope::Object(oid)` sub-topic isolation: unsubscribed peers receive 0 frames for
-///    object-scoped `EditDelta`, while subscribed peers receive them.
+/// 1. `TopicScope::Object(oid)` sub-topic isolation & zero blind Space-wide dialing: unsubscribed
+///    peers are NEVER dialed as bootstrap peers and receive 0 frames for object-scoped `EditDelta`,
+///    while `PeerQuery`/`PeerOffer` weaves active subscribers directly into the sub-topic mesh.
 /// 2. Benign phase rotation retains the previous topic in the 2s retiring drain window while
 ///    revocation (`leave_domain_topic`) drops it immediately (0ms).
-/// 3. Domain-member-filtered gossip bootstrap cap (`<= 8` peers).
-/// 4. `BlobWant` / `BlobHave`: cross-domain chunk oracle guard NEVER advertises a chunk owned
-///    by another domain, while honest `BlobWant` discovers a third peer holding a missing chunk.
+/// 3. Domain-member-filtered `DomainRoot` gossip bootstrap cap (`<= 8` peers).
+/// 4. Unified `PeerQuery` / `PeerOffer`: cross-domain oracle guards NEVER advertise a blob chunk,
+///    object sub-topic, or direct stream listener owned by another domain, while honest queries
+///    discover third-party blob chunk providers and direct stream listeners on demand.
 #[tokio::test]
-async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have_oracle_guard() {
+async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_peer_query_offer_oracle_guard() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(9004, 1_750_000_000_000));
 
@@ -1514,16 +1516,75 @@ async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have
         .await
         .expect("carol sync");
 
-    // 2. Object sub-topic isolation: ONLY Alice & Bob subscribe to `Object(obj_a)`; Carol does NOT.
+    // 2. Object sub-topic isolation + zero blind Space-wide bootstrap + PeerQuery/PeerOffer weaving:
+    //    ONLY Alice & Bob subscribe to `Object(obj_a)`; Carol and the 20 unrelated peers do NOT.
+    let init_phase = alice
+        .local
+        .domain_state(dom_a)
+        .expect("ds")
+        .expect("some")
+        .head();
+    let init_secret = alice
+        .local
+        .domain_phase_secret(dom_a, init_phase)
+        .expect("ps")
+        .expect("some");
+    let (obj_a_topic, _) =
+        derive_scoped_topic_keys(dom_a, TopicScope::Object(obj_a), &init_secret).expect("obj key");
+    alice.net.take_joined_bootstraps();
+    bob.net.take_joined_bootstraps();
     alice
         .fab
         .subscribe_ephemeral(dom_a, TopicScope::Object(obj_a))
         .await
         .expect("alice sub");
+    let alice_init_sub_joins = alice.net.take_joined_bootstraps();
+    assert!(
+        alice_init_sub_joins
+            .iter()
+            .filter(|(t, _)| *t == obj_a_topic)
+            .all(|(_, peers)| peers.is_empty()),
+        "cold Object(oid) subscribe MUST NOT blindly dial unrelated Space members: {alice_init_sub_joins:?}"
+    );
     bob.fab
         .subscribe_ephemeral(dom_a, TopicScope::Object(obj_a))
         .await
         .expect("bob sub");
+    // Allow asynchronous `PeerQuery(ObjectSubtopic)` -> jittered `PeerOffer` -> `join_peers` to complete.
+    let mut alice_wove_bob = false;
+    let mut bob_wove_alice = false;
+    let weave_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < weave_deadline && !(alice_wove_bob && bob_wove_alice) {
+        for (t, peers) in alice.net.take_joined_bootstraps() {
+            if t == obj_a_topic {
+                assert!(
+                    !peers.contains(&carol.ep),
+                    "Object(obj_a) sub-topic MUST NEVER dial unsubscribed member Carol"
+                );
+                if peers.contains(&bob.ep) {
+                    alice_wove_bob = true;
+                }
+            }
+        }
+        for (t, peers) in bob.net.take_joined_bootstraps() {
+            if t == obj_a_topic {
+                assert!(
+                    !peers.contains(&carol.ep),
+                    "Object(obj_a) sub-topic MUST NEVER dial unsubscribed member Carol"
+                );
+                if peers.contains(&alice.ep) {
+                    bob_wove_alice = true;
+                }
+            }
+        }
+        if !(alice_wove_bob && bob_wove_alice) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert!(
+        alice_wove_bob && bob_wove_alice,
+        "PeerQuery/PeerOffer MUST weave Alice ({alice_wove_bob}) and Bob ({bob_wove_alice}) directly into Object(obj_a)"
+    );
 
     let mut bob_rx = bob.fab.watch();
     let mut carol_rx = carol.fab.watch();
@@ -1651,7 +1712,7 @@ async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have
         "in-flight frame under retiring phase MUST decrypt within the 2s benign drain window"
     );
 
-    // Sync rotated phase to Bob & Carol before BlobWant/BlobHave test.
+    // Sync rotated phase to Bob & Carol before unified PeerQuery/PeerOffer tests.
     bob.fab
         .sync_with_peer(alice.ep, dom_a)
         .await
@@ -1662,8 +1723,9 @@ async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have
         .await
         .expect("carol sync rot");
 
-    // 4. BlobWant / BlobHave cross-domain chunk oracle guard + provider discovery!
-    //    (a) Alice writes a secret blob in `dom_secret`.
+    // 4. Unified PeerQuery / PeerOffer cross-domain oracle guards + sparse discovery!
+    //    (a) Alice writes a secret blob, subscribes to a secret object sub-topic, and registers a
+    //        secret direct-stream listener in `dom_secret`.
     let sec_sess = alice
         .fab
         .begin_blob_write(dom_secret, BlobCompressionPolicy::Off)
@@ -1718,9 +1780,23 @@ async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have
         .into_iter()
         .collect();
     assert!(!sec_chunks.is_empty());
+    alice
+        .fab
+        .subscribe_ephemeral(dom_secret, TopicScope::Object(sec_oid))
+        .await
+        .expect("alice sub sec_oid");
+    let secret_stream_ch = EphemeralChannel::new("secret.stream").expect("ch");
+    let _sec_direct_listener = alice
+        .fab
+        .listen_direct_streams(DirectStreamFilter {
+            domain: dom_secret,
+            object: Some(sec_oid),
+            channel: secret_stream_ch.clone(),
+        })
+        .expect("alice listen sec_oid");
 
-    // Probe Alice on `dom_a` with `BlobWant` naming `dom_secret`'s chunk ID!
-    // Alice MUST NOT advertise `sec_chunks[0]` (cross-domain oracle guard)!
+    // Probe Alice on `dom_a` with `PeerQuery` naming ALL THREE `dom_secret` targets!
+    // Alice MUST NOT advertise ANY of them (cross-domain oracle guards)!
     let dom_a_phase = alice
         .local
         .domain_state(dom_a)
@@ -1734,50 +1810,67 @@ async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have
         .expect("some");
     let (dom_a_topic, dom_a_key) =
         derive_scoped_topic_keys(dom_a, TopicScope::DomainRoot, &dom_a_secret).expect("keys");
-    let want_oracle = GossipFrameV1::BlobWant {
-        domain: dom_a,
-        chunk_ids: vec![sec_chunks[0]],
+    let sec_blob_target = PeerQueryTargetV1::BlobChunk(sec_chunks[0]);
+    let sec_sub_target = PeerQueryTargetV1::ObjectSubtopic(sec_oid);
+    let sec_listener_target = PeerQueryTargetV1::DirectListener {
+        object: Some(sec_oid),
+        channel: secret_stream_ch,
     };
-    let want_box = aead_encrypt(
+    let query_oracle = GossipFrameV1::PeerQuery {
+        domain: dom_a,
+        targets: vec![
+            sec_blob_target.clone(),
+            sec_sub_target.clone(),
+            sec_listener_target.clone(),
+        ],
+    };
+    let query_box = aead_encrypt(
         &dom_a_key,
         ObjectNonce::from_bytes([0x77; 24]),
         dom_a_topic.as_bytes(),
-        &want_oracle.to_canonical_bytes(),
+        &query_oracle.to_canonical_bytes(),
     )
-    .expect("enc want");
-    // Feed `BlobWant` directly into Alice's `process_mesh_event` and inspect EVERY broadcast frame
-    // Alice emits on `dom_a_topic`: because Alice owns `sec_chunks[0]` ONLY in `dom_secret` (NOT `dom_a`),
-    // `domain_owns_blob_chunk_async(dom_a, sec_chunks[0])` is false, so Alice MUST emit ZERO `BlobHave`
-    // frames naming `sec_chunks[0]`!
+    .expect("enc query");
+    // Feed `PeerQuery` directly into Alice's `process_mesh_event` and inspect EVERY broadcast frame
+    // Alice emits on `dom_a_topic`: because all three targets live strictly in `dom_secret`
+    // (NOT `dom_a`), Alice MUST emit ZERO `PeerOffer` frames naming any of them!
     alice.net.take_broadcast_frames();
     alice
         .fab
         .process_mesh_event(MeshEvent::Message {
             topic: dom_a_topic,
             from: bob.ep,
-            frame: Bytes::from(want_box.to_canonical_bytes()),
+            frame: Bytes::from(query_box.to_canonical_bytes()),
         })
         .await
-        .expect("process oracle want");
+        .expect("process oracle query");
     tokio::time::sleep(Duration::from_millis(80)).await;
     for (topic, raw_box) in alice.net.take_broadcast_frames() {
         if topic == dom_a_topic
             && let Ok(boxed) = AeadBox::from_canonical_bytes(&raw_box)
             && let Ok(plain) = aead_decrypt(&dom_a_key, &boxed, dom_a_topic.as_bytes())
-            && let Ok(GossipFrameV1::BlobHave { chunk_ids, .. }) =
+            && let Ok(GossipFrameV1::PeerOffer { targets, .. }) =
                 GossipFrameV1::from_canonical_bytes(&plain)
         {
             assert!(
-                !chunk_ids.contains(&sec_chunks[0]),
-                "cross-domain BlobWant oracle leaked chunk ownership from dom_secret onto dom_a!"
+                !targets.contains(&sec_blob_target),
+                "cross-domain PeerQuery oracle leaked blob chunk ownership from dom_secret onto dom_a!"
+            );
+            assert!(
+                !targets.contains(&sec_sub_target),
+                "cross-domain PeerQuery oracle leaked object sub-topic subscription from dom_secret onto dom_a!"
+            );
+            assert!(
+                !targets.contains(&sec_listener_target),
+                "cross-domain PeerQuery oracle leaked direct listener from dom_secret onto dom_a!"
             );
         }
     }
 
-    // (b) Honest `BlobWant`/`BlobHave` provider discovery:
-    //     Carol writes a blob in `dom_a`, syncs ONLY the record metadata to Alice, then Bob syncs
-    //     from Alice while Bob has NOT added Carol to `known_peers`! Wait — Bob learns Carol via
-    //     gossip `BlobWant` -> Carol replies `BlobHave` -> Bob fetches chunk from Carol on demand!
+    // (b) Honest `PeerQuery`/`PeerOffer` blob provider discovery:
+    //     Carol writes a blob in `dom_a`, syncs ONLY the record metadata to Alice, then Dave syncs
+    //     from Alice while Dave has NOT added Carol to `known_peers`! Dave discovers Carol via
+    //     gossip `PeerQuery(BlobChunk)` -> Carol replies `PeerOffer(BlobChunk)` -> Dave fetches chunk!
     let c_sess = carol
         .fab
         .begin_blob_write(dom_a, BlobCompressionPolicy::Off)
@@ -1827,7 +1920,7 @@ async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have
     // `sync_with_peer` does NOT fetch blob chunks, Alice receives the record referencing `carol_blob`
     // WITHOUT fetching Carol's chunks!). Then Dave syncs from Alice, and we partition Dave <-> Alice
     // AND remember Dave NEVER had Carol in `known_peers`! So Dave MUST discover Carol via gossip
-    // `BlobWant` -> `BlobHave` and fetch the chunk directly from Carol!
+    // `PeerQuery(BlobChunk)` -> `PeerOffer(BlobChunk)` and fetch the chunk directly from Carol!
     alice
         .fab
         .sync_with_peer(carol.ep, dom_a)
@@ -1842,8 +1935,30 @@ async fn gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have
         .fab
         .read_blob_range(&carol_blob, 0, carol_payload.len() as u64)
         .await
-        .expect("Dave MUST discover chunk provider Carol via BlobWant/BlobHave and fetch blob!");
+        .expect("Dave MUST discover chunk provider Carol via PeerQuery/PeerOffer and fetch blob!");
     assert_eq!(dave_got, carol_payload);
+
+    // (c) Honest `PeerQuery`/`PeerOffer` direct-stream listener discovery:
+    //     Carol registers a DirectStreamListener on `(dom_a, Some(obj_a), "rtc.call")` and Dave
+    //     discovers Carol via unified `query_direct_stream_peers`!
+    let call_filter = DirectStreamFilter {
+        domain: dom_a,
+        object: Some(obj_a),
+        channel: EphemeralChannel::new("rtc.call").expect("ch"),
+    };
+    let _carol_call_listener = carol
+        .fab
+        .listen_direct_streams(call_filter.clone())
+        .expect("carol listen rtc.call");
+    let found_call_peers = dave
+        .fab
+        .query_direct_stream_peers(call_filter, 300)
+        .await
+        .expect("query direct stream peers");
+    assert!(
+        found_call_peers.contains(&carol.ep),
+        "Dave MUST discover Carol's DirectStreamListener via PeerQuery/PeerOffer, got {found_call_peers:?}"
+    );
 
     // 5. Explicit leave_domain_topic (0ms revocation drain) drops retiring/active topic immediately.
     let cur_phase = alice

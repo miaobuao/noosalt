@@ -1934,22 +1934,22 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--test',
       'transport_and_gossip_security',
-      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have_oracle_guard',
+      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_peer_query_offer_oracle_guard',
     ],
   },
   {
-    id: 'gossip-blob-want-cross-domain-oracle-bypass',
+    id: 'gossip-peer-query-blob-cross-domain-oracle-bypass',
     layer: 'peer-fabric',
-    invariant: 'Inbound GossipFrameV1::BlobWant MUST verify domain_owns_blob_chunk_async before advertising BlobHave',
+    invariant: 'Inbound GossipFrameV1::PeerQuery(BlobChunk) MUST verify domain_owns_blob_chunk_async before advertising PeerOffer',
     file: 'crates/peer-fabric/src/gossip.rs',
-    before: `                            // Cross-domain chunk oracle guard: ONLY advertise chunks owned by \`domain\`!
-                            if self.node.domain_owns_blob_chunk_async(domain, cid).await? {
-                                owned_present.push(cid);
-                            }`,
-    after: `                            // Cross-domain chunk oracle guard: ONLY advertise chunks owned by \`domain\`!
-                            if true || self.node.domain_owns_blob_chunk_async(domain, cid).await? {
-                                owned_present.push(cid);
-                            }`,
+    before: `                                    // Cross-domain chunk oracle guard: ONLY advertise chunks owned by \`domain\`!
+                                    if self.node.domain_owns_blob_chunk_async(domain, cid).await? {
+                                        matched_targets.push(PeerQueryTargetV1::BlobChunk(cid));
+                                    }`,
+    after: `                                    // Cross-domain chunk oracle guard: ONLY advertise chunks owned by \`domain\`!
+                                    if true || self.node.domain_owns_blob_chunk_async(domain, cid).await? {
+                                        matched_targets.push(PeerQueryTargetV1::BlobChunk(cid));
+                                    }`,
     cargoArgs: [
       'test',
       '-p',
@@ -1957,7 +1957,57 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--test',
       'transport_and_gossip_security',
-      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have_oracle_guard',
+      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_peer_query_offer_oracle_guard',
+    ],
+  },
+  {
+    id: 'gossip-peer-query-subtopic-cross-domain-oracle-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound GossipFrameV1::PeerQuery(ObjectSubtopic) MUST verify active subscription strictly within domain before advertising PeerOffer',
+    file: 'crates/peer-fabric/src/gossip.rs',
+    before: `                                    if is_subscribed {
+                                        matched_targets
+                                            .push(PeerQueryTargetV1::ObjectSubtopic(oid));
+                                    }`,
+    after: `                                    if true || is_subscribed {
+                                        matched_targets
+                                            .push(PeerQueryTargetV1::ObjectSubtopic(oid));
+                                    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_peer_query_offer_oracle_guard',
+    ],
+  },
+  {
+    id: 'gossip-peer-query-listener-cross-domain-oracle-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound GossipFrameV1::PeerQuery(DirectListener) MUST verify active listener strictly within domain before advertising PeerOffer',
+    file: 'crates/peer-fabric/src/gossip.rs',
+    before: `                                    if has_listener {
+                                        matched_targets.push(PeerQueryTargetV1::DirectListener {
+                                            object,
+                                            channel,
+                                        });
+                                    }`,
+    after: `                                    if true || has_listener {
+                                        matched_targets.push(PeerQueryTargetV1::DirectListener {
+                                            object,
+                                            channel,
+                                        });
+                                    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_peer_query_offer_oracle_guard',
     ],
   },
 
@@ -1993,10 +2043,10 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-os',
     invariant: 'Path-anchored kernel.pubsub@1 dispatch MUST halt immediately when the bound mount generation is revoked',
     file: 'crates/space-os/src/runtime_services/service_bus/state.rs',
-    before: `                        || !sub.anchor.object_ids().contains(&target_object)
-                        || !proc_ref.is_anchor_valid(&sub.anchor)`,
-    after: `                        || !sub.anchor.object_ids().contains(&target_object)
-                        || (false && !proc_ref.is_anchor_valid(&sub.anchor))`,
+    before: `                    || !sub.anchor.object_ids().contains(&target_object)
+                    || !proc_ref.is_anchor_valid(&sub.anchor)`,
+    after: `                    || !sub.anchor.object_ids().contains(&target_object)
+                    || (false && !proc_ref.is_anchor_valid(&sub.anchor))`,
     cargoArgs: [
       'test',
       '-p',

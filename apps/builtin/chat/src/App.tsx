@@ -1208,13 +1208,14 @@ export function App() {
           desiredWatchPaths.add(`/spaces/${spHex}/data/Chats`);
           desiredWatchPaths.add(`/spaces/${spHex}/.meta/members`);
         }
+        const currentActiveId = activeId();
         for (const c of items) {
           const root = c.rootPath.trim().replace(/\/+$/, "");
           if (!root) continue;
           if (c.kind !== "SpaceChannel") {
             desiredWatchPaths.add(root);
           }
-          if (!isConversationBlocked(c)) {
+          if (c.conversationId === currentActiveId && !isConversationBlocked(c)) {
             desiredTypingPaths.add(root);
           }
         }
@@ -1804,6 +1805,7 @@ export function App() {
     setActiveThreadSticking(true);
     setActiveId(convId);
     setMobilePane("thread");
+    syncPubsubSubscriptions(conversations()).catch(() => {});
     try {
       await refreshMessages(convId, { scroll: "force" });
     } catch (err) {

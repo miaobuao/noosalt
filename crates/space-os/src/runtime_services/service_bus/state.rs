@@ -678,47 +678,75 @@ impl ServiceBusState {
         self.remove_pids(&dead_pids)
     }
 
+    fn collect_matching_ephemeral_events(
+        &self,
+        msg: &peer_fabric::EphemeralMessage,
+        skip_connection_id: Option<&str>,
+        pm: &ProcessManager,
+    ) -> Vec<ServiceEvent> {
+        let mut out = Vec::new();
+        let Some(target_object) = msg.target.object() else {
+            return out;
+        };
+        let Ok(guard) = self.connections.lock() else {
+            return out;
+        };
+        for entry in guard.values() {
+            if skip_connection_id.is_some_and(|skip| entry.connection_id == skip) {
+                continue;
+            }
+            let ServiceConnectionState::Pubsub { ephemeral } = &entry.state else {
+                continue;
+            };
+            let Ok(proc_ref) = pm.ensure_pubsub(entry.pid) else {
+                continue;
+            };
+            for sub in ephemeral {
+                if sub.anchor.domain() != msg.domain
+                    || sub.channel != msg.channel
+                    || !sub.anchor.object_ids().contains(&target_object)
+                    || !proc_ref.is_anchor_valid(&sub.anchor)
+                {
+                    continue;
+                }
+                let event_json =
+                    format_ephemeral_event_json(msg, &sub.sub_id, sub.anchor.fs_path.as_str());
+                out.push(ServiceEvent {
+                    pid: entry.pid,
+                    connection_id: entry.connection_id.clone(),
+                    service_id: SRV_PUBSUB.to_owned(),
+                    event_json,
+                    binary_payload: Some(msg.payload.as_slice().to_vec()),
+                });
+            }
+        }
+        out
+    }
+
     pub(crate) fn dispatch_fabric_event(
         &self,
         event: &FabricEvent,
         pm: &ProcessManager,
     ) -> Vec<ServiceEvent> {
-        let mut out = Vec::new();
-        let Ok(guard) = self.connections.lock() else {
-            return out;
-        };
-
         if let FabricEvent::EphemeralReceived(msg) = event {
-            let Some(target_object) = msg.target.object() else {
-                return out;
-            };
-            for entry in guard.values() {
-                let ServiceConnectionState::Pubsub { ephemeral } = &entry.state else {
-                    continue;
-                };
-                let Ok(proc_ref) = pm.ensure_pubsub(entry.pid) else {
-                    continue;
-                };
-                for sub in ephemeral {
-                    if sub.anchor.domain() != msg.domain
-                        || sub.channel != msg.channel
-                        || !sub.anchor.object_ids().contains(&target_object)
-                        || !proc_ref.is_anchor_valid(&sub.anchor)
-                    {
-                        continue;
-                    }
-                    let event_json =
-                        format_ephemeral_event_json(msg, &sub.sub_id, sub.anchor.fs_path.as_str());
-                    out.push(ServiceEvent {
-                        pid: entry.pid,
-                        connection_id: entry.connection_id.clone(),
-                        service_id: SRV_PUBSUB.to_owned(),
-                        event_json,
-                        binary_payload: Some(msg.payload.as_slice().to_vec()),
-                    });
-                }
-            }
+            self.collect_matching_ephemeral_events(msg, None, pm)
+        } else {
+            Vec::new()
         }
-        out
+    }
+
+    /// Delivers a locally published ephemeral frame to all OTHER valid local `kernel.pubsub@1`
+    /// subscriptions anchored to the same `(domain, object, channel)` so split-pane / multi-window
+    /// apps on the same device collaborate in real time without echoing back to the sender.
+    pub(crate) fn dispatch_local_ephemeral_loopback(
+        &self,
+        msg: &peer_fabric::EphemeralMessage,
+        sender_connection_id: &str,
+        pm: &ProcessManager,
+    ) {
+        let events = self.collect_matching_ephemeral_events(msg, Some(sender_connection_id), pm);
+        for ev in events {
+            self.emit_local_event(ev);
+        }
     }
 }

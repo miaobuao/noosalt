@@ -266,12 +266,35 @@ impl DirectStreamRegistry {
         self.by_filter.get(filter).map(|(_, tx)| tx.clone())
     }
 
+    pub(crate) fn has_active_listener(&self, filter: &DirectStreamFilter) -> bool {
+        self.by_filter
+            .get(filter)
+            .is_some_and(|(_, tx)| !tx.is_closed())
+    }
+
     pub(crate) fn clear(&mut self) {
         self.by_filter.clear();
     }
 }
 
 impl FabricNode {
+    /// Discovers online peers currently listening for direct streams matching `filter` via the
+    /// unified domain sparse discovery primitive (`PeerQuery` / `PeerOffer`).
+    pub async fn query_direct_stream_peers(
+        &self,
+        filter: DirectStreamFilter,
+        wait_ms: u64,
+    ) -> Result<Vec<EndpointId>, FabricError> {
+        let target = crate::wire::PeerQueryTargetV1::DirectListener {
+            object: filter.object,
+            channel: filter.channel,
+        };
+        let found = self
+            .query_sparse_peers(filter.domain, vec![target.clone()], wait_ms)
+            .await?;
+        Ok(found.get(&target).cloned().unwrap_or_default())
+    }
+
     /// Registers an inbound listener for direct streams matching `filter`.
     pub fn listen_direct_streams_impl(
         &self,

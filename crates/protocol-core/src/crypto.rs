@@ -594,7 +594,7 @@ pub fn derive_phase_secret_commit(
 }
 
 /// Gossip topic scope within an `AccessDomain`.
-/// - `DomainRoot`: primary domain mesh carrying `StateDigest`, `RecordPush`, `BlobWant`/`BlobHave`,
+/// - `DomainRoot`: primary domain mesh carrying `StateDigest`, `RecordPush`, `PeerQuery`/`PeerOffer`,
 ///   and domain-wide ephemeral messages.
 /// - `Object(ObjectId)`: HKDF-separated sub-topic for per-object realtime collaboration, rotating
 ///   automatically whenever `PhaseSecret` rotates.

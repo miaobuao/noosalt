@@ -661,6 +661,10 @@ impl FabricDataPlane for FabricNode {
         Box::pin(async move { Ok(self.node.local_device()?.user_id()) })
     }
 
+    fn local_device_ref(&self) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
+        Box::pin(async move { Ok(self.node.local_device()?.device_ref()) })
+    }
+
     fn wall_clock_ms(&self) -> u64 {
         self.node.env().wall_clock_ms()
     }
@@ -798,8 +802,12 @@ impl FabricDataPlane for FabricNode {
                 for &dom in &target_set {
                     st.aoi.remove(&dom);
                     st.last_emitted_digest.remove(&dom);
-                    st.chunk_providers.remove_domain(dom);
+                    st.sparse_peers.remove_domain(dom);
                 }
+                st.recent_peer_offers
+                    .retain(|(d, _), _| !target_set.contains(d));
+                st.recent_peer_queries
+                    .retain(|(d, _), _| !target_set.contains(d));
                 st.converged_shared
                     .retain(|(_, d), _| !target_set.contains(d));
                 st.pending_object_leases
