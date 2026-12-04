@@ -15,9 +15,10 @@ use super::{
     BlindAdmissionCredentialV1, BlindAdmissionError, BlindChunkQuotaPolicy, BlindCipherEnvelopeV1,
     BlindClientRoutingPolicy, BlindCustodianAccessPolicy, BlindCustodianPolicy,
     BlindCustodianStats, BlindDropCustodianMode, BlindDropPutReq, BlindDropPutResp,
-    BlindDropSubChallenge, BlindDropSubReq, DEFAULT_BLIND_CHUNK_MAX_POW_BITS, DropBucketId,
-    DropCursorState, DropPendingEntry, DropQuotaPolicy, DropStoredMeta, DropStreamFrame,
-    MAX_DEDICATED_BLIND_NODES, MAX_DROP_ITEMS_PER_BUCKET, MAX_DROP_ITEMS_TOTAL,
+    BlindDropSubChallenge, BlindDropSubControlFrame, BlindDropSubReq,
+    DEFAULT_BLIND_CHUNK_MAX_POW_BITS, DropBucketId, DropCursorState, DropPendingEntry,
+    DropQuotaPolicy, DropStoredMeta, DropStreamFrame, MAX_DEDICATED_BLIND_NODES,
+    MAX_DROP_ITEMS_PER_BUCKET, MAX_DROP_ITEMS_TOTAL, MAX_DROP_SUB_CONTROL_FRAME_BYTES,
     OfflineDeliveryObligation, OfflineDeliveryState, SCAN_PAGE_LIMIT, SUBSCRIBER_CHANNEL_CAPACITY,
     VerifiedBlindCaller, blind_op_digest_drop_put, blind_op_digest_subscribe, decode_seq_u64,
     drop_item_kv_key, drop_seq_kv_key, encode_seq_u64, expired_item_delete_ops,
@@ -657,6 +658,16 @@ impl crate::engine::FabricNode {
             .unwrap_or(0)
     }
 
+    /// Returns the total number of `BlindDrop::Subscribe` streams ever registered on this
+    /// custodian since boot (monotonic; incremental `AddBuckets`/`RemoveBuckets` updates do not
+    /// increment this counter).
+    pub fn custodian_total_subscriptions_registered(&self) -> u64 {
+        self.drop
+            .lock()
+            .map(|st| st.custodian.as_ref().map_or(0, |c| c.next_subscriber_id))
+            .unwrap_or(0)
+    }
+
     pub fn custodian_active_bytes(&self) -> Result<u64, crate::engine::FabricError> {
         let now_mono = self.node.env().monotonic_ms();
         let st = self
@@ -1103,7 +1114,7 @@ impl crate::engine::FabricNode {
         })
     }
 
-    async fn reject_drop_subscribe_stream(&self, stream: &dyn node_substrate::ByteStream) {
+    async fn send_drop_subscribe_unauthorized(&self, stream: &dyn node_substrate::ByteStream) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "best-effort rejection frame on unauthorized subscribe stream"
@@ -1114,7 +1125,212 @@ impl crate::engine::FabricNode {
                 Bytes::from(DropStreamFrame::Unauthorized.to_canonical_bytes()),
             )
             .await;
+    }
+
+    async fn reject_drop_subscribe_stream(&self, stream: &dyn node_substrate::ByteStream) {
+        self.send_drop_subscribe_unauthorized(stream).await;
         stream.close().await;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries live subscribe stream state for incremental AddBuckets/RemoveBuckets handling"
+    )]
+    async fn handle_blind_sub_control_frame(
+        &self,
+        stream: &dyn node_substrate::ByteStream,
+        sub_id: u64,
+        challenge_nonce: [u8; 32],
+        caller: VerifiedBlindCaller,
+        custodian_boot_epoch: NonZeroU64,
+        subscribed_buckets: &mut BTreeSet<DropBucketId>,
+        sent_high: &mut BTreeMap<DropBucketId, u64>,
+        raw: &[u8],
+    ) -> Result<bool, crate::engine::FabricError> {
+        if raw.len() > MAX_DROP_SUB_CONTROL_FRAME_BYTES
+            || !self.is_local_device_unlocked_and_active()
+            || self.blind_drop_custodian_mode() == BlindDropCustodianMode::Off
+            || !self.is_blind_caller_still_authorized(caller)
+        {
+            self.send_drop_subscribe_unauthorized(stream).await;
+            return Ok(false);
+        }
+        let Ok(ctrl) = BlindDropSubControlFrame::from_canonical_bytes(raw) else {
+            self.send_drop_subscribe_unauthorized(stream).await;
+            return Ok(false);
+        };
+
+        match ctrl {
+            BlindDropSubControlFrame::AddBuckets {
+                subscriptions,
+                auths,
+            } => {
+                if subscriptions.is_empty() || subscriptions.len() != auths.len() {
+                    self.send_drop_subscribe_unauthorized(stream).await;
+                    return Ok(false);
+                }
+                let mut frame_seen = BTreeSet::new();
+                let mut new_entries = Vec::new();
+                for (sub, auth) in subscriptions.iter().zip(auths.iter()) {
+                    if !frame_seen.insert(sub.bucket)
+                        || auth.mailbox_id != sub.bucket
+                        || auth.cursor != sub.cursor
+                        || !auth.verify(challenge_nonce)
+                    {
+                        self.send_drop_subscribe_unauthorized(stream).await;
+                        return Ok(false);
+                    }
+                    if !subscribed_buckets.contains(&sub.bucket) {
+                        new_entries.push(*sub);
+                    }
+                }
+                if subscribed_buckets.len().saturating_add(new_entries.len())
+                    > crate::wire::MAX_DROP_BUCKETS_PER_STREAM
+                {
+                    self.send_drop_subscribe_unauthorized(stream).await;
+                    return Ok(false);
+                }
+                if new_entries.is_empty() {
+                    return Ok(true);
+                }
+
+                let _ = self.sweep_expired_drop_items().await?;
+
+                let new_bucket_ids: Vec<DropBucketId> =
+                    new_entries.iter().map(|s| s.bucket).collect();
+                let added = {
+                    let mut st = self.drop.lock().map_err(|_| {
+                        crate::engine::FabricError::Transport("drop lock poisoned".into())
+                    })?;
+                    let caller_authorized = self.is_local_device_unlocked_and_active()
+                        && Self::is_blind_caller_authorized_locked(&self.node, &st, caller);
+                    if caller_authorized
+                        && let Some(custodian) = st.custodian.as_mut()
+                        && custodian.mode != BlindDropCustodianMode::Off
+                        && custodian.add_subscriber_buckets(sub_id, &new_bucket_ids)
+                    {
+                        let mut watermarks = Vec::with_capacity(new_entries.len());
+                        let mut backlog = Vec::new();
+                        for sub in &new_entries {
+                            let start_after = match sub.cursor {
+                                DropCursorState::Fresh => 0,
+                                DropCursorState::Anchored {
+                                    custodian_boot_epoch: known_epoch,
+                                    ..
+                                } if known_epoch != custodian_boot_epoch => 0,
+                                DropCursorState::Anchored { last_seq, .. } => last_seq,
+                            };
+                            watermarks.push(
+                                custodian.bucket_watermark_for_cursor(sub.bucket, start_after),
+                            );
+                            let mut had_items = false;
+                            if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1))
+                            {
+                                for (&(b, _seq), meta) in custodian
+                                    .stored_items
+                                    .range((sub.bucket, start_seq)..=(sub.bucket, NonZeroU64::MAX))
+                                {
+                                    if b != sub.bucket {
+                                        break;
+                                    }
+                                    had_items = true;
+                                    backlog.push(meta.clone());
+                                }
+                            }
+                            if had_items {
+                                custodian.touch_mailbox(sub.bucket);
+                            }
+                        }
+                        Some((watermarks, backlog))
+                    } else {
+                        None
+                    }
+                };
+                let Some((watermarks, backlog_metas)) = added else {
+                    self.send_drop_subscribe_unauthorized(stream).await;
+                    return Ok(false);
+                };
+
+                for &bucket in &new_bucket_ids {
+                    subscribed_buckets.insert(bucket);
+                }
+
+                let hello = DropStreamFrame::Hello {
+                    custodian_boot_epoch,
+                    watermarks,
+                };
+                if self
+                    .send_frame_timed(stream, Bytes::from(hello.to_canonical_bytes()))
+                    .await
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                for meta in backlog_metas {
+                    if !self.is_local_device_unlocked_and_active()
+                        || self.blind_drop_custodian_mode() == BlindDropCustodianMode::Off
+                        || !self.is_blind_caller_still_authorized(caller)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(raw_chunk) = self.node.get_raw_blob_chunk(meta.chunk_id).await?
+                        && let Ok(envelope) =
+                            BlindCipherEnvelopeV1::from_canonical_bytes(&raw_chunk)
+                    {
+                        let frame = DropStreamFrame::Item {
+                            bucket: meta.bucket,
+                            seq: meta.seq,
+                            envelope: Box::new(envelope),
+                        };
+                        if self
+                            .send_frame_timed(stream, Bytes::from(frame.to_canonical_bytes()))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(false);
+                        }
+                        sent_high.insert(meta.bucket, meta.seq.get());
+                    }
+                }
+                Ok(true)
+            }
+            BlindDropSubControlFrame::RemoveBuckets { buckets } => {
+                if buckets.is_empty() || buckets.len() > crate::wire::MAX_DROP_BUCKETS_PER_STREAM {
+                    self.send_drop_subscribe_unauthorized(stream).await;
+                    return Ok(false);
+                }
+                let unique_remove: Vec<DropBucketId> = buckets
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let allowed = {
+                    let mut st = self.drop.lock().map_err(|_| {
+                        crate::engine::FabricError::Transport("drop lock poisoned".into())
+                    })?;
+                    let caller_authorized = self.is_local_device_unlocked_and_active()
+                        && Self::is_blind_caller_authorized_locked(&self.node, &st, caller);
+                    if caller_authorized
+                        && let Some(custodian) = st.custodian.as_mut()
+                        && custodian.mode != BlindDropCustodianMode::Off
+                    {
+                        let _ = custodian.remove_subscriber_buckets(sub_id, &unique_remove);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !allowed {
+                    self.send_drop_subscribe_unauthorized(stream).await;
+                    return Ok(false);
+                }
+                for bucket in unique_remove {
+                    subscribed_buckets.remove(&bucket);
+                    sent_high.remove(&bucket);
+                }
+                Ok(!subscribed_buckets.is_empty())
+            }
+        }
     }
 
     /// Space-agnostic long-lived push stream handler for `ConnectionPreambleV1::BlindDrop(Subscribe)`:
@@ -1281,6 +1497,7 @@ impl crate::engine::FabricNode {
             return Ok(());
         }
 
+        let mut subscribed_buckets = unique_buckets;
         let mut sent_high: BTreeMap<DropBucketId, u64> = BTreeMap::new();
         for meta in backlog_metas {
             if !self.is_local_device_unlocked_and_active()
@@ -1311,7 +1528,9 @@ impl crate::engine::FabricNode {
             }
         }
 
-        // Event-driven live push loop (ZERO polling!) + disconnect detection + lock/Off/access cutoff.
+        // Event-driven live push loop (ZERO polling!) + cancel-safe incremental Add/RemoveBuckets
+        // + disconnect detection + lock/Off/access cutoff.
+        let mut recv_fut = stream.recv_frame();
         loop {
             if !self.is_local_device_unlocked_and_active()
                 || self.blind_drop_custodian_mode() == BlindDropCustodianMode::Off
@@ -1341,6 +1560,9 @@ impl crate::engine::FabricNode {
                         break;
                     };
                     if let DropStreamFrame::Item { bucket, seq, .. } = &frame {
+                        if !subscribed_buckets.contains(bucket) {
+                            continue;
+                        }
                         if sent_high.get(bucket).copied().unwrap_or(0) >= seq.get() {
                             continue;
                         }
@@ -1351,14 +1573,30 @@ impl crate::engine::FabricNode {
                         break;
                     }
                 }
-                client_read = stream.recv_frame() => {
-                    match client_read {
-                        Ok(None) | Ok(Some(_)) | Err(_) => break,
+                client_read = &mut recv_fut => {
+                    let Ok(Some(raw)) = client_read else {
+                        break;
+                    };
+                    let keep_open = Box::pin(self.handle_blind_sub_control_frame(
+                        stream.as_ref(),
+                        sub_id,
+                        challenge_nonce,
+                        caller,
+                        custodian_boot_epoch,
+                        &mut subscribed_buckets,
+                        &mut sent_high,
+                        &raw,
+                    ))
+                    .await?;
+                    if !keep_open {
+                        break;
                     }
+                    recv_fut = stream.recv_frame();
                 }
             }
         }
 
+        drop(recv_fut);
         stream.close().await;
         Ok(())
     }

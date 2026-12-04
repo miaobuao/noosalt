@@ -533,6 +533,15 @@ pub trait FabricDataPlane: Send + Sync {
         domain: AccessDomainId,
     ) -> FabricFuture<'_, Result<DomainSyncProgressSnapshot, FabricError>>;
     fn trigger_sync(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    /// Explicitly promotes `domain` into the hot set (updating persisted domain activity, joining
+    /// its Gossip topic, incrementally updating live `BlindDrop::Subscribe` buckets, and starting
+    /// an immediate non-blocking catchup sync).
+    fn touch_domain_hot(
+        &self,
+        _domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Interactive identity, device pairing, recovery, and join-grant ceremony contract.

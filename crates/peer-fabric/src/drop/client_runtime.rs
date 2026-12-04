@@ -13,23 +13,47 @@ use node_substrate::{
 
 use super::{
     BlindCipherEnvelopeV1, BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind,
-    BlindDropSubChallenge, BlindDropSubReq, BlindMailboxKeys, BlindMailboxSubAuth, BlindPayloadV1,
-    DEFAULT_BLIND_POW_DIFFICULTY_BITS, DHT_DEFAULT_REPLICATION_K, DROP_MAINTENANCE_INTERVAL_MS,
-    DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState, DropEnvelopeV1,
-    DropPendingEntry, DropPutDecision, DropStreamFrame, DropUserEnvelopeV1,
-    MAX_CLIENT_BLIND_POW_BITS, MAX_PENDING_DEP_QUEUE, UserDropPayloadV1, blind_op_digest_drop_put,
-    blind_op_digest_subscribe, derive_domain_blind_mailbox, derive_user_blind_mailbox,
-    drop_cursor_kv_key, solve_first_write_pow, verify_drop_put_ack, verify_first_write_pow,
+    BlindDropSubChallenge, BlindDropSubControlFrame, BlindDropSubReq, BlindMailboxKeys,
+    BlindMailboxSubAuth, BlindPayloadV1, DEFAULT_BLIND_POW_DIFFICULTY_BITS,
+    DHT_DEFAULT_REPLICATION_K, DROP_MAINTENANCE_INTERVAL_MS, DropBucketId, DropBucketRange,
+    DropBucketWatermark, DropCursorState, DropEnvelopeV1, DropPendingEntry, DropPutDecision,
+    DropStreamFrame, DropSubscribeCursor, DropUserEnvelopeV1, MAX_CLIENT_BLIND_POW_BITS,
+    MAX_PENDING_DEP_QUEUE, UserDropPayloadV1, blind_op_digest_drop_put, blind_op_digest_subscribe,
+    derive_domain_blind_mailbox, derive_user_blind_mailbox, drop_cursor_kv_key,
+    solve_first_write_pow, verify_drop_put_ack, verify_first_write_pow,
 };
 use crate::engine::{ActiveDropSubscription, FabricBucket, PREAMBLE_TIMEOUT_MS};
 use crate::wire::{ConnectionPreambleV1, DropTtlMs, SPACEKERNEL_ALPN, StorageClass};
 
 const MAX_POW_CACHE_ENTRIES: usize = 2_048;
 const MAX_DEPOSITED_TRACKING_ENTRIES: usize = 8_192;
+const DROP_SUB_CONTROL_CHANNEL_CAPACITY: usize = 32;
+const MAX_RECENTLY_REMOVED_BUCKETS: usize = 512;
+const COLD_PATROL_ITEM_READ_TIMEOUT_MS: u64 = 2_000;
+/// Hard wall/monotonic total time budget for a single one-shot cold-domain BlindDrop pull.
+pub const COLD_PATROL_PULL_TOTAL_TIMEOUT_MS: u64 = 10_000;
+/// Hard per-pull item ceiling for a single one-shot cold-domain BlindDrop pull.
+pub const MAX_COLD_PATROL_ITEMS_PER_PULL: usize = 256;
+
+/// Control command dispatched to a live `BlindDrop::Subscribe` reader task to incrementally
+/// add or remove mailbox buckets over the existing stream without reconnecting.
+pub(crate) enum BlindDropSubControlCmd {
+    AddBuckets {
+        mailboxes: Vec<BlindMailboxKeys>,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::engine::FabricError>>,
+    },
+    RemoveBuckets {
+        buckets: Vec<DropBucketId>,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::engine::FabricError>>,
+    },
+}
 
 #[derive(Debug)]
 enum UserPayloadApplyOutcome {
-    Applied { made_progress: bool },
+    Applied {
+        made_progress: bool,
+        target_domain: Option<AccessDomainId>,
+    },
     PendingDependency,
     Rejected,
 }
@@ -396,7 +420,7 @@ impl crate::engine::FabricNode {
         custodian: EndpointId,
         mailboxes: Vec<BlindMailboxKeys>,
     ) -> Result<AbortOnDropHandle<()>, crate::engine::FabricError> {
-        let (_, handle) = self
+        let (_, _, handle) = self
             .subscribe_blind_drop_tracked(custodian, mailboxes)
             .await?;
         Ok(handle)
@@ -411,11 +435,313 @@ impl crate::engine::FabricNode {
         self.subscribe_blind_drop(custodian, mailboxes).await
     }
 
+    /// Performs a short-lived one-shot `BlindDrop::Subscribe` pull on `custodian` for `mailboxes`:
+    /// reads `Hello` + backlog items up to each subscribed bucket's watermark within strict total
+    /// time and item budgets, immediately closes the stream and connection, NEVER registers in
+    /// `drop_subscriptions`, and returns the set of domains that admitted genuinely new records or
+    /// controls.
+    pub(crate) async fn pull_blind_drop_once(
+        &self,
+        custodian: EndpointId,
+        mailboxes: Vec<BlindMailboxKeys>,
+    ) -> Result<BTreeSet<AccessDomainId>, crate::engine::FabricError> {
+        if mailboxes.is_empty() || !self.is_local_device_unlocked_and_active() {
+            return Ok(BTreeSet::new());
+        }
+        let start_gen = *self.session_shutdown_tx.borrow();
+        let env_deadline_ms = self
+            .node
+            .env()
+            .monotonic_ms()
+            .saturating_add(COLD_PATROL_PULL_TOTAL_TIMEOUT_MS);
+        #[cfg(not(target_arch = "wasm32"))]
+        let wall_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(COLD_PATROL_PULL_TOTAL_TIMEOUT_MS);
+
+        let remaining_budget_ms = || -> u64 {
+            let env_rem = env_deadline_ms.saturating_sub(self.node.env().monotonic_ms());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let wall_rem = u64::try_from(
+                    wall_deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                env_rem.min(wall_rem)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                env_rem
+            }
+        };
+
+        let mut mailbox_map: BTreeMap<DropBucketId, BlindMailboxKeys> = BTreeMap::new();
+        for keys in mailboxes {
+            if keys.read_sk.is_none() {
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            mailbox_map.insert(keys.mailbox_id, keys);
+        }
+        let subscribed_set: BTreeSet<DropBucketId> = mailbox_map.keys().copied().collect();
+
+        let (conn, stream) = self
+            .open_blind_drop_stream(custodian, BlindDropStreamKind::Subscribe)
+            .await?;
+
+        let challenge_timeout = remaining_budget_ms().min(PREAMBLE_TIMEOUT_MS);
+        if challenge_timeout == 0 {
+            stream.close().await;
+            conn.close().await;
+            return Ok(BTreeSet::new());
+        }
+        let challenge_bytes = match self
+            .recv_frame_timed_ms(stream.as_ref(), challenge_timeout)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "blind drop one-shot closed before challenge".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(err);
+            }
+        };
+        if let Ok(DropStreamFrame::Unauthorized) =
+            DropStreamFrame::from_canonical_bytes(&challenge_bytes)
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let challenge = match BlindDropSubChallenge::from_canonical_bytes(&challenge_bytes) {
+            Ok(c) => c,
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(node_substrate::KernelError::from(err).into());
+            }
+        };
+
+        let signed_subscriptions: Option<Vec<BlindMailboxSubAuth>> = {
+            let st = self
+                .drop
+                .lock()
+                .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
+            let mut list = Vec::with_capacity(mailbox_map.len());
+            let mut ok = true;
+            for (&bucket, keys) in &mailbox_map {
+                let cursor = st
+                    .cursors
+                    .get(&(custodian, bucket))
+                    .copied()
+                    .unwrap_or_default();
+                if let Some(auth) = BlindMailboxSubAuth::sign(keys, challenge.nonce, cursor) {
+                    list.push(auth);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            ok.then_some(list)
+        };
+        let Some(subscriptions) = signed_subscriptions else {
+            stream.close().await;
+            conn.close().await;
+            return Err(crate::engine::FabricError::Unauthorized);
+        };
+        let op_digest = blind_op_digest_subscribe(&subscriptions);
+        let (credential, _) =
+            self.build_blind_admission_credential(custodian, challenge.nonce, op_digest);
+        let req = BlindDropSubReq {
+            subscriptions,
+            credential,
+        };
+        let send_timeout = remaining_budget_ms().min(PREAMBLE_TIMEOUT_MS);
+        if send_timeout == 0 {
+            stream.close().await;
+            conn.close().await;
+            return Ok(BTreeSet::new());
+        }
+        if let Err(err) = self
+            .send_frame_timed_ms(
+                stream.as_ref(),
+                Bytes::from(req.to_canonical_bytes()),
+                send_timeout,
+            )
+            .await
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(err);
+        }
+
+        let hello_timeout = remaining_budget_ms().min(PREAMBLE_TIMEOUT_MS);
+        if hello_timeout == 0 {
+            stream.close().await;
+            conn.close().await;
+            return Ok(BTreeSet::new());
+        }
+        let hello_bytes = match self
+            .recv_frame_timed_ms(stream.as_ref(), hello_timeout)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "drop one-shot closed before hello".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(err);
+            }
+        };
+        let hello = match DropStreamFrame::from_canonical_bytes(&hello_bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(node_substrate::KernelError::from(err).into());
+            }
+        };
+        let (custodian_boot_epoch, watermarks) = match hello {
+            DropStreamFrame::Hello {
+                custodian_boot_epoch,
+                watermarks,
+            } => {
+                if let Err(err) = self
+                    .process_drop_hello(
+                        custodian,
+                        custodian_boot_epoch,
+                        &watermarks,
+                        &subscribed_set,
+                    )
+                    .await
+                {
+                    stream.close().await;
+                    conn.close().await;
+                    return Err(err);
+                }
+                (custodian_boot_epoch, watermarks)
+            }
+            DropStreamFrame::Unauthorized => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            DropStreamFrame::Item { .. } => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "unexpected item before drop hello".into(),
+                ));
+            }
+        };
+
+        let mut remaining: BTreeMap<DropBucketId, u64> = BTreeMap::new();
+        let mut seen_watermarks: BTreeSet<DropBucketId> = BTreeSet::new();
+        for wm in &watermarks {
+            if !subscribed_set.contains(&wm.bucket) || !seen_watermarks.insert(wm.bucket) {
+                continue;
+            }
+            if let DropBucketRange::Retained { latest, .. } = wm.range {
+                let cursor_seq = self
+                    .drop_cursor(custodian, wm.bucket)
+                    .map_or(0, DropCursorState::last_seq);
+                if latest.get() > cursor_seq {
+                    remaining.insert(wm.bucket, latest.get());
+                }
+            }
+        }
+
+        let mut last_seen_seq: BTreeMap<DropBucketId, u64> = BTreeMap::new();
+        let mut progressed_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
+        let mut items_read = 0usize;
+        while !remaining.is_empty() && items_read < MAX_COLD_PATROL_ITEMS_PER_PULL {
+            if !self.is_local_device_unlocked_and_active()
+                || *self.session_shutdown_tx.borrow() != start_gen
+            {
+                break;
+            }
+            let budget_ms = remaining_budget_ms();
+            if budget_ms == 0 {
+                break;
+            }
+            let frame_timeout_ms = budget_ms.min(COLD_PATROL_ITEM_READ_TIMEOUT_MS);
+            let Ok(Some(bytes)) = self
+                .recv_frame_timed_ms(stream.as_ref(), frame_timeout_ms)
+                .await
+            else {
+                break;
+            };
+            let Ok(DropStreamFrame::Item {
+                bucket,
+                seq,
+                envelope,
+            }) = DropStreamFrame::from_canonical_bytes(&bytes)
+            else {
+                break;
+            };
+            let Some(&target_seq) = remaining.get(&bucket) else {
+                break;
+            };
+            if last_seen_seq
+                .get(&bucket)
+                .is_some_and(|&prev| seq.get() <= prev)
+            {
+                break;
+            }
+            last_seen_seq.insert(bucket, seq.get());
+            items_read = items_read.saturating_add(1);
+            let Some(keys) = mailbox_map.get(&bucket) else {
+                break;
+            };
+            match Box::pin(self.handle_inbound_blind_envelope_counted(
+                custodian,
+                custodian_boot_epoch,
+                bucket,
+                seq,
+                keys,
+                *envelope,
+                false,
+            ))
+            .await
+            {
+                Ok(found) => progressed_domains.extend(found),
+                Err(_) => break,
+            }
+            if seq.get() >= target_seq {
+                remaining.remove(&bucket);
+            }
+        }
+
+        stream.close().await;
+        conn.close().await;
+        Ok(progressed_domains)
+    }
+
     async fn subscribe_blind_drop_tracked(
         self: &Arc<Self>,
         custodian: EndpointId,
         mailboxes: Vec<BlindMailboxKeys>,
-    ) -> Result<(Arc<AtomicBool>, AbortOnDropHandle<()>), crate::engine::FabricError> {
+    ) -> Result<
+        (
+            Arc<AtomicBool>,
+            tokio::sync::mpsc::Sender<BlindDropSubControlCmd>,
+            AbortOnDropHandle<()>,
+        ),
+        crate::engine::FabricError,
+    > {
         if mailboxes.is_empty() {
             return Err(crate::engine::FabricError::Unauthorized);
         }
@@ -467,8 +793,9 @@ impl crate::engine::FabricNode {
                 return Err(node_substrate::KernelError::from(err).into());
             }
         };
+        let challenge_nonce = challenge.nonce;
 
-        // 2. Sign read proofs for every mailbox against `challenge.nonce`.
+        // 2. Sign read proofs for every mailbox against `challenge_nonce`.
         let signed_subscriptions: Option<Vec<BlindMailboxSubAuth>> = {
             let st = self
                 .drop
@@ -482,7 +809,7 @@ impl crate::engine::FabricNode {
                     .get(&(custodian, bucket))
                     .copied()
                     .unwrap_or_default();
-                if let Some(auth) = BlindMailboxSubAuth::sign(keys, challenge.nonce, cursor) {
+                if let Some(auth) = BlindMailboxSubAuth::sign(keys, challenge_nonce, cursor) {
                     list.push(auth);
                 } else {
                     ok = false;
@@ -498,7 +825,7 @@ impl crate::engine::FabricNode {
         };
         let op_digest = blind_op_digest_subscribe(&subscriptions);
         let (credential, _) =
-            self.build_blind_admission_credential(custodian, challenge.nonce, op_digest);
+            self.build_blind_admission_credential(custodian, challenge_nonce, op_digest);
         let req = BlindDropSubReq {
             subscriptions,
             credential,
@@ -540,7 +867,7 @@ impl crate::engine::FabricNode {
                 return Err(node_substrate::KernelError::from(err).into());
             }
         };
-        let custodian_boot_epoch = match hello {
+        let mut custodian_boot_epoch = match hello {
             DropStreamFrame::Hello {
                 custodian_boot_epoch,
                 watermarks,
@@ -577,44 +904,295 @@ impl crate::engine::FabricNode {
         let alive = Arc::new(AtomicBool::new(true));
         let alive_task = Arc::clone(&alive);
         let fabric_weak = Arc::downgrade(self);
+        let (control_tx, mut control_rx) =
+            tokio::sync::mpsc::channel(DROP_SUB_CONTROL_CHANNEL_CAPACITY);
+        let mut shutdown_rx = self.session_shutdown_tx.subscribe();
+        let start_shutdown_gen = *shutdown_rx.borrow();
         let handle = AbortOnDropHandle::new(spawn(async move {
-            while let Ok(Some(bytes)) = stream.recv_frame().await {
-                let Some(fabric) = fabric_weak.upgrade() else {
-                    break;
-                };
-                let Ok(DropStreamFrame::Item {
-                    bucket,
-                    seq,
-                    envelope,
-                }) = DropStreamFrame::from_canonical_bytes(&bytes)
-                else {
-                    break;
-                };
-                let Some(keys) = mailbox_map.get(&bucket) else {
-                    break;
-                };
-                if Box::pin(fabric.handle_inbound_blind_envelope(
-                    custodian,
-                    custodian_boot_epoch,
-                    bucket,
-                    seq,
-                    keys,
-                    *envelope,
-                ))
-                .await
-                .is_err()
-                {
-                    break;
+            let mut recently_removed: BTreeSet<DropBucketId> = BTreeSet::new();
+            let mut control_open = true;
+            let mut recv_fut = stream.recv_frame();
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() != start_shutdown_gen {
+                            break;
+                        }
+                    }
+                    maybe_cmd = control_rx.recv(), if control_open => {
+                        let Some(cmd) = maybe_cmd else {
+                            control_open = false;
+                            continue;
+                        };
+                        let Some(fabric) = fabric_weak.upgrade() else {
+                            break;
+                        };
+                        match cmd {
+                            BlindDropSubControlCmd::AddBuckets { mailboxes, reply } => {
+                                let mut new_entries = Vec::new();
+                                let mut invalid = false;
+                                for keys in mailboxes {
+                                    if keys.read_sk.is_none() {
+                                        invalid = true;
+                                        break;
+                                    }
+                                    if !mailbox_map.contains_key(&keys.mailbox_id) {
+                                        new_entries.push(keys);
+                                    }
+                                }
+                                if invalid
+                                    || mailbox_map
+                                        .len()
+                                        .saturating_add(new_entries.len())
+                                        > crate::wire::MAX_DROP_BUCKETS_PER_STREAM
+                                {
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "caller may have timed out waiting for incremental reply"
+                                    )]
+                                    let _ = reply.send(Err(crate::engine::FabricError::Unauthorized));
+                                    continue;
+                                }
+                                if new_entries.is_empty() {
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "caller may have timed out waiting for incremental reply"
+                                    )]
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
+                                let signed_batch: Result<
+                                    (Vec<DropSubscribeCursor>, Vec<BlindMailboxSubAuth>),
+                                    crate::engine::FabricError,
+                                > = {
+                                    let st = fabric.drop.lock().map_err(|_| {
+                                        crate::engine::FabricError::Transport(
+                                            "drop lock poisoned".into(),
+                                        )
+                                    });
+                                    match st {
+                                        Ok(st) => {
+                                            let mut subs = Vec::with_capacity(new_entries.len());
+                                            let mut auths = Vec::with_capacity(new_entries.len());
+                                            let mut ok = true;
+                                            for keys in &new_entries {
+                                                let cursor = st
+                                                    .cursors
+                                                    .get(&(custodian, keys.mailbox_id))
+                                                    .copied()
+                                                    .unwrap_or_default();
+                                                if let Some(auth) = BlindMailboxSubAuth::sign(
+                                                    keys,
+                                                    challenge_nonce,
+                                                    cursor,
+                                                ) {
+                                                    subs.push(DropSubscribeCursor {
+                                                        bucket: keys.mailbox_id,
+                                                        cursor,
+                                                    });
+                                                    auths.push(auth);
+                                                } else {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if ok {
+                                                Ok((subs, auths))
+                                            } else {
+                                                Err(crate::engine::FabricError::Unauthorized)
+                                            }
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                };
+                                let (subscriptions, auths) = match signed_batch {
+                                    Ok(pair) => pair,
+                                    Err(err) => {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "caller may have timed out waiting for incremental reply"
+                                        )]
+                                        let _ = reply.send(Err(err));
+                                        continue;
+                                    }
+                                };
+                                let added_ids: Vec<DropBucketId> =
+                                    new_entries.iter().map(|k| k.mailbox_id).collect();
+                                for keys in new_entries {
+                                    recently_removed.remove(&keys.mailbox_id);
+                                    mailbox_map.insert(keys.mailbox_id, keys);
+                                }
+                                let ctrl_frame = BlindDropSubControlFrame::AddBuckets {
+                                    subscriptions,
+                                    auths,
+                                };
+                                match fabric
+                                    .send_frame_timed(
+                                        stream.as_ref(),
+                                        Bytes::from(ctrl_frame.to_canonical_bytes()),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "caller may have timed out waiting for incremental reply"
+                                        )]
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(err) => {
+                                        for id in added_ids {
+                                            mailbox_map.remove(&id);
+                                        }
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "caller may have timed out waiting for incremental reply"
+                                        )]
+                                        let _ = reply.send(Err(err));
+                                        break;
+                                    }
+                                }
+                            }
+                            BlindDropSubControlCmd::RemoveBuckets { buckets, reply } => {
+                                let to_remove: Vec<DropBucketId> = buckets
+                                    .into_iter()
+                                    .filter(|b| mailbox_map.contains_key(b))
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                                if to_remove.is_empty() {
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "caller may have timed out waiting for incremental reply"
+                                    )]
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
+                                let ctrl_frame = BlindDropSubControlFrame::RemoveBuckets {
+                                    buckets: to_remove.clone(),
+                                };
+                                match fabric
+                                    .send_frame_timed(
+                                        stream.as_ref(),
+                                        Bytes::from(ctrl_frame.to_canonical_bytes()),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        if recently_removed.len() >= MAX_RECENTLY_REMOVED_BUCKETS {
+                                            recently_removed.clear();
+                                        }
+                                        for id in to_remove {
+                                            mailbox_map.remove(&id);
+                                            recently_removed.insert(id);
+                                        }
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "caller may have timed out waiting for incremental reply"
+                                        )]
+                                        let _ = reply.send(Ok(()));
+                                        if mailbox_map.is_empty() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "caller may have timed out waiting for incremental reply"
+                                        )]
+                                        let _ = reply.send(Err(err));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    recv_res = &mut recv_fut => {
+                        let Ok(Some(bytes)) = recv_res else {
+                            break;
+                        };
+                        let Some(fabric) = fabric_weak.upgrade() else {
+                            break;
+                        };
+                        match DropStreamFrame::from_canonical_bytes(&bytes) {
+                            Ok(DropStreamFrame::Hello {
+                                custodian_boot_epoch: next_epoch,
+                                watermarks,
+                            }) => {
+                                custodian_boot_epoch = next_epoch;
+                                let current_set: BTreeSet<DropBucketId> =
+                                    mailbox_map.keys().copied().collect();
+                                if Box::pin(fabric.process_drop_hello(
+                                    custodian,
+                                    custodian_boot_epoch,
+                                    &watermarks,
+                                    &current_set,
+                                ))
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(DropStreamFrame::Item {
+                                bucket,
+                                seq,
+                                envelope,
+                            }) => {
+                                if let Some(keys) = mailbox_map.get(&bucket) {
+                                    match Box::pin(fabric.handle_inbound_blind_envelope_counted(
+                                        custodian,
+                                        custodian_boot_epoch,
+                                        bucket,
+                                        seq,
+                                        keys,
+                                        *envelope,
+                                        true,
+                                    ))
+                                    .await
+                                    {
+                                        Ok(progressed_domains) => {
+                                            for dom in progressed_domains {
+                                                #[expect(
+                                                    clippy::let_underscore_must_use,
+                                                    reason = "best-effort domain LRU refresh after admitting live blind drop item"
+                                                )]
+                                                let _ = fabric
+                                                    .record_domain_activity_and_reconcile(
+                                                        dom,
+                                                        crate::hot_cold::DropReconcileMode::SpawnOnChange,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                } else if !recently_removed.contains(&bucket) {
+                                    break;
+                                }
+                            }
+                            Ok(DropStreamFrame::Unauthorized) | Err(_) => {
+                                break;
+                            }
+                        }
+                        recv_fut = stream.recv_frame();
+                    }
                 }
             }
+            drop(recv_fut);
             stream.close().await;
             conn.close().await;
             alive_task.store(false, Ordering::Release);
         }));
-        Ok((alive, handle))
+        Ok((alive, control_tx, handle))
     }
 
-    async fn handle_inbound_blind_envelope(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries inbound custodian envelope metadata and live vs one-shot reconcile mode"
+    )]
+    async fn handle_inbound_blind_envelope_counted(
         &self,
         custodian: EndpointId,
         custodian_boot_epoch: NonZeroU64,
@@ -622,7 +1200,8 @@ impl crate::engine::FabricNode {
         seq: NonZeroU64,
         keys: &BlindMailboxKeys,
         envelope: BlindCipherEnvelopeV1,
-    ) -> Result<(), crate::engine::FabricError> {
+        trigger_bg_reconcile: bool,
+    ) -> Result<BTreeSet<AccessDomainId>, crate::engine::FabricError> {
         let payload = match envelope.open(keys) {
             Ok(p) => p,
             Err(_) => {
@@ -630,7 +1209,7 @@ impl crate::engine::FabricNode {
                 let _recv_gate = self.drop_recv_gate.lock().await;
                 let prev = self.drop_cursor(custodian, bucket).unwrap_or_default();
                 if prev.boot_epoch() == Some(custodian_boot_epoch) && seq.get() <= prev.last_seq() {
-                    return Ok(());
+                    return Ok(BTreeSet::new());
                 }
                 let next_cursor = DropCursorState::Anchored {
                     custodian_boot_epoch,
@@ -647,19 +1226,20 @@ impl crate::engine::FabricNode {
                 if let Ok(mut st) = self.drop.lock() {
                     st.cursors.insert((custodian, bucket), next_cursor);
                 }
-                return Ok(());
+                return Ok(BTreeSet::new());
             }
         };
 
         match payload {
             BlindPayloadV1::DropEnvelope(drop_env) => {
-                self.handle_inbound_drop_item(
+                Box::pin(self.handle_inbound_drop_item_counted(
                     custodian,
                     custodian_boot_epoch,
                     bucket,
                     seq,
                     *drop_env,
-                )
+                    trigger_bg_reconcile,
+                ))
                 .await
             }
             BlindPayloadV1::InviteClaim(claim) => {
@@ -670,7 +1250,8 @@ impl crate::engine::FabricNode {
                     seq,
                     *claim,
                 ))
-                .await
+                .await?;
+                Ok(BTreeSet::new())
             }
             BlindPayloadV1::InviteAdmission(admission) => {
                 self.handle_inbound_offline_invite_admission(
@@ -680,7 +1261,8 @@ impl crate::engine::FabricNode {
                     seq,
                     *admission,
                 )
-                .await
+                .await?;
+                Ok(BTreeSet::new())
             }
         }
     }
@@ -880,9 +1462,15 @@ impl crate::engine::FabricNode {
 
                 let mut made_progress = false;
                 for dc in domain_controls {
+                    let already_has = self
+                        .node
+                        .domain_state(*child_domain)?
+                        .is_some_and(|st| st.has_control(dc.control_id()));
                     match self.node.apply_domain_control(dc.clone()).await {
                         Ok(head) => {
-                            made_progress = true;
+                            if !already_has {
+                                made_progress = true;
+                            }
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "watch channel may have no subscribers"
@@ -933,6 +1521,7 @@ impl crate::engine::FabricNode {
                         classify_phase_secret_node_error(err)?;
                         return Ok(UserPayloadApplyOutcome::Rejected);
                     }
+                    made_progress = true;
                 }
                 let benign_drain = !domain_controls.iter().any(|dc| {
                     matches!(
@@ -945,6 +1534,7 @@ impl crate::engine::FabricNode {
                 });
                 self.post_domain_control_refresh(*child_domain, benign_drain)
                     .await;
+                let target_dom = *child_domain;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -956,7 +1546,10 @@ impl crate::engine::FabricNode {
                         uploader: user_env.uploader,
                         payload: Box::new(payload),
                     });
-                Ok(UserPayloadApplyOutcome::Applied { made_progress })
+                Ok(UserPayloadApplyOutcome::Applied {
+                    made_progress,
+                    target_domain: Some(target_dom),
+                })
             }
             UserDropPayloadV1::GovernanceProposal { .. } => {
                 #[expect(
@@ -972,6 +1565,7 @@ impl crate::engine::FabricNode {
                     });
                 Ok(UserPayloadApplyOutcome::Applied {
                     made_progress: false,
+                    target_domain: None,
                 })
             }
             UserDropPayloadV1::PhaseSecretUpdate {
@@ -1034,9 +1628,15 @@ impl crate::engine::FabricNode {
 
                 let mut made_progress = false;
                 for dc in domain_controls {
+                    let already_has = self
+                        .node
+                        .domain_state(*domain)?
+                        .is_some_and(|st| st.has_control(dc.control_id()));
                     match self.node.apply_domain_control(dc.clone()).await {
                         Ok(head) => {
-                            made_progress = true;
+                            if !already_has {
+                                made_progress = true;
+                            }
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "watch channel may have no subscribers"
@@ -1108,6 +1708,7 @@ impl crate::engine::FabricNode {
                 });
                 self.post_domain_control_refresh(*domain, benign_drain)
                     .await;
+                let target_dom = *domain;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -1119,11 +1720,15 @@ impl crate::engine::FabricNode {
                         uploader: user_env.uploader,
                         payload: Box::new(payload),
                     });
-                Ok(UserPayloadApplyOutcome::Applied { made_progress })
+                Ok(UserPayloadApplyOutcome::Applied {
+                    made_progress,
+                    target_domain: Some(target_dom),
+                })
             }
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_inbound_drop_item(
         &self,
         custodian: EndpointId,
@@ -1132,13 +1737,34 @@ impl crate::engine::FabricNode {
         seq: NonZeroU64,
         envelope: DropEnvelopeV1,
     ) -> Result<(), crate::engine::FabricError> {
+        let _ = Box::pin(self.handle_inbound_drop_item_counted(
+            custodian,
+            custodian_boot_epoch,
+            bucket,
+            seq,
+            envelope,
+            true,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn handle_inbound_drop_item_counted(
+        &self,
+        custodian: EndpointId,
+        custodian_boot_epoch: NonZeroU64,
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+        envelope: DropEnvelopeV1,
+        trigger_bg_reconcile: bool,
+    ) -> Result<BTreeSet<AccessDomainId>, crate::engine::FabricError> {
         let _recv_gate = self.drop_recv_gate.lock().await;
 
         let prev = self.drop_cursor(custodian, bucket).unwrap_or_default();
         let prev_last_seq = prev.last_seq();
         let prev_boot_epoch = prev.boot_epoch();
         if prev_boot_epoch == Some(custodian_boot_epoch) && seq.get() <= prev_last_seq {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
 
         let expected_seq =
@@ -1188,10 +1814,12 @@ impl crate::engine::FabricNode {
 
         let mut made_progress = false;
         let mut trigger_sub_reconcile = false;
+        let mut progressed_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
         match envelope {
             DropEnvelopeV1::DomainRecord(rec) => {
                 let dom = rec.context.domain;
                 let obj = rec.context.object;
+                let already_known = self.node.has_record_async(dom, rec.record_id()).await?;
                 let mut staged_pending: Option<DropPendingEntry> = None;
 
                 let outcome = self
@@ -1246,8 +1874,16 @@ impl crate::engine::FabricNode {
                         st.pending_deps.insert(item_id, pending_entry);
                     }
                 }
-                if let node_substrate::AcceptOutcome::Admitted { record_id, .. } = outcome {
-                    made_progress = true;
+                if let node_substrate::AcceptOutcome::Admitted {
+                    record_id,
+                    is_genesis_idempotent_replay,
+                    ..
+                } = outcome
+                {
+                    if !already_known && !is_genesis_idempotent_replay {
+                        made_progress = true;
+                        progressed_domains.insert(dom);
+                    }
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "watch channel may have no subscribers"
@@ -1263,6 +1899,10 @@ impl crate::engine::FabricNode {
             }
             DropEnvelopeV1::DomainControl(dc) => {
                 let dom = dc.domain;
+                let already_known = self
+                    .node
+                    .domain_state(dom)?
+                    .is_some_and(|st| st.has_control(dc.control_id()));
                 let benign_drain = !matches!(
                     dc.op,
                     DomainControlOp::RemoveMember { .. }
@@ -1276,8 +1916,11 @@ impl crate::engine::FabricNode {
                     .await
                 {
                     Ok(head) => {
-                        made_progress = true;
-                        trigger_sub_reconcile = true;
+                        if !already_known {
+                            made_progress = true;
+                            progressed_domains.insert(dom);
+                            trigger_sub_reconcile = true;
+                        }
                         if let Ok(mut st) = self.drop.lock() {
                             st.cursors.insert((custodian, bucket), next_cursor);
                         }
@@ -1330,10 +1973,14 @@ impl crate::engine::FabricNode {
                 match self.apply_user_drop_envelope(&user_env).await? {
                     UserPayloadApplyOutcome::Applied {
                         made_progress: prog,
+                        target_domain,
                     } => {
                         made_progress = prog;
                         if prog {
                             trigger_sub_reconcile = true;
+                            if let Some(td) = target_domain {
+                                progressed_domains.insert(td);
+                            }
                         }
                         self.node.fabric_kv().commit(vec![cursor_op]).await?;
                         if let Ok(mut st) = self.drop.lock() {
@@ -1376,11 +2023,15 @@ impl crate::engine::FabricNode {
         }
 
         if made_progress {
-            let _ = self.drain_pending_dependencies_unlocked().await?;
+            let (_, drained_domains) = self.drain_pending_dependencies_unlocked().await?;
+            progressed_domains.extend(drained_domains);
         }
         drop(_recv_gate);
 
-        if trigger_sub_reconcile && let Some(fabric) = self.weak_self().upgrade() {
+        if trigger_bg_reconcile
+            && trigger_sub_reconcile
+            && let Some(fabric) = self.weak_self().upgrade()
+        {
             drop(spawn(async move {
                 fabric.reconcile_drop_subscriptions().await;
             }));
@@ -1400,29 +2051,50 @@ impl crate::engine::FabricNode {
             }
             let mut synced_any = false;
             for peer in self.known_peers_snapshot() {
-                if self.sync_with_peer(peer, domain).await.is_ok() {
+                if let Ok(did_progress) = self.sync_with_peer_counted(peer, domain).await {
                     synced_any = true;
+                    if did_progress {
+                        progressed_domains.insert(domain);
+                    }
                 }
             }
             if synced_any {
                 self.clear_drop_gap_sync_domain(domain).await?;
             }
         }
-        Ok(())
+        Ok(progressed_domains)
     }
 
-    /// Re-enters L1 `Kernel::accept_record` / `apply_domain_control` / `apply_user_drop_envelope`
-    /// for all durably staged `PendingDependency` items in a fixed-point loop until no more
-    /// dependencies unblock (supports reverse chains up to `MAX_PENDING_DEP_QUEUE`).
+    /// Re-enters causal record / control / user-drop admission for all durably staged
+    /// `PendingDependency` items in a fixed-point loop until no more dependencies unblock
+    /// (supports reverse chains up to `MAX_PENDING_DEP_QUEUE`).
     pub async fn drain_pending_dependencies(&self) -> Result<usize, crate::engine::FabricError> {
-        let _recv_gate = self.drop_recv_gate.lock().await;
-        self.drain_pending_dependencies_unlocked().await
+        let (admitted_total, progressed_domains) = {
+            let _recv_gate = self.drop_recv_gate.lock().await;
+            self.drain_pending_dependencies_unlocked().await?
+        };
+        for dom in progressed_domains {
+            let drop_mode = if self.has_blind_drop_targets() {
+                crate::hot_cold::DropReconcileMode::SpawnOnChange
+            } else {
+                crate::hot_cold::DropReconcileMode::None
+            };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort domain LRU refresh after draining pending Drop dependencies"
+            )]
+            let _ = self
+                .record_domain_activity_and_reconcile(dom, drop_mode)
+                .await;
+        }
+        Ok(admitted_total)
     }
 
     async fn drain_pending_dependencies_unlocked(
         &self,
-    ) -> Result<usize, crate::engine::FabricError> {
+    ) -> Result<(usize, BTreeSet<AccessDomainId>), crate::engine::FabricError> {
         let mut admitted_total: usize = 0;
+        let mut progressed_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
         for _ in 0..=MAX_PENDING_DEP_QUEUE {
             let entries: Vec<DropPendingEntry> = self.pending_drop_dependencies();
             if entries.is_empty() {
@@ -1449,6 +2121,8 @@ impl crate::engine::FabricNode {
                     DropEnvelopeV1::DomainRecord(rec) => {
                         let dom = rec.context.domain;
                         let obj = rec.context.object;
+                        let already_known =
+                            self.node.has_record_async(dom, rec.record_id()).await?;
                         let outcome = self
                             .node
                             .admit_record_with_outcome_ops(
@@ -1467,12 +2141,19 @@ impl crate::engine::FabricNode {
                             )
                             .await?;
                         match outcome {
-                            node_substrate::AcceptOutcome::Admitted { record_id, .. } => {
+                            node_substrate::AcceptOutcome::Admitted {
+                                record_id,
+                                is_genesis_idempotent_replay,
+                                ..
+                            } => {
                                 if let Ok(mut st) = self.drop.lock() {
                                     st.pending_deps.remove(&entry.item_id);
                                 }
                                 progressed = true;
                                 admitted_total = admitted_total.saturating_add(1);
+                                if !already_known && !is_genesis_idempotent_replay {
+                                    progressed_domains.insert(dom);
+                                }
                                 #[expect(
                                     clippy::let_underscore_must_use,
                                     reason = "watch channel may have no subscribers"
@@ -1497,6 +2178,10 @@ impl crate::engine::FabricNode {
                     }
                     DropEnvelopeV1::DomainControl(dc) => {
                         let dom = dc.domain;
+                        let already_known = self
+                            .node
+                            .domain_state(dom)?
+                            .is_some_and(|st| st.has_control(dc.control_id()));
                         let benign_drain = !matches!(
                             dc.op,
                             DomainControlOp::RemoveMember { .. }
@@ -1515,6 +2200,9 @@ impl crate::engine::FabricNode {
                                 }
                                 progressed = true;
                                 admitted_total = admitted_total.saturating_add(1);
+                                if !already_known {
+                                    progressed_domains.insert(dom);
+                                }
                                 self.post_domain_control_refresh(dom, benign_drain).await;
                                 #[expect(
                                     clippy::let_underscore_must_use,
@@ -1539,7 +2227,10 @@ impl crate::engine::FabricNode {
                     }
                     DropEnvelopeV1::UserPayload(user_env) => {
                         match self.apply_user_drop_envelope(&user_env).await? {
-                            UserPayloadApplyOutcome::Applied { made_progress } => {
+                            UserPayloadApplyOutcome::Applied {
+                                made_progress,
+                                target_domain,
+                            } => {
                                 self.node.fabric_kv().commit(vec![del_op]).await?;
                                 if let Ok(mut st) = self.drop.lock() {
                                     st.pending_deps.remove(&entry.item_id);
@@ -1547,6 +2238,9 @@ impl crate::engine::FabricNode {
                                 if made_progress {
                                     progressed = true;
                                     admitted_total = admitted_total.saturating_add(1);
+                                    if let Some(td) = target_domain {
+                                        progressed_domains.insert(td);
+                                    }
                                 }
                             }
                             UserPayloadApplyOutcome::PendingDependency => {}
@@ -1565,7 +2259,7 @@ impl crate::engine::FabricNode {
                 break;
             }
         }
-        Ok(admitted_total)
+        Ok((admitted_total, progressed_domains))
     }
 
     /// Best-effort replication of a local committed `SignedRecordV1` to discovered BlindDrop
@@ -1733,17 +2427,144 @@ impl crate::engine::FabricNode {
         self.reconcile_blind_drop_outbound().await;
         self.retry_pending_offline_invitation_claims().await;
         self.reconcile_drop_subscriptions().await;
+        if self.is_local_device_unlocked_and_active() {
+            let _ = self.run_cold_domain_patrol_tick().await;
+        }
+    }
+
+    async fn await_drop_sub_control_timeout<T>(
+        &self,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, crate::engine::FabricError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            tokio::time::timeout(std::time::Duration::from_millis(PREAMBLE_TIMEOUT_MS), fut)
+                .await
+                .map_err(|_| {
+                    crate::engine::FabricError::Transport(
+                        "drop subscribe control command timed out".into(),
+                    )
+                })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let env = self.node.env();
+            tokio::select! {
+                res = fut => Ok(res),
+                () = env.sleep_ms(PREAMBLE_TIMEOUT_MS) => {
+                    Err(crate::engine::FabricError::Transport(
+                        "drop subscribe control command timed out".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn send_drop_sub_add(
+        &self,
+        control_tx: &tokio::sync::mpsc::Sender<BlindDropSubControlCmd>,
+        mailboxes: Vec<BlindMailboxKeys>,
+    ) -> Result<(), crate::engine::FabricError> {
+        if mailboxes.is_empty() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.await_drop_sub_control_timeout(control_tx.send(BlindDropSubControlCmd::AddBuckets {
+            mailboxes,
+            reply: reply_tx,
+        }))
+        .await?
+        .map_err(|_| {
+            crate::engine::FabricError::Transport("drop subscribe control channel closed".into())
+        })?;
+        self.await_drop_sub_control_timeout(reply_rx)
+            .await?
+            .map_err(|_| {
+                crate::engine::FabricError::Transport("drop subscribe control reply dropped".into())
+            })?
+    }
+
+    async fn send_drop_sub_remove(
+        &self,
+        control_tx: &tokio::sync::mpsc::Sender<BlindDropSubControlCmd>,
+        buckets: Vec<DropBucketId>,
+    ) -> Result<(), crate::engine::FabricError> {
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.await_drop_sub_control_timeout(control_tx.send(
+            BlindDropSubControlCmd::RemoveBuckets {
+                buckets,
+                reply: reply_tx,
+            },
+        ))
+        .await?
+        .map_err(|_| {
+            crate::engine::FabricError::Transport("drop subscribe control channel closed".into())
+        })?;
+        self.await_drop_sub_control_timeout(reply_rx)
+            .await?
+            .map_err(|_| {
+                crate::engine::FabricError::Transport("drop subscribe control reply dropped".into())
+            })?
+    }
+
+    async fn apply_incremental_drop_sub_update(
+        &self,
+        control_tx: &tokio::sync::mpsc::Sender<BlindDropSubControlCmd>,
+        current_count: usize,
+        mut to_add: Vec<BlindMailboxKeys>,
+        to_remove: Vec<DropBucketId>,
+    ) -> Result<(), crate::engine::FabricError> {
+        let cap = crate::wire::MAX_DROP_BUCKETS_PER_STREAM;
+        if current_count.saturating_add(to_add.len()) <= cap {
+            self.send_drop_sub_add(control_tx, to_add).await?;
+            self.send_drop_sub_remove(control_tx, to_remove).await?;
+            return Ok(());
+        }
+        // When near `MAX_DROP_BUCKETS_PER_STREAM`, remove excess old buckets BEFORE adding new
+        // ones while keeping at least 1 bucket registered so the custodian never closes an
+        // instantaneously-empty stream mid-swap.
+        let keep_one_during_swap = to_remove.len() == current_count && !to_add.is_empty();
+        if keep_one_during_swap {
+            let last_old = to_remove[to_remove.len() - 1];
+            if to_remove.len() > 1 {
+                self.send_drop_sub_remove(control_tx, to_remove[..to_remove.len() - 1].to_vec())
+                    .await?;
+            }
+            let held_back_new = if to_add.len() == cap {
+                to_add.pop()
+            } else {
+                None
+            };
+            self.send_drop_sub_add(control_tx, to_add).await?;
+            self.send_drop_sub_remove(control_tx, vec![last_old])
+                .await?;
+            if let Some(final_new) = held_back_new {
+                self.send_drop_sub_add(control_tx, vec![final_new]).await?;
+            }
+        } else {
+            self.send_drop_sub_remove(control_tx, to_remove).await?;
+            self.send_drop_sub_add(control_tx, to_add).await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn reconcile_drop_subscriptions(
         self: &Arc<Self>,
     ) -> crate::facade::FabricFuture<'_, ()> {
         Box::pin(async move {
+            let _reconcile_guard = self.drop_reconcile_gate.lock().await;
+            let start_gen = *self.session_shutdown_tx.borrow();
+            if !self.is_local_device_unlocked_and_active() {
+                return;
+            }
             let Ok(local_dev) = self.node.local_device() else {
                 return;
             };
             let local_user = local_dev.user_id();
-            let Ok(domains) = self.node.list_domains() else {
+            let Ok((hot_domains, _)) = self.compute_hot_cold_sets() else {
                 return;
             };
 
@@ -1771,8 +2592,9 @@ impl crate::engine::FabricNode {
                     }
                 };
 
-            // 1. Active domain sync & user inbox mailboxes.
-            for domain in domains {
+            // 1. HOT domain sync & user inbox mailboxes only (cold domains keep 0 persistent
+            //    BlindDrop subscriptions; Personal domain is always pinned inside `hot_domains`).
+            for domain in hot_domains {
                 let Ok(Some(dom_state)) = self.node.domain_state(domain) else {
                     continue;
                 };
@@ -1868,34 +2690,138 @@ impl crate::engine::FabricNode {
                 add_mailbox_to_custodians(reply_keys, targets);
             }
 
-            let to_connect: Vec<(EndpointId, Vec<BlindMailboxKeys>, BTreeSet<DropBucketId>)> = {
+            if !self.is_local_device_unlocked_and_active()
+                || *self.session_shutdown_tx.borrow() != start_gen
+            {
+                return;
+            }
+            let dedicated_set: BTreeSet<EndpointId> = if self.is_dedicated_only() {
+                self.dedicated_blind_endpoints_snapshot()
+                    .into_iter()
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let current_dedicated_only = self.is_dedicated_only();
+
+            type IncrementalPlan = (
+                EndpointId,
+                Arc<AtomicBool>,
+                tokio::sync::mpsc::Sender<BlindDropSubControlCmd>,
+                usize,
+                Vec<BlindMailboxKeys>,
+                Vec<DropBucketId>,
+                BTreeMap<DropBucketId, BlindMailboxKeys>,
+            );
+            let mut incremental_updates: Vec<IncrementalPlan> = Vec::new();
+            let mut to_connect: Vec<(EndpointId, Vec<BlindMailboxKeys>, BTreeSet<DropBucketId>)> =
+                Vec::new();
+
+            {
                 let mut subs = self.drop_subscriptions.lock().await;
                 subs.retain(|ep, sub| {
-                    sub.alive.load(Ordering::Acquire)
-                        && desired.get(ep).is_some_and(|want| {
-                            want.len() == sub.buckets.len()
-                                && want.keys().all(|k| sub.buckets.contains(k))
-                        })
+                    let allowed = !current_dedicated_only || dedicated_set.contains(ep);
+                    allowed
+                        && sub.alive.load(Ordering::Acquire)
+                        && desired.get(ep).is_some_and(|want| !want.is_empty())
                 });
-                desired
-                    .into_iter()
-                    .filter(|(ep, _)| !subs.contains_key(ep))
-                    .map(|(ep, map)| {
-                        let set: BTreeSet<DropBucketId> = map.keys().copied().collect();
-                        let list: Vec<BlindMailboxKeys> = map.into_values().collect();
-                        (ep, list, set)
-                    })
-                    .collect()
-            };
+                for (ep, want_map) in desired {
+                    if want_map.is_empty()
+                        || (current_dedicated_only && !dedicated_set.contains(&ep))
+                    {
+                        continue;
+                    }
+                    if let Some(existing) = subs.get(&ep) {
+                        let to_add: Vec<BlindMailboxKeys> = want_map
+                            .iter()
+                            .filter(|(id, _)| !existing.buckets.contains(*id))
+                            .map(|(_, keys)| keys.clone())
+                            .collect();
+                        let to_remove: Vec<DropBucketId> = existing
+                            .buckets
+                            .iter()
+                            .copied()
+                            .filter(|id| !want_map.contains_key(id))
+                            .collect();
+                        if !to_add.is_empty() || !to_remove.is_empty() {
+                            incremental_updates.push((
+                                ep,
+                                Arc::clone(&existing.alive),
+                                existing.control_tx.clone(),
+                                existing.buckets.len(),
+                                to_add,
+                                to_remove,
+                                want_map,
+                            ));
+                        }
+                    } else {
+                        let set: BTreeSet<DropBucketId> = want_map.keys().copied().collect();
+                        let list: Vec<BlindMailboxKeys> = want_map.into_values().collect();
+                        to_connect.push((ep, list, set));
+                    }
+                }
+            }
 
-            let start_gen = *self.session_shutdown_tx.borrow();
+            // Apply incremental AddBuckets/RemoveBuckets over existing live streams (ZERO reconnect).
+            for (custodian, expected_alive, control_tx, cur_len, to_add, to_remove, want_map) in
+                incremental_updates
+            {
+                if !self.is_local_device_unlocked_and_active()
+                    || *self.session_shutdown_tx.borrow() != start_gen
+                {
+                    break;
+                }
+                let still_allowed = !self.is_dedicated_only()
+                    || self
+                        .dedicated_blind_endpoints_snapshot()
+                        .contains(&custodian);
+                if !still_allowed {
+                    let mut subs = self.drop_subscriptions.lock().await;
+                    subs.remove(&custodian);
+                    continue;
+                }
+                if self
+                    .apply_incremental_drop_sub_update(&control_tx, cur_len, to_add, to_remove)
+                    .await
+                    .is_ok()
+                {
+                    let still_ok = self.is_local_device_unlocked_and_active()
+                        && *self.session_shutdown_tx.borrow() == start_gen
+                        && (!self.is_dedicated_only()
+                            || self
+                                .dedicated_blind_endpoints_snapshot()
+                                .contains(&custodian));
+                    let mut subs = self.drop_subscriptions.lock().await;
+                    if !still_ok {
+                        subs.remove(&custodian);
+                    } else if let Some(sub) = subs.get_mut(&custodian)
+                        && Arc::ptr_eq(&sub.alive, &expected_alive)
+                    {
+                        sub.buckets = want_map.keys().copied().collect();
+                    }
+                } else {
+                    {
+                        let mut subs = self.drop_subscriptions.lock().await;
+                        if subs
+                            .get(&custodian)
+                            .is_some_and(|s| Arc::ptr_eq(&s.alive, &expected_alive))
+                        {
+                            subs.remove(&custodian);
+                        }
+                    }
+                    let set: BTreeSet<DropBucketId> = want_map.keys().copied().collect();
+                    let list: Vec<BlindMailboxKeys> = want_map.into_values().collect();
+                    to_connect.push((custodian, list, set));
+                }
+            }
+
             for (custodian, mailboxes, bucket_set) in to_connect {
                 if !self.is_local_device_unlocked_and_active()
                     || *self.session_shutdown_tx.borrow() != start_gen
                 {
                     break;
                 }
-                if let Ok((alive, handle)) = self
+                if let Ok((alive, control_tx, handle)) = self
                     .subscribe_blind_drop_tracked(custodian, mailboxes)
                     .await
                 {
@@ -1912,6 +2838,7 @@ impl crate::engine::FabricNode {
                             ActiveDropSubscription {
                                 buckets: bucket_set,
                                 alive,
+                                control_tx,
                                 _handle: handle,
                             },
                         );

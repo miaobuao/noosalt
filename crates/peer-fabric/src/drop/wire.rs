@@ -705,6 +705,95 @@ impl WireValue for BlindDropSubReq {
     }
 }
 
+/// Client -> custodian incremental control frame sent over an already-established
+/// `BlindDrop::Subscribe` stream to add or remove mailbox subscriptions without reconnecting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlindDropSubControlFrame {
+    AddBuckets {
+        subscriptions: Vec<DropSubscribeCursor>,
+        auths: Vec<BlindMailboxSubAuth>,
+    },
+    RemoveBuckets {
+        buckets: Vec<DropBucketId>,
+    },
+}
+
+impl WireValue for BlindDropSubControlFrame {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::AddBuckets {
+                subscriptions,
+                auths,
+            } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(0);
+                encoder.array(subscriptions.len() as u64);
+                for sub in subscriptions {
+                    sub.encode(encoder);
+                }
+                encoder.array(auths.len() as u64);
+                for auth in auths {
+                    auth.encode(encoder);
+                }
+            }
+            Self::RemoveBuckets { buckets } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+                encoder.array(buckets.len() as u64);
+                for bucket in buckets {
+                    bucket.encode(encoder);
+                }
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(4)?;
+        SchemaVersion::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 4) => {
+                let sub_len =
+                    decoder.bounded_array_len_max(crate::wire::MAX_DROP_BUCKETS_PER_STREAM)?;
+                if sub_len == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut subscriptions = Vec::with_capacity(sub_len);
+                for _ in 0..sub_len {
+                    subscriptions.push(DropSubscribeCursor::decode(decoder)?);
+                }
+                let auth_len =
+                    decoder.bounded_array_len_max(crate::wire::MAX_DROP_BUCKETS_PER_STREAM)?;
+                if auth_len != sub_len {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut auths = Vec::with_capacity(auth_len);
+                for _ in 0..auth_len {
+                    auths.push(BlindMailboxSubAuth::decode(decoder)?);
+                }
+                Ok(Self::AddBuckets {
+                    subscriptions,
+                    auths,
+                })
+            }
+            (1, 3) => {
+                let n = decoder.bounded_array_len_max(crate::wire::MAX_DROP_BUCKETS_PER_STREAM)?;
+                if n == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut buckets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    buckets.push(DropBucketId::decode(decoder)?);
+                }
+                Ok(Self::RemoveBuckets { buckets })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
 /// Receiver durable cursor state: eliminates `(custodian_boot_epoch == 0, last_seq > 0)`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DropCursorState {

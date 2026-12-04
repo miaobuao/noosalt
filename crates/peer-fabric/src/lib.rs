@@ -23,6 +23,7 @@ pub mod engine;
 pub mod facade;
 pub mod facade_impl;
 pub mod gossip;
+pub mod hot_cold;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod obligations;
@@ -44,24 +45,25 @@ pub use drop::{
     BlindChunkQuotaPolicy, BlindChunkStoredMeta, BlindCipherEnvelopeV1, BlindClientRoutingPolicy,
     BlindCustodianAccessPolicy, BlindCustodianPolicy, BlindCustodianStats, BlindDhtNodeCardV1,
     BlindDropCustodianMode, BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind,
-    BlindDropSubChallenge, BlindDropSubReq, BlindMailboxKeys, BlindMailboxSubAuth, BlindPayloadV1,
-    ClientDhtCache, CustodianCoverage, DEFAULT_AUTO_BLIND_FILE_MAX_MB,
-    DEFAULT_BLIND_CACHE_MAX_BYTES, DEFAULT_BLIND_CHUNK_BASE_POW_BITS,
-    DEFAULT_BLIND_CHUNK_MAX_POW_BITS, DEFAULT_BLIND_CHUNK_PER_SOURCE_BYTES,
-    DEFAULT_BLIND_CHUNK_POOL_MAX_BYTES, DEFAULT_BLIND_MAILBOX_MAX_BYTES,
-    DEFAULT_BLIND_POW_DIFFICULTY_BITS, DEFAULT_DHT_ID_POW_BITS, DEFAULT_DROP_DISK_FLOOR_BYTES,
-    DEFAULT_DROP_TTL_MS, DHT_ALPHA, DHT_DEFAULT_REPLICATION_K, DHT_K, DedicatedBlindNodeConfig,
-    DhtContact, DhtFindNodeReq, DhtFindNodeResp, DhtIngestAction, DhtNodeId, DhtPingReq,
-    DhtPingResp, DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState,
-    DropEnvelopeV1, DropPendingEntry, DropPutDecision, DropQuotaPolicy, DropStoredMeta,
-    DropStreamFrame, DropSubscribeCursor, DropUserEnvelopeV1, IssuedBlindAccessToken,
-    KademliaRoutingTable, MAX_BLIND_ACCESS_TOKENS, MAX_BLIND_CHUNK_CIPHERTEXT_BYTES,
-    MAX_BLIND_CHUNKS_TOTAL, MAX_BLIND_CONNECTION_URI_BYTES, MAX_BLIND_POW_DIFFICULTY_BITS,
-    MAX_BLIND_TOKEN_LABEL_BYTES, MAX_CLIENT_BLIND_POW_BITS, MAX_CLIENT_DHT_CACHE,
-    MAX_CONTACTS_PER_SUBNET_GLOBAL, MAX_CONTACTS_PER_SUBNET_PER_BUCKET, MAX_DEDICATED_BLIND_NODES,
-    MAX_DEDICATED_NODE_ADDR_BYTES, MAX_DEDICATED_NODE_ADDRS, MAX_DEDICATED_NODE_LABEL_BYTES,
-    MAX_DHT_CARD_ADDR_BYTES, MAX_DHT_CARD_ADDRS, MAX_DHT_CARD_BYTES, MAX_DROP_ENVELOPE_BYTES,
-    MAX_DROP_ITEMS_PER_BUCKET, MAX_DROP_ITEMS_TOTAL, MAX_DROP_TTL_MS, MAX_LOOKUP_QUERIES,
+    BlindDropSubChallenge, BlindDropSubControlFrame, BlindDropSubReq, BlindMailboxKeys,
+    BlindMailboxSubAuth, BlindPayloadV1, COLD_PATROL_PULL_TOTAL_TIMEOUT_MS, ClientDhtCache,
+    CustodianCoverage, DEFAULT_AUTO_BLIND_FILE_MAX_MB, DEFAULT_BLIND_CACHE_MAX_BYTES,
+    DEFAULT_BLIND_CHUNK_BASE_POW_BITS, DEFAULT_BLIND_CHUNK_MAX_POW_BITS,
+    DEFAULT_BLIND_CHUNK_PER_SOURCE_BYTES, DEFAULT_BLIND_CHUNK_POOL_MAX_BYTES,
+    DEFAULT_BLIND_MAILBOX_MAX_BYTES, DEFAULT_BLIND_POW_DIFFICULTY_BITS, DEFAULT_DHT_ID_POW_BITS,
+    DEFAULT_DROP_DISK_FLOOR_BYTES, DEFAULT_DROP_TTL_MS, DHT_ALPHA, DHT_DEFAULT_REPLICATION_K,
+    DHT_K, DedicatedBlindNodeConfig, DhtContact, DhtFindNodeReq, DhtFindNodeResp, DhtIngestAction,
+    DhtNodeId, DhtPingReq, DhtPingResp, DropBucketId, DropBucketRange, DropBucketWatermark,
+    DropCursorState, DropEnvelopeV1, DropPendingEntry, DropPutDecision, DropQuotaPolicy,
+    DropStoredMeta, DropStreamFrame, DropSubscribeCursor, DropUserEnvelopeV1,
+    IssuedBlindAccessToken, KademliaRoutingTable, MAX_BLIND_ACCESS_TOKENS,
+    MAX_BLIND_CHUNK_CIPHERTEXT_BYTES, MAX_BLIND_CHUNKS_TOTAL, MAX_BLIND_CONNECTION_URI_BYTES,
+    MAX_BLIND_POW_DIFFICULTY_BITS, MAX_BLIND_TOKEN_LABEL_BYTES, MAX_CLIENT_BLIND_POW_BITS,
+    MAX_CLIENT_DHT_CACHE, MAX_COLD_PATROL_ITEMS_PER_PULL, MAX_CONTACTS_PER_SUBNET_GLOBAL,
+    MAX_CONTACTS_PER_SUBNET_PER_BUCKET, MAX_DEDICATED_BLIND_NODES, MAX_DEDICATED_NODE_ADDR_BYTES,
+    MAX_DEDICATED_NODE_ADDRS, MAX_DEDICATED_NODE_LABEL_BYTES, MAX_DHT_CARD_ADDR_BYTES,
+    MAX_DHT_CARD_ADDRS, MAX_DHT_CARD_BYTES, MAX_DROP_ENVELOPE_BYTES, MAX_DROP_ITEMS_PER_BUCKET,
+    MAX_DROP_ITEMS_TOTAL, MAX_DROP_SUB_CONTROL_FRAME_BYTES, MAX_DROP_TTL_MS, MAX_LOOKUP_QUERIES,
     MAX_LOOKUP_ROUNDS, MAX_PENDING_DEP_QUEUE, MAX_UNVERIFIED_CLIENT_DHT_CACHE,
     MAX_UNVERIFIED_SUBNET_PER_BUCKET, MIN_BLIND_CHUNK_PER_SOURCE_BYTES,
     MIN_BLIND_MAILBOX_MAX_BYTES, OfflineDeliveryObligation, OfflineDeliveryState,
@@ -87,6 +89,11 @@ pub use facade::{
     FabricCeremonies, FabricDataPlane, FabricEvent, FabricFacade, FabricFuture, FabricNodeStatus,
     FabricStorageAdmin, InvitationClaimPhase, NodeIdentityStatus, ObjectRecordPage, OpenedRecord,
     PendingInvitationSnapshot, ProgressCounter,
+};
+pub use hot_cold::{
+    COLD_PATROL_INITIAL_INTERVAL_MS, COLD_PATROL_MAX_INTERVAL_MS, ColdPatrolTickReport,
+    DEFAULT_HOT_DOMAIN_LIMIT, DomainActivityEntryV1, MAX_COLD_DOMAINS_PER_PATROL_TICK,
+    MAX_CONCURRENT_COLD_PATROLS,
 };
 pub use obligations::SyncObligationEntry;
 pub use wire::{

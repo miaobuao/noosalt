@@ -45,6 +45,8 @@ pub(crate) use chunks::{
     BlindAdmissionError, BlindChunkStore, MAX_CONCURRENT_BLIND_CHUNK_UPLOADS, VerifiedBlindCaller,
     blind_op_digest_drop_put, blind_op_digest_subscribe,
 };
+pub(crate) use client_runtime::BlindDropSubControlCmd;
+pub use client_runtime::{COLD_PATROL_PULL_TOTAL_TIMEOUT_MS, MAX_COLD_PATROL_ITEMS_PER_PULL};
 pub use custodian::{DropPutDecision, verify_drop_put_ack};
 pub(crate) use custodian::{
     DropSubsystemState, decode_seq_u64, drop_cursor_kv_key, drop_item_kv_key, drop_seq_kv_key,
@@ -71,15 +73,18 @@ pub use wire::{
     BlindAdmissionCredentialV1, BlindChunkEffectiveLimits, BlindChunkGetReq, BlindChunkGetResp,
     BlindChunkPutReq, BlindChunkPutResp, BlindChunkQuotaPolicy, BlindClientRoutingPolicy,
     BlindCustodianAccessPolicy, BlindCustodianPolicy, BlindCustodianStats, BlindDropCustodianMode,
-    BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind, BlindDropSubChallenge, BlindDropSubReq,
-    BlindMailboxSubAuth, CustodianCoverage, DedicatedBlindNodeConfig, DropBucketRange,
-    DropBucketWatermark, DropCursorState, DropPendingEntry, DropQuotaPolicy, DropStoredMeta,
-    DropStreamFrame, DropSubscribeCursor, OfflineDeliveryObligation, OfflineDeliveryState,
-    blind_admission_message, compute_blind_access_token_tag,
+    BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind, BlindDropSubChallenge,
+    BlindDropSubControlFrame, BlindDropSubReq, BlindMailboxSubAuth, CustodianCoverage,
+    DedicatedBlindNodeConfig, DropBucketRange, DropBucketWatermark, DropCursorState,
+    DropPendingEntry, DropQuotaPolicy, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
+    OfflineDeliveryObligation, OfflineDeliveryState, blind_admission_message,
+    compute_blind_access_token_tag,
 };
 
 /// Hard cap for a single blind Drop envelope.
 pub const MAX_DROP_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap for a single client -> custodian incremental `BlindDropSubControlFrame`.
+pub const MAX_DROP_SUB_CONTROL_FRAME_BYTES: usize = 128 * 1024;
 /// Hard cap for a single outer blind-encrypted file chunk ciphertext (fits any valid `CipherObjectV1` + outer tag).
 pub const MAX_BLIND_CHUNK_CIPHERTEXT_BYTES: usize =
     node_substrate::MAX_DETACHED_AEAD_CIPHERTEXT_BYTES;

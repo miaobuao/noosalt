@@ -123,6 +123,9 @@ pub(crate) struct CustodianState {
     pub lru_clock: u64,
     /// Live push subscribers per `mailbox_id` (bounded channels, event-driven, zero polling).
     pub subscribers: BTreeMap<DropBucketId, Vec<DropSubscriber>>,
+    /// Per-subscriber channel handle and active bucket set enabling O(|delta|) incremental updates
+    /// without replacing `sub_id` or dropping the live mpsc channel.
+    pub subscriber_buckets: BTreeMap<u64, (mpsc::Sender<DropStreamFrame>, BTreeSet<DropBucketId>)>,
     pub next_subscriber_id: u64,
     /// Sliding-window adaptive PoW controller for Pool 1 public mailbox writes.
     pub message_pow: AdaptivePowController,
@@ -147,6 +150,7 @@ impl Default for CustodianState {
             mailbox_lru_tick: BTreeMap::new(),
             lru_clock: 0,
             subscribers: BTreeMap::new(),
+            subscriber_buckets: BTreeMap::new(),
             next_subscriber_id: 0,
             message_pow: AdaptivePowController::default(),
             chunk_store: BlindChunkStore::default(),
@@ -456,14 +460,64 @@ impl CustodianState {
                 .or_default()
                 .push(DropSubscriber { id, tx: tx.clone() });
         }
+        self.subscriber_buckets
+            .insert(id, (tx, subscriptions.clone()));
         id
     }
 
+    /// Incrementally adds `buckets` to an existing live subscriber `sub_id` without replacing
+    /// its ID or dropping its mpsc channel. Returns `false` if `sub_id` is no longer registered.
+    pub fn add_subscriber_buckets(&mut self, sub_id: u64, buckets: &[DropBucketId]) -> bool {
+        let Some((tx, tracked)) = self.subscriber_buckets.get_mut(&sub_id) else {
+            return false;
+        };
+        let tx = tx.clone();
+        for &b in buckets {
+            if tracked.insert(b) {
+                self.subscribers.entry(b).or_default().push(DropSubscriber {
+                    id: sub_id,
+                    tx: tx.clone(),
+                });
+            }
+        }
+        true
+    }
+
+    /// Incrementally removes `buckets` from an existing live subscriber `sub_id` without dropping
+    /// its mpsc channel. Returns the number of remaining subscribed buckets for `sub_id`.
+    pub fn remove_subscriber_buckets(&mut self, sub_id: u64, buckets: &[DropBucketId]) -> usize {
+        let Some((_, tracked)) = self.subscriber_buckets.get_mut(&sub_id) else {
+            return 0;
+        };
+        for &b in buckets {
+            if tracked.remove(&b)
+                && let Some(subs) = self.subscribers.get_mut(&b)
+            {
+                subs.retain(|s| s.id != sub_id);
+                if subs.is_empty() {
+                    self.subscribers.remove(&b);
+                }
+            }
+        }
+        tracked.len()
+    }
+
     pub fn unregister_subscriber(&mut self, id: u64) {
-        self.subscribers.retain(|_, subs| {
-            subs.retain(|s| s.id != id);
-            !subs.is_empty()
-        });
+        if let Some((_, tracked)) = self.subscriber_buckets.remove(&id) {
+            for b in tracked {
+                if let Some(subs) = self.subscribers.get_mut(&b) {
+                    subs.retain(|s| s.id != id);
+                    if subs.is_empty() {
+                        self.subscribers.remove(&b);
+                    }
+                }
+            }
+        } else {
+            self.subscribers.retain(|_, subs| {
+                subs.retain(|s| s.id != id);
+                !subs.is_empty()
+            });
+        }
     }
 
     pub fn push_to_subscribers(&mut self, bucket: DropBucketId, frame: DropStreamFrame) {

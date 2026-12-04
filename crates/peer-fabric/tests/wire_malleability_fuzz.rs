@@ -22,16 +22,16 @@ use peer_fabric::{
     BlindAccountDeviceProofV1, BlindAdmissionCredentialV1, BlindChunkEnvelopeV1, BlindChunkGetReq,
     BlindChunkGetResp, BlindChunkKey, BlindChunkOwner, BlindChunkPutReq, BlindChunkPutResp,
     BlindChunkStoredMeta, BlindCipherEnvelopeV1, BlindCustodianAccessPolicy, BlindDhtNodeCardV1,
-    BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind, BlindDropSubReq, BlindMailboxSubAuth,
-    BlindPayloadV1, CanonicalSubnetPrefix, CustodianCoverage, DedicatedBlindNodeConfig,
-    DeviceIdentity, DhtFindNodeReq, DhtFindNodeResp, DhtNodeId, DhtPingReq, DhtPingResp,
-    DomainControlRecordV1, DomainInvitationV1, DropBucketWatermark, DropCursorState,
-    DropEnvelopeV1, DropPendingEntry, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
-    DropTtlMs, DropUserEnvelopeV1, DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope,
-    OfflineDeliveryObligation, OfflineDeliveryState, PeerCaps, PeerLinkReq, PeerLinkResp,
-    PersistedDhtContactV1, SignedRecordV1, StorageClass, SyncObligationEntry, UserControlRecordV1,
-    UserDropPayloadV1, VerifiedDurableAck, WireValue, derive_blind_chunk_keys,
-    derive_domain_blind_mailbox,
+    BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind, BlindDropSubControlFrame,
+    BlindDropSubReq, BlindMailboxSubAuth, BlindPayloadV1, CanonicalSubnetPrefix, CustodianCoverage,
+    DedicatedBlindNodeConfig, DeviceIdentity, DhtFindNodeReq, DhtFindNodeResp, DhtNodeId,
+    DhtPingReq, DhtPingResp, DomainActivityEntryV1, DomainControlRecordV1, DomainInvitationV1,
+    DropBucketWatermark, DropCursorState, DropEnvelopeV1, DropPendingEntry, DropStoredMeta,
+    DropStreamFrame, DropSubscribeCursor, DropTtlMs, DropUserEnvelopeV1, DurableAckV1,
+    EphemeralClass, GossipFrameV1, ObjectScope, OfflineDeliveryObligation, OfflineDeliveryState,
+    PeerCaps, PeerLinkReq, PeerLinkResp, PersistedDhtContactV1, SignedRecordV1, StorageClass,
+    SyncObligationEntry, UserControlRecordV1, UserDropPayloadV1, VerifiedDurableAck, WireValue,
+    derive_blind_chunk_keys, derive_domain_blind_mailbox,
 };
 
 struct SplitMix64(u64);
@@ -94,6 +94,8 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<BlindDropPutReq>(data);
     assert_canonical_bijection::<BlindDropPutResp>(data);
     assert_canonical_bijection::<BlindDropSubReq>(data);
+    assert_canonical_bijection::<BlindDropSubControlFrame>(data);
+    assert_canonical_bijection::<DomainActivityEntryV1>(data);
     assert_canonical_bijection::<BlindChunkKey>(data);
     assert_canonical_bijection::<BlindChunkEnvelopeV1>(data);
     assert_canonical_bijection::<BlindChunkPutReq>(data);
@@ -600,6 +602,25 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         credential: token_cred,
     };
     mutate_and_check_canonical(&drop_sub_req, &mut rng);
+
+    let add_ctrl = BlindDropSubControlFrame::AddBuckets {
+        subscriptions: vec![DropSubscribeCursor {
+            bucket: mailbox_keys.mailbox_id,
+            cursor: DropCursorState::Fresh,
+        }],
+        auths: vec![sub_auth],
+    };
+    mutate_and_check_canonical(&add_ctrl, &mut rng);
+    let remove_ctrl = BlindDropSubControlFrame::RemoveBuckets {
+        buckets: vec![mailbox_keys.mailbox_id],
+    };
+    mutate_and_check_canonical(&remove_ctrl, &mut rng);
+    mutate_and_check_canonical(
+        &DomainActivityEntryV1 {
+            last_active_tick: 42,
+        },
+        &mut rng,
+    );
 
     let chunk_meta = BlindChunkStoredMeta {
         blind_chunk_key: chunk_keys.blind_chunk_key,

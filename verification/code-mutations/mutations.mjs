@@ -3950,4 +3950,107 @@ fn is_access_token_active(record: &BlindAccessTokenRecord) -> bool {
       'dedicated_only_seals_offline_invite_anchors_and_closes_live_public_subscriptions',
     ],
   },
+  {
+    id: 'hot-cold-domain-cap-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'compute_hot_domains MUST enforce the hot_domain_limit cap so cold domains are evicted and never join persistent Gossip or BlindDrop subscriptions',
+    file: 'crates/peer-fabric/src/hot_cold.rs',
+    before: `    let remaining_slots = hot_limit.saturating_sub(ephemeral_non_personal_count);
+    for (_, domain) in ranked_candidates.into_iter().take(remaining_slots) {
+        hot.insert(domain);
+    }`,
+    after: `    let _remaining_slots = hot_limit.saturating_sub(ephemeral_non_personal_count);
+    for (_, domain) in ranked_candidates {
+        hot.insert(domain);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'hot_cold_domains',
+      'hot_set_cap_personal_pinning_and_zero_cold_overhead_across_reboot',
+    ],
+  },
+  {
+    id: 'blind-sub-incremental-add-auth-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'handle_blind_sub_control_frame MUST verify every BlindMailboxSubAuth signature against the stream challenge nonce on incremental AddBuckets and fail closed on forged proofs',
+    file: 'crates/peer-fabric/src/drop/custodian_runtime.rs',
+    before: `                for (sub, auth) in subscriptions.iter().zip(auths.iter()) {
+                    if !frame_seen.insert(sub.bucket)
+                        || auth.mailbox_id != sub.bucket
+                        || auth.cursor != sub.cursor
+                        || !auth.verify(challenge_nonce)
+                    {
+                        self.send_drop_subscribe_unauthorized(stream).await;
+                        return Ok(false);
+                    }`,
+    after: `                for (sub, auth) in subscriptions.iter().zip(auths.iter()) {
+                    let _ = challenge_nonce;
+                    if !frame_seen.insert(sub.bucket)
+                        || auth.mailbox_id != sub.bucket
+                        || auth.cursor != sub.cursor
+                    {
+                        self.send_drop_subscribe_unauthorized(stream).await;
+                        return Ok(false);
+                    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'hot_cold_domains',
+      'incremental_blind_sub_add_remove_zero_reconnect_and_auth_enforcement',
+    ],
+  },
+  {
+    id: 'hot-cold-empty-reconcile-lru-pollution',
+    layer: 'peer-fabric',
+    invariant:
+      'admit_synced_records_topo_counted MUST NOT refresh domain LRU activity when records are AlreadyKnown or genesis replays',
+    file: 'crates/peer-fabric/src/sync.rs',
+    before: `                        let is_newly_admitted = !already_known.contains(&record_id)
+                            && !is_genesis_idempotent_replay
+                            && newly_admitted_ids.insert(record_id);`,
+    after: `                        let _ = (&already_known, is_genesis_idempotent_replay);
+                        let is_newly_admitted = newly_admitted_ids.insert(record_id);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'hot_cold_domains',
+      'exact_lru_refresh_signals_and_zero_pollution_on_empty_reconcile_or_already_known',
+    ],
+  },
+  {
+    id: 'cold-patrol-unsubscribed-watermark-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'pull_blind_drop_once MUST filter Hello watermarks to subscribed_set so a malicious custodian cannot stall cold patrol with forged unsubscribed bucket watermarks',
+    file: 'crates/peer-fabric/src/drop/client_runtime.rs',
+    before: `        for wm in &watermarks {
+            if !subscribed_set.contains(&wm.bucket) || !seen_watermarks.insert(wm.bucket) {
+                continue;
+            }`,
+    after: `        for wm in &watermarks {
+            if !seen_watermarks.insert(wm.bucket) {
+                continue;
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'hot_cold_domains',
+      'cold_patrol_malicious_custodian_unsubscribed_watermarks_replay_and_item_cap',
+    ],
+  },
 ];

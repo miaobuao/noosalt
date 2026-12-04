@@ -31,8 +31,15 @@ use tokio::sync::{
 use crate::ceremonies::CeremonyRuntimeState;
 use crate::control_sync::CachedControlSyncUsers;
 use crate::direct::DirectStreamRegistry;
-use crate::drop::{BlindDropCustodianMode, BlindDropStreamKind, DropBucketId, DropSubsystemState};
+use crate::drop::{
+    BlindDropCustodianMode, BlindDropStreamKind, BlindDropSubControlCmd, DropBucketId,
+    DropSubsystemState,
+};
 use crate::facade::FabricEvent;
+use crate::hot_cold::{
+    DEFAULT_HOT_DOMAIN_LIMIT, HotColdDomainState, MAX_CONCURRENT_COLD_PATROLS,
+    load_domain_activity_from_kv,
+};
 pub use crate::obligations::SyncObligationEntry;
 use crate::wire::{
     CeremonyKindV1, ConnectionPreambleV1, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
@@ -54,6 +61,7 @@ pub(crate) enum FabricBucket {
     DropGapSync = 7,
     DhtRoutingTable = 8,
     BlindChunks = 9,
+    DomainActivity = 10,
 }
 
 const FABRIC_META_KEY_STORE_VERSION: &[u8] = b"fabric_store_version";
@@ -262,6 +270,7 @@ pub(crate) struct TopicRegistry {
     by_topic: BTreeMap<TopicId, (AccessDomainId, TopicScope, DomainControlId, SymmetricKey)>,
     retiring: BTreeMap<TopicId, (AccessDomainId, TopicScope, u64)>,
     object_sub_refcounts: BTreeMap<(AccessDomainId, ObjectId), usize>,
+    domain_root_ephemeral_refcounts: BTreeMap<AccessDomainId, usize>,
 }
 
 impl TopicRegistry {
@@ -329,6 +338,7 @@ impl TopicRegistry {
             removed.push(t);
         }
         self.object_sub_refcounts.retain(|(d, _), _| *d != domain);
+        self.domain_root_ephemeral_refcounts.remove(&domain);
         removed
     }
 
@@ -476,12 +486,81 @@ impl TopicRegistry {
         self.by_topic.get(&topic).cloned()
     }
 
+    pub(crate) fn inc_domain_root_ephemeral(&mut self, domain: AccessDomainId) -> usize {
+        let count = self
+            .domain_root_ephemeral_refcounts
+            .entry(domain)
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    pub(crate) fn dec_domain_root_ephemeral(&mut self, domain: AccessDomainId) -> usize {
+        if let Some(count) = self.domain_root_ephemeral_refcounts.get_mut(&domain) {
+            *count = count.saturating_sub(1);
+            let rem = *count;
+            if rem == 0 {
+                self.domain_root_ephemeral_refcounts.remove(&domain);
+            }
+            return rem;
+        }
+        0
+    }
+
+    pub(crate) fn has_domain_ephemeral_subscribers(&self, domain: AccessDomainId) -> bool {
+        self.domain_root_ephemeral_refcounts
+            .get(&domain)
+            .is_some_and(|&c| c > 0)
+            || self
+                .object_sub_refcounts
+                .iter()
+                .any(|(&(d, _), &c)| d == domain && c > 0)
+    }
+
+    pub(crate) fn ephemeral_pinned_domains(&self) -> BTreeSet<AccessDomainId> {
+        let mut pinned = BTreeSet::new();
+        for (&d, &count) in &self.domain_root_ephemeral_refcounts {
+            if count > 0 {
+                pinned.insert(d);
+            }
+        }
+        for (&(d, _), &count) in &self.object_sub_refcounts {
+            if count > 0 {
+                pinned.insert(d);
+            }
+        }
+        pinned
+    }
+
+    pub(crate) fn active_domain_roots(&self) -> BTreeSet<AccessDomainId> {
+        self.active_by_scope
+            .keys()
+            .filter_map(|&(d, scope)| matches!(scope, TopicScope::DomainRoot).then_some(d))
+            .collect()
+    }
+
+    pub(crate) fn active_scope_count(&self) -> usize {
+        self.active_by_scope.len()
+    }
+
+    pub(crate) fn tracked_domains(&self) -> BTreeSet<AccessDomainId> {
+        let mut out = BTreeSet::new();
+        for &(d, _) in self.active_by_scope.keys() {
+            out.insert(d);
+        }
+        for &(d, _, _) in self.retiring.values() {
+            out.insert(d);
+        }
+        out
+    }
+
     pub(crate) fn clear_returning_topics(&mut self) -> Vec<TopicId> {
         let topics: Vec<TopicId> = self.by_topic.keys().copied().collect();
         self.active_by_scope.clear();
         self.by_topic.clear();
         self.retiring.clear();
         self.object_sub_refcounts.clear();
+        self.domain_root_ephemeral_refcounts.clear();
         topics
     }
 }
@@ -776,6 +855,7 @@ impl Drop for InFlightBlobFetchGuard {
 pub(crate) struct ActiveDropSubscription {
     pub(crate) buckets: BTreeSet<DropBucketId>,
     pub(crate) alive: Arc<AtomicBool>,
+    pub(crate) control_tx: tokio::sync::mpsc::Sender<BlindDropSubControlCmd>,
     pub(crate) _handle: AbortOnDropHandle<()>,
 }
 
@@ -798,6 +878,7 @@ pub(crate) struct FabricRuntimeState {
     pub(crate) known_peers: BTreeSet<EndpointId>,
     pub(crate) peer_caps: BTreeMap<EndpointId, (DeviceRef, PeerCaps)>,
     pub(crate) topics: TopicRegistry,
+    pub(crate) hot_cold: HotColdDomainState,
     pub(crate) topic_bootstrapped_peers: BTreeMap<TopicId, BTreeSet<EndpointId>>,
     pub(crate) sparse_peers: SparsePeerCache,
     /// Tracks `(window_start_ms, distinct_sender_endpoints)` for `PeerOffer` storm suppression.
@@ -832,6 +913,7 @@ impl Default for FabricRuntimeState {
             known_peers: BTreeSet::new(),
             peer_caps: BTreeMap::new(),
             topics: TopicRegistry::default(),
+            hot_cold: HotColdDomainState::default(),
             topic_bootstrapped_peers: BTreeMap::new(),
             sparse_peers: SparsePeerCache::default(),
             recent_peer_offers: BTreeMap::new(),
@@ -926,8 +1008,11 @@ pub struct FabricNode {
     pub(crate) blind_token_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
     pub(crate) dht_card_build_gate: AsyncMutex<()>,
+    pub(crate) hot_reconcile_gate: AsyncMutex<()>,
+    pub(crate) drop_reconcile_gate: AsyncMutex<()>,
     /// Keyed strictly by custodian `EndpointId`: 1 multiplexed DropSubscribe stream per custodian.
     pub(crate) drop_subscriptions: AsyncMutex<BTreeMap<EndpointId, ActiveDropSubscription>>,
+    pub(crate) cold_patrol_semaphore: Arc<Semaphore>,
     pub(crate) blind_chunk_upload_sem: Arc<Semaphore>,
     preauth_semaphore: Arc<Semaphore>,
     ceremony_semaphore: Arc<Semaphore>,
@@ -963,8 +1048,23 @@ impl FabricNode {
         caps: PeerCaps,
         initial_drop_mode: BlindDropCustodianMode,
     ) -> Result<Arc<Self>, FabricError> {
+        Self::boot_with_hot_domain_limit(node, caps, initial_drop_mode, DEFAULT_HOT_DOMAIN_LIMIT)
+            .await
+    }
+
+    /// Boots `FabricNode` with explicit initial [`BlindDropCustodianMode`] and non-pinned LRU
+    /// `hot_domain_limit` (enforced from the very first topic reconciliation on boot).
+    pub async fn boot_with_hot_domain_limit(
+        node: Arc<LocalNode>,
+        caps: PeerCaps,
+        initial_drop_mode: BlindDropCustodianMode,
+        hot_domain_limit: usize,
+    ) -> Result<Arc<Self>, FabricError> {
         let (events_tx, _) = broadcast::channel(512);
-        let mut st = FabricRuntimeState::default();
+        let mut st = FabricRuntimeState {
+            hot_cold: HotColdDomainState::with_limit(hot_domain_limit),
+            ..FabricRuntimeState::default()
+        };
 
         let kv = node.fabric_kv();
         let stored_fabric_ver = kv
@@ -984,6 +1084,7 @@ impl FabricNode {
                 FabricBucket::DropGapSync,
                 FabricBucket::DhtRoutingTable,
                 FabricBucket::BlindChunks,
+                FabricBucket::DomainActivity,
             ] {
                 let (entries, _) = kv
                     .scan_prefix(bucket as u8, Vec::new(), None, one)
@@ -1061,6 +1162,10 @@ impl FabricNode {
             kv.commit(stale_satisfied_ops).await?;
         }
 
+        let (activity_ticks, activity_clock) = load_domain_activity_from_kv(&kv).await?;
+        st.hot_cold.activity_ticks = activity_ticks;
+        st.hot_cold.activity_clock = activity_clock;
+
         let (session_shutdown_tx, _) = watch::channel(0u64);
         let effective_drop_mode = if caps.storage_class == crate::wire::StorageClass::Ephemeral {
             BlindDropCustodianMode::Off
@@ -1096,7 +1201,10 @@ impl FabricNode {
             blind_token_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
             dht_card_build_gate: AsyncMutex::new(()),
+            hot_reconcile_gate: AsyncMutex::new(()),
+            drop_reconcile_gate: AsyncMutex::new(()),
             drop_subscriptions: AsyncMutex::new(BTreeMap::new()),
+            cold_patrol_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COLD_PATROLS)),
             blind_chunk_upload_sem: Arc::new(Semaphore::new(
                 crate::drop::MAX_CONCURRENT_BLIND_CHUNK_UPLOADS,
             )),
@@ -1127,9 +1235,7 @@ impl FabricNode {
         )]
         let _ = fabric.hydrate_pending_invitations().await;
 
-        for domain in fabric.node.list_domains()? {
-            fabric.join_domain_topic(domain).await?;
-        }
+        fabric.reconcile_hot_domains().await?;
         Ok(fabric)
     }
 
@@ -1176,6 +1282,9 @@ impl FabricNode {
             kv.commit(stale_satisfied_ops).await?;
         }
 
+        let (recovered_activity_ticks, recovered_activity_clock) =
+            load_domain_activity_from_kv(&kv).await?;
+
         let stale_leases = {
             let mut st = self.lock_state()?;
             let mut leases: Vec<LeaseId> = st
@@ -1188,6 +1297,9 @@ impl FabricNode {
             st.pending_object_leases.clear();
             st.converged_shared.clear();
             st.obligations = recovered_obligations;
+            st.hot_cold.activity_ticks = recovered_activity_ticks;
+            st.hot_cold.activity_clock = recovered_activity_clock;
+            st.hot_cold.clear_runtime_patrols();
             leases
         };
         for lid in stale_leases {
@@ -1199,9 +1311,7 @@ impl FabricNode {
         }
 
         self.boot_drop_subsystem().await?;
-        for domain in self.node.list_domains()? {
-            self.refresh_or_leave_domain_topic(domain).await?;
-        }
+        self.reconcile_hot_domains().await?;
         Ok(())
     }
 
@@ -1614,6 +1724,7 @@ impl FabricNode {
             .map(|mut st| {
                 st.topic_bootstrapped_peers.clear();
                 st.last_emitted_digest.clear();
+                st.hot_cold.clear_runtime_patrols();
                 st.topics.clear_returning_topics()
             })
             .unwrap_or_default();
