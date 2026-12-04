@@ -2095,6 +2095,66 @@ fn combine_minimal_sealer_frontiers(
     }
 }
 
+/// Computes exact frontier seals for a branching suffix `branch_nodes` given all active
+/// sealing nodes `branch_sealers` in that suffix (where every node in `branch_nodes` and
+/// `branch_sealers` strictly descends from the same preceding linear spine or dominator).
+fn reduce_branch_sealed_phases(
+    dag: &ConeDagIndex,
+    nodes: &BTreeMap<DomainControlId, DagNode>,
+    branch_nodes: &[DomainControlId],
+    branch_sealers: &[DomainControlId],
+    preempted_phases: &BTreeSet<DomainControlId>,
+    sealed_phases: &mut BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>>,
+) {
+    for &p in branch_nodes {
+        if preempted_phases.contains(&p) {
+            continue;
+        }
+        let is_sealing_p = nodes.get(&p).is_some_and(|n| n.seals_ancestors);
+        let mut applicable_sealers: Vec<DomainControlId> = branch_sealers
+            .iter()
+            .copied()
+            .filter(|&s| dag.is_strict_ancestor(p, s))
+            .collect();
+        if !is_sealing_p {
+            let sealing_ancestors: Vec<DomainControlId> = branch_sealers
+                .iter()
+                .copied()
+                .filter(|&a| dag.is_strict_ancestor(a, p))
+                .collect();
+            let epoch_roots: Vec<DomainControlId> = sealing_ancestors
+                .iter()
+                .copied()
+                .filter(|&a| {
+                    !sealing_ancestors
+                        .iter()
+                        .any(|&other| dag.is_strict_ancestor(a, other))
+                })
+                .collect();
+            for &s in branch_sealers {
+                let shares_epoch = epoch_roots.is_empty()
+                    || epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s));
+                if dag.is_concurrent(p, s) && shares_epoch {
+                    applicable_sealers.push(s);
+                }
+            }
+        }
+        if applicable_sealers.is_empty() {
+            continue;
+        }
+        let minimal_sealers: Vec<DomainControlId> = applicable_sealers
+            .iter()
+            .copied()
+            .filter(|&s| {
+                !applicable_sealers
+                    .iter()
+                    .any(|&other| dag.is_strict_ancestor(other, s))
+            })
+            .collect();
+        sealed_phases.insert(p, combine_minimal_sealer_frontiers(nodes, &minimal_sealers));
+    }
+}
+
 fn unsealed_active_commits(
     nodes: &BTreeMap<DomainControlId, DagNode>,
     eval: &EvaluatedCone,
@@ -2723,57 +2783,14 @@ fn evaluate_cone(
         }
 
         // Exact general DAG reduction ONLY for the small branching suffix `ordered[spine_len..]`.
-        for &p in &dag.ordered[dag.spine_len..] {
-            if preempted_phases.contains(&p) {
-                continue;
-            }
-            let is_sealing_p = nodes.get(&p).is_some_and(|n| n.seals_ancestors);
-            let mut applicable_sealers: Vec<DomainControlId> = suffix_sealers
-                .iter()
-                .copied()
-                .filter(|&s| dag.is_strict_ancestor(p, s))
-                .collect();
-            if !is_sealing_p {
-                let sealing_ancestors: Vec<DomainControlId> = sealing_nodes
-                    .iter()
-                    .copied()
-                    .filter(|&a| dag.is_strict_ancestor(a, p))
-                    .collect();
-                let epoch_roots: Vec<DomainControlId> = if sealing_ancestors.is_empty() {
-                    vec![genesis_id]
-                } else {
-                    sealing_ancestors
-                        .iter()
-                        .copied()
-                        .filter(|&a| {
-                            !sealing_ancestors
-                                .iter()
-                                .any(|&other| dag.is_strict_ancestor(a, other))
-                        })
-                        .collect()
-                };
-                for &s in &suffix_sealers {
-                    if dag.is_concurrent(p, s)
-                        && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
-                    {
-                        applicable_sealers.push(s);
-                    }
-                }
-            }
-            if applicable_sealers.is_empty() {
-                continue;
-            }
-            let minimal_sealers: Vec<DomainControlId> = applicable_sealers
-                .iter()
-                .copied()
-                .filter(|&s| {
-                    !applicable_sealers
-                        .iter()
-                        .any(|&other| dag.is_strict_ancestor(other, s))
-                })
-                .collect();
-            sealed_phases.insert(p, combine_minimal_sealer_frontiers(nodes, &minimal_sealers));
-        }
+        reduce_branch_sealed_phases(
+            &dag,
+            nodes,
+            &dag.ordered[dag.spine_len..],
+            &suffix_sealers,
+            &preempted_phases,
+            &mut sealed_phases,
+        );
     }
 
     Some(EvaluatedCone {
@@ -3319,62 +3336,14 @@ fn evaluate_cone_from_dominator(
             sealed_phases.insert(p, Arc::clone(&dom_seal));
         }
 
-        for &p in &dag.ordered {
-            if preempted_phases.contains(&p) {
-                continue;
-            }
-            let is_sealing_p = nodes.get(&p).is_some_and(|n| n.seals_ancestors);
-            let mut applicable_sealers: Vec<DomainControlId> = active_sealers
-                .iter()
-                .copied()
-                .filter(|&s| dag.is_strict_ancestor(p, s))
-                .collect();
-            if !is_sealing_p {
-                let sealing_ancestors: Vec<DomainControlId> = active_sealers
-                    .iter()
-                    .copied()
-                    .filter(|&a| dag.is_strict_ancestor(a, p))
-                    .collect();
-                if sealing_ancestors.is_empty() {
-                    // `p`'s epoch root lies in `past(dom)`, which strictly precedes EVERY active sealer.
-                    for &s in &active_sealers {
-                        if dag.is_concurrent(p, s) {
-                            applicable_sealers.push(s);
-                        }
-                    }
-                } else {
-                    let epoch_roots: Vec<DomainControlId> = sealing_ancestors
-                        .iter()
-                        .copied()
-                        .filter(|&a| {
-                            !sealing_ancestors
-                                .iter()
-                                .any(|&other| dag.is_strict_ancestor(a, other))
-                        })
-                        .collect();
-                    for &s in &active_sealers {
-                        if dag.is_concurrent(p, s)
-                            && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
-                        {
-                            applicable_sealers.push(s);
-                        }
-                    }
-                }
-            }
-            if applicable_sealers.is_empty() {
-                continue;
-            }
-            let minimal_sealers: Vec<DomainControlId> = applicable_sealers
-                .iter()
-                .copied()
-                .filter(|&s| {
-                    !applicable_sealers
-                        .iter()
-                        .any(|&other| dag.is_strict_ancestor(other, s))
-                })
-                .collect();
-            sealed_phases.insert(p, combine_minimal_sealer_frontiers(nodes, &minimal_sealers));
-        }
+        reduce_branch_sealed_phases(
+            &dag,
+            nodes,
+            &dag.ordered,
+            &active_sealers,
+            &preempted_phases,
+            &mut sealed_phases,
+        );
     }
 
     Some(EvaluatedCone {

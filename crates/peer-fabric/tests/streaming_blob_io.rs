@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    AccessDomainId, BlobChunkId, BlobCompressionPolicy, DeviceIdentity, EndpointId, GcStepOutcome,
-    HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, LocalNode, NodeError,
-    PageCursor, RawStorePort, UserControlOp, UserControlRecordV1, UserIdentity, split_fastcdc,
+    AccessDomainId, BlobChunkId, BlobCompressionPolicy, ChunkKey, DeviceIdentity, DomainIndexKey,
+    EndpointId, GcStepOutcome, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp,
+    LocalNode, NodeError, ObjectNonce, PageCursor, PhaseSecret, RawStorePort, SealedChunk,
+    UserControlOp, UserControlRecordV1, UserIdentity, WireValue, seal_chunk, split_fastcdc,
 };
 use peer_fabric::{DomainGenesisSpec, FabricDataPlane, FabricNode, PeerCaps};
 
@@ -426,5 +427,44 @@ async fn streaming_blob_write_enforces_physical_quota_early_across_concurrent_se
         .await
         .expect("s1 commits cleanly after s2 aborts");
     assert_eq!(blob1.total_logical_length(), data1.len() as u64);
+
+    // Direct raw blob ingestion (single and batch) MUST also enforce the 5 MiB physical quota
+    // fail-closed via `ChunkQuotaLedger::check_additional_bytes`!
+    let extra_index =
+        DomainIndexKey::derive_from_phase_secret(domain, &PhaseSecret::from_bytes([0x5C; 32]));
+    let extra_plain = pseudorandom_bytes(0xCCCC_0003, 1024 * 1024);
+    let SealedChunk::Fresh {
+        object: extra_obj,
+        descriptor: extra_desc,
+        ..
+    } = seal_chunk(
+        &extra_index,
+        &extra_plain,
+        BlobCompressionPolicy::Off,
+        |_| None,
+        ChunkKey::from_bytes([0x6D; 32]),
+        ObjectNonce::from_bytes([0x7E; 24]),
+    )
+    .expect("seal extra chunk")
+    else {
+        panic!("expected Fresh sealed chunk");
+    };
+    let extra_bytes = Bytes::from(extra_obj.to_canonical_bytes());
+    let extra_cid = extra_desc.chunk_id();
+    assert_eq!(
+        local
+            .put_raw_blob_chunk(extra_cid, extra_bytes.clone())
+            .await,
+        Err(NodeError::QuotaExceeded),
+        "put_raw_blob_chunk must reject chunks exceeding physical quota"
+    );
+    assert_eq!(
+        local
+            .put_raw_blob_chunks_batch(vec![(extra_cid, extra_bytes)])
+            .await,
+        Err(NodeError::QuotaExceeded),
+        "put_raw_blob_chunks_batch must reject batches exceeding physical quota"
+    );
+
     local.release_object_lease(lease1).expect("release lease1");
 }
