@@ -25,6 +25,7 @@ use crate::ids::{
 
 pub const AEAD_TAG_BYTES: usize = 16;
 pub const MAX_AEAD_CIPHERTEXT_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_DETACHED_AEAD_CIPHERTEXT_BYTES: usize = MAX_AEAD_CIPHERTEXT_BYTES + 4096;
 pub const MAX_HPKE_CIPHERTEXT_BYTES: usize = 4 * 1024 * 1024 + 64;
 
 /// Unrolled volatile zeroization for 32-byte key material (identical security to
@@ -301,13 +302,38 @@ pub fn aead_decrypt(
     aead_decrypt_detached(key, boxed.nonce, &boxed.ciphertext, aad)
 }
 
+pub fn aead_encrypt_detached(
+    key: &SymmetricKey,
+    nonce: ObjectNonce,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    if plaintext
+        .len()
+        .checked_add(AEAD_TAG_BYTES)
+        .is_none_or(|n| n > MAX_DETACHED_AEAD_CIPHERTEXT_BYTES)
+    {
+        return Err(CoreError::AeadEncryptFailed);
+    }
+    let cipher = XChaCha20Poly1305::new(key.expose_secret().into());
+    cipher
+        .encrypt(
+            XNonce::from_slice(nonce.as_bytes()),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CoreError::AeadEncryptFailed)
+}
+
 pub fn aead_decrypt_detached(
     key: &SymmetricKey,
     nonce: ObjectNonce,
     ciphertext: &[u8],
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    if ciphertext.len() < AEAD_TAG_BYTES {
+    if ciphertext.len() < AEAD_TAG_BYTES || ciphertext.len() > MAX_DETACHED_AEAD_CIPHERTEXT_BYTES {
         return Err(CoreError::AeadDecryptFailed);
     }
     let cipher = XChaCha20Poly1305::new(key.expose_secret().into());

@@ -17,9 +17,9 @@ use super::{
     DEFAULT_BLIND_POW_DIFFICULTY_BITS, DHT_DEFAULT_REPLICATION_K, DROP_MAINTENANCE_INTERVAL_MS,
     DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState, DropEnvelopeV1,
     DropPendingEntry, DropPutDecision, DropStreamFrame, DropUserEnvelopeV1,
-    MAX_BLIND_POW_DIFFICULTY_BITS, MAX_PENDING_DEP_QUEUE, UserDropPayloadV1,
-    derive_domain_blind_mailbox, derive_user_blind_mailbox, drop_cursor_kv_key,
-    solve_first_write_pow, verify_drop_put_ack, verify_first_write_pow,
+    MAX_CLIENT_BLIND_POW_BITS, MAX_PENDING_DEP_QUEUE, UserDropPayloadV1, blind_op_digest_drop_put,
+    blind_op_digest_subscribe, derive_domain_blind_mailbox, derive_user_blind_mailbox,
+    drop_cursor_kv_key, solve_first_write_pow, verify_drop_put_ack, verify_first_write_pow,
 };
 use crate::engine::{ActiveDropSubscription, FabricBucket, PREAMBLE_TIMEOUT_MS};
 use crate::wire::{ConnectionPreambleV1, DropTtlMs, SPACEKERNEL_ALPN, StorageClass};
@@ -84,6 +84,28 @@ impl crate::engine::FabricNode {
         (Arc<dyn RawConnection>, Box<dyn node_substrate::ByteStream>),
         crate::engine::FabricError,
     > {
+        // Structural fail-closed boundary: in dedicated-only mode, reject all DHT probes and any
+        // outbound blind stream targeting an endpoint outside `client_routing.dedicated_nodes`.
+        {
+            let st = self
+                .drop
+                .lock()
+                .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
+            if st.client_routing.dedicated_only {
+                let is_dedicated_target = st
+                    .client_routing
+                    .dedicated_nodes
+                    .iter()
+                    .any(|node| node.endpoint == custodian);
+                if matches!(
+                    kind,
+                    BlindDropStreamKind::DhtPing | BlindDropStreamKind::DhtFindNode
+                ) || !is_dedicated_target
+                {
+                    return Err(crate::engine::FabricError::Unauthorized);
+                }
+            }
+        }
         let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN)
             .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?;
         let conn = self
@@ -115,7 +137,7 @@ impl crate::engine::FabricNode {
         Ok((conn, stream))
     }
 
-    fn cached_or_solve_pow(
+    async fn cached_or_solve_pow_async(
         &self,
         mailbox_id: DropBucketId,
         write_vk: Ed25519PublicKey,
@@ -130,6 +152,20 @@ impl crate::engine::FabricNode {
         {
             return cached;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let solved = if min_bits >= 16 {
+            match tokio::task::spawn_blocking(move || {
+                solve_first_write_pow(mailbox_id, write_vk, min_bits)
+            })
+            .await
+            {
+                Ok(nonce) => nonce,
+                Err(_) => return 0,
+            }
+        } else {
+            solve_first_write_pow(mailbox_id, write_vk, min_bits)
+        };
+        #[cfg(target_arch = "wasm32")]
         let solved = solve_first_write_pow(mailbox_id, write_vk, min_bits);
         if let Ok(mut st) = self.drop.lock() {
             if st.pow_nonce_cache.len() >= MAX_POW_CACHE_ENTRIES {
@@ -163,12 +199,17 @@ impl crate::engine::FabricNode {
             return Ok((DropPutDecision::Rejected, None));
         }
 
+        let op_digest = blind_op_digest_drop_put(envelope_digest);
+        let (credential, _) =
+            self.build_blind_admission_credential(custodian, *bucket.as_bytes(), op_digest);
+
         let (conn, stream) = self
             .open_blind_drop_stream(custodian, BlindDropStreamKind::Put)
             .await?;
         let req = BlindDropPutReq {
             envelope: Box::new(envelope),
             ttl_ms,
+            credential,
         };
         if let Err(err) = self
             .send_frame_timed(stream.as_ref(), Bytes::from(req.to_canonical_bytes()))
@@ -224,12 +265,14 @@ impl crate::engine::FabricNode {
             BlindDropPutResp::PowRequired {
                 min_difficulty_bits,
             } => Ok((DropPutDecision::Rejected, Some(min_difficulty_bits))),
+            BlindDropPutResp::Unauthorized => Ok((DropPutDecision::Unauthorized, None)),
             BlindDropPutResp::Rejected => Ok((DropPutDecision::Rejected, None)),
         }
     }
 
     /// Seals `payload` into a self-certifying [`BlindCipherEnvelopeV1`] using `keys`, automatically
-    /// solving/caching first-write PoW, and uploads via `ConnectionPreambleV1::BlindDrop(Put)`.
+    /// solving/caching first-write PoW when unauthenticated, and uploads via
+    /// `ConnectionPreambleV1::BlindDrop(Put)`.
     pub async fn drop_put_blind(
         &self,
         custodian: EndpointId,
@@ -237,18 +280,25 @@ impl crate::engine::FabricNode {
         payload: BlindPayloadV1,
         ttl_ms: DropTtlMs,
     ) -> Result<DropPutDecision, crate::engine::FabricError> {
-        let initial_pow = self.cached_or_solve_pow(
-            keys.mailbox_id,
-            keys.write_vk,
-            DEFAULT_BLIND_POW_DIFFICULTY_BITS,
-        );
+        let initial_pow = if self.has_privileged_credential_for(custodian) {
+            0
+        } else {
+            self.cached_or_solve_pow_async(
+                keys.mailbox_id,
+                keys.write_vk,
+                DEFAULT_BLIND_POW_DIFFICULTY_BITS,
+            )
+            .await
+        };
         let envelope = BlindCipherEnvelopeV1::seal(keys, &payload, initial_pow)
             .map_err(node_substrate::KernelError::from)?;
         let (decision, pow_required) = self.drop_put_raw_blind(custodian, envelope, ttl_ms).await?;
         if let Some(min_bits) = pow_required
-            && min_bits <= MAX_BLIND_POW_DIFFICULTY_BITS
+            && min_bits <= MAX_CLIENT_BLIND_POW_BITS
         {
-            let stronger_pow = self.cached_or_solve_pow(keys.mailbox_id, keys.write_vk, min_bits);
+            let stronger_pow = self
+                .cached_or_solve_pow_async(keys.mailbox_id, keys.write_vk, min_bits)
+                .await;
             let retry_env = BlindCipherEnvelopeV1::seal(keys, &payload, stronger_pow)
                 .map_err(node_substrate::KernelError::from)?;
             let (retry_decision, _) = self
@@ -446,7 +496,13 @@ impl crate::engine::FabricNode {
             conn.close().await;
             return Err(crate::engine::FabricError::Unauthorized);
         };
-        let req = BlindDropSubReq { subscriptions };
+        let op_digest = blind_op_digest_subscribe(&subscriptions);
+        let (credential, _) =
+            self.build_blind_admission_credential(custodian, challenge.nonce, op_digest);
+        let req = BlindDropSubReq {
+            subscriptions,
+            credential,
+        };
         if let Err(err) = self
             .send_frame_timed_ms(
                 stream.as_ref(),
@@ -1639,6 +1695,11 @@ impl crate::engine::FabricNode {
         let _ = self.sweep_expired_drop_items().await;
         #[expect(
             clippy::let_underscore_must_use,
+            reason = "best-effort periodic BlindChunk expiry sweep"
+        )]
+        let _ = self.sweep_expired_blind_chunks().await;
+        #[expect(
+            clippy::let_underscore_must_use,
             reason = "best-effort periodic offline obligation TTL evaluation"
         )]
         let _ = self.refresh_offline_obligations().await;
@@ -1758,9 +1819,14 @@ impl crate::engine::FabricNode {
             }
 
             // 2. Issued invitation claim mailboxes (inviter listens for offline invite claims).
+            let dedicated_only = self.is_dedicated_only();
             for (claim_keys, anchor_eps) in self.active_issued_invitation_claim_mailboxes() {
-                let mut targets = anchor_eps;
-                if targets.is_empty() {
+                let mut targets = if dedicated_only {
+                    self.dedicated_blind_endpoints_snapshot()
+                } else {
+                    anchor_eps
+                };
+                if targets.is_empty() && !dedicated_only {
                     targets = self
                         .discover_blind_drop_custodians_for_subscription(
                             claim_keys.mailbox_id,
@@ -1774,13 +1840,23 @@ impl crate::engine::FabricNode {
 
             // 3. Pending offline invitation reply mailboxes (invitee listens for inviter's admission).
             for (reply_keys, anchor_eps) in self.active_pending_invitation_reply_mailboxes() {
-                let mut targets = anchor_eps;
-                for ep in self.blind_anchors_snapshot() {
-                    if !targets.contains(&ep) {
-                        targets.push(ep);
+                let mut targets = if dedicated_only {
+                    self.dedicated_blind_endpoints_snapshot()
+                } else {
+                    let mut list = anchor_eps;
+                    for ep in self.dedicated_blind_endpoints_snapshot() {
+                        if !list.contains(&ep) {
+                            list.push(ep);
+                        }
                     }
-                }
-                if targets.is_empty() {
+                    for ep in self.blind_anchors_snapshot() {
+                        if !list.contains(&ep) {
+                            list.push(ep);
+                        }
+                    }
+                    list
+                };
+                if targets.is_empty() && !dedicated_only {
                     targets = self
                         .discover_blind_drop_custodians_for_subscription(
                             reply_keys.mailbox_id,
@@ -1812,20 +1888,34 @@ impl crate::engine::FabricNode {
                     .collect()
             };
 
+            let start_gen = *self.session_shutdown_tx.borrow();
             for (custodian, mailboxes, bucket_set) in to_connect {
+                if !self.is_local_device_unlocked_and_active()
+                    || *self.session_shutdown_tx.borrow() != start_gen
+                {
+                    break;
+                }
                 if let Ok((alive, handle)) = self
                     .subscribe_blind_drop_tracked(custodian, mailboxes)
                     .await
                 {
-                    let mut subs = self.drop_subscriptions.lock().await;
-                    subs.insert(
-                        custodian,
-                        ActiveDropSubscription {
-                            buckets: bucket_set,
-                            alive,
-                            _handle: handle,
-                        },
-                    );
+                    let still_allowed = self.is_local_device_unlocked_and_active()
+                        && *self.session_shutdown_tx.borrow() == start_gen
+                        && (!self.is_dedicated_only()
+                            || self
+                                .dedicated_blind_endpoints_snapshot()
+                                .contains(&custodian));
+                    if still_allowed {
+                        let mut subs = self.drop_subscriptions.lock().await;
+                        subs.insert(
+                            custodian,
+                            ActiveDropSubscription {
+                                buckets: bucket_set,
+                                alive,
+                                _handle: handle,
+                            },
+                        );
+                    }
                 }
             }
         })

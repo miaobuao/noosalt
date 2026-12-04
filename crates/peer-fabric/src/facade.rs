@@ -29,7 +29,10 @@ use zeroize::Zeroizing;
 use crate::direct::{
     DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
 };
-use crate::drop::{DropBucketId, OfflineDeliveryState, UserDropPayloadV1};
+use crate::drop::{
+    BlindAccessTokenInfo, BlindClientRoutingPolicy, BlindCustodianPolicy, BlindCustodianStats,
+    DropBucketId, IssuedBlindAccessToken, OfflineDeliveryState, UserDropPayloadV1,
+};
 use crate::engine::FabricError;
 use crate::wire::{EphemeralChannel, EphemeralPayload, EphemeralTarget, ObjectScope};
 
@@ -479,6 +482,11 @@ pub trait FabricDataPlane: Send + Sync {
         offset: u64,
         len: u64,
     ) -> FabricFuture<'_, Result<Vec<u8>, FabricError>>;
+    fn push_blob_to_blind_custodians(
+        &self,
+        domain: AccessDomainId,
+        blob: &BlobRef,
+    ) -> FabricFuture<'_, Result<usize, FabricError>>;
 
     // ── PubSub & Direct Streams ──
     fn watch(&self) -> broadcast::Receiver<FabricEvent>;
@@ -641,6 +649,37 @@ pub trait FabricStorageAdmin: Send + Sync {
     ) -> FabricFuture<'_, Result<(), FabricError>>;
     fn reclaim_storage(&self) -> FabricFuture<'_, Result<StorageReclaimReport, FabricError>>;
     fn recover_from_store(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn apply_blind_custodian_policy(
+        &self,
+        policy: BlindCustodianPolicy,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn blind_custodian_policy(&self)
+    -> FabricFuture<'_, Result<BlindCustodianPolicy, FabricError>>;
+    fn apply_blind_client_routing_policy(
+        &self,
+        policy: BlindClientRoutingPolicy,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn blind_client_routing_policy(
+        &self,
+    ) -> FabricFuture<'_, Result<BlindClientRoutingPolicy, FabricError>>;
+    fn blind_custodian_stats(&self) -> FabricFuture<'_, Result<BlindCustodianStats, FabricError>>;
+    fn create_blind_access_token(
+        &self,
+        label: String,
+        quota_bytes: Option<u64>,
+    ) -> FabricFuture<'_, Result<IssuedBlindAccessToken, FabricError>>;
+    fn list_blind_access_tokens(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<BlindAccessTokenInfo>, FabricError>>;
+    fn revoke_blind_access_token(
+        &self,
+        token_id: [u8; 16],
+    ) -> FabricFuture<'_, Result<bool, FabricError>>;
+    fn update_blind_access_token_quota(
+        &self,
+        token_id: [u8; 16],
+        quota_bytes: Option<u64>,
+    ) -> FabricFuture<'_, Result<bool, FabricError>>;
 }
 
 /// Composite full-node contract implemented automatically for any node providing all three slices.

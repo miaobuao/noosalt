@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
@@ -11,12 +12,16 @@ use tokio::sync::mpsc;
 use super::bucket::derive_drop_pin_id;
 use super::custodian::SubscriberGuard;
 use super::{
-    BlindCipherEnvelopeV1, BlindDropCustodianMode, BlindDropPutReq, BlindDropPutResp,
-    BlindDropSubChallenge, BlindDropSubReq, DropBucketId, DropCursorState, DropPendingEntry,
-    DropQuotaPolicy, DropStoredMeta, DropStreamFrame, MAX_DROP_ITEMS_PER_BUCKET,
-    MAX_DROP_ITEMS_TOTAL, OfflineDeliveryObligation, OfflineDeliveryState, SCAN_PAGE_LIMIT,
-    SUBSCRIBER_CHANNEL_CAPACITY, decode_seq_u64, drop_item_kv_key, drop_seq_kv_key, encode_seq_u64,
-    expired_item_delete_ops, verify_first_write_pow,
+    BlindAdmissionCredentialV1, BlindAdmissionError, BlindChunkQuotaPolicy, BlindCipherEnvelopeV1,
+    BlindClientRoutingPolicy, BlindCustodianAccessPolicy, BlindCustodianPolicy,
+    BlindCustodianStats, BlindDropCustodianMode, BlindDropPutReq, BlindDropPutResp,
+    BlindDropSubChallenge, BlindDropSubReq, DEFAULT_BLIND_CHUNK_MAX_POW_BITS, DropBucketId,
+    DropCursorState, DropPendingEntry, DropQuotaPolicy, DropStoredMeta, DropStreamFrame,
+    MAX_DEDICATED_BLIND_NODES, MAX_DROP_ITEMS_PER_BUCKET, MAX_DROP_ITEMS_TOTAL,
+    OfflineDeliveryObligation, OfflineDeliveryState, SCAN_PAGE_LIMIT, SUBSCRIBER_CHANNEL_CAPACITY,
+    VerifiedBlindCaller, blind_op_digest_drop_put, blind_op_digest_subscribe, decode_seq_u64,
+    drop_item_kv_key, drop_seq_kv_key, encode_seq_u64, expired_item_delete_ops,
+    verify_first_write_pow,
 };
 use crate::engine::{FabricBucket, PREAMBLE_TIMEOUT_MS};
 use crate::wire::{AckScope, DurableAckV1, StorageClass};
@@ -329,6 +334,7 @@ impl crate::engine::FabricNode {
             drop_st.pending_gap_sync_domains = pending_gap_sync_domains;
         }
         let _ = self.drain_pending_dependencies().await?;
+        self.boot_blind_chunks_and_tokens().await?;
         self.boot_dht_subsystem().await?;
         Ok(())
     }
@@ -365,6 +371,179 @@ impl crate::engine::FabricNode {
         }
     }
 
+    pub fn configure_blind_chunk_quota(&self, quota: BlindChunkQuotaPolicy) {
+        if let Ok(mut st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_mut()
+        {
+            custodian.chunk_store.quota = quota;
+        }
+    }
+
+    pub fn blind_custodian_access_policy(&self) -> BlindCustodianAccessPolicy {
+        self.drop
+            .lock()
+            .ok()
+            .and_then(|st| st.custodian.as_ref().map(|c| c.access_policy))
+            .unwrap_or(BlindCustodianAccessPolicy::Public)
+    }
+
+    pub fn set_blind_custodian_access_policy(&self, access_policy: BlindCustodianAccessPolicy) {
+        if self.caps.storage_class == StorageClass::Ephemeral {
+            return;
+        }
+        let current_mode = if let Ok(mut st) = self.drop.lock()
+            && let Some(custodian) = st.custodian.as_mut()
+        {
+            custodian.access_policy = access_policy;
+            custodian.mode
+        } else {
+            BlindDropCustodianMode::Off
+        };
+        self.notify_blind_access_policy_changed();
+        self.on_dht_mode_changed(current_mode);
+    }
+
+    /// Applies the unified dual-pool custodian policy (Pool 1 mailbox quota, Pool 2 file chunk
+    /// quota, and `Public` vs `WhitelistOnly` access policy).
+    pub fn apply_blind_custodian_policy(&self, policy: BlindCustodianPolicy) {
+        if self.caps.storage_class == StorageClass::Ephemeral {
+            return;
+        }
+        let next_mode = if let Ok(mut st) = self.drop.lock() {
+            if let Some(custodian) = st.custodian.as_mut() {
+                custodian.quota = policy.message_quota;
+                custodian.chunk_store.quota = policy.file_chunk_quota;
+                custodian.access_policy = policy.access_policy;
+                let mode = if policy.enabled {
+                    BlindDropCustodianMode::Active
+                } else if custodian.stored_items.is_empty() && custodian.chunk_store.is_empty() {
+                    BlindDropCustodianMode::Off
+                } else {
+                    BlindDropCustodianMode::Draining
+                };
+                custodian.mode = mode;
+                mode
+            } else {
+                BlindDropCustodianMode::Off
+            }
+        } else {
+            BlindDropCustodianMode::Off
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "watch channel may have no active subscribers"
+        )]
+        let _ = self.blind_drop_mode_tx.send(next_mode);
+        self.notify_blind_access_policy_changed();
+        self.on_dht_mode_changed(next_mode);
+    }
+
+    pub fn blind_custodian_policy(&self) -> BlindCustodianPolicy {
+        if self.caps.storage_class == StorageClass::Ephemeral {
+            return BlindCustodianPolicy {
+                enabled: false,
+                ..BlindCustodianPolicy::default()
+            };
+        }
+        self.drop
+            .lock()
+            .ok()
+            .and_then(|st| {
+                st.custodian.as_ref().map(|c| BlindCustodianPolicy {
+                    enabled: c.mode == BlindDropCustodianMode::Active,
+                    message_quota: c.quota,
+                    file_chunk_quota: c.chunk_store.quota,
+                    access_policy: c.access_policy,
+                })
+            })
+            .unwrap_or(BlindCustodianPolicy {
+                enabled: false,
+                ..BlindCustodianPolicy::default()
+            })
+    }
+
+    pub fn blind_custodian_stats(&self) -> BlindCustodianStats {
+        if self.caps.storage_class == StorageClass::Ephemeral {
+            return BlindCustodianStats {
+                mode: BlindDropCustodianMode::Off,
+                ..BlindCustodianStats::default()
+            };
+        }
+        self.drop
+            .lock()
+            .ok()
+            .and_then(|st| {
+                st.custodian.as_ref().map(|c| {
+                    let active_access_token_count =
+                        st.access_tokens.values().filter(|r| !r.revoked).count();
+                    BlindCustodianStats {
+                        mode: c.mode,
+                        access_policy: c.access_policy,
+                        message_pool_bytes: c.total_active_bytes,
+                        message_pool_count: c.total_active_count,
+                        file_chunk_pool_bytes: c.chunk_store.total_bytes,
+                        file_chunk_pool_count: c.chunk_store.chunks.len(),
+                        active_access_token_count,
+                    }
+                })
+            })
+            .unwrap_or(BlindCustodianStats {
+                mode: BlindDropCustodianMode::Off,
+                ..BlindCustodianStats::default()
+            })
+    }
+
+    /// Configures outbound client blind routing (`dedicated_nodes`, `dedicated_only`, and
+    /// `auto_blind_file_max_mb`), registering dedicated address hints with the network driver.
+    pub fn apply_blind_client_routing_policy(&self, policy: BlindClientRoutingPolicy) {
+        let self_ep = self.endpoint_id();
+        let mut seen = BTreeSet::new();
+        let mut sanitized = Vec::new();
+        for mut node in policy.dedicated_nodes {
+            if node.endpoint == self_ep || !seen.insert(node.endpoint) {
+                continue;
+            }
+            node.addrs = crate::ceremonies::sanitize_ceremony_addrs(node.addrs);
+            if !node.addrs.is_empty() {
+                self.node
+                    .raw_net()
+                    .add_peer_addrs(node.endpoint, node.addrs.clone());
+            }
+            sanitized.push(node);
+            if sanitized.len() >= MAX_DEDICATED_BLIND_NODES {
+                break;
+            }
+        }
+        let cleaned = BlindClientRoutingPolicy {
+            dedicated_nodes: sanitized,
+            dedicated_only: policy.dedicated_only,
+            auto_blind_file_max_mb: policy.auto_blind_file_max_mb,
+        };
+        if let Ok(mut st) = self.drop.lock() {
+            st.client_routing = cleaned;
+            st.dht.mailbox_custodians_cache.clear();
+            st.blind_pushed_chunks.clear();
+        }
+        if let Some(fabric) = self.weak_self().upgrade() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let can_spawn = tokio::runtime::Handle::try_current().is_ok();
+            #[cfg(target_arch = "wasm32")]
+            let can_spawn = true;
+            if can_spawn {
+                drop(n0_future::task::spawn(async move {
+                    fabric.reconcile_drop_subscriptions().await;
+                }));
+            }
+        }
+    }
+
+    pub fn blind_client_routing_policy(&self) -> BlindClientRoutingPolicy {
+        self.drop
+            .lock()
+            .map(|st| st.client_routing.clone())
+            .unwrap_or_default()
+    }
+
     /// Configures the node's BlindDrop custodian mode (`Off | Active | Draining`).
     /// Ephemeral nodes (Web/mobile) remain permanently `Off`.
     pub fn set_blind_drop_custodian_mode(&self, mode: BlindDropCustodianMode) {
@@ -388,38 +567,16 @@ impl crate::engine::FabricNode {
     }
 
     /// Applies desktop/CLI single-toggle network preference (`assist_offline_sync`, `cache_mb`):
-    /// - When enabled: switches custodian to `Active` with `BlindLru(cache_mb)`.
-    /// - When disabled: switches to `Draining` if cached items remain (so peers finish pulling),
-    ///   otherwise `Off`.
+    /// delegates cleanly to [`Self::apply_blind_custodian_policy`] with default file pool limits
+    /// and `Public` access policy.
     pub fn apply_blind_drop_assist_policy(&self, assist_offline_sync: bool, cache_mb: u32) {
-        if self.caps.storage_class == StorageClass::Ephemeral {
-            return;
-        }
         let clamped_mb = cache_mb.clamp(64, 8192);
-        let next_mode = if let Ok(mut st) = self.drop.lock() {
-            if let Some(custodian) = st.custodian.as_mut() {
-                custodian.quota = DropQuotaPolicy::blind_lru_with_cache_mb(clamped_mb);
-                let mode = if assist_offline_sync {
-                    BlindDropCustodianMode::Active
-                } else if custodian.stored_items.is_empty() {
-                    BlindDropCustodianMode::Off
-                } else {
-                    BlindDropCustodianMode::Draining
-                };
-                custodian.mode = mode;
-                mode
-            } else {
-                BlindDropCustodianMode::Off
-            }
-        } else {
-            BlindDropCustodianMode::Off
-        };
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "watch channel may have no active subscribers"
-        )]
-        let _ = self.blind_drop_mode_tx.send(next_mode);
-        self.on_dht_mode_changed(next_mode);
+        self.apply_blind_custodian_policy(BlindCustodianPolicy {
+            enabled: assist_offline_sync,
+            message_quota: DropQuotaPolicy::blind_lru_with_cache_mb(clamped_mb),
+            file_chunk_quota: BlindChunkQuotaPolicy::default(),
+            access_policy: BlindCustodianAccessPolicy::Public,
+        });
     }
 
     pub fn blind_drop_custodian_mode(&self) -> BlindDropCustodianMode {
@@ -557,6 +714,8 @@ impl crate::engine::FabricNode {
     /// Space-agnostic inbound stream handler for `ConnectionPreambleV1::BlindDrop(Put)`.
     pub(crate) async fn handle_blind_drop_put_stream(
         &self,
+        peer_endpoint: EndpointId,
+        remote_ip: Option<IpAddr>,
         stream: Box<dyn node_substrate::ByteStream>,
     ) -> Result<(), crate::engine::FabricError> {
         let Some(frame) = self
@@ -568,8 +727,14 @@ impl crate::engine::FabricNode {
         };
         let resp = match BlindDropPutReq::from_canonical_bytes(&frame) {
             Ok(req) => {
-                self.process_blind_drop_put(*req.envelope, req.ttl_ms)
-                    .await?
+                self.process_blind_drop_put(
+                    peer_endpoint,
+                    remote_ip,
+                    *req.envelope,
+                    req.ttl_ms,
+                    req.credential,
+                )
+                .await?
             }
             Err(_) => BlindDropPutResp::Rejected,
         };
@@ -591,8 +756,11 @@ impl crate::engine::FabricNode {
 
     async fn process_blind_drop_put(
         &self,
+        peer_endpoint: EndpointId,
+        remote_ip: Option<IpAddr>,
         envelope: BlindCipherEnvelopeV1,
         ttl_ms: crate::wire::DropTtlMs,
+        credential: BlindAdmissionCredentialV1,
     ) -> Result<BlindDropPutResp, crate::engine::FabricError> {
         if self.caps.storage_class == StorageClass::Ephemeral
             || !self.is_local_device_unlocked_and_active()
@@ -611,6 +779,17 @@ impl crate::engine::FabricNode {
         let envelope_bytes = Bytes::from(envelope.to_canonical_bytes());
         let byte_len = envelope_bytes.len() as u64;
         let envelope_digest = derive_content_hash(&envelope_bytes);
+        let op_digest = blind_op_digest_drop_put(envelope_digest);
+        let mut caller = match self.verify_blind_admission(
+            &credential,
+            peer_endpoint,
+            remote_ip,
+            *bucket.as_bytes(),
+            op_digest,
+        ) {
+            Ok(c) => c,
+            Err(BlindAdmissionError::Unauthorized) => return Ok(BlindDropPutResp::Unauthorized),
+        };
         let pin_id = derive_drop_pin_id(bucket, &envelope_bytes);
 
         let _drop_gate = self.drop_write_gate.lock().await;
@@ -618,6 +797,15 @@ impl crate::engine::FabricNode {
         // Sweep ONLY expired Drop items (and release their expired RetentionPins) FIRST!
         let _ = self.sweep_expired_drop_items_locked().await?;
 
+        if !self.is_local_device_unlocked_and_active() {
+            return Ok(BlindDropPutResp::Rejected);
+        }
+        let Some(refreshed) = self.refresh_verified_blind_caller(caller) else {
+            return Ok(BlindDropPutResp::Unauthorized);
+        };
+        caller = refreshed;
+
+        let now_mono = self.node.env().monotonic_ms();
         let (
             mode,
             quota,
@@ -627,39 +815,55 @@ impl crate::engine::FabricNode {
             bucket_bytes,
             bucket_count,
             seq,
-        ) = {
-            let st = self
-                .drop
-                .lock()
-                .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-            let Some(custodian) = st.custodian.as_ref() else {
-                return Ok(BlindDropPutResp::Rejected);
+            required_pow_bits,
+        ) =
+            {
+                let st = self.drop.lock().map_err(|_| {
+                    crate::engine::FabricError::Transport("drop lock poisoned".into())
+                })?;
+                let Some(custodian) = st.custodian.as_ref() else {
+                    return Ok(BlindDropPutResp::Rejected);
+                };
+                if envelope_bytes.len() > custodian.quota.max_envelope_bytes() {
+                    return Ok(BlindDropPutResp::Rejected);
+                }
+                let existing = custodian.find_active_pin_in_bucket(bucket, pin_id);
+                let (mb_bytes, mb_count) = custodian
+                    .per_mailbox_stats
+                    .get(&bucket)
+                    .copied()
+                    .unwrap_or((0, 0));
+                let next = custodian
+                    .next_seq
+                    .get(&bucket)
+                    .copied()
+                    .unwrap_or(NonZeroU64::MIN);
+                let req_pow = match caller {
+                    VerifiedBlindCaller::Public {
+                        source_endpoint,
+                        source_subnet,
+                    } => custodian.message_pow.required_difficulty_bits(
+                        now_mono,
+                        source_endpoint,
+                        source_subnet,
+                        custodian.quota.pow_difficulty_bits(),
+                        DEFAULT_BLIND_CHUNK_MAX_POW_BITS,
+                    ),
+                    VerifiedBlindCaller::AccountDevice(_)
+                    | VerifiedBlindCaller::AccessToken { .. } => 0,
+                };
+                (
+                    custodian.mode,
+                    custodian.quota,
+                    existing,
+                    custodian.total_active_bytes,
+                    custodian.total_active_count,
+                    mb_bytes,
+                    mb_count,
+                    next,
+                    req_pow,
+                )
             };
-            if envelope_bytes.len() > custodian.quota.max_envelope_bytes() {
-                return Ok(BlindDropPutResp::Rejected);
-            }
-            let existing = custodian.find_active_pin_in_bucket(bucket, pin_id);
-            let (mb_bytes, mb_count) = custodian
-                .per_mailbox_stats
-                .get(&bucket)
-                .copied()
-                .unwrap_or((0, 0));
-            let next = custodian
-                .next_seq
-                .get(&bucket)
-                .copied()
-                .unwrap_or(NonZeroU64::MIN);
-            (
-                custodian.mode,
-                custodian.quota,
-                existing,
-                custodian.total_active_bytes,
-                custodian.total_active_count,
-                mb_bytes,
-                mb_count,
-                next,
-            )
-        };
         if let Some(resp) = reject_put_for_mode(mode) {
             return Ok(resp);
         }
@@ -706,21 +910,47 @@ impl crate::engine::FabricNode {
             });
         }
 
-        // First-write anti-spam PoW gate on empty mailboxes.
-        let pow_bits = quota.pow_difficulty_bits();
-        if bucket_count == 0
-            && pow_bits > 0
-            && !verify_first_write_pow(bucket, envelope.write_vk, envelope.pow_nonce, pow_bits)
+        // Adaptive PoW gate for unauthenticated public mailbox writes:
+        // - Empty mailbox requires base difficulty (`12` bits).
+        // - Escalated burst/eviction pressure enforces raised difficulty on subsequent public writes.
+        // - Verified same-account devices and whitelist Access Tokens are exempt (`0` bits).
+        let base_pow = quota.pow_difficulty_bits();
+        let enforce_pow = match caller {
+            VerifiedBlindCaller::Public { .. } => {
+                required_pow_bits > 0 && (bucket_count == 0 || required_pow_bits > base_pow)
+            }
+            VerifiedBlindCaller::AccountDevice(_) | VerifiedBlindCaller::AccessToken { .. } => {
+                false
+            }
+        };
+        if enforce_pow
+            && !verify_first_write_pow(
+                bucket,
+                envelope.write_vk,
+                envelope.pow_nonce,
+                required_pow_bits,
+            )
         {
             return Ok(BlindDropPutResp::PowRequired {
-                min_difficulty_bits: pow_bits,
+                min_difficulty_bits: required_pow_bits,
             });
         }
 
         // Enforce quota: BlindLru performs per-mailbox FIFO ring + global LRU eviction;
         // StrictExplicit rejects fail-closed with QuotaExceeded without evicting active items.
         let available_disk = self.node.available_storage_bytes().await;
+        if !self.is_local_device_unlocked_and_active() {
+            return Ok(BlindDropPutResp::Rejected);
+        }
+        if let Some(resp) = reject_put_for_mode(self.blind_drop_custodian_mode()) {
+            return Ok(resp);
+        }
+        let Some(refreshed) = self.refresh_verified_blind_caller(caller) else {
+            return Ok(BlindDropPutResp::Unauthorized);
+        };
+        caller = refreshed;
         let (eff_total_limit, eff_mailbox_limit) = quota.effective_limits(available_disk);
+        let mut eviction_count = 0usize;
 
         if quota.evicts_lru() {
             let evictions = {
@@ -740,7 +970,17 @@ impl crate::engine::FabricNode {
                     None => return Ok(BlindDropPutResp::QuotaExceeded),
                 }
             };
+            eviction_count = evictions.len();
             if !evictions.is_empty() {
+                if !self.is_local_device_unlocked_and_active() {
+                    return Ok(BlindDropPutResp::Rejected);
+                }
+                if let Some(resp) = reject_put_for_mode(self.blind_drop_custodian_mode()) {
+                    return Ok(resp);
+                }
+                if self.refresh_verified_blind_caller(caller).is_none() {
+                    return Ok(BlindDropPutResp::Unauthorized);
+                }
                 let del_ops = expired_item_delete_ops(&evictions);
                 let pin_ids: Vec<RecordId> = evictions.iter().map(|&(_, pid)| pid).collect();
                 let _ = self
@@ -753,6 +993,15 @@ impl crate::engine::FabricNode {
                     for ((ev_bucket, ev_seq), _) in evictions {
                         let _ = custodian.remove_indexed_item(ev_bucket, ev_seq);
                     }
+                }
+                if !self.is_local_device_unlocked_and_active() {
+                    return Ok(BlindDropPutResp::Rejected);
+                }
+                if let Some(resp) = reject_put_for_mode(self.blind_drop_custodian_mode()) {
+                    return Ok(resp);
+                }
+                if self.refresh_verified_blind_caller(caller).is_none() {
+                    return Ok(BlindDropPutResp::Unauthorized);
                 }
             }
         } else {
@@ -807,11 +1056,8 @@ impl crate::engine::FabricNode {
         let Some(receipt_ttl) = NonZeroU64::new(receipt.remaining_ttl_ms) else {
             return Ok(BlindDropPutResp::Rejected);
         };
-        let item_deadline = self
-            .node
-            .env()
-            .monotonic_ms()
-            .saturating_add(receipt_ttl.get());
+        let now_after = self.node.env().monotonic_ms();
+        let item_deadline = now_after.saturating_add(receipt_ttl.get());
 
         // ONLY AFTER durable RetentionPinReceipt: update index, LRU tick, notify subscribers, sign ack!
         if let Ok(mut st) = self.drop.lock()
@@ -820,6 +1066,18 @@ impl crate::engine::FabricNode {
             custodian.insert_indexed_item(meta, item_deadline);
             custodian.next_seq.insert(bucket, next_seq_val);
             custodian.touch_mailbox(bucket);
+            if let VerifiedBlindCaller::Public {
+                source_endpoint,
+                source_subnet,
+            } = caller
+            {
+                custodian.message_pow.record_public_write(
+                    now_after,
+                    source_endpoint,
+                    source_subnet,
+                    eviction_count,
+                );
+            }
             custodian.push_to_subscribers(
                 bucket,
                 DropStreamFrame::Item {
@@ -866,6 +1124,8 @@ impl crate::engine::FabricNode {
     /// - Zero Space lookups, zero polling, RAII subscriber cleanup.
     pub(crate) async fn handle_blind_drop_subscribe_stream(
         &self,
+        peer_endpoint: EndpointId,
+        remote_ip: Option<IpAddr>,
         stream: Box<dyn node_substrate::ByteStream>,
     ) -> Result<(), crate::engine::FabricError> {
         if self.caps.storage_class == StorageClass::Ephemeral
@@ -919,15 +1179,29 @@ impl crate::engine::FabricNode {
             return Ok(());
         }
 
+        let op_digest = blind_op_digest_subscribe(&req.subscriptions);
+        let Ok(caller) = self.verify_blind_admission(
+            &req.credential,
+            peer_endpoint,
+            remote_ip,
+            challenge_nonce,
+            op_digest,
+        ) else {
+            self.reject_drop_subscribe_stream(stream.as_ref()).await;
+            return Ok(());
+        };
+
         let mut shutdown_rx = self.session_shutdown_tx.subscribe();
         let start_shutdown_gen = *shutdown_rx.borrow();
         let mut mode_rx = self.blind_drop_mode_tx.subscribe();
+        let mut access_rev_rx = self.blind_access_rev_tx.subscribe();
 
         // Sweep expired items first so watermarks reflect live retained ranges accurately.
         let _ = self.sweep_expired_drop_items().await?;
 
         if !self.is_local_device_unlocked_and_active()
             || self.blind_drop_custodian_mode() == BlindDropCustodianMode::Off
+            || !self.is_blind_caller_still_authorized(caller)
         {
             self.reject_drop_subscribe_stream(stream.as_ref()).await;
             return Ok(());
@@ -941,7 +1215,9 @@ impl crate::engine::FabricNode {
                 .drop
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-            if let Some(custodian) = st.custodian.as_mut() {
+            let caller_authorized = self.is_local_device_unlocked_and_active()
+                && Self::is_blind_caller_authorized_locked(&self.node, &st, caller);
+            if caller_authorized && let Some(custodian) = st.custodian.as_mut() {
                 if custodian.mode == BlindDropCustodianMode::Off {
                     None
                 } else {
@@ -1009,6 +1285,7 @@ impl crate::engine::FabricNode {
         for meta in backlog_metas {
             if !self.is_local_device_unlocked_and_active()
                 || self.blind_drop_custodian_mode() == BlindDropCustodianMode::Off
+                || !self.is_blind_caller_still_authorized(caller)
             {
                 stream.close().await;
                 return Ok(());
@@ -1034,10 +1311,11 @@ impl crate::engine::FabricNode {
             }
         }
 
-        // Event-driven live push loop (ZERO polling!) + disconnect detection + lock/Off cutoff.
+        // Event-driven live push loop (ZERO polling!) + disconnect detection + lock/Off/access cutoff.
         loop {
             if !self.is_local_device_unlocked_and_active()
                 || self.blind_drop_custodian_mode() == BlindDropCustodianMode::Off
+                || !self.is_blind_caller_still_authorized(caller)
             {
                 break;
             }
@@ -1050,6 +1328,11 @@ impl crate::engine::FabricNode {
                 }
                 changed = mode_rx.changed() => {
                     if changed.is_err() || *mode_rx.borrow() == BlindDropCustodianMode::Off {
+                        break;
+                    }
+                }
+                changed = access_rev_rx.changed() => {
+                    if changed.is_err() || !self.is_blind_caller_still_authorized(caller) {
                         break;
                     }
                 }

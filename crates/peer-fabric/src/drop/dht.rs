@@ -1932,18 +1932,56 @@ impl Drop for InFlightProbeGuard {
 // ==================== FabricNode Blind Kademlia DHT Runtime ====================
 
 impl crate::engine::FabricNode {
-    /// Returns `true` when this node is configured to operate as a Blind Kademlia DHT server
-    /// regardless of current lock state (used during boot recovery and mode transitions).
+    /// Returns `true` when this node is configured to operate as a PUBLIC Blind Kademlia DHT
+    /// server regardless of current lock state (`Active` + `Public` access policy).
+    /// `WhitelistOnly` custodians MUST NEVER join the public Kademlia DHT.
     fn is_configured_dht_server(&self) -> bool {
         self.caps.storage_class != StorageClass::Ephemeral
-            && self.blind_drop_custodian_mode() == BlindDropCustodianMode::Active
+            && self
+                .drop
+                .lock()
+                .ok()
+                .and_then(|st| st.custodian.as_ref().map(|c| c.is_public_dht_active()))
+                .unwrap_or(false)
     }
 
-    /// Returns `true` strictly when this node actively participates as a Blind Kademlia DHT
-    /// routing server (unlocked/active local device, `storage_class != Ephemeral`, AND
-    /// `BlindDropCustodianMode::Active`).
+    /// Returns `true` strictly when this node actively participates as a public Blind Kademlia
+    /// DHT routing server (unlocked/active local device, `storage_class != Ephemeral`,
+    /// `BlindDropCustodianMode::Active`, AND `BlindCustodianAccessPolicy::Public`).
     pub fn is_dht_server(&self) -> bool {
         self.is_local_device_unlocked_and_active() && self.is_configured_dht_server()
+    }
+
+    /// Returns `true` when client outbound blind routing is restricted strictly to configured
+    /// dedicated nodes (public Kademlia DHT queries and dials are forbidden).
+    pub fn is_dedicated_only(&self) -> bool {
+        self.drop
+            .lock()
+            .is_ok_and(|st| st.client_routing.dedicated_only)
+    }
+
+    /// Returns configured dedicated blind node endpoints (excluding self) in priority order and
+    /// ensures their sanitized address hints are registered with the transport driver.
+    pub(crate) fn dedicated_blind_endpoints_snapshot(&self) -> Vec<EndpointId> {
+        let self_ep = self.endpoint_id();
+        let nodes = self
+            .drop
+            .lock()
+            .map(|st| st.client_routing.dedicated_nodes.clone())
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if node.endpoint == self_ep || out.contains(&node.endpoint) {
+                continue;
+            }
+            if !node.addrs.is_empty() {
+                self.node
+                    .raw_net()
+                    .add_peer_addrs(node.endpoint, node.addrs);
+            }
+            out.push(node.endpoint);
+        }
+        out
     }
 
     /// Returns this node's current [`DhtNodeId`].
@@ -1994,22 +2032,44 @@ impl crate::engine::FabricNode {
             .is_ok_and(|st| st.dht.routing_table.contains(endpoint))
     }
 
-    /// Returns known sanitized address hints for a DHT contact endpoint.
+    /// Returns known sanitized address hints for a dedicated blind node or DHT contact endpoint.
     pub(crate) fn dht_contact_addrs(&self, endpoint: EndpointId) -> Vec<String> {
         let is_server = self.is_dht_server();
         self.drop
             .lock()
-            .map(|st| st.dht.contact_addrs(is_server, endpoint))
+            .map(|st| {
+                if let Some(node) = st
+                    .client_routing
+                    .dedicated_nodes
+                    .iter()
+                    .find(|n| n.endpoint == endpoint && !n.addrs.is_empty())
+                {
+                    return node.addrs.clone();
+                }
+                st.dht.contact_addrs(is_server, endpoint)
+            })
             .unwrap_or_default()
     }
 
-    /// Returns `true` when this node has either explicit blind anchors or verified DHT contacts
-    /// available for BlindDrop replication.
+    /// Returns `true` when this node has dedicated blind nodes or (when not `dedicated_only`)
+    /// explicit blind anchors or verified DHT contacts available for BlindDrop replication.
     pub fn has_blind_drop_targets(&self) -> bool {
+        let self_ep = self.endpoint_id();
         let is_server = self.is_dht_server();
         self.drop
             .lock()
-            .map(|st| !st.blind_anchors.is_empty() || st.dht.has_contacts(is_server))
+            .map(|st| {
+                let has_dedicated = st
+                    .client_routing
+                    .dedicated_nodes
+                    .iter()
+                    .any(|n| n.endpoint != self_ep);
+                if st.client_routing.dedicated_only {
+                    has_dedicated
+                } else {
+                    has_dedicated || !st.blind_anchors.is_empty() || st.dht.has_contacts(is_server)
+                }
+            })
             .unwrap_or(false)
     }
 
@@ -2288,10 +2348,10 @@ impl crate::engine::FabricNode {
         Ok(())
     }
 
-    /// Synchronizes DHT server vs client-only local storage after a custodian mode change.
-    pub(crate) fn on_dht_mode_changed(&self, new_mode: BlindDropCustodianMode) {
-        let to_server = self.caps.storage_class != StorageClass::Ephemeral
-            && new_mode == BlindDropCustodianMode::Active;
+    /// Synchronizes DHT server vs client-only local storage after a custodian mode or access
+    /// policy change.
+    pub(crate) fn on_dht_mode_changed(&self, _new_mode: BlindDropCustodianMode) {
+        let to_server = self.is_configured_dht_server();
         let self_ep = self.endpoint_id();
         let now_mono = self.node.env().monotonic_ms();
         let evicted = self
@@ -2342,7 +2402,14 @@ impl crate::engine::FabricNode {
             return None;
         }
         let now_mono = self.node.env().monotonic_ms();
-        let current_mode = self.blind_drop_custodian_mode();
+        let current_mode = if self.is_configured_dht_server() {
+            BlindDropCustodianMode::Active
+        } else {
+            match self.blind_drop_custodian_mode() {
+                BlindDropCustodianMode::Active => BlindDropCustodianMode::Off,
+                other => other,
+            }
+        };
         let current_addrs =
             crate::ceremonies::sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
 
@@ -2481,7 +2548,7 @@ impl crate::engine::FabricNode {
                     && st
                         .custodian
                         .as_ref()
-                        .is_some_and(|c| c.mode == BlindDropCustodianMode::Active);
+                        .is_some_and(super::custodian::CustodianState::is_public_dht_active);
                 st.dht
                     .ingest_card(is_server, self_ep, card, observed_ip, is_live_rpc, now_mono)
             }
@@ -2559,6 +2626,9 @@ impl crate::engine::FabricNode {
                 candidate,
                 observed_ip,
             } => {
+                if self.is_dedicated_only() {
+                    return false;
+                }
                 // Decouple ping-before-evict from inbound ControlRpc reply paths into a bounded,
                 // deduplicated, strictly non-recursive background task.
                 let Some(fabric) = self.weak_self().upgrade() else {
@@ -2591,10 +2661,9 @@ impl crate::engine::FabricNode {
                         Ok(mut st) => {
                             let still_server = fabric.is_local_device_unlocked_and_active()
                                 && fabric.caps.storage_class != StorageClass::Ephemeral
-                                && st
-                                    .custodian
-                                    .as_ref()
-                                    .is_some_and(|c| c.mode == BlindDropCustodianMode::Active);
+                                && st.custodian.as_ref().is_some_and(
+                                    super::custodian::CustodianState::is_public_dht_active,
+                                );
                             if !still_server {
                                 return;
                             }
@@ -2622,6 +2691,9 @@ impl crate::engine::FabricNode {
     /// responses, persists newly observed IPs, cleans KV on subnet-cap evictions, and never
     /// recurses into `ProbeBeforeEvict`.
     async fn probe_dht_liveness(&self, peer: EndpointId) -> ProbeLivenessOutcome {
+        if self.is_dedicated_only() {
+            return ProbeLivenessOutcome::NotFound;
+        }
         let sender_card = self.outbound_dht_sender_card().await;
         let Ok((conn, stream)) = self
             .open_blind_drop_stream(peer, BlindDropStreamKind::DhtPing)
@@ -2677,7 +2749,7 @@ impl crate::engine::FabricNode {
                 && st
                     .custodian
                     .as_ref()
-                    .is_some_and(|c| c.mode == BlindDropCustodianMode::Active);
+                    .is_some_and(super::custodian::CustodianState::is_public_dht_active);
             if !still_server {
                 return ProbeLivenessOutcome::NotFound;
             }
@@ -2783,8 +2855,9 @@ impl crate::engine::FabricNode {
             }
             if let Some(fabric) = self.weak_self().upgrade() {
                 let is_server = self.is_dht_server();
+                let dedicated_only = self.is_dedicated_only();
                 drop(n0_future::task::spawn(async move {
-                    if is_server {
+                    if is_server && !dedicated_only {
                         fabric.run_dht_self_lookup().await;
                     }
                     fabric.reconcile_drop_subscriptions().await;
@@ -3093,13 +3166,13 @@ impl crate::engine::FabricNode {
         target: DhtNodeId,
         k: usize,
     ) -> Vec<BlindDhtNodeCardV1> {
-        if k == 0 {
+        if k == 0 || self.is_dedicated_only() {
             return Vec::new();
         }
+        let is_server = self.is_dht_server();
         let target_k = k.min(DHT_K);
         let convergence_k = target_k.clamp(DHT_ALPHA * 2, DHT_K);
         let self_ep = self.endpoint_id();
-        let is_server = self.is_dht_server();
         let sender_card = self.outbound_dht_sender_card().await;
 
         let mut known: BTreeMap<EndpointId, BlindDhtNodeCardV1> = BTreeMap::new();
@@ -3273,21 +3346,34 @@ impl crate::engine::FabricNode {
         out
     }
 
-    /// Synchronous cached fallback returning up to `k` BlindDrop custodian endpoints:
-    /// explicitly configured `blind_anchors` first (excluding self), then XOR-closest cached
-    /// active DHT contacts. Never mixes private `peer_caps` into public discovery.
+    /// Synchronous cached fallback returning up to `k` blind custodian endpoints:
+    /// configured `dedicated_nodes` first, then (unless `dedicated_only == true`) explicit
+    /// `blind_anchors` and XOR-closest cached active DHT contacts.
     pub fn discover_blind_drop_custodians_cached(
         &self,
         target_bucket: DropBucketId,
         k: usize,
     ) -> Vec<EndpointId> {
+        self.discover_blind_targets_cached_for_id(DhtNodeId::from_bucket_id(target_bucket), k)
+    }
+
+    fn discover_blind_targets_cached_for_id(&self, target: DhtNodeId, k: usize) -> Vec<EndpointId> {
         if k == 0 {
             return Vec::new();
         }
         let self_ep = self.endpoint_id();
-        let is_server = self.is_dht_server();
-        let target = DhtNodeId::from_bucket_id(target_bucket);
         let mut out = Vec::with_capacity(k.min(DHT_K));
+        for ep in self.dedicated_blind_endpoints_snapshot() {
+            if ep != self_ep && !out.contains(&ep) {
+                out.push(ep);
+                if out.len() >= k {
+                    return out;
+                }
+            }
+        }
+        if self.is_dedicated_only() {
+            return out;
+        }
         for ep in self.blind_anchors_snapshot() {
             if ep != self_ep && !out.contains(&ep) {
                 out.push(ep);
@@ -3296,6 +3382,7 @@ impl crate::engine::FabricNode {
                 }
             }
         }
+        let is_server = self.is_dht_server();
         if let Ok(st) = self.drop.lock() {
             for contact in st.dht.closest_contacts(is_server, target, k, Some(self_ep)) {
                 if !out.contains(&contact.card.endpoint) {
@@ -3309,13 +3396,13 @@ impl crate::engine::FabricNode {
         out
     }
 
-    /// Discovers up to `k` BlindDrop custodian endpoints for `target_bucket`:
-    /// always prioritizes explicitly configured `blind_anchors` (excluding self), then fills/ranks
-    /// via concurrent Kademlia iterative `FIND_NODE` (`alpha = 3`) with cached XOR-closest fallback
-    /// when the network is unreachable.
-    pub async fn discover_blind_drop_custodians_async(
+    /// Discovers up to `k` write targets for an arbitrary 256-bit `DhtNodeId` (mailbox or chunk):
+    /// configured `dedicated_nodes` first; if `dedicated_only == true`, NEVER queries or dials
+    /// the public Kademlia DHT; otherwise fills remaining slots via `blind_anchors`, iterative
+    /// Kademlia `FIND_NODE`, and cached XOR-closest fallback.
+    pub(crate) async fn discover_blind_targets_for_id(
         &self,
-        target_bucket: DropBucketId,
+        target: DhtNodeId,
         k: usize,
     ) -> Vec<EndpointId> {
         if k == 0 {
@@ -3323,6 +3410,17 @@ impl crate::engine::FabricNode {
         }
         let self_ep = self.endpoint_id();
         let mut out = Vec::with_capacity(k.min(DHT_K));
+        for ep in self.dedicated_blind_endpoints_snapshot() {
+            if ep != self_ep && !out.contains(&ep) {
+                out.push(ep);
+                if out.len() >= k {
+                    return out;
+                }
+            }
+        }
+        if self.is_dedicated_only() {
+            return out;
+        }
         for ep in self.blind_anchors_snapshot() {
             if ep != self_ep && !out.contains(&ep) {
                 out.push(ep);
@@ -3332,7 +3430,6 @@ impl crate::engine::FabricNode {
             }
         }
 
-        let target = DhtNodeId::from_bucket_id(target_bucket);
         let found = self.find_closest_dht_nodes(target, k).await;
         for card in found {
             if card.endpoint != self_ep && !out.contains(&card.endpoint) {
@@ -3344,7 +3441,7 @@ impl crate::engine::FabricNode {
         }
 
         if out.len() < k {
-            for ep in self.discover_blind_drop_custodians_cached(target_bucket, k) {
+            for ep in self.discover_blind_targets_cached_for_id(target, k) {
                 if !out.contains(&ep) {
                     out.push(ep);
                     if out.len() >= k {
@@ -3356,6 +3453,50 @@ impl crate::engine::FabricNode {
         out
     }
 
+    /// Discovers read targets for a 256-bit `DhtNodeId`: tries ALL configured `dedicated_nodes`
+    /// first, then (unless `dedicated_only == true`) falls back to `blind_anchors`, iterative
+    /// Kademlia `FIND_NODE(target, k)`, and cached XOR-closest contacts.
+    pub(crate) async fn discover_blind_read_targets_for_id(
+        &self,
+        target: DhtNodeId,
+        k: usize,
+    ) -> Vec<EndpointId> {
+        let self_ep = self.endpoint_id();
+        let mut out = self.dedicated_blind_endpoints_snapshot();
+        if self.is_dedicated_only() || k == 0 {
+            return out;
+        }
+        for ep in self.blind_anchors_snapshot() {
+            if ep != self_ep && !out.contains(&ep) {
+                out.push(ep);
+            }
+        }
+        let found = self.find_closest_dht_nodes(target, k).await;
+        for card in found {
+            if card.endpoint != self_ep && !out.contains(&card.endpoint) {
+                out.push(card.endpoint);
+            }
+        }
+        for ep in self.discover_blind_targets_cached_for_id(target, k) {
+            if !out.contains(&ep) {
+                out.push(ep);
+            }
+        }
+        out
+    }
+
+    /// Discovers up to `k` BlindDrop custodian endpoints for `target_bucket`:
+    /// prioritizes configured `dedicated_nodes`, respects `dedicated_only` strictly (zero public
+    /// DHT dials), and otherwise fills via `blind_anchors` and concurrent Kademlia `FIND_NODE`.
+    pub async fn discover_blind_drop_custodians_async(
+        &self,
+        target_bucket: DropBucketId,
+        k: usize,
+    ) -> Vec<EndpointId> {
+        self.discover_blind_targets_for_id(DhtNodeId::from_bucket_id(target_bucket), k)
+            .await
+    }
+
     /// Cached subscription custodian lookup avoiding redundant per-tick `FIND_NODE` RPC storms
     /// while live multiplexed subscriptions remain healthy. Re-runs full iterative `FIND_NODE`
     /// whenever a mailbox is new, a cached custodian's subscription died, or the refresh TTL expires.
@@ -3365,8 +3506,18 @@ impl crate::engine::FabricNode {
         k: usize,
         live_subs: &BTreeMap<EndpointId, bool>,
     ) -> Vec<EndpointId> {
+        if self.is_dedicated_only() {
+            return self
+                .dedicated_blind_endpoints_snapshot()
+                .into_iter()
+                .take(k)
+                .collect();
+        }
         let now_mono = self.node.env().monotonic_ms();
         let cached = self.drop.lock().ok().and_then(|st| {
+            if st.client_routing.dedicated_only {
+                return None;
+            }
             let (ts, eps) = st.dht.mailbox_custodians_cache.get(&target_bucket)?;
             if eps.is_empty()
                 || now_mono.saturating_sub(*ts) >= DHT_BUCKET_REFRESH_INTERVAL_MS
@@ -3384,6 +3535,7 @@ impl crate::engine::FabricNode {
             .await;
         if !fresh.is_empty()
             && let Ok(mut st) = self.drop.lock()
+            && !st.client_routing.dedicated_only
         {
             if st.dht.mailbox_custodians_cache.len() >= MAX_MAILBOX_CUSTODIAN_CACHE_ENTRIES
                 && let Some(oldest_key) = st
@@ -3415,7 +3567,10 @@ impl crate::engine::FabricNode {
     /// Runs a Kademlia self-lookup (`FIND_NODE(self_dht_id)`) on active DHT servers to populate
     /// local k-buckets and announce self to XOR neighbors.
     pub async fn run_dht_self_lookup(&self) {
-        if !self.is_local_device_unlocked_and_active() || !self.is_dht_server() {
+        if !self.is_local_device_unlocked_and_active()
+            || !self.is_dht_server()
+            || self.is_dedicated_only()
+        {
             return;
         }
         if !self.has_blind_drop_targets() {
@@ -3438,7 +3593,7 @@ impl crate::engine::FabricNode {
     /// - For client-only nodes: probes stale cached servers via `DhtPing` (`sender_card: None`)
     ///   without ever joining remote routing tables.
     pub async fn run_dht_maintenance_tick(&self) {
-        if !self.is_local_device_unlocked_and_active() {
+        if !self.is_local_device_unlocked_and_active() || self.is_dedicated_only() {
             return;
         }
         let now_mono = self.node.env().monotonic_ms();
@@ -3481,7 +3636,7 @@ impl crate::engine::FabricNode {
                 .map(|st| st.dht.routing_table.stale_contacts_to_probe(now_mono, 3))
                 .unwrap_or_default();
             self.probe_stale_dht_contacts(to_probe).await;
-        } else {
+        } else if !self.is_dedicated_only() {
             let to_probe = self
                 .drop
                 .lock()

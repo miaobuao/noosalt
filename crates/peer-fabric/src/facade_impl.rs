@@ -30,7 +30,10 @@ use crate::ceremonies::{
 use crate::direct::{
     DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
 };
-use crate::drop::UserDropPayloadV1;
+use crate::drop::{
+    BlindAccessTokenInfo, BlindClientRoutingPolicy, BlindCustodianPolicy, BlindCustodianStats,
+    IssuedBlindAccessToken, UserDropPayloadV1,
+};
 use crate::engine::{FabricBucket, FabricError, FabricNode};
 use crate::facade::{
     AppendRecordRequest, ApproverPairingSnapshot, AreaOfInterest, DomainGenesisSpec,
@@ -81,6 +84,8 @@ impl FabricCeremonies for FabricNode {
         Box::pin(async move {
             // Lock LocalNode FIRST so no concurrent inbound/outbound handshake can race past teardown.
             self.node.lock().await?;
+            self.session_shutdown_tx
+                .send_modify(|gen_id| *gen_id = gen_id.wrapping_add(1));
             let (stale_leases, stale_topics) = if let Ok(mut st) = self.state.lock() {
                 let mut leases: Vec<LeaseId> = st
                     .pending_blob_leases
@@ -115,7 +120,11 @@ impl FabricCeremonies for FabricNode {
             if let Ok(mut drop_st) = self.drop.lock() {
                 drop_st.dht.local_seed = Zeroizing::new([0u8; 32]);
                 drop_st.dht.local_seed_initialized = false;
+                drop_st.access_tokens.clear();
+                drop_st.access_tokens_hydrated = false;
+                drop_st.blind_pushed_chunks.clear();
             }
+            self.notify_blind_access_policy_changed();
             for topic in stale_topics {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -147,6 +156,7 @@ impl FabricCeremonies for FabricNode {
             )]
             let _ = self.hydrate_pending_invitations().await;
             self.ensure_dht_signer_hydrated().await?;
+            self.hydrate_blind_access_tokens().await?;
             for domain in self.node.list_domains()? {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -171,6 +181,7 @@ impl FabricCeremonies for FabricNode {
         Box::pin(async move {
             let dev = self.node.initialize_identity(&user, device_seed).await?;
             self.ensure_dht_signer_hydrated().await?;
+            self.hydrate_blind_access_tokens().await?;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "watch channel may have no subscribers"
@@ -191,6 +202,7 @@ impl FabricCeremonies for FabricNode {
                 .initialize_identity_with_root_entropy(root_entropy, device_seed)
                 .await?;
             self.ensure_dht_signer_hydrated().await?;
+            self.hydrate_blind_access_tokens().await?;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "watch channel may have no subscribers"
@@ -1070,29 +1082,35 @@ impl FabricDataPlane for FabricNode {
             });
             let known_peers = self.known_peers_snapshot();
             let self_ep = self.endpoint_id();
+            let dedicated_only = self.is_dedicated_only();
             for member in members {
                 if dom.effective_role(member, parent_state.as_ref()).is_none() {
                     continue;
                 }
-                let mut custodians = match parent_secret.as_ref() {
-                    Some(secret) => {
-                        let bucket =
-                            crate::drop::derive_user_drop_bucket(parent_domain, secret, member);
-                        self.discover_blind_drop_custodians_async(
-                            bucket,
-                            crate::drop::DHT_DEFAULT_REPLICATION_K,
-                        )
-                        .await
-                    }
-                    None => self.blind_anchors_snapshot(),
-                };
-                if custodians.is_empty() {
-                    for &ep in &known_peers {
-                        if ep != self_ep && !custodians.contains(&ep) {
-                            custodians.push(ep);
+                let custodians = if dedicated_only {
+                    self.dedicated_blind_endpoints_snapshot()
+                } else {
+                    let mut list = match parent_secret.as_ref() {
+                        Some(secret) => {
+                            let bucket =
+                                crate::drop::derive_user_drop_bucket(parent_domain, secret, member);
+                            self.discover_blind_drop_custodians_async(
+                                bucket,
+                                crate::drop::DHT_DEFAULT_REPLICATION_K,
+                            )
+                            .await
+                        }
+                        None => self.blind_anchors_snapshot(),
+                    };
+                    if list.is_empty() {
+                        for &ep in &known_peers {
+                            if ep != self_ep && !list.contains(&ep) {
+                                list.push(ep);
+                            }
                         }
                     }
-                }
+                    list
+                };
                 let payload = UserDropPayloadV1::ChildDomainInvite {
                     child_domain,
                     parent_domain,
@@ -1310,6 +1328,17 @@ impl FabricDataPlane for FabricNode {
     ) -> FabricFuture<'_, Result<Vec<u8>, FabricError>> {
         let blob = blob.clone();
         Box::pin(async move { self.read_blob_range_on_demand(&blob, offset, len).await })
+    }
+
+    fn push_blob_to_blind_custodians(
+        &self,
+        domain: AccessDomainId,
+        blob: &BlobRef,
+    ) -> FabricFuture<'_, Result<usize, FabricError>> {
+        let blob = blob.clone();
+        Box::pin(
+            async move { FabricNode::push_blob_to_blind_custodians(self, domain, &blob).await },
+        )
     }
 
     fn can_user_edit_object(
@@ -1579,6 +1608,75 @@ impl FabricStorageAdmin for FabricNode {
     fn recover_from_store(&self) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move { FabricNode::recover_from_store(self).await })
     }
+
+    fn apply_blind_custodian_policy(
+        &self,
+        policy: BlindCustodianPolicy,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            FabricNode::apply_blind_custodian_policy(self, policy);
+            Ok(())
+        })
+    }
+
+    fn blind_custodian_policy(
+        &self,
+    ) -> FabricFuture<'_, Result<BlindCustodianPolicy, FabricError>> {
+        Box::pin(async move { Ok(FabricNode::blind_custodian_policy(self)) })
+    }
+
+    fn apply_blind_client_routing_policy(
+        &self,
+        policy: BlindClientRoutingPolicy,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            FabricNode::apply_blind_client_routing_policy(self, policy);
+            Ok(())
+        })
+    }
+
+    fn blind_client_routing_policy(
+        &self,
+    ) -> FabricFuture<'_, Result<BlindClientRoutingPolicy, FabricError>> {
+        Box::pin(async move { Ok(FabricNode::blind_client_routing_policy(self)) })
+    }
+
+    fn blind_custodian_stats(&self) -> FabricFuture<'_, Result<BlindCustodianStats, FabricError>> {
+        Box::pin(async move { Ok(FabricNode::blind_custodian_stats(self)) })
+    }
+
+    fn create_blind_access_token(
+        &self,
+        label: String,
+        quota_bytes: Option<u64>,
+    ) -> FabricFuture<'_, Result<IssuedBlindAccessToken, FabricError>> {
+        Box::pin(
+            async move { FabricNode::create_blind_access_token(self, label, quota_bytes).await },
+        )
+    }
+
+    fn list_blind_access_tokens(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<BlindAccessTokenInfo>, FabricError>> {
+        Box::pin(async move { FabricNode::list_blind_access_tokens(self).await })
+    }
+
+    fn revoke_blind_access_token(
+        &self,
+        token_id: [u8; 16],
+    ) -> FabricFuture<'_, Result<bool, FabricError>> {
+        Box::pin(async move { FabricNode::revoke_blind_access_token(self, token_id).await })
+    }
+
+    fn update_blind_access_token_quota(
+        &self,
+        token_id: [u8; 16],
+        quota_bytes: Option<u64>,
+    ) -> FabricFuture<'_, Result<bool, FabricError>> {
+        Box::pin(async move {
+            FabricNode::update_blind_access_token_quota(self, token_id, quota_bytes).await
+        })
+    }
 }
 
 struct PostControlPhaseSecretFanout {
@@ -1635,7 +1733,7 @@ impl FabricNode {
                             crate::drop::DHT_DEFAULT_REPLICATION_K,
                         )
                         .await;
-                    if target_custodians.is_empty() {
+                    if target_custodians.is_empty() && !fabric.is_dedicated_only() {
                         target_custodians.extend(
                             ps.fallback_peers
                                 .iter()
@@ -2017,7 +2115,11 @@ impl FabricNode {
             && total_recipients <= KEY_DIST_INLINE_MAX_RECIPIENTS
         {
             let drop_parent = parent_domain.unwrap_or(domain);
-            let known_peers = self.known_peers_snapshot();
+            let known_peers = if self.is_dedicated_only() {
+                Vec::new()
+            } else {
+                self.known_peers_snapshot()
+            };
             if has_blind_targets || !known_peers.is_empty() {
                 // For root-Space phase rotation, deliver to the PREVIOUS phase's user inbox so
                 // offline members (still subscribed to the previous phase) receive the new secret

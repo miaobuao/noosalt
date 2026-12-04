@@ -810,7 +810,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
 /// Protocol security & quota hardening regression checks:
 /// 1. Inbound L3 `EphemeralClass::EditDelta` enforces object-level `WritePolicy` & `WriteGrant`
 ///    and rejects >16 KiB payloads explicitly.
-/// 2. `DropQuotaPolicy::effective_limits` enforces elastic 1/4 headroom above 4 GiB disk floor.
+/// 2. `DropQuotaPolicy::effective_limits` enforces the 4 GiB disk safety floor without hidden divisors.
 /// 3. `issued_invitation_secrets` survive node restart via encrypted sealed KV (and clear on lock).
 /// 4. `join_pairing_impl` rejects already-initialized nodes before binding approver state.
 #[tokio::test]
@@ -826,19 +826,18 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         DEFAULT_DROP_DISK_FLOOR_BYTES, DropQuotaPolicy, GossipFrameV1, MAX_EPHEMERAL_PAYLOAD_BYTES,
     };
 
-    // --- Part 1: Elastic DropQuotaPolicy (1/4 headroom above 4 GiB floor, capped by BlindLru) ---
+    // --- Part 1: DropQuotaPolicy (4 GiB safety floor, honoring full configured headroom) ---
     let default_q = DropQuotaPolicy::default();
     assert_eq!(
         default_q.effective_limits(Some(3 * 1024 * 1024 * 1024)),
         (0, 0),
         "available disk below 4 GiB floor MUST reject all new Drops"
     );
-    let avail_5g = 5 * 1024 * 1024 * 1024u64;
-    let expected_5g = (avail_5g - DEFAULT_DROP_DISK_FLOOR_BYTES) / 4; // 256 MiB
+    let avail_4_25g = DEFAULT_DROP_DISK_FLOOR_BYTES + 256 * 1024 * 1024;
     assert_eq!(
-        default_q.effective_limits(Some(avail_5g)),
-        (expected_5g, DEFAULT_BLIND_MAILBOX_MAX_BYTES),
-        "elastic quota must scale to 1/4 of headroom above 4 GiB floor"
+        default_q.effective_limits(Some(avail_4_25g)),
+        (256 * 1024 * 1024, DEFAULT_BLIND_MAILBOX_MAX_BYTES),
+        "headroom above 4 GiB floor must be honored directly without a hidden divisor"
     );
     let avail_104g = 104 * 1024 * 1024 * 1024u64;
     assert_eq!(
@@ -848,6 +847,13 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
             DEFAULT_BLIND_MAILBOX_MAX_BYTES
         ),
         "default BlindLru policy caps global cache at 512 MiB and per-mailbox ring at 16 MiB"
+    );
+    let tib_quota =
+        DropQuotaPolicy::blind_lru_with_bytes(2 * 1024 * 1024 * 1024 * 1024u64, 64 * 1024 * 1024);
+    assert_eq!(
+        tib_quota.effective_limits(Some(3 * 1024 * 1024 * 1024 * 1024u64)),
+        (2 * 1024 * 1024 * 1024 * 1024u64, 64 * 1024 * 1024),
+        "TiB-scale configured capacities must be honored cleanly in 64-bit arithmetic"
     );
     assert_eq!(
         default_q.effective_limits(None),

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 n0-future.workspace = true
 node-substrate.workspace = true

@@ -10,8 +10,10 @@ use node_substrate::{
 use tokio::sync::mpsc;
 
 use super::{
-    BlindDropCustodianMode, DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState,
-    DropPendingEntry, DropQuotaPolicy, DropStoredMeta, DropStreamFrame, OfflineDeliveryObligation,
+    AdaptivePowController, BlindAccessTokenRecord, BlindChunkKey, BlindChunkStore,
+    BlindClientRoutingPolicy, BlindCustodianAccessPolicy, BlindDropCustodianMode, DropBucketId,
+    DropBucketRange, DropBucketWatermark, DropCursorState, DropPendingEntry, DropQuotaPolicy,
+    DropStoredMeta, DropStreamFrame, OfflineDeliveryObligation,
 };
 use crate::engine::FabricBucket;
 use crate::wire::{AckScope, DurableAckV1, StorageClass, VerifiedDurableAck};
@@ -98,6 +100,7 @@ impl Drop for SubscriberGuard<'_> {
 /// Space-agnostic custodian BlindDrop state: exists ONLY on non-Ephemeral nodes (`Option<CustodianState>`).
 pub(crate) struct CustodianState {
     pub mode: BlindDropCustodianMode,
+    pub access_policy: BlindCustodianAccessPolicy,
     pub quota: DropQuotaPolicy,
     /// Custodian stored metadata indexed strictly by `(mailbox_id, seq)`.
     pub stored_items: BTreeMap<(DropBucketId, NonZeroU64), DropStoredMeta>,
@@ -121,12 +124,17 @@ pub(crate) struct CustodianState {
     /// Live push subscribers per `mailbox_id` (bounded channels, event-driven, zero polling).
     pub subscribers: BTreeMap<DropBucketId, Vec<DropSubscriber>>,
     pub next_subscriber_id: u64,
+    /// Sliding-window adaptive PoW controller for Pool 1 public mailbox writes.
+    pub message_pow: AdaptivePowController,
+    /// Isolated physical Pool 2 file chunk store (`FabricBucket::BlindChunks`).
+    pub chunk_store: BlindChunkStore,
 }
 
 impl Default for CustodianState {
     fn default() -> Self {
         Self {
             mode: BlindDropCustodianMode::Active,
+            access_policy: BlindCustodianAccessPolicy::Public,
             quota: DropQuotaPolicy::default(),
             stored_items: BTreeMap::new(),
             total_active_bytes: 0,
@@ -140,11 +148,18 @@ impl Default for CustodianState {
             lru_clock: 0,
             subscribers: BTreeMap::new(),
             next_subscriber_id: 0,
+            message_pow: AdaptivePowController::default(),
+            chunk_store: BlindChunkStore::default(),
         }
     }
 }
 
 impl CustodianState {
+    /// Returns `true` strictly when this custodian is `Active` AND open to the `Public` DHT.
+    pub const fn is_public_dht_active(&self) -> bool {
+        matches!(self.mode, BlindDropCustodianMode::Active)
+            && matches!(self.access_policy, BlindCustodianAccessPolicy::Public)
+    }
     pub fn clear_indexed_items(&mut self) {
         self.stored_items.clear();
         self.total_active_bytes = 0;
@@ -501,6 +516,13 @@ pub(crate) struct DropSubsystemState {
     pub pending_gap_sync_domains: BTreeSet<AccessDomainId>,
     /// Blind Kademlia DHT routing table (active servers) / read-only cache (client-only nodes).
     pub dht: super::DhtSubsystemState,
+    /// Sealed-KV-backed whitelist Access Tokens issued by this node (cleared on `lock()`).
+    pub access_tokens: BTreeMap<[u8; 16], BlindAccessTokenRecord>,
+    pub access_tokens_hydrated: bool,
+    /// Outbound client routing policy (dedicated nodes, dedicated-only toggle, auto-push limit).
+    pub client_routing: BlindClientRoutingPolicy,
+    /// Bounded in-memory set of `BlindChunkKey`s already replicated in the current session.
+    pub blind_pushed_chunks: BTreeSet<BlindChunkKey>,
 }
 
 impl DropSubsystemState {
@@ -526,6 +548,10 @@ impl DropSubsystemState {
             delivered_offline_order: VecDeque::new(),
             pending_gap_sync_domains: BTreeSet::new(),
             dht: super::DhtSubsystemState::default(),
+            access_tokens: BTreeMap::new(),
+            access_tokens_hydrated: false,
+            client_routing: BlindClientRoutingPolicy::default(),
+            blind_pushed_chunks: BTreeSet::new(),
         }
     }
 

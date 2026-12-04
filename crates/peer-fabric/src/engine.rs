@@ -53,6 +53,7 @@ pub(crate) enum FabricBucket {
     OfflineObl = 6,
     DropGapSync = 7,
     DhtRoutingTable = 8,
+    BlindChunks = 9,
 }
 
 const FABRIC_META_KEY_STORE_VERSION: &[u8] = b"fabric_store_version";
@@ -912,6 +913,7 @@ pub struct FabricNode {
     pub(crate) stream_cancellations: Arc<Mutex<StreamCancellationRegistry>>,
     pub(crate) session_shutdown_tx: watch::Sender<u64>,
     pub(crate) blind_drop_mode_tx: watch::Sender<BlindDropCustodianMode>,
+    pub(crate) blind_access_rev_tx: watch::Sender<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     stream_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -920,10 +922,13 @@ pub struct FabricNode {
     pub(crate) domain_control_gates: Mutex<BTreeMap<AccessDomainId, Arc<AsyncRwLock<()>>>>,
     peer_dial_locks: Mutex<BTreeMap<EndpointId, Arc<AsyncMutex<()>>>>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
+    pub(crate) blind_chunk_write_gate: AsyncMutex<()>,
+    pub(crate) blind_token_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
     pub(crate) dht_card_build_gate: AsyncMutex<()>,
     /// Keyed strictly by custodian `EndpointId`: 1 multiplexed DropSubscribe stream per custodian.
     pub(crate) drop_subscriptions: AsyncMutex<BTreeMap<EndpointId, ActiveDropSubscription>>,
+    pub(crate) blind_chunk_upload_sem: Arc<Semaphore>,
     preauth_semaphore: Arc<Semaphore>,
     ceremony_semaphore: Arc<Semaphore>,
     control_rpc_semaphore: Arc<Semaphore>,
@@ -978,6 +983,7 @@ impl FabricNode {
                 FabricBucket::OfflineObl,
                 FabricBucket::DropGapSync,
                 FabricBucket::DhtRoutingTable,
+                FabricBucket::BlindChunks,
             ] {
                 let (entries, _) = kv
                     .scan_prefix(bucket as u8, Vec::new(), None, one)
@@ -1062,6 +1068,7 @@ impl FabricNode {
             initial_drop_mode
         };
         let (blind_drop_mode_tx, _) = watch::channel(effective_drop_mode);
+        let (blind_access_rev_tx, _) = watch::channel(0u64);
         let fabric = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
             node,
@@ -1076,6 +1083,7 @@ impl FabricNode {
             stream_cancellations: Arc::new(Mutex::new(StreamCancellationRegistry::default())),
             session_shutdown_tx,
             blind_drop_mode_tx,
+            blind_access_rev_tx,
             #[cfg(not(target_arch = "wasm32"))]
             stream_task_aborts: Arc::new(Mutex::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1084,9 +1092,14 @@ impl FabricNode {
             domain_control_gates: Mutex::new(BTreeMap::new()),
             peer_dial_locks: Mutex::new(BTreeMap::new()),
             drop_write_gate: AsyncMutex::new(()),
+            blind_chunk_write_gate: AsyncMutex::new(()),
+            blind_token_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
             dht_card_build_gate: AsyncMutex::new(()),
             drop_subscriptions: AsyncMutex::new(BTreeMap::new()),
+            blind_chunk_upload_sem: Arc::new(Semaphore::new(
+                crate::drop::MAX_CONCURRENT_BLIND_CHUNK_UPLOADS,
+            )),
             preauth_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PREAUTH_CONNS)),
             ceremony_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CEREMONY_STREAMS)),
             control_rpc_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_RPC_STREAMS)),
@@ -1528,6 +1541,7 @@ impl FabricNode {
         if let Ok(reg) = self.stream_cancellations.lock() {
             reg.cancel_matching(|entry| entry.peer == retired);
         }
+        self.notify_blind_access_policy_changed();
         let (sessions_to_close, endpoints_to_disconnect, dropped_preferred) =
             if let Ok(mut st) = self.state.lock() {
                 let mut endpoints = BTreeSet::new();
@@ -1592,6 +1606,8 @@ impl FabricNode {
 
     /// Full Tier 3 teardown when this local device itself is retired (either locally or remotely).
     pub(crate) async fn teardown_local_device_retirement(&self) {
+        self.session_shutdown_tx
+            .send_modify(|gen_id| *gen_id = gen_id.wrapping_add(1));
         let topics: Vec<TopicId> = self
             .state
             .lock()
@@ -1607,6 +1623,12 @@ impl FabricNode {
             cer.approver_pairings.clear();
             cer.enrollee_pairing = None;
         }
+        if let Ok(mut drop_st) = self.drop.lock() {
+            drop_st.access_tokens.clear();
+            drop_st.access_tokens_hydrated = false;
+            drop_st.blind_pushed_chunks.clear();
+        }
+        self.notify_blind_access_policy_changed();
         for topic in topics {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -1907,6 +1929,9 @@ impl FabricNode {
                     BlindDropStreamKind::Put
                     | BlindDropStreamKind::DhtPing
                     | BlindDropStreamKind::DhtFindNode => InboundPoolKind::ControlRpc,
+                    BlindDropStreamKind::ChunkPut | BlindDropStreamKind::ChunkGet => {
+                        InboundPoolKind::BulkTransfer
+                    }
                     BlindDropStreamKind::Subscribe => InboundPoolKind::LongStream,
                 };
                 let Some((_permit, _peer_guard)) =
@@ -1918,9 +1943,13 @@ impl FabricNode {
                 };
                 let remote_ip = conn.remote_ip();
                 let res = match kind {
-                    BlindDropStreamKind::Put => self.handle_blind_drop_put_stream(stream0).await,
+                    BlindDropStreamKind::Put => {
+                        self.handle_blind_drop_put_stream(peer_endpoint, remote_ip, stream0)
+                            .await
+                    }
                     BlindDropStreamKind::Subscribe => {
-                        self.handle_blind_drop_subscribe_stream(stream0).await
+                        self.handle_blind_drop_subscribe_stream(peer_endpoint, remote_ip, stream0)
+                            .await
                     }
                     BlindDropStreamKind::DhtPing => {
                         self.handle_dht_ping_stream(peer_endpoint, remote_ip, stream0)
@@ -1928,6 +1957,14 @@ impl FabricNode {
                     }
                     BlindDropStreamKind::DhtFindNode => {
                         self.handle_dht_find_node_stream(peer_endpoint, remote_ip, stream0)
+                            .await
+                    }
+                    BlindDropStreamKind::ChunkPut => {
+                        self.handle_blind_chunk_put_stream(peer_endpoint, remote_ip, stream0)
+                            .await
+                    }
+                    BlindDropStreamKind::ChunkGet => {
+                        self.handle_blind_chunk_get_stream(peer_endpoint, remote_ip, stream0)
                             .await
                     }
                 };

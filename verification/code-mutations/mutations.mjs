@@ -3539,21 +3539,29 @@ const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
     layer: 'peer-fabric',
     invariant: 'handle_blind_drop_put_stream MUST require valid first-write BLAKE3 PoW before creating a new mailbox entry',
     file: 'crates/peer-fabric/src/drop/custodian_runtime.rs',
-    before: `        if bucket_count == 0
-            && pow_bits > 0
-            && !verify_first_write_pow(bucket, envelope.write_vk, envelope.pow_nonce, pow_bits)
+    before: `        if enforce_pow
+            && !verify_first_write_pow(
+                bucket,
+                envelope.write_vk,
+                envelope.pow_nonce,
+                required_pow_bits,
+            )
         {
             return Ok(BlindDropPutResp::PowRequired {
-                min_difficulty_bits: pow_bits,
+                min_difficulty_bits: required_pow_bits,
             });
         }`,
     after: `        if false
-            && bucket_count == 0
-            && pow_bits > 0
-            && !verify_first_write_pow(bucket, envelope.write_vk, envelope.pow_nonce, pow_bits)
+            && enforce_pow
+            && !verify_first_write_pow(
+                bucket,
+                envelope.write_vk,
+                envelope.pow_nonce,
+                required_pow_bits,
+            )
         {
             return Ok(BlindDropPutResp::PowRequired {
-                min_difficulty_bits: pow_bits,
+                min_difficulty_bits: required_pow_bits,
             });
         }`,
     cargoArgs: [
@@ -3768,6 +3776,178 @@ const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
       '--test',
       'blind_drop_and_offline_invite',
       'blind_kademlia_dht_spoofed_addrs_unverified_cap_and_referral_poisoning_blocked',
+    ],
+  },
+  {
+    id: 'blind-chunk-worm-overwrite-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'BlindChunk ChunkPut MUST enforce strict WORM immutability and reject overwriting an existing non-expired blind_chunk_key with a different payload',
+    file: 'crates/peer-fabric/src/drop/chunks.rs',
+    before: `            if existing.meta.worm_digest != incoming_worm_digest {
+                return Ok(BlindChunkPutResp::AlreadyExists);
+            }`,
+    after: `            if false && existing.meta.worm_digest != incoming_worm_digest {
+                return Ok(BlindChunkPutResp::AlreadyExists);
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_chunk_and_quotas',
+      'blind_chunk_outer_encryption_zero_leakage_and_worm_immutability',
+    ],
+  },
+  {
+    id: 'blind-chunk-per-source-fairness-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'BlindChunkStore::plan_chunk_evictions MUST enforce per-source, per-subnet, and relay aggregate fair-share self-eviction caps',
+    file: 'crates/peer-fabric/src/drop/chunks.rs',
+    before: `                let enforce_public_fair_share = true;`,
+    after: `                let enforce_public_fair_share = false;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_chunk_and_quotas',
+      'blind_chunk_three_tier_fair_share_bucketing_and_self_eviction_isolation',
+    ],
+  },
+  {
+    id: 'blind-chunk-adaptive-pow-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'BlindChunk ChunkPut MUST enforce adaptive dynamic PoW difficulty for unauthenticated public writes',
+    file: 'crates/peer-fabric/src/drop/chunks.rs',
+    before: `        if let VerifiedBlindCaller::Public {
+            source_endpoint, ..
+        } = caller
+            && required_pow_bits > 0
+            && !verify_blind_chunk_pow(
+                blind_chunk_key,
+                envelope.write_vk,
+                source_endpoint,
+                envelope.pow_nonce,
+                required_pow_bits,
+            )
+        {`,
+    after: `        if let VerifiedBlindCaller::Public {
+            source_endpoint, ..
+        } = caller
+            && false
+            && required_pow_bits > 0
+            && !verify_blind_chunk_pow(
+                blind_chunk_key,
+                envelope.write_vk,
+                source_endpoint,
+                envelope.pow_nonce,
+                required_pow_bits,
+            )
+        {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_chunk_and_quotas',
+      'blind_chunk_adaptive_dynamic_pow_escalation_cooldown_and_client_cap',
+    ],
+  },
+  {
+    id: 'blind-custodian-whitelist-only-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'verify_blind_admission MUST reject Public credentials with Unauthorized when custodian access_policy is WhitelistOnly',
+    file: 'crates/peer-fabric/src/drop/chunks.rs',
+    before: `                if access_policy == BlindCustodianAccessPolicy::WhitelistOnly {
+                    return Err(BlindAdmissionError::Unauthorized);
+                }`,
+    after: `                if false && access_policy == BlindCustodianAccessPolicy::WhitelistOnly {
+                    return Err(BlindAdmissionError::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_chunk_and_quotas',
+      'blind_custodian_whitelist_same_account_tokens_revocation_and_dedicated_only_routing',
+    ],
+  },
+  {
+    id: 'blind-access-token-revocation-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'is_access_token_active MUST immediately reject revoked whitelist Access Tokens with Unauthorized',
+    file: 'crates/peer-fabric/src/drop/chunks.rs',
+    before: `#[inline]
+fn is_access_token_active(record: &BlindAccessTokenRecord) -> bool {
+    !record.revoked
+}`,
+    after: `#[inline]
+fn is_access_token_active(record: &BlindAccessTokenRecord) -> bool {
+    let _ = record;
+    true
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_chunk_and_quotas',
+      'blind_custodian_whitelist_same_account_tokens_revocation_and_dedicated_only_routing',
+    ],
+  },
+  {
+    id: 'blind-dedicated-only-public-dial-bypass',
+    layer: 'peer-fabric',
+    invariant:
+      'open_blind_drop_stream MUST structurally fail closed in dedicated_only mode by rejecting DHT probes and any non-dedicated custodian endpoint',
+    file: 'crates/peer-fabric/src/drop/client_runtime.rs',
+    before: `            if st.client_routing.dedicated_only {
+                let is_dedicated_target = st
+                    .client_routing
+                    .dedicated_nodes
+                    .iter()
+                    .any(|node| node.endpoint == custodian);
+                if matches!(
+                    kind,
+                    BlindDropStreamKind::DhtPing | BlindDropStreamKind::DhtFindNode
+                ) || !is_dedicated_target
+                {
+                    return Err(crate::engine::FabricError::Unauthorized);
+                }
+            }`,
+    after: `            if false && st.client_routing.dedicated_only {
+                let is_dedicated_target = st
+                    .client_routing
+                    .dedicated_nodes
+                    .iter()
+                    .any(|node| node.endpoint == custodian);
+                if matches!(
+                    kind,
+                    BlindDropStreamKind::DhtPing | BlindDropStreamKind::DhtFindNode
+                ) || !is_dedicated_target
+                {
+                    return Err(crate::engine::FabricError::Unauthorized);
+                }
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blind_chunk_and_quotas',
+      'dedicated_only_seals_offline_invite_anchors_and_closes_live_public_subscriptions',
     ],
   },
 ];

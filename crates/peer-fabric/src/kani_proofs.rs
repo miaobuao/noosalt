@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 use node_substrate::{CanonicalSet, ObjectId, WireValue};
 
 use crate::drop::{
-    DEFAULT_DROP_DISK_FLOOR_BYTES, DropBucketRange, DropCursorState, DropQuotaPolicy,
-    MAX_DROP_TTL_MS,
+    BlindChunkQuotaPolicy, DEFAULT_DROP_DISK_FLOOR_BYTES, DropBucketRange, DropCursorState,
+    DropQuotaPolicy, MAX_DROP_TTL_MS,
 };
 use crate::wire::{
     AckCoverageKind, CeremonyKindV1, DirectStreamAcceptV1, DirectStreamMode, DropTtlMs,
@@ -150,7 +150,7 @@ fn drop_quota_policy_and_bucket_range_64bit_invariants() {
             assert_eq!(total_default, 0);
             assert_eq!(mailbox_default, 0);
         } else {
-            assert!(total_default <= (avail - DEFAULT_DROP_DISK_FLOOR_BYTES) / 4);
+            assert!(total_default <= avail - DEFAULT_DROP_DISK_FLOOR_BYTES);
         }
     }
 
@@ -167,7 +167,7 @@ fn drop_quota_policy_and_bucket_range_64bit_invariants() {
     assert!(eff_mailbox <= max_mailbox);
     assert!(eff_mailbox <= eff_total);
     if let Some(avail) = avail_opt {
-        let headroom = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES) / 4;
+        let headroom = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES);
         assert!(eff_total <= headroom);
         assert!(eff_mailbox <= headroom);
     }
@@ -278,5 +278,60 @@ fn drop_cursor_state_canonical_bijection() {
 
     if let Ok(cur) = DropCursorState::from_canonical_bytes(slice) {
         assert_eq!(cur.to_canonical_bytes().as_slice(), slice);
+    }
+}
+
+/// Proves 64-bit overflow-free `BlindChunkQuotaPolicy::effective_limits` ordering,
+/// disk floor clamping, and zero-capacity disabled invariants across the full `u64` domain.
+#[kani::proof]
+fn blind_chunk_quota_policy_effective_limits_64bit_invariants() {
+    let avail_opt: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
+
+    let def_lim = BlindChunkQuotaPolicy::default().effective_limits(avail_opt);
+    assert!(def_lim.per_source_bytes <= def_lim.per_subnet_bytes);
+    assert!(def_lim.per_subnet_bytes <= def_lim.relay_aggregate_bytes);
+    assert!(def_lim.relay_aggregate_bytes <= def_lim.total_bytes);
+    assert!(def_lim.per_subnet_bytes <= def_lim.per_source_bytes.saturating_mul(2));
+    if let Some(avail) = avail_opt {
+        let headroom = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES);
+        assert!(def_lim.total_bytes <= headroom);
+        if avail <= DEFAULT_DROP_DISK_FLOOR_BYTES {
+            assert_eq!(def_lim.total_bytes, 0);
+            assert_eq!(def_lim.per_source_bytes, 0);
+            assert_eq!(def_lim.per_subnet_bytes, 0);
+            assert_eq!(def_lim.relay_aggregate_bytes, 0);
+        }
+    }
+
+    let dis_lim = BlindChunkQuotaPolicy::disabled().effective_limits(avail_opt);
+    assert_eq!(dis_lim.total_bytes, 0);
+    assert_eq!(dis_lim.per_source_bytes, 0);
+    assert_eq!(dis_lim.per_subnet_bytes, 0);
+    assert_eq!(dis_lim.relay_aggregate_bytes, 0);
+
+    let max_total: u64 = kani::any();
+    let per_source: u64 = kani::any();
+    let policy = BlindChunkQuotaPolicy {
+        max_total_bytes: max_total,
+        per_source_bytes: per_source,
+        base_pow_difficulty_bits: 12,
+        max_pow_difficulty_bits: 24,
+    };
+    let lim = policy.effective_limits(avail_opt);
+    assert!(lim.total_bytes <= max_total);
+    assert!(lim.per_source_bytes <= per_source);
+    assert!(lim.per_source_bytes <= lim.per_subnet_bytes);
+    assert!(lim.per_subnet_bytes <= lim.relay_aggregate_bytes);
+    assert!(lim.relay_aggregate_bytes <= lim.total_bytes);
+    assert!(lim.per_subnet_bytes <= lim.per_source_bytes.saturating_mul(2));
+    if max_total == 0 {
+        assert_eq!(lim.total_bytes, 0);
+        assert_eq!(lim.per_source_bytes, 0);
+        assert_eq!(lim.per_subnet_bytes, 0);
+        assert_eq!(lim.relay_aggregate_bytes, 0);
+    }
+    if let Some(avail) = avail_opt {
+        let headroom = avail.saturating_sub(DEFAULT_DROP_DISK_FLOOR_BYTES);
+        assert!(lim.total_bytes <= headroom);
     }
 }
