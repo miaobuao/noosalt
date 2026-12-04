@@ -241,13 +241,11 @@ pub(super) async fn handle_stream_call(
             let fs_path = FsPath::parse(p.path.as_str())
                 .map_err(|e| ClientError::from_fs("stream.listen path", &e))?;
             let anchor = proc_ref
-                .resolve_path_anchor(&fs_path, false, false)
+                .resolve_path_anchor(&fs_path, false)
                 .await
                 .map_err(|e| ClientError::from_fs("stream.listen anchor", &e))?;
             let domain = anchor.domain();
-            let object = anchor
-                .primary_object()
-                .ok_or_else(|| ClientError::not_found("stream path target does not exist"))?;
+            let object = anchor.primary_object();
 
             // Pre-check listener capacity before registering on fabric.
             {
@@ -446,13 +444,11 @@ pub(super) async fn handle_stream_call(
             let mode: DirectStreamMode = p.mode.into();
             let require_writable = mode == DirectStreamMode::Write;
             let anchor = proc_ref
-                .resolve_path_anchor(&fs_path, require_writable, false)
+                .resolve_path_anchor(&fs_path, require_writable)
                 .await
                 .map_err(|e| ClientError::from_fs("stream.open anchor", &e))?;
             let domain = anchor.domain();
-            let object = anchor
-                .primary_object()
-                .ok_or_else(|| ClientError::not_found("stream path target does not exist"))?;
+            let object = anchor.primary_object();
 
             if require_writable {
                 let local_user = fabric

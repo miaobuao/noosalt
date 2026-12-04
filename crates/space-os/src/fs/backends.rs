@@ -20,8 +20,11 @@ use peer_fabric::{
 use space_fs::{
     FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogEventContent,
     FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath,
-    FsReadChunk, FsSegment, FsStat, FsWritePolicy, FsWriteStream, ScopedFuture,
+    FsReadChunk, FsSegment, FsStat, FsWatchCallback, FsWatchGuard, FsWritePolicy, FsWriteStream,
+    ScopedFuture,
 };
+
+use crate::fs::watch_hub::{SpaceControlWatchPolicy, SpaceWatchHub};
 
 use crate::projectors::{
     DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,
@@ -354,6 +357,8 @@ pub struct SpaceFsBackend {
     explicit_root: Option<ObjectId>,
     nonce_counter: Arc<AtomicU64>,
     cache: Arc<Mutex<ProjectionCache>>,
+    watch_hub: Option<Arc<SpaceWatchHub>>,
+    control_watch_policy: SpaceControlWatchPolicy,
 }
 
 impl SpaceFsBackend {
@@ -368,6 +373,8 @@ impl SpaceFsBackend {
             explicit_root: Some(root_dir),
             nonce_counter: Arc::new(AtomicU64::new(1)),
             cache: Arc::new(Mutex::new(ProjectionCache::default())),
+            watch_hub: None,
+            control_watch_policy: SpaceControlWatchPolicy::Deny,
         }
     }
 
@@ -378,11 +385,39 @@ impl SpaceFsBackend {
             explicit_root: None,
             nonce_counter: Arc::new(AtomicU64::new(1)),
             cache: Arc::new(Mutex::new(ProjectionCache::default())),
+            watch_hub: None,
+            control_watch_policy: SpaceControlWatchPolicy::Deny,
         }
     }
 
     pub fn for_space(fabric: Arc<dyn FabricDataPlane>, space: SpaceId) -> Self {
         Self::for_domain(fabric, space.default_domain())
+    }
+
+    pub fn with_watch_hub(
+        mut self,
+        hub: Arc<SpaceWatchHub>,
+        control_watch_policy: SpaceControlWatchPolicy,
+    ) -> Self {
+        self.watch_hub = Some(hub);
+        self.control_watch_policy = control_watch_policy;
+        self
+    }
+
+    pub fn watch_hub(&self) -> Option<&Arc<SpaceWatchHub>> {
+        self.watch_hub.as_ref()
+    }
+
+    pub(crate) fn clone_without_watch_hub(&self) -> Self {
+        Self {
+            fabric: Arc::clone(&self.fabric),
+            domain: self.domain,
+            explicit_root: self.explicit_root,
+            nonce_counter: Arc::clone(&self.nonce_counter),
+            cache: Arc::clone(&self.cache),
+            watch_hub: None,
+            control_watch_policy: SpaceControlWatchPolicy::Deny,
+        }
     }
 
     pub fn domain(&self) -> AccessDomainId {
@@ -2777,6 +2812,27 @@ impl FsBackend for SpaceFsBackend {
             })
         })
     }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        Box::pin(async move {
+            let Some(hub) = &self.watch_hub else {
+                return Err(FsError::Unsupported);
+            };
+            hub.register_path_watch(
+                self,
+                path,
+                recursive,
+                self.control_watch_policy.clone(),
+                on_event,
+            )
+            .await
+        })
+    }
 }
 
 /// Rename-resilient single-object capability directory mountable at `/open/<handle_id>`.
@@ -2786,6 +2842,7 @@ pub struct SpaceResourceBackend {
     object: ObjectId,
     file_name: FsSegment,
     writable: bool,
+    watch_hub: Option<Arc<SpaceWatchHub>>,
 }
 
 impl SpaceResourceBackend {
@@ -2802,7 +2859,13 @@ impl SpaceResourceBackend {
             object,
             file_name,
             writable,
+            watch_hub: None,
         }
+    }
+
+    pub fn with_watch_hub(mut self, hub: Arc<SpaceWatchHub>) -> Self {
+        self.watch_hub = Some(hub);
+        self
     }
 
     pub fn domain(&self) -> AccessDomainId {
@@ -3265,6 +3328,23 @@ impl FsBackend for SpaceResourceBackend {
             )
             .await?;
             Ok(Some(hex::encode(rid.as_bytes())))
+        })
+    }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        _recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        Box::pin(async move {
+            let Some(hub) = &self.watch_hub else {
+                return Err(FsError::Unsupported);
+            };
+            if !path.is_root() && !self.matches_file(path) {
+                return Err(FsError::NotFound);
+            }
+            hub.register_fixed_object_watch(self.domain, self.object, path.clone(), on_event)
         })
     }
 }

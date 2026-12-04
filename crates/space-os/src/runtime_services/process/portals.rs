@@ -14,7 +14,7 @@ use super::{
     OpenTargetInfo, ProcessKind, ProcessManager, ResolvedCallerSource, ResolvedTransferTarget,
     TransferredHandleMount, bind_source_to_process, fs_mount_info_from, picked_handle_info_from,
 };
-use crate::fs::{SpaceFsBackend, map_fabric_err};
+use crate::fs::{SpaceControlWatchPolicy, SpaceFsBackend, map_fabric_err};
 use crate::runtime_services::bindings::{
     BindingMatchKind, BindingScope, list_bindings, set_binding,
 };
@@ -491,10 +491,12 @@ impl ProcessManager {
         if !can_write {
             return Err(FsError::ReadOnly);
         }
-        let space_backend = Arc::new(SpaceFsBackend::for_space(
-            Arc::clone(&self.fabric),
-            target_space,
-        ));
+        let space_backend = Arc::new(
+            SpaceFsBackend::for_space(Arc::clone(&self.fabric), target_space).with_watch_hub(
+                Arc::clone(&self.space_watch_hub),
+                SpaceControlWatchPolicy::Deny,
+            ),
+        );
         let dir_path = if dir_subpath.trim().is_empty() {
             FsPath::root()
         } else {

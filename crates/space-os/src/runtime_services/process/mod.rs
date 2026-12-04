@@ -18,7 +18,10 @@ use space_fs::{
 };
 use tokio::sync::Mutex;
 
-use crate::fs::{LocalFsBackend, SpaceFsBackend, SpaceResourceBackend, map_fabric_err};
+use crate::fs::{
+    LocalFsBackend, SpaceControlWatchPolicy, SpaceFsBackend, SpaceResourceBackend, SpaceWatchHub,
+    map_fabric_err,
+};
 use crate::runtime_services::grants::{
     GrantPersistence, GrantState, GrantStore, HandleGrant, HandleResourceKind, HostGrantDecision,
     HttpEndpointScheme, ResourceRef, SpaceBinding,
@@ -209,57 +212,34 @@ enum ResolvedCallerSource {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FsAnchorTarget {
-    /// Concrete Space object (`File`, `Dir`, or `AppendLog`) plus any concurrent offline sibling
-    /// objects sharing the same FS path.
-    SpaceObject {
-        domain: AccessDomainId,
-        object: ObjectId,
-        siblings: Vec<ObjectId>,
-        kind: crate::projectors::NodeKind,
-    },
-    /// Readable Space mount subtree whose target path does not yet exist or is a pending lazy
-    /// subtree (supported for `fs.watch`).
-    SpaceSubtree {
-        domain: AccessDomainId,
-        space_path: FsPath,
-    },
-}
-
-/// Unified FS path anchor shared by `fs.watch`, path-anchored `kernel.pubsub@1`, and
-/// `kernel.stream@1`. Bound to a single per-mount `(mount_point, mount_generation)` so unrelated
-/// mount additions never cause false invalidation while unmount, downgrade, replacement, shadowing,
-/// or session invalidation invalidates the anchor immediately.
+/// Unified FS path anchor shared by path-anchored `kernel.pubsub@1` and `kernel.stream@1`.
+/// Bound to a concrete resolved Space object (plus any concurrent offline sibling objects sharing
+/// the same FS path) and a single per-mount `(mount_point, mount_generation)` so unrelated mount
+/// additions never cause false invalidation while unmount, downgrade, replacement, shadowing, or
+/// session invalidation invalidates the anchor immediately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsPathAnchor {
     pub fs_path: FsPath,
     pub mount_point: FsPath,
     pub mount_generation: u64,
     pub require_writable: bool,
-    pub target: FsAnchorTarget,
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub siblings: Vec<ObjectId>,
+    pub kind: crate::projectors::NodeKind,
 }
 
 impl FsPathAnchor {
     pub const fn domain(&self) -> AccessDomainId {
-        match &self.target {
-            FsAnchorTarget::SpaceObject { domain, .. }
-            | FsAnchorTarget::SpaceSubtree { domain, .. } => *domain,
-        }
+        self.domain
     }
 
-    pub const fn primary_object(&self) -> Option<ObjectId> {
-        match &self.target {
-            FsAnchorTarget::SpaceObject { object, .. } => Some(*object),
-            FsAnchorTarget::SpaceSubtree { .. } => None,
-        }
+    pub const fn primary_object(&self) -> ObjectId {
+        self.object
     }
 
     pub fn object_ids(&self) -> &[ObjectId] {
-        match &self.target {
-            FsAnchorTarget::SpaceObject { siblings, .. } => siblings.as_slice(),
-            FsAnchorTarget::SpaceSubtree { .. } => &[],
-        }
+        self.siblings.as_slice()
     }
 }
 
@@ -384,6 +364,7 @@ pub struct ProcessManager {
     grants: Arc<GrantStore>,
     sys_runtime: Option<Arc<SysRuntimeContext>>,
     sys_watch_hub: Arc<SysWatchHub>,
+    space_watch_hub: Arc<SpaceWatchHub>,
     processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
     next_pid: AtomicU64,
     registry_lock: Mutex<()>,
@@ -401,6 +382,7 @@ impl ProcessManager {
             grants,
             sys_runtime: None,
             sys_watch_hub: Arc::new(SysWatchHub::new()),
+            space_watch_hub: Arc::new(SpaceWatchHub::new()),
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
@@ -430,6 +412,7 @@ impl ProcessManager {
                 data_dir,
             })),
             sys_watch_hub: Arc::new(SysWatchHub::new()),
+            space_watch_hub: Arc::new(SpaceWatchHub::new()),
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
@@ -441,8 +424,34 @@ impl ProcessManager {
         self.sys_watch_hub.notify(topic);
     }
 
-    pub(crate) fn notify_sys_fabric_event(&self, event: &peer_fabric::FabricEvent) {
+    pub(crate) async fn dispatch_fabric_event(&self, event: &peer_fabric::FabricEvent) {
+        self.space_watch_hub
+            .dispatch_fabric_event(&self.fabric, event)
+            .await;
         self.sys_watch_hub.notify_fabric_event(event);
+    }
+
+    pub(crate) fn notify_space_watches_lagged(&self) {
+        self.space_watch_hub.clear_parent_index();
+    }
+
+    pub(super) fn build_space_control_watch_policy(
+        caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
+    ) -> SpaceControlWatchPolicy {
+        use crate::runtime_services::manifest::KernelContract;
+        SpaceControlWatchPolicy::RootOr(Arc::new(move || {
+            let Ok(held) = caps.read() else {
+                return false;
+            };
+            let has = |contract: KernelContract| {
+                let need = GrantedCapability::kernel_srv(contract);
+                held.iter().any(|cap| need.is_runtime_granted_by(cap))
+            };
+            has(KernelContract::DomainsRead)
+                || has(KernelContract::DomainsAllRead)
+                || has(KernelContract::DomainsGovernance)
+                || has(KernelContract::SpacesRead)
+        }))
     }
 
     pub(super) fn build_sys_backend(
@@ -634,25 +643,29 @@ async fn bind_source_to_process(
             display_path,
             ..
         } => {
-            let res_backend = match source_resource {
-                Some(existing) => Arc::new(SpaceResourceBackend::new(
+            let mut res_backend = match source_resource {
+                Some(existing) => SpaceResourceBackend::new(
                     Arc::clone(space_backend.fabric()),
                     existing.domain(),
                     existing.object(),
                     file_name.clone(),
                     writable,
-                )),
+                ),
                 None => {
                     let resolved = space_backend.resolve_object_ref(&space_path).await?;
-                    Arc::new(SpaceResourceBackend::new(
+                    SpaceResourceBackend::new(
                         Arc::clone(space_backend.fabric()),
                         resolved.domain,
                         resolved.object,
                         file_name.clone(),
                         writable,
-                    ))
+                    )
                 }
             };
+            if let Some(hub) = space_backend.watch_hub() {
+                res_backend = res_backend.with_watch_hub(Arc::clone(hub));
+            }
+            let res_backend = Arc::new(res_backend);
             target.bind_single_file_handle(BindSingleFileParams {
                 source: BindFileSource::Space {
                     space_path,
