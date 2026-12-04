@@ -1285,6 +1285,17 @@ async fn two_root_cryptographic_isolation_offline_mkdir_convergence_and_space_bi
         .expect("carol resolves Chats deterministically");
     assert_eq!(alice_stat.resource_hex, bob_stat.resource_hex);
     assert_eq!(alice_stat.resource_hex, carol_stat.resource_hex);
+    let chats_entries: std::collections::BTreeSet<String> = alice_backend
+        .readdir(&chats_path)
+        .await
+        .expect("alice readdir converged sibling Chats dir")
+        .into_iter()
+        .map(|e| e.name.into_string())
+        .collect();
+    assert!(
+        chats_entries.contains("from-alice.txt") && chats_entries.contains("from-bob.txt"),
+        "readdir across concurrent sibling dirs must preserve entries from both forks, got {chats_entries:?}"
+    );
 
     // 4. Offline concurrent `create_log("/data/Chats/general/messages")` + offline appends
     //    between Alice and Bob MUST converge without `Conflict`, preserve BOTH offline messages
@@ -1466,6 +1477,73 @@ async fn two_root_cryptographic_isolation_offline_mkdir_convergence_and_space_bi
     assert!(final_bodies.contains(b"edited-alice".as_slice()));
     assert!(final_bodies.contains(b"edited-bob".as_slice()));
     assert!(final_bodies.contains(b"post-sync-from-carol".as_slice()));
+
+    // 4b. Multi-level offline concurrent directory + log creation (`/data/NestedChat/general/messages`)
+    //     MUST carry intermediate directory siblings through `walk_with_siblings` so offline messages
+    //     written inside a losing parent directory fork are NEVER orphaned after convergence.
+    hub.set_partition(alice.endpoint, bob.endpoint, true);
+    hub.set_partition(alice.endpoint, carol.endpoint, true);
+    hub.set_partition(bob.endpoint, carol.endpoint, true);
+
+    let nested_root = FsPath::parse("/data/NestedChat").expect("p");
+    let nested_gen = FsPath::parse("/data/NestedChat/general").expect("p");
+    let nested_log = FsPath::parse("/data/NestedChat/general/messages").expect("p");
+    for (backend, body) in [
+        (&alice_backend, b"nested-from-alice".as_slice()),
+        (&bob_backend, b"nested-from-bob".as_slice()),
+    ] {
+        backend.mkdir(&nested_root).await.expect("nested root");
+        backend.mkdir(&nested_gen).await.expect("nested general");
+        backend
+            .create_log(&nested_log, space_fs::FsLogFlags::default())
+            .await
+            .expect("nested log");
+        backend
+            .append_log(&nested_log, body)
+            .await
+            .expect("nested append");
+    }
+
+    hub.set_partition(alice.endpoint, bob.endpoint, false);
+    hub.set_partition(alice.endpoint, carol.endpoint, false);
+    hub.set_partition(bob.endpoint, carol.endpoint, false);
+    for (a, b) in [
+        (&alice, &bob),
+        (&bob, &alice),
+        (&carol, &alice),
+        (&carol, &bob),
+    ] {
+        a.fabric
+            .sync_with_peer(b.endpoint, domain)
+            .await
+            .expect("sync nested concurrent chat init");
+    }
+
+    for (label, backend) in [
+        ("alice", &alice_backend),
+        ("bob", &bob_backend),
+        ("carol", &carol_backend),
+    ] {
+        let page = backend
+            .read_log(&nested_log, None, 50, space_fs::FsLogReadDirection::Forward)
+            .await
+            .expect("read nested merged log");
+        let nested_bodies: std::collections::BTreeSet<Vec<u8>> = page
+            .events
+            .iter()
+            .filter_map(|e| match &e.content {
+                space_fs::FsLogEventContent::Active(b) => Some(b.clone()),
+                space_fs::FsLogEventContent::Redacted => None,
+            })
+            .collect();
+        assert_eq!(
+            nested_bodies.len(),
+            2,
+            "{label} must see BOTH messages across forked parent directories, got {nested_bodies:?}"
+        );
+        assert!(nested_bodies.contains(b"nested-from-alice".as_slice()));
+        assert!(nested_bodies.contains(b"nested-from-bob".as_slice()));
+    }
 
     // Verify k-way incremental pagination (`limit = 1`) in BOTH Forward and Backward directions
     // across concurrent offline sibling logs converges identically to the full merged order.

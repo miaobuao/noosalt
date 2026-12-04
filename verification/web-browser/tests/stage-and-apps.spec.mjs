@@ -201,7 +201,7 @@ test("Flat Stage, lazy-loading, Members invite isolation, BSP split, Save As, Qu
 
   const notesByteLen = Buffer.byteLength("hello-os-kernel", "utf8");
   await notesEditor.locator("#tabHistoryBtn").click();
-  await notesEditor.locator("#historyView").getByText(new RegExp(`\\b${notesByteLen} B\\b`)).first().waitFor({ timeout: 15000 });
+  await notesEditor.locator('[data-testid="history-view"]').getByText(new RegExp(`\\b${notesByteLen} B\\b`)).first().waitFor({ timeout: 15000 });
   await notesEditor.locator("#tabHistoryBtn").click();
 
   // 4. Launch global Text Editor -> Trusted Save As modal (defaults to Desktop Space) -> scratch.txt appears in Files.

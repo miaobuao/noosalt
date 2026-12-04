@@ -7,6 +7,7 @@ import {
   SpaceKernelError,
   VALID_ERROR_CODES,
   isSpaceKernelError,
+  isVersionTooNewError,
   localizeError,
   localizeSpaceKernelErrorCode,
   normalizeErrorCode,
@@ -83,9 +84,21 @@ test("SPACEKERNEL_ERROR_CODES is the single source of truth preserving storage a
 
   const v2Err = new JsonVersionTooNewError("prefs", 2);
   assert.equal(v2Err instanceof SpaceKernelError, true);
+  assert.equal(v2Err instanceof JsonVersionTooNewError, true);
+  assert.equal(v2Err instanceof JsonSchemaCorruptError, false);
   assert.equal(isSpaceKernelError(v2Err, "StorageVersionTooNew"), true);
+  assert.equal(isVersionTooNewError(v2Err), true);
 
   const corruptErr = new JsonSchemaCorruptError("prefs", "bad json");
   assert.equal(corruptErr instanceof SpaceKernelError, true);
+  assert.equal(corruptErr instanceof JsonSchemaCorruptError, true);
+  assert.equal(corruptErr instanceof JsonVersionTooNewError, false);
   assert.equal(isSpaceKernelError(corruptErr, "StorageCorrupt"), true);
+  assert.equal(isVersionTooNewError(corruptErr), false);
+
+  const notFoundErr = new SpaceKernelError("NotFound", "fs read: path not found");
+  assert.equal(notFoundErr instanceof SpaceKernelError, true);
+  assert.equal(notFoundErr instanceof JsonVersionTooNewError, false);
+  assert.equal(notFoundErr instanceof JsonSchemaCorruptError, false);
+  assert.equal(isVersionTooNewError(notFoundErr), false);
 });

@@ -975,70 +975,88 @@ impl SpaceFsBackend {
         ),
         FsError,
     > {
-        let mut cur_domain = self.domain;
-        let mut cur_obj = self.resolve_root_dir().await?;
-        let mut cur_kind = NodeKind::Dir;
-        let mut cur_flags = NodeFlags::NONE;
-        let mut parent_info = None;
-        let mut leaf_siblings: Vec<ResolvedObjectRef> = Vec::new();
+        const MAX_SIBLING_FRONTIER: usize = 32;
+        let root_obj = self.resolve_root_dir().await?;
+        let mut frontier: Vec<ResolvedObjectRef> = vec![ResolvedObjectRef {
+            domain: self.domain,
+            object: root_obj,
+            kind: NodeKind::Dir,
+            flags: NodeFlags::NONE,
+            entry_id_hex: None,
+        }];
+        let mut parent_info: Option<(AccessDomainId, ObjectId, DirEntryView)> = None;
         let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
-        visited.insert(cur_obj);
+        visited.insert(root_obj);
 
         let guards = self.collect_topology_guards().await?;
 
         for seg in path.segments() {
-            if cur_kind != NodeKind::Dir {
+            let dir_frontier: Vec<ResolvedObjectRef> = frontier
+                .iter()
+                .filter(|n| n.kind == NodeKind::Dir)
+                .cloned()
+                .collect();
+            if dir_frontier.is_empty() {
                 return Err(FsError::NotADirectory);
             }
-            let (proj, cur_policy, _, _) = self.load_dir_cached(cur_domain, cur_obj).await?;
-            let cur_base_policy = cur_policy.map(fs_policy_to_base);
-            let mut visible_matches: Vec<&DirEntryView> = Vec::new();
-            for entry in &proj.entries {
-                if entry.name != seg {
-                    continue;
-                }
-                // Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
-                if entry.target_domain != self.domain {
-                    return Err(FsError::PermissionDenied);
-                }
-                // Reject directory cycles and links targeting DomainRoot.
-                if visited.contains(&entry.target_object)
-                    || guards.domain_roots.contains(&entry.target_object)
-                {
-                    return Err(FsError::PermissionDenied);
-                }
-                // Direct children of a ManagersOnly DomainRoot are reachable ONLY from DomainRoot.
-                if guards.top_level_children.contains(&entry.target_object)
-                    && !guards.domain_roots.contains(&cur_obj)
-                {
-                    return Err(FsError::PermissionDenied);
-                }
-                // Entries inside a top-level ManagersOnly administrative subtree are reachable
-                // ONLY from their authorized ManagersOnly parent directory.
-                if let Some(allowed_parents) =
-                    guards.managed_child_parents.get(&entry.target_object)
-                    && !allowed_parents.contains(&cur_obj)
-                {
-                    return Err(FsError::PermissionDenied);
-                }
-                match self.classify_dir_entry(cur_base_policy, entry).await? {
-                    EntryVerdict::Visible => {
-                        visible_matches.push(entry);
-                    }
-                    EntryVerdict::Quarantined(_) => {
-                        // Deterministically ignore quarantined squatting/partial entries so they
-                        // cannot lock out or conflict with valid sibling entries.
+
+            let mut next_frontier: Vec<ResolvedObjectRef> = Vec::new();
+            let mut next_seen: BTreeSet<(AccessDomainId, ObjectId)> = BTreeSet::new();
+            let mut primary_parent_info: Option<(AccessDomainId, ObjectId, DirEntryView)> = None;
+            let mut primary_kind: Option<NodeKind> = None;
+
+            for dir_node in &dir_frontier {
+                let (proj, cur_policy, _, _) = self
+                    .load_dir_cached(dir_node.domain, dir_node.object)
+                    .await?;
+                let cur_base_policy = cur_policy.map(fs_policy_to_base);
+                let mut visible_matches: Vec<&DirEntryView> = Vec::new();
+                for entry in &proj.entries {
+                    if entry.name != seg {
                         continue;
                     }
-                    EntryVerdict::Forbidden => {
+                    // Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
+                    if entry.target_domain != self.domain {
                         return Err(FsError::PermissionDenied);
                     }
+                    // Reject directory cycles and links targeting DomainRoot.
+                    if visited.contains(&entry.target_object)
+                        || guards.domain_roots.contains(&entry.target_object)
+                    {
+                        return Err(FsError::PermissionDenied);
+                    }
+                    // Direct children of a ManagersOnly DomainRoot are reachable ONLY from DomainRoot.
+                    if guards.top_level_children.contains(&entry.target_object)
+                        && !guards.domain_roots.contains(&dir_node.object)
+                    {
+                        return Err(FsError::PermissionDenied);
+                    }
+                    // Entries inside a top-level ManagersOnly administrative subtree are reachable
+                    // ONLY from their authorized ManagersOnly parent directory.
+                    if let Some(allowed_parents) =
+                        guards.managed_child_parents.get(&entry.target_object)
+                        && !allowed_parents.contains(&dir_node.object)
+                    {
+                        return Err(FsError::PermissionDenied);
+                    }
+                    match self.classify_dir_entry(cur_base_policy, entry).await? {
+                        EntryVerdict::Visible => {
+                            visible_matches.push(entry);
+                        }
+                        EntryVerdict::Quarantined(_) => {
+                            // Deterministically ignore quarantined squatting/partial entries so they
+                            // cannot lock out or conflict with valid sibling entries.
+                            continue;
+                        }
+                        EntryVerdict::Forbidden => {
+                            return Err(FsError::PermissionDenied);
+                        }
+                    }
                 }
-            }
-            let (entry, step_siblings) = match visible_matches.len() {
-                0 => return Err(FsError::NotFound),
-                1 => (visible_matches[0].clone(), Vec::new()),
-                _ => {
+                if visible_matches.is_empty() {
+                    continue;
+                }
+                if visible_matches.len() > 1 {
                     if visible_matches.iter().all(|e| e.kind == NodeKind::Dir)
                         || visible_matches
                             .iter()
@@ -1048,53 +1066,65 @@ impl SpaceFsBackend {
                         // `/data/Chats` or `/data/.config`) or append-only logs (e.g.
                         // `/data/Chats/general/messages` or reaction shards) elects an
                         // arrival-order-independent primary node instead of bricking access
-                        // with `Conflict`. Sibling AppendLogs are also returned so `read_log`
-                        // and `mutate_log` preserve offline events written before convergence.
+                        // with `Conflict`. Sibling directories are carried through the walk
+                        // frontier so nested `AppendLog`s and channels created before
+                        // convergence remain readable and mutable.
                         visible_matches.sort_by_key(|e| {
                             (e.origin_causal_height, e.origin_record_id, e.subkey_id)
                         });
-                        let sibs: Vec<ResolvedObjectRef> = visible_matches
-                            .iter()
-                            .map(|e| ResolvedObjectRef {
-                                domain: e.target_domain,
-                                object: e.target_object,
-                                kind: e.kind,
-                                flags: e.flags,
-                                entry_id_hex: Some(hex::encode(e.subkey_id.as_bytes())),
-                            })
-                            .collect();
-                        (visible_matches[0].clone(), sibs)
                     } else {
                         return Err(FsError::Conflict);
                     }
                 }
-            };
-            if !visited.insert(entry.target_object) {
-                return Err(FsError::PermissionDenied);
+
+                if primary_parent_info.is_none() {
+                    let primary_entry = visible_matches[0].clone();
+                    primary_kind = Some(primary_entry.kind);
+                    primary_parent_info = Some((dir_node.domain, dir_node.object, primary_entry));
+                }
+
+                let expected_kind = primary_kind.unwrap_or(visible_matches[0].kind);
+                for matched in visible_matches {
+                    if matched.kind != expected_kind {
+                        continue;
+                    }
+                    if next_frontier.len() >= MAX_SIBLING_FRONTIER {
+                        break;
+                    }
+                    if next_seen.insert((matched.target_domain, matched.target_object)) {
+                        next_frontier.push(ResolvedObjectRef {
+                            domain: matched.target_domain,
+                            object: matched.target_object,
+                            kind: matched.kind,
+                            flags: matched.flags,
+                            entry_id_hex: Some(hex::encode(matched.subkey_id.as_bytes())),
+                        });
+                    }
+                    // Regular files across distinct concurrent sibling directories resolve
+                    // to the winning primary directory's file without merging file siblings.
+                    if expected_kind == NodeKind::File {
+                        break;
+                    }
+                }
+                if primary_kind == Some(NodeKind::File) {
+                    break;
+                }
             }
 
-            parent_info = Some((cur_domain, cur_obj, entry.clone()));
-            cur_domain = entry.target_domain;
-            cur_obj = entry.target_object;
-            cur_kind = entry.kind;
-            cur_flags = entry.flags;
-            leaf_siblings = step_siblings;
+            if next_frontier.is_empty() {
+                return Err(FsError::NotFound);
+            }
+            for node in &next_frontier {
+                if !visited.insert(node.object) {
+                    return Err(FsError::PermissionDenied);
+                }
+            }
+            parent_info = primary_parent_info;
+            frontier = next_frontier;
         }
 
-        let entry_id_hex = parent_info
-            .as_ref()
-            .map(|(_, _, e)| hex::encode(e.subkey_id.as_bytes()));
-        let primary = ResolvedObjectRef {
-            domain: cur_domain,
-            object: cur_obj,
-            kind: cur_kind,
-            flags: cur_flags,
-            entry_id_hex,
-        };
-        if leaf_siblings.is_empty() {
-            leaf_siblings.push(primary.clone());
-        }
-        Ok((primary, parent_info, leaf_siblings))
+        let primary = frontier[0].clone();
+        Ok((primary, parent_info, frontier))
     }
 
     /// Governance inspection for `Owner | Manager`: lists quarantined directory entries under
@@ -2207,38 +2237,47 @@ impl FsBackend for SpaceFsBackend {
         path: &'a FsPath,
     ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
-            let (node, _) = self.walk(path).await?;
-            if node.kind != NodeKind::Dir {
+            let (primary, _, siblings) = self.walk_with_siblings(path).await?;
+            if primary.kind != NodeKind::Dir {
                 return Err(FsError::NotADirectory);
             }
-            let (proj, parent_policy, _, _) =
-                self.load_dir_cached(node.domain, node.object).await?;
-            let parent_base_policy = parent_policy.map(fs_policy_to_base);
             let guards = self.collect_topology_guards().await?;
             let domain_readonly = self.is_domain_readonly(self.domain).await;
-            let mut out = Vec::with_capacity(proj.entries.len());
-            for entry in &proj.entries {
-                if entry.target_domain == self.domain {
-                    if entry.target_object == node.object
-                        || guards.domain_roots.contains(&entry.target_object)
-                    {
+            let mut out = Vec::new();
+            let mut seen_in_prior_siblings: BTreeSet<String> = BTreeSet::new();
+            let multiple_siblings = siblings.len() > 1;
+            for node in siblings.into_iter().filter(|n| n.kind == NodeKind::Dir) {
+                let (proj, parent_policy, _, _) =
+                    self.load_dir_cached(node.domain, node.object).await?;
+                let parent_base_policy = parent_policy.map(fs_policy_to_base);
+                let mut current_sibling_names: Vec<String> = Vec::new();
+                for entry in &proj.entries {
+                    if multiple_siblings && seen_in_prior_siblings.contains(entry.name.as_str()) {
                         continue;
                     }
-                    if guards.top_level_children.contains(&entry.target_object)
-                        && !guards.domain_roots.contains(&node.object)
-                    {
-                        continue;
+                    if entry.target_domain == self.domain {
+                        if entry.target_object == node.object
+                            || guards.domain_roots.contains(&entry.target_object)
+                        {
+                            continue;
+                        }
+                        if guards.top_level_children.contains(&entry.target_object)
+                            && !guards.domain_roots.contains(&node.object)
+                        {
+                            continue;
+                        }
+                        if let Some(allowed_parents) =
+                            guards.managed_child_parents.get(&entry.target_object)
+                            && !allowed_parents.contains(&node.object)
+                        {
+                            continue;
+                        }
                     }
-                    if let Some(allowed_parents) =
-                        guards.managed_child_parents.get(&entry.target_object)
-                        && !allowed_parents.contains(&node.object)
+                    // Do not dereference or query metadata of cross-domain entries!
+                    let (size, version_hex, write_policy, creator_user_hex, readonly) = if entry
+                        .target_domain
+                        != self.domain
                     {
-                        continue;
-                    }
-                }
-                // Do not dereference or query metadata of cross-domain entries!
-                let (size, version_hex, write_policy, creator_user_hex, readonly) =
-                    if entry.target_domain != self.domain {
                         (0, None, None, None, true)
                     } else {
                         let meta_res = self
@@ -2263,18 +2302,25 @@ impl FsBackend for SpaceFsBackend {
                             EntryVerdict::Quarantined(_) | EntryVerdict::Forbidden => continue,
                         }
                     };
-                let name = FsSegment::parse(entry.name.as_str())?;
-                out.push(FsDirEntry {
-                    name,
-                    kind: node_kind_to_fs(entry.kind),
-                    size,
-                    readonly,
-                    version_hex,
-                    resource_hex: Some(hex::encode(entry.target_object.as_bytes())),
-                    entry_hex: Some(hex::encode(entry.subkey_id.as_bytes())),
-                    write_policy,
-                    creator_user_hex,
-                });
+                    let name = FsSegment::parse(entry.name.as_str())?;
+                    if multiple_siblings {
+                        current_sibling_names.push(entry.name.as_str().to_owned());
+                    }
+                    out.push(FsDirEntry {
+                        name,
+                        kind: node_kind_to_fs(entry.kind),
+                        size,
+                        readonly,
+                        version_hex,
+                        resource_hex: Some(hex::encode(entry.target_object.as_bytes())),
+                        entry_hex: Some(hex::encode(entry.subkey_id.as_bytes())),
+                        write_policy,
+                        creator_user_hex,
+                    });
+                }
+                if multiple_siblings {
+                    seen_in_prior_siblings.extend(current_sibling_names);
+                }
             }
             Ok(out)
         })

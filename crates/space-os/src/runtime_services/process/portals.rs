@@ -1098,11 +1098,29 @@ impl ProcessManager {
                 space_path,
                 resolution.writable,
             )? {
+                let (instance_id, surface_id) = self
+                    .instances
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        Some((
+                            g.instance_id_for_pid(existing_proc.pid)?.to_owned(),
+                            g.surface_id_for_pid(existing_proc.pid)?.to_owned(),
+                        ))
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            format!("inst-{}", existing_proc.pid),
+                            format!("surf-{}", existing_proc.pid),
+                        )
+                    });
                 return Ok(CommittedOpen {
                     outcome: CommittedOpenOutcome::ReusedExisting {
                         pid: existing_proc.pid,
                     },
                     target: existing_target,
+                    instance_id,
+                    surface_id,
                 });
             }
         }
@@ -1124,11 +1142,29 @@ impl ProcessManager {
                 resolution.writable,
             )
             .await?;
+            let (instance_id, surface_id) = self
+                .instances
+                .read()
+                .ok()
+                .and_then(|g| {
+                    Some((
+                        g.instance_id_for_pid(existing_proc.pid)?.to_owned(),
+                        g.surface_id_for_pid(existing_proc.pid)?.to_owned(),
+                    ))
+                })
+                .unwrap_or_else(|| {
+                    (
+                        format!("inst-{}", existing_proc.pid),
+                        format!("surf-{}", existing_proc.pid),
+                    )
+                });
             return Ok(CommittedOpen {
                 outcome: CommittedOpenOutcome::ReusedExisting {
                     pid: existing_proc.pid,
                 },
                 target,
+                instance_id,
+                surface_id,
             });
         }
 
@@ -1192,8 +1228,12 @@ impl ProcessManager {
         } else {
             None
         };
-        if let Ok(mut guard) = self.instances.write() {
-            let _ = guard.register_new_running(
+        let (instance_id, surface_id) = {
+            let mut guard = self
+                .instances
+                .write()
+                .map_err(|_| FsError::Backend("instance registry lock poisoned".into()))?;
+            match guard.register_new_running(
                 launched.pid,
                 &pkg_ref,
                 app_id_owned,
@@ -1205,12 +1245,22 @@ impl ProcessManager {
                 None,
                 LaunchOrigin::DerivedIntent,
                 None,
-            );
-        }
+            ) {
+                crate::runtime_services::instances::WmEvent::InstanceReady { instance, .. } => {
+                    (instance.instance_id, instance.surface_id)
+                }
+                _ => (
+                    format!("inst-{}", launched.pid),
+                    format!("surf-{}", launched.pid),
+                ),
+            }
+        };
 
         Ok(CommittedOpen {
             outcome: CommittedOpenOutcome::SpawnedNew(Box::new(launched)),
             target,
+            instance_id,
+            surface_id,
         })
     }
 }

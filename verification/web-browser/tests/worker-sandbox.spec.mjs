@@ -20,7 +20,13 @@ const REPO_ROOT = path.resolve(__dirname, "../../..");
  * enforces the identical CSP string with zero drift.
  */
 function loadProductionWorkerSandboxPieces() {
-  const preludeJs = buildIsolatedWorkerPreludeJs();
+  const sdkJsPath = path.join(REPO_ROOT, "crates/sys-apps/dist/sdk/spacekernel.js");
+  assert(
+    fs.existsSync(sdkJsPath),
+    `Missing compiled SDK runtime bundle at ${sdkJsPath}; run \`mise run build-sys-apps\` first`,
+  );
+  const sdkJs = fs.readFileSync(sdkJsPath, "utf8");
+  const preludeJs = buildIsolatedWorkerPreludeJs(sdkJs);
   assert(preludeJs.includes("spacekernel:worker-init"), "expected production worker prelude JS");
 
   const rustSrc = fs.readFileSync(
@@ -39,14 +45,15 @@ function loadProductionWorkerSandboxPieces() {
     NATIVE_WORKER_SCRIPT_CSP,
     "Rust local_origin.rs and TypeScript workerSandbox.ts NATIVE_WORKER_SCRIPT_CSP must match byte-for-byte",
   );
-  return { preludeJs, nativeWorkerCsp: NATIVE_WORKER_SCRIPT_CSP };
+  return { sdkJs, preludeJs, nativeWorkerCsp: NATIVE_WORKER_SCRIPT_CSP };
 }
 
-function buildWebBootstrapSrcdoc({ bootNonce, attachNonce, workerId }) {
+function buildWebBootstrapSrcdoc({ bootNonce, attachNonce, workerId, sdkJs }) {
   return buildWebWorkerBootstrapHtml({
     bootNonce,
     attachNonce,
     workerId,
+    sdkJs,
   });
 }
 
@@ -60,7 +67,7 @@ async function startTempServer(handler) {
 test("Web opaque srcdoc bootstrap + prelude DedicatedWorker isolates origin, blocks nested workers & egress, and hard-kills busy loops", async ({
   page,
 }) => {
-  const { preludeJs } = loadProductionWorkerSandboxPieces();
+  const { sdkJs } = loadProductionWorkerSandboxPieces();
   const stageSrv = await startTempServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end("<!doctype html><html><body><div id='stage'></div></body></html>");
@@ -104,7 +111,8 @@ test("Web opaque srcdoc bootstrap + prelude DedicatedWorker isolates origin, blo
       };
       try { new Worker('data:text/javascript,1'); } catch (_) { report.nestedWorkerThrew = true; }
       try { await fetch(${JSON.stringify(`${externalSrv.origin}/probe`)}); } catch (_) { report.egressThrew = true; }
-      report.rpcReply = await globalThis.spacekernel.call('worker.report', report);
+      await globalThis.spacekernel.fs.writeText('/tmp/worker-report.json', JSON.stringify(report));
+      report.rpcReply = await globalThis.spacekernel.fs.stat('/tmp/worker-report.json');
     `;
     const probeFiles = [
       {
@@ -123,13 +131,13 @@ test("Web opaque srcdoc bootstrap + prelude DedicatedWorker isolates origin, blo
       bootNonce: "pw_boot_nonce_1",
       attachNonce: "pw_attach_nonce_1",
       workerId: "wrk_probe_1",
-      preludeJs,
+      sdkJs,
     });
     const spinSrcdoc = buildWebBootstrapSrcdoc({
       bootNonce: "pw_boot_nonce_2",
       attachNonce: "pw_attach_nonce_2",
       workerId: "wrk_spin_2",
-      preludeJs,
+      sdkJs,
     });
 
     const result = await page.evaluate(
@@ -148,8 +156,10 @@ test("Web opaque srcdoc bootstrap + prelude DedicatedWorker isolates origin, blo
             let rpcPort = null;
             let rpcReport = null;
             let resolveReport = null;
-            const reportPromise = new Promise((r) => {
+            let rejectReport = null;
+            const reportPromise = new Promise((r, j) => {
               resolveReport = r;
+              rejectReport = j;
             });
 
             const onMsg = (ev) => {
@@ -167,14 +177,26 @@ test("Web opaque srcdoc bootstrap + prelude DedicatedWorker isolates origin, blo
                 if (!msg || typeof msg !== "object") return;
                 if (msg.type === "spacekernel:worker-init-error") {
                   console.error("[worker-init-error]", msg.message);
-                  reject(new Error("worker init error: " + msg.message));
+                  const err = new Error("worker init error: " + msg.message);
+                  reject(err);
+                  rejectReport(err);
                   return;
                 }
                 if (msg.id !== undefined) {
-                  if (msg.method === "worker.report") {
-                    rpcReport = msg.params;
-                    rpcPort.postMessage({ id: msg.id, ok: true, result: { accepted: true } });
+                  if (
+                    msg.method === "fs.write" &&
+                    msg.params &&
+                    typeof msg.params.text === "string"
+                  ) {
+                    rpcReport = JSON.parse(msg.params.text);
+                    rpcPort.postMessage({ id: msg.id, ok: true, result: null });
                     resolveReport(rpcReport);
+                  } else if (msg.method === "fs.stat") {
+                    rpcPort.postMessage({
+                      id: msg.id,
+                      ok: true,
+                      result: { path: "/tmp/worker-report.json", kind: "File", size: 1, readonly: false },
+                    });
                   } else {
                     rpcPort.postMessage({ id: msg.id, ok: true, result: null });
                   }
@@ -236,7 +258,7 @@ test("Web opaque srcdoc bootstrap + prelude DedicatedWorker isolates origin, blo
         // 2. Infinite-loop worker MUST be killed in milliseconds via worker.terminate()
         //    while Stage remains 100% responsive.
         const spinWorkerCode = `
-          await globalThis.spacekernel.call('worker.report', { spinning: true });
+          await globalThis.spacekernel.fs.writeText('/tmp/spin-report.json', JSON.stringify({ spinning: true }));
           while (true) {}
         `;
         const w2 = await mountIsolatedWorker(
