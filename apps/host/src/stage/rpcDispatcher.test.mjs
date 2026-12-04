@@ -275,7 +275,13 @@ test("fs.read /dev/mounts passes kernel bytes through untouched while Web portal
         customRelayUrls: [],
         enableLanDiscovery: true,
         assistOfflineSync: false,
-        offlineSyncCacheMb: 128,
+        offlineSyncCacheMb: 512,
+        offlineSyncPerMailboxMb: 16,
+        blindFileCacheMb: 2048,
+        perSourceFileCacheMb: 64,
+        blindCustodianWhitelistOnly: false,
+        autoBlindFileMaxMb: 64,
+        blindDedicatedOnly: false,
       },
     }),
     getTokens: () => ({}),
@@ -383,7 +389,13 @@ function makeBaseRpcCtx(overrides = {}) {
         customRelayUrls: [],
         enableLanDiscovery: true,
         assistOfflineSync: false,
-        offlineSyncCacheMb: 128,
+        offlineSyncCacheMb: 512,
+        offlineSyncPerMailboxMb: 16,
+        blindFileCacheMb: 2048,
+        perSourceFileCacheMb: 64,
+        blindCustodianWhitelistOnly: false,
+        autoBlindFileMaxMb: 64,
+        blindDedicatedOnly: false,
       },
     }),
     getTokens: () => ({}),
@@ -704,4 +716,286 @@ test("connected /srv call returning pendingApproval delegates to host approval m
   assert.equal(govConfirmSeen, true);
   assert.equal(commitApprovalId, "ap-srv-42");
   assert.deepEqual(res, { revoked: true });
+});
+
+test("host.updatePreferences forwards and merges all 11 NetworkPreferences fields without stale 8192 MiB cap", async () => {
+  let storedPrefs = makeBaseRpcCtx().getPreferences();
+  const ctx = makeBaseRpcCtx({
+    getPreferences: () => storedPrefs,
+    updatePreferences: async (next) => {
+      storedPrefs = next;
+      return next;
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.settings",
+      name: { en: "Settings" },
+      capabilities: ["srv:connect:kernel.host.prefs.write@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+
+  // Update all 11 fields including capacities well above the former 8192 MiB ceiling.
+  const first = await dispatchKernelRpc(ctx, 21, "host.updatePreferences", {
+    network: {
+      useOfficialRelays: false,
+      customRelayUrls: ["https://relay.example.com"],
+      enableLanDiscovery: false,
+      assistOfflineSync: true,
+      offlineSyncCacheMb: 32768,
+      offlineSyncPerMailboxMb: 128,
+      blindFileCacheMb: 65536,
+      perSourceFileCacheMb: 256,
+      blindCustodianWhitelistOnly: true,
+      autoBlindFileMaxMb: 128,
+      blindDedicatedOnly: true,
+    },
+  });
+
+  assert.deepEqual(first.network, {
+    useOfficialRelays: false,
+    customRelayUrls: ["https://relay.example.com"],
+    enableLanDiscovery: false,
+    assistOfflineSync: true,
+    offlineSyncCacheMb: 32768,
+    offlineSyncPerMailboxMb: 128,
+    blindFileCacheMb: 65536,
+    perSourceFileCacheMb: 256,
+    blindCustodianWhitelistOnly: true,
+    autoBlindFileMaxMb: 128,
+    blindDedicatedOnly: true,
+  });
+
+  // Partial update: switch to message-only mode (blindFileCacheMb: 0) while preserving all other fields.
+  const second = await dispatchKernelRpc(ctx, 21, "host.updatePreferences", {
+    network: {
+      blindFileCacheMb: 0,
+      autoBlindFileMaxMb: 0,
+    },
+  });
+
+  assert.deepEqual(second.network, {
+    useOfficialRelays: false,
+    customRelayUrls: ["https://relay.example.com"],
+    enableLanDiscovery: false,
+    assistOfflineSync: true,
+    offlineSyncCacheMb: 32768,
+    offlineSyncPerMailboxMb: 128,
+    blindFileCacheMb: 0,
+    perSourceFileCacheMb: 256,
+    blindCustodianWhitelistOnly: true,
+    autoBlindFileMaxMb: 0,
+    blindDedicatedOnly: true,
+  });
+});
+
+test("host.updatePreferences rejects non-integer, out-of-range, and cross-field invalid NetworkPreferences with InvalidInput", async () => {
+  let updateCalls = 0;
+  const ctx = makeBaseRpcCtx({
+    updatePreferences: async (next) => {
+      updateCalls += 1;
+      return next;
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.settings",
+      name: { en: "Settings" },
+      capabilities: ["srv:connect:kernel.host.prefs.write@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+
+  const invalidPayloads = [
+    { offlineSyncCacheMb: Number.NaN },
+    { blindFileCacheMb: Number.POSITIVE_INFINITY },
+    { offlineSyncCacheMb: Number.NEGATIVE_INFINITY },
+    { autoBlindFileMaxMb: null },
+    { perSourceFileCacheMb: "64" },
+    { blindFileCacheMb: -1 },
+    { autoBlindFileMaxMb: -5 },
+    { offlineSyncCacheMb: 512.5 },
+    { offlineSyncCacheMb: 63 },
+    { offlineSyncPerMailboxMb: 0 },
+    { perSourceFileCacheMb: 7 },
+    { offlineSyncCacheMb: 8_589_934_592 },
+    { blindFileCacheMb: 8_589_934_592 },
+    { perSourceFileCacheMb: 4_294_967_296 },
+    { autoBlindFileMaxMb: 4_294_967_296 },
+    { offlineSyncCacheMb: 128, offlineSyncPerMailboxMb: 256 },
+    { offlineSyncPerMailboxMb: 1024 },
+  ];
+
+  for (const network of invalidPayloads) {
+    await assert.rejects(
+      () => dispatchKernelRpc(ctx, 22, "host.updatePreferences", { network }),
+      (err) => err instanceof HostClientError && err.code === "InvalidInput",
+      `expected InvalidInput for ${JSON.stringify(network)}`,
+    );
+  }
+  assert.equal(updateCalls, 0);
+});
+
+test("spaces.touchHot enforces kernel.spaces.read@1 and forwards touch_space_hot with callerPid", async () => {
+  const spaceHex = "e".repeat(64);
+  const bridgeCalls = [];
+
+  const deniedCtx = makeBaseRpcCtx({
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "com.untrusted.app",
+      name: { en: "Untrusted" },
+      capabilities: [],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+  await assert.rejects(
+    () => dispatchKernelRpc(deniedCtx, 31, "spaces.touchHot", { spaceHex }),
+    (err) => err instanceof HostClientError && err.code === "PermissionDenied",
+  );
+
+  const allowedCtx = makeBaseRpcCtx({
+    nodeId: 77,
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        bridgeCalls.push({ cmd, args });
+        if (cmd === "touch_space_hot") {
+          return { result: null, binary: null };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.chat",
+      name: { en: "Chat" },
+      capabilities: ["srv:connect:kernel.spaces.read@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+
+  await assert.rejects(
+    () => dispatchKernelRpc(allowedCtx, 32, "spaces.touchHot", { spaceHex: "   " }),
+    (err) => err instanceof HostClientError && err.code === "InvalidInput",
+  );
+  for (const badHex of ["not-a-hex", "e".repeat(63), "e".repeat(65), "g".repeat(64)]) {
+    await assert.rejects(
+      () => dispatchKernelRpc(allowedCtx, 32, "spaces.touchHot", { spaceHex: badHex }),
+      (err) => err instanceof HostClientError && err.code === "InvalidInput",
+    );
+  }
+
+  const res = await dispatchKernelRpc(allowedCtx, 32, "spaces.touchHot", {
+    spaceHex: ` ${spaceHex.toUpperCase()} `,
+  });
+  assert.equal(res, null);
+  assert.deepEqual(bridgeCalls, [
+    {
+      cmd: "touch_space_hot",
+      args: { nodeId: 77, callerPid: 32, spaceHex },
+    },
+  ]);
+});
+
+test("host.openSecurityAction authorizes blind_dedicated_nodes and blind_access_tokens under kernel.portal.security.account@1", async () => {
+  const checkedContracts = [];
+  const srvCalls = [];
+  const openedActions = [];
+
+  const deniedCtx = makeBaseRpcCtx({
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "com.untrusted.app",
+      name: { en: "Untrusted" },
+      capabilities: ["srv:connect:kernel.portal.security.space@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+
+  for (const action of ["blind_dedicated_nodes", "blind_access_tokens"]) {
+    await assert.rejects(
+      () => dispatchKernelRpc(deniedCtx, 41, "host.openSecurityAction", { action }),
+      (err) => err instanceof HostClientError && err.code === "PermissionDenied",
+    );
+  }
+
+  const allowedCtx = makeBaseRpcCtx({
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        if (cmd === "srv_connect_target") {
+          checkedContracts.push(args.target.contract);
+          return { result: { connectionId: "conn-sec" }, binary: null };
+        }
+        if (cmd === "srv_call") {
+          srvCalls.push({ method: args.method, params: JSON.parse(args.paramsJson) });
+          return { result: { resultJson: "{}" }, binary: null };
+        }
+        if (cmd === "srv_disconnect") {
+          return { result: null, binary: null };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.settings",
+      name: { en: "Settings" },
+      capabilities: ["srv:connect:kernel.portal.security.account@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      openSecurityAction: async (action) => {
+        openedActions.push(action);
+      },
+    },
+  });
+
+  await dispatchKernelRpc(allowedCtx, 42, "host.openSecurityAction", {
+    action: "blind_dedicated_nodes",
+  });
+  await dispatchKernelRpc(allowedCtx, 42, "host.openSecurityAction", {
+    action: "blind_access_tokens",
+  });
+
+  assert.deepEqual(checkedContracts, [
+    "kernel.portal.security.account@1",
+    "kernel.portal.security.account@1",
+  ]);
+  assert.deepEqual(srvCalls, [
+    { method: "check", params: { action: "blind_dedicated_nodes" } },
+    { method: "check", params: { action: "blind_access_tokens" } },
+  ]);
+  assert.deepEqual(openedActions, ["blind_dedicated_nodes", "blind_access_tokens"]);
+
+  // Background callers without seat focus must be rejected before opening either modal.
+  const backgroundOpened = [];
+  const bgCtx = makeBaseRpcCtx({
+    assertInteractiveModalAllowed: () => {
+      throw new HostClientError("PermissionDenied", "surface does not hold seat focus");
+    },
+    bridge: allowedCtx.bridge,
+    getProcessSummary: allowedCtx.getProcessSummary,
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      openSecurityAction: async (action) => {
+        backgroundOpened.push(action);
+      },
+    },
+  });
+
+  for (const action of ["blind_dedicated_nodes", "blind_access_tokens"]) {
+    await assert.rejects(
+      () => dispatchKernelRpc(bgCtx, 43, "host.openSecurityAction", { action }),
+      (err) => err instanceof HostClientError && err.code === "PermissionDenied",
+    );
+  }
+  assert.deepEqual(backgroundOpened, []);
 });

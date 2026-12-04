@@ -2702,6 +2702,29 @@ export function App() {
     });
   });
 
+  const activeHotSpaceHex = createMemo(() =>
+    (activeVolume()?.spaceHex ?? parseSpacePath(cwd())?.spaceHex ?? "").trim().toLowerCase(),
+  );
+  let lastTouchedHotSpaceHex = "";
+  createEffect(() => {
+    const spHex = activeHotSpaceHex();
+    if (!spHex) {
+      lastTouchedHotSpaceHex = "";
+      return;
+    }
+    if (spHex === lastTouchedHotSpaceHex) return;
+    lastTouchedHotSpaceHex = spHex;
+    const ac = new AbortController();
+    onCleanup(() => ac.abort());
+    void spacekernel
+      .ready()
+      .then(() => {
+        if (ac.signal.aborted) return;
+        return spacekernel.spaces.touchHot(spHex, { signal: ac.signal });
+      })
+      .catch(() => {});
+  });
+
   createEffect(() => {
     const dir = cwd();
     if (!dir || (!dir.startsWith("/spaces/") && !dir.startsWith("/open/"))) return;

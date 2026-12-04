@@ -374,6 +374,62 @@ export const enMessages = {
   remoteAuthInvalidSecret: "Invalid access secret. Check the terminal output and try again.",
   remoteAuthRateLimited: "Too many failed attempts. Try again in {seconds}s.",
   remoteAuthConnectionError: "Unable to reach the remote host.",
+
+  // Dedicated offline backup nodes modal
+  dedicatedNodesTitle: "Dedicated Backup Nodes",
+  dedicatedNodesSubtitle:
+    "Add trusted devices or servers that hold encrypted offline copies for your Spaces.",
+  dedicatedNodesSyncHint:
+    "Dedicated backup nodes sync encrypted across your own devices automatically.",
+  dedicatedNodesUriLabel: "Node connection URI",
+  dedicatedNodesUriPlaceholder: "blind://v1/...",
+  dedicatedNodesAddAction: "Add Node",
+  dedicatedNodesAdding: "Adding…",
+  dedicatedNodesInvalidUri: "Enter a valid connection URI starting with blind://v1/.",
+  dedicatedNodesListHeading: "Configured Nodes",
+  dedicatedNodesEmpty: "No dedicated backup nodes configured yet.",
+  dedicatedNodesFallbackName: "Dedicated node",
+  dedicatedNodesTokenBadge: "Access token",
+  dedicatedNodesOwnDeviceBadge: "Same-account device",
+  dedicatedNodesAddressSingle: "1 address",
+  dedicatedNodesAddressesCount: "{count} addresses",
+  dedicatedNodesRemoveAction: "Remove",
+
+  // Offline sync access tokens modal
+  accessTokensTitle: "Offline Sync Access Tokens",
+  accessTokensSubtitle:
+    "Share this device's connection URI with your own devices, or issue scoped tokens for trusted peers.",
+  accessTokensSelfUriHeading: "This Device's Connection URI",
+  accessTokensSelfUriHint:
+    "Your own devices signed into the same account can connect using this URI without a token.",
+  accessTokensSelfUriUnavailable: "Connection URI is not available right now.",
+  accessTokensHostingOffNotice:
+    "Offline sync hosting is currently turned off. Enable it in Network settings to accept requests.",
+  accessTokensHostingDrainingNotice:
+    "Offline sync hosting is currently draining existing cached data.",
+  accessTokensIssueHeading: "Issue New Access Token",
+  accessTokensLabelField: "Label",
+  accessTokensLabelPlaceholder: "e.g. Teammate laptop or home server",
+  accessTokensQuotaField: "Storage Quota (MiB, optional)",
+  accessTokensQuotaPlaceholder: "Unlimited",
+  accessTokensIssueAction: "Issue Token",
+  accessTokensIssuing: "Issuing…",
+  accessTokensLabelRequired: "Enter a label to identify this access token.",
+  accessTokensInvalidQuota: "Enter a whole number of MiB (at least 1) or leave blank for unlimited.",
+  accessTokensOneTimeTitle: "Copy this connection URI now",
+  accessTokensOneTimeWarning:
+    "For security, this secret connection URI is shown only once and cannot be retrieved again after you dismiss it.",
+  accessTokensCopyUriAction: "Copy Connection URI",
+  accessTokensIssuedListHeading: "Issued Access Tokens",
+  accessTokensEmpty: "No access tokens issued yet.",
+  accessTokensStatusActive: "Active",
+  accessTokensStatusRevoked: "Revoked",
+  accessTokensUnlimited: "Unlimited",
+  accessTokensUsageSummary: "{used} / {limit}",
+  accessTokensEditQuotaAction: "Edit Quota",
+  accessTokensQuotaInputPlaceholder: "Blank = unlimited",
+  accessTokensRevokeAction: "Revoke",
+  accessTokensConfirmRevokeAction: "Confirm Revoke",
 } as const;
 
 export type HostMessageKey = keyof typeof enMessages;

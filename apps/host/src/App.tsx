@@ -7,6 +7,10 @@ import {
   RenameAccountDialog,
 } from "./modals/AccountModals.tsx";
 import {
+  BlindAccessTokensModal,
+  DedicatedBlindNodesModal,
+} from "./modals/BlindHostingModals.tsx";
+import {
   HostOperationController,
   type HostOperationOwner,
 } from "./modals/hostOperationController.ts";
@@ -154,6 +158,12 @@ const DEFAULT_PREFS: ClientPreferences = {
     enableLanDiscovery: true,
     assistOfflineSync: false,
     offlineSyncCacheMb: 512,
+    offlineSyncPerMailboxMb: 16,
+    blindFileCacheMb: 2048,
+    perSourceFileCacheMb: 64,
+    blindCustodianWhitelistOnly: false,
+    autoBlindFileMaxMb: 64,
+    blindDedicatedOnly: false,
   },
 };
 
@@ -240,6 +250,8 @@ export function App() {
   const [directRemoveOpen, setDirectRemoveOpen] = createSignal(false);
   const [devicesPairingOpen, setDevicesPairingOpen] = createSignal(false);
   const [exportRecoveryOpen, setExportRecoveryOpen] = createSignal(false);
+  const [dedicatedNodesOpen, setDedicatedNodesOpen] = createSignal(false);
+  const [accessTokensOpen, setAccessTokensOpen] = createSignal(false);
   let activeSecurityDialogFinish: (() => void) | null = null;
 
   const finishActiveSecurityDialog = () => {
@@ -258,6 +270,8 @@ export function App() {
     setDirectRemoveOpen(false);
     setDevicesPairingOpen(false);
     setExportRecoveryOpen(false);
+    setDedicatedNodesOpen(false);
+    setAccessTokensOpen(false);
   };
 
   const cancelAllHostOperations = () => {
@@ -352,7 +366,9 @@ export function App() {
       directRenameOpen() ||
       directRemoveOpen() ||
       devicesPairingOpen() ||
-      exportRecoveryOpen(),
+      exportRecoveryOpen() ||
+      dedicatedNodesOpen() ||
+      accessTokensOpen(),
   );
 
   createEffect(() => {
@@ -962,6 +978,38 @@ export function App() {
           closeUi: () => {
             activeSecurityDialogFinish = null;
             setDirectRemoveOpen(false);
+          },
+          cancelValue: undefined,
+        });
+        return;
+      }
+      if (action === "blind_dedicated_nodes") {
+        await hostOps.runModal<void>({
+          kind: "security_blind_dedicated_nodes",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setDedicatedNodesOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setDedicatedNodesOpen(false);
+          },
+          cancelValue: undefined,
+        });
+        return;
+      }
+      if (action === "blind_access_tokens") {
+        await hostOps.runModal<void>({
+          kind: "security_blind_access_tokens",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setAccessTokensOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setAccessTokensOpen(false);
           },
           cancelValue: undefined,
         });
@@ -1789,6 +1837,48 @@ export function App() {
           const nid = nodeId();
           if (nid !== null) {
             await refreshNodeState(nid);
+          }
+        }}
+      />
+
+      <DedicatedBlindNodesModal
+        open={dedicatedNodesOpen()}
+        bridge={bridge}
+        nodeId={nodeId()}
+        messages={messages()}
+        onChanged={async () => {
+          const nid = nodeId();
+          if (nid !== null) {
+            await refreshNodeState(nid);
+          }
+        }}
+        onClose={() => {
+          setDedicatedNodesOpen(false);
+          finishActiveSecurityDialog();
+          const nid = nodeId();
+          if (nid !== null) {
+            void refreshNodeState(nid).catch(() => {});
+          }
+        }}
+      />
+
+      <BlindAccessTokensModal
+        open={accessTokensOpen()}
+        bridge={bridge}
+        nodeId={nodeId()}
+        messages={messages()}
+        onChanged={async () => {
+          const nid = nodeId();
+          if (nid !== null) {
+            await refreshNodeState(nid);
+          }
+        }}
+        onClose={() => {
+          setAccessTokensOpen(false);
+          finishActiveSecurityDialog();
+          const nid = nodeId();
+          if (nid !== null) {
+            void refreshNodeState(nid).catch(() => {});
           }
         }}
       />

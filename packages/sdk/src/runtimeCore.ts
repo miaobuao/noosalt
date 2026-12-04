@@ -3244,6 +3244,8 @@ export function createRuntimeCore(options?: RuntimeCoreOptions): RuntimeCoreHand
           }
         };
       },
+      touchHot: (spaceHex: string, opts) =>
+        call<void>("spaces.touchHot", { spaceHex }, undefined, opts),
     },
     nav: {
       setCanGoBack: (canGoBack: boolean, opts) =>

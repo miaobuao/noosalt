@@ -524,7 +524,9 @@ export type HostSecurityAction =
   | "export_recovery"
   | "rename_account"
   | "remove_account"
-  | "safe_mode";
+  | "safe_mode"
+  | "blind_dedicated_nodes"
+  | "blind_access_tokens";
 
 export type HostKeySecurityTier =
   | "softwareMemory"
@@ -587,6 +589,12 @@ export interface HostNetworkPreferences {
   enableLanDiscovery: boolean;
   assistOfflineSync: boolean;
   offlineSyncCacheMb: number;
+  offlineSyncPerMailboxMb: number;
+  blindFileCacheMb: number;
+  perSourceFileCacheMb: number;
+  blindCustodianWhitelistOnly: boolean;
+  autoBlindFileMaxMb: number;
+  blindDedicatedOnly: boolean;
 }
 
 export interface HostNetworkPreferencesPatch {
@@ -595,6 +603,45 @@ export interface HostNetworkPreferencesPatch {
   enableLanDiscovery?: boolean;
   assistOfflineSync?: boolean;
   offlineSyncCacheMb?: number;
+  offlineSyncPerMailboxMb?: number;
+  blindFileCacheMb?: number;
+  perSourceFileCacheMb?: number;
+  blindCustodianWhitelistOnly?: boolean;
+  autoBlindFileMaxMb?: number;
+  blindDedicatedOnly?: boolean;
+}
+
+export type HostBlindCustodianMode = "off" | "active" | "draining";
+
+export interface HostBlindCustodianStatus {
+  mode: HostBlindCustodianMode;
+  whitelistOnly: boolean;
+  publicDhtActive: boolean;
+  messagePoolUsedBytes: number;
+  messagePoolCapBytes: number;
+  messagePoolItemCount: number;
+  filePoolUsedBytes: number;
+  filePoolCapBytes: number;
+  filePoolChunkCount: number;
+  activeAccessTokenCount: number;
+  selfConnectionUri: string;
+}
+
+export interface HostDedicatedBlindNodeSummary {
+  endpointHex: string;
+  addrs: string[];
+  label: string | null;
+  hasToken: boolean;
+  tokenIdHex: string | null;
+}
+
+export interface HostBlindAccessTokenSummary {
+  tokenIdHex: string;
+  label: string;
+  quotaMb: number | null;
+  usedBytes: number;
+  revoked: boolean;
+  createdAtMs: number;
 }
 
 export interface HostPreferencesState {
@@ -632,6 +679,9 @@ export interface HostNodeStatus {
   recoveryBackupExportedAtMs?: number | null;
   canAssistOfflineSync?: boolean;
   storagePersistence?: HostStoragePersistence;
+  blindCustodian?: HostBlindCustodianStatus | null;
+  dedicatedBlindNodes?: HostDedicatedBlindNodeSummary[];
+  blindAccessTokens?: HostBlindAccessTokenSummary[];
 }
 
 export interface DevMountsDoc {
@@ -684,6 +734,9 @@ export interface SysNodeDoc {
   hasSealedRoot: boolean;
   recoveryBackupExportedAtMs: number | null;
   canAssistOfflineSync: boolean;
+  blindCustodian?: HostBlindCustodianStatus | null;
+  dedicatedBlindNodes?: HostDedicatedBlindNodeSummary[];
+  blindAccessTokens?: HostBlindAccessTokenSummary[];
 }
 
 export interface SysDeviceItem extends HostDeviceSummary {
@@ -1872,6 +1925,7 @@ export interface SpaceKernelApi {
   spaces: {
     list: (opts?: CallOptions) => Promise<SpaceStatusSummary[]>;
     subscribe: (fn: (spaces: SpaceStatusSummary[]) => void) => () => void;
+    touchHot: (spaceHex: string, opts?: CallOptions) => Promise<void>;
   };
   nav: {
     setCanGoBack: (canGoBack: boolean, opts?: CallOptions) => Promise<void>;

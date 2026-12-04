@@ -271,12 +271,78 @@ export const settingsEn = {
   networkLanDiscoveryLabel: "Local network discovery",
   networkLanDiscoveryHint:
     "Discover nearby devices on the same Wi-Fi or local network for direct transfers (desktop and mobile apps; inactive in web browsers).",
-  networkAssistOfflineSyncLabel: "Assist offline network sync",
+  networkAssistOfflineSyncLabel: "Assist network offline sync",
   networkAssistOfflineSyncHint:
-    "Temporarily cache end-to-end encrypted data for offline devices in the network. This device cannot read any cached content or see which Spaces it belongs to.",
+    "Temporarily hold end-to-end encrypted data for offline devices. This device cannot read any cached content or see which Spaces it belongs to.",
   networkAssistCacheLimitLabel: "Offline sync cache limit",
   networkAssistCacheLimitHint:
     "Automatically evicts oldest cached items when full; disabling drains existing items cleanly.",
+  networkOfflineBackupTitle: "Offline Backup & Dedicated Nodes",
+  networkOfflineBackupHint:
+    "Configure automatic offline file backup size limits and manage your own dedicated backup nodes.",
+  networkAutoFileMaxLabel: "Auto offline file backup limit",
+  networkAutoFileMaxHint:
+    "Files up to this size back up automatically for offline devices. Set to 0 for manual backup only.",
+  networkAutoFileManualOnly: "Manual only",
+  networkPresetOff: "Off (0)",
+  networkDedicatedOnlyLabel: "Use dedicated nodes only",
+  networkDedicatedOnlyHint:
+    "Send offline sync copies exclusively to your configured dedicated nodes instead of public volunteers.",
+  networkDedicatedOnlyWarning:
+    "No dedicated backup nodes are configured yet. Add at least one node below so offline sync can deliver encrypted updates.",
+  networkDedicatedNodesHeading: "Dedicated Nodes",
+  networkManageDedicatedNodesAction: "Manage Dedicated Nodes",
+  networkDedicatedNodesEmpty: "No dedicated backup nodes configured yet.",
+  networkDedicatedNodeFallback: "Dedicated node",
+  networkDedicatedNodeTokenBadge: "Token",
+  networkDedicatedNodeOwnDeviceBadge: "Own device",
+  networkDedicatedNodeAddrsCount: (n: number) =>
+    n === 1 ? "1 address" : `${n} addresses`,
+  networkHostingModePublic: "Public",
+  networkHostingModeWhitelist: "Whitelist-only",
+  networkHostingModeDraining: "Draining",
+  networkHostingDrainingNote:
+    "Offline sync hosting is turned off and draining remaining cached items.",
+  networkHostingPendingSaveNote:
+    "Save changes below to activate offline sync hosting on this device.",
+  networkMessagePoolLabel: "Message cache",
+  networkFilePoolLabel: "File cache",
+  networkPoolItemsCount: (n: number) => (n === 1 ? "1 item" : `${n} items`),
+  networkPoolBlocksCount: (n: number) => (n === 1 ? "1 block" : `${n} blocks`),
+  networkMessageCacheLimitLabel: "Message cache limit",
+  networkMessageCacheLimitHint:
+    "Minimum 64 MiB. Holds encrypted offline messages and metadata updates.",
+  networkFileCacheLimitLabel: "File cache limit",
+  networkFileCacheLimitHint:
+    "Set to 0 for message-only hosting without storing encrypted offline file copies.",
+  networkFileCacheDisabled: "Message-only",
+  networkWhitelistOnlyLabel: "Whitelist-only hosting",
+  networkWhitelistOnlyHint:
+    "Accept offline sync only from your own devices and peers with an access token.",
+  networkAccessTokensTitle: "Device Connection & Access Tokens",
+  networkAccessTokensActiveCount: (n: number) =>
+    n === 1 ? "1 active access token" : `${n} active access tokens`,
+  networkManageAccessTokensAction: "Manage Access Tokens",
+  networkAdvancedQuotasTitle: "Advanced Quotas",
+  networkPerSourceQuotaLabel: "Per-source public file limit",
+  networkPerSourceQuotaHint:
+    "Minimum 8 MiB. Caps how much public file cache a single remote sender may occupy.",
+  networkPerMailboxQuotaLabel: "Per-mailbox message limit",
+  networkPerMailboxQuotaHint:
+    "Minimum 1 MiB and no larger than the message cache limit.",
+  networkErrorMessageCacheMin: "Message cache limit must be at least 64 MiB.",
+  networkErrorMessageCacheMax: "Message cache limit cannot exceed 8,589,934,591 MiB.",
+  networkErrorFileCacheInvalid: "File cache limit must be 0 or a whole number of MiB.",
+  networkErrorFileCacheMax: "File cache limit cannot exceed 8,589,934,591 MiB.",
+  networkErrorPerSourceMin: "Per-source file limit must be at least 8 MiB.",
+  networkErrorPerSourceMax: "Per-source file limit cannot exceed 4,294,967,295 MiB.",
+  networkErrorPerMailboxRange:
+    "Per-mailbox message limit must be at least 1 MiB and cannot exceed the message cache limit.",
+  networkErrorPerMailboxMax: "Per-mailbox message limit cannot exceed 4,294,967,295 MiB.",
+  networkErrorAutoFileMaxInvalid:
+    "Auto offline file backup limit must be 0 or a whole number of MiB.",
+  networkErrorAutoFileMaxMax:
+    "Auto offline file backup limit cannot exceed 4,294,967,295 MiB.",
   networkCustomRelaysTitle: "Custom Relay Servers",
   networkCustomRelaysHint:
     "Add HTTPS relay URLs to use alongside or instead of the default relays.",

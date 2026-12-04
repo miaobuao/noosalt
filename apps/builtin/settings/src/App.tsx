@@ -297,6 +297,13 @@ export function App() {
         recoveryBackupExportedAtMs: nodeDoc.recoveryBackupExportedAtMs ?? null,
         canAssistOfflineSync: Boolean(nodeDoc.canAssistOfflineSync),
         storagePersistence: api.env().storagePersistence,
+        blindCustodian: nodeDoc.blindCustodian ?? null,
+        dedicatedBlindNodes: Array.isArray(nodeDoc.dedicatedBlindNodes)
+          ? nodeDoc.dedicatedBlindNodes
+          : [],
+        blindAccessTokens: Array.isArray(nodeDoc.blindAccessTokens)
+          ? nodeDoc.blindAccessTokens
+          : [],
       };
       setNodeStatus(nextNode);
     } catch {
@@ -2092,6 +2099,8 @@ export function App() {
                   nodeStatus={nodeStatus()}
                   onRefresh={() => refreshNodeStatus()}
                   onSave={saveNetworkPrefs}
+                  onOpenDedicatedNodes={() => invokeSecurityAction("blind_dedicated_nodes")}
+                  onOpenAccessTokens={() => invokeSecurityAction("blind_access_tokens")}
                 />
               )}
             </Show>

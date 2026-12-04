@@ -54,6 +54,59 @@ export interface NetworkPreferences {
   enableLanDiscovery: boolean;
   assistOfflineSync: boolean;
   offlineSyncCacheMb: number;
+  offlineSyncPerMailboxMb: number;
+  blindFileCacheMb: number;
+  perSourceFileCacheMb: number;
+  blindCustodianWhitelistOnly: boolean;
+  autoBlindFileMaxMb: number;
+  blindDedicatedOnly: boolean;
+}
+
+export type BlindCustodianModeKind = "off" | "active" | "draining";
+
+export interface BlindCustodianStatusInfo {
+  mode: BlindCustodianModeKind;
+  whitelistOnly: boolean;
+  publicDhtActive: boolean;
+  messagePoolUsedBytes: number;
+  messagePoolCapBytes: number;
+  messagePoolItemCount: number;
+  filePoolUsedBytes: number;
+  filePoolCapBytes: number;
+  filePoolChunkCount: number;
+  activeAccessTokenCount: number;
+  selfConnectionUri: string;
+}
+
+export interface IssuedBlindAccessTokenInfo {
+  tokenIdHex: string;
+  label: string;
+  quotaMb: number | null;
+  connectionUri: string;
+  createdAtMs: number;
+}
+
+export interface BlindAccessTokenSummary {
+  tokenIdHex: string;
+  label: string;
+  quotaMb: number | null;
+  usedBytes: number;
+  revoked: boolean;
+  createdAtMs: number;
+}
+
+export interface DedicatedBlindNodeSummary {
+  endpointHex: string;
+  addrs: string[];
+  label: string | null;
+  hasToken: boolean;
+  tokenIdHex: string | null;
+}
+
+export interface DedicatedBlindNodesView {
+  nodes: DedicatedBlindNodeSummary[];
+  dedicatedOnly: boolean;
+  autoBlindFileMaxMb: number;
 }
 
 export interface ClientPreferences {

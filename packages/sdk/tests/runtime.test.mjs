@@ -2509,3 +2509,23 @@ test("spaces.subscribe performs O(1) incremental meta updates and watches >32 sp
 
   off();
 });
+
+test("spaces.touchHot sends spaces.touchHot RPC with spaceHex", async () => {
+  const { api, win, parentWindow } = createMockRuntimeHarness();
+  const port = createMockPort("touch-hot");
+  win.dispatch("message", {
+    source: parentWindow,
+    data: { type: "spacekernel:init", meta: { appId: "sys.chat" } },
+    ports: [port],
+  });
+  await api.ready();
+
+  const spaceHex = "a".repeat(64);
+  const p = api.spaces.touchHot(spaceHex);
+  await Promise.resolve();
+  assert.equal(port.sent.length, 1);
+  assert.equal(port.sent[0].payload.method, "spaces.touchHot");
+  assert.deepEqual(port.sent[0].payload.params, { spaceHex });
+  port.respond({ id: port.sent[0].payload.id, ok: true, result: null });
+  await p;
+});
