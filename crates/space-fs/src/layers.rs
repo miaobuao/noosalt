@@ -217,6 +217,26 @@ pub struct SubtreeBackend {
     root: FsPath,
 }
 
+#[inline]
+const fn is_strict_subtree_mutation_target(rel_bytes: &[u8]) -> bool {
+    !(rel_bytes.len() == 1 && rel_bytes[0] == b'/')
+}
+
+#[inline]
+fn ensure_subtree_mutation_target(path: &FsPath) -> Result<(), FsError> {
+    if !is_strict_subtree_mutation_target(path.as_str().as_bytes()) {
+        return Err(FsError::PermissionDenied);
+    }
+    Ok(())
+}
+
+#[inline]
+fn ensure_subtree_rename_targets(from: &FsPath, to: &FsPath) -> Result<(), FsError> {
+    ensure_subtree_mutation_target(from)?;
+    ensure_subtree_mutation_target(to)?;
+    Ok(())
+}
+
 impl SubtreeBackend {
     pub fn new(inner: Arc<dyn FsBackend>, root: FsPath) -> Self {
         Self { inner, root }
@@ -260,6 +280,7 @@ impl FsBackend for SubtreeBackend {
         data: &'a [u8],
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner.write(&full, data).await
         })
@@ -267,6 +288,7 @@ impl FsBackend for SubtreeBackend {
 
     fn mkdir<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner.mkdir(&full).await
         })
@@ -274,6 +296,7 @@ impl FsBackend for SubtreeBackend {
 
     fn remove<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner.remove(&full).await
         })
@@ -285,6 +308,7 @@ impl FsBackend for SubtreeBackend {
         to: &'a FsPath,
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            ensure_subtree_rename_targets(from, to)?;
             let full_from = self.translate(from);
             let full_to = self.translate(to);
             self.inner.rename(&full_from, &full_to).await
@@ -309,6 +333,7 @@ impl FsBackend for SubtreeBackend {
         expected_version_hex: Option<&'a str>,
     ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner
                 .begin_write_stream(&full, expected_version_hex)
@@ -323,6 +348,7 @@ impl FsBackend for SubtreeBackend {
         expected_version_hex: Option<&'a str>,
     ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner
                 .write_cas(&full, data, expected_version_hex)
@@ -336,6 +362,7 @@ impl FsBackend for SubtreeBackend {
         policy: FsWritePolicy,
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner.mkdir_with_policy(&full, policy).await
         })
@@ -348,6 +375,7 @@ impl FsBackend for SubtreeBackend {
         policy: FsWritePolicy,
     ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner.write_with_policy(&full, data, policy).await
         })
@@ -406,6 +434,7 @@ impl FsBackend for SubtreeBackend {
         data: &'a [u8],
     ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner
                 .merge_write(&full, parent_version_hexes, data)
@@ -419,6 +448,7 @@ impl FsBackend for SubtreeBackend {
         flags: FsLogFlags,
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner.create_log(&full, flags).await
         })
@@ -431,6 +461,7 @@ impl FsBackend for SubtreeBackend {
         policy: FsWritePolicy,
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner
                 .create_log_with_policy(&full, flags, policy)
@@ -444,6 +475,7 @@ impl FsBackend for SubtreeBackend {
         body: &'a [u8],
     ) -> ScopedFuture<'a, Result<FsLogEvent, FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner.append_log(&full, body).await
         })
@@ -458,6 +490,7 @@ impl FsBackend for SubtreeBackend {
         op: FsLogMutationOp,
     ) -> ScopedFuture<'a, Result<String, FsError>> {
         Box::pin(async move {
+            ensure_subtree_mutation_target(path)?;
             let full = self.translate(path);
             self.inner
                 .mutate_log(&full, owner_hex, nonce_hex, parent_record_hexes, op)
@@ -1184,5 +1217,133 @@ mod tests {
                 .write_policy,
             Some(FsWritePolicy::AuthorOnly)
         );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn subtree_backend_forbids_root_mutations_and_parent_directory_squatting() {
+        use crate::{FsLogFlags, FsWritePolicy};
+
+        let mem = Arc::new(MemoryBackend::new());
+        mem.mkdir(&FsPath::parse("/apps").unwrap()).await.unwrap();
+        mem.mkdir(&FsPath::parse("/apps/jailed").unwrap())
+            .await
+            .unwrap();
+        mem.write(&FsPath::parse("/apps/jailed/keep.txt").unwrap(), b"safe")
+            .await
+            .unwrap();
+
+        let sub = SubtreeBackend::new(mem.clone(), FsPath::parse("/apps/jailed").unwrap());
+        let root = FsPath::root();
+        let child = FsPath::parse("/child.txt").unwrap();
+
+        assert_eq!(
+            sub.write(&root, b"pwn").await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            sub.write_with_policy(&root, b"pwn", FsWritePolicy::DomainEditors)
+                .await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            sub.write_cas(&root, b"pwn", None).await,
+            Err(FsError::PermissionDenied)
+        );
+        assert!(matches!(
+            sub.begin_write_stream(&root, None).await,
+            Err(FsError::PermissionDenied)
+        ));
+        assert_eq!(
+            sub.merge_write(&root, &[], b"pwn").await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(sub.mkdir(&root).await, Err(FsError::PermissionDenied));
+        assert_eq!(
+            sub.mkdir_with_policy(&root, FsWritePolicy::DomainEditors)
+                .await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            sub.create_log(&root, FsLogFlags::default()).await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            sub.create_log_with_policy(&root, FsLogFlags::default(), FsWritePolicy::DomainEditors)
+                .await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(sub.remove(&root).await, Err(FsError::PermissionDenied));
+        assert_eq!(
+            sub.rename(&root, &child).await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            sub.rename(&child, &root).await,
+            Err(FsError::PermissionDenied)
+        );
+
+        // Even if the mount root does not yet exist in the parent directory, a subpath-jailed
+        // backend must never create or squat its own mount root entry in the parent directory.
+        let uncreated = SubtreeBackend::new(mem.clone(), FsPath::parse("/apps/uncreated").unwrap());
+        assert_eq!(
+            uncreated.write(&root, b"squat").await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(uncreated.mkdir(&root).await, Err(FsError::PermissionDenied));
+        assert_eq!(
+            uncreated.create_log(&root, FsLogFlags::default()).await,
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            mem.stat(&FsPath::parse("/apps/uncreated").unwrap()).await,
+            Err(FsError::NotFound)
+        );
+
+        // Descendant mutations inside the subtree still succeed cleanly.
+        sub.write(&child, b"ok").await.unwrap();
+        assert_eq!(
+            mem.read(&FsPath::parse("/apps/jailed/child.txt").unwrap())
+                .await
+                .unwrap(),
+            b"ok"
+        );
+        assert_eq!(
+            mem.read(&FsPath::parse("/apps/jailed/keep.txt").unwrap())
+                .await
+                .unwrap(),
+            b"safe"
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::is_strict_subtree_mutation_target;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn subtree_mutation_gate_never_targets_mount_root() {
+        let rel_buf: [u8; 4] = kani::any();
+        let rel_len: usize = kani::any();
+        kani::assume(rel_len >= 1 && rel_len <= rel_buf.len());
+        kani::assume(rel_buf[0] == b'/');
+        if rel_len > 1 {
+            kani::assume(rel_buf[rel_len - 1] != b'/');
+            kani::assume(rel_buf[1] != b'/');
+        }
+        let rel = &rel_buf[..rel_len];
+
+        let allowed = is_strict_subtree_mutation_target(rel);
+        if rel == b"/" {
+            assert!(!allowed);
+        } else {
+            assert!(allowed);
+            // Any allowed canonical relative path starts with '/' and has at least one segment
+            // byte after '/', so joining onto any canonical mount root strictly extends the path.
+            assert!(rel.len() >= 2);
+            assert_eq!(rel[0], b'/');
+            assert_ne!(rel[1], b'/');
+        }
     }
 }

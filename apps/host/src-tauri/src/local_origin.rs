@@ -3233,7 +3233,7 @@ mod tests {
             "srv-event",
             json!({
                 "connectionId": "srv-1",
-                "serviceId": "sys.stream@1",
+                "serviceId": "kernel.stream@1",
                 "data": { "kind": "stream.data", "streamId": "s-1" },
             }),
             "payload",
@@ -3251,7 +3251,7 @@ mod tests {
             decode_spacekernel_frame(&bin_bytes).expect("decode ws binary frame");
         assert_eq!(bin_header["event"], "srv-event");
         assert_eq!(bin_header["binaryKey"], "payload");
-        assert_eq!(bin_header["serviceId"], "sys.stream@1");
+        assert_eq!(bin_header["serviceId"], "kernel.stream@1");
         assert_eq!(bin_payload, vec![0xDE, 0xAD, 0xBE, 0xEF]);
 
         // 6. Live SSE stream hot-revocation abort MUST terminate with a stream error (NOT clean EOF!)

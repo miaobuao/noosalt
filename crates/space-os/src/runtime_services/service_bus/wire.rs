@@ -7,7 +7,7 @@ use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::grants::HandleResourceKind;
 use crate::runtime_services::kernel_services::{DomainHex, UserHex};
-use crate::runtime_services::manifest::{SRV_DOMAINS, SRV_PUBSUB, SRV_STREAM, UnitKind};
+use crate::runtime_services::manifest::{KernelContract, UnitKind};
 use crate::runtime_services::model::{InboundHandleScopeKind, ServiceCallerIdentity, UnitKindInfo};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,22 +25,42 @@ pub(crate) enum ServiceKind {
 }
 
 impl ServiceKind {
-    pub(super) fn from_id(service_id: &str) -> Option<Self> {
+    pub(super) fn from_id(service_id: &str) -> Option<(Self, Option<KernelContract>)> {
         match service_id {
-            SRV_DOMAINS
-            | "kernel.domains.children.read@1"
-            | "kernel.domains.children.manage@1"
-            | "kernel.domains.read@1"
-            | "kernel.domains.all.read@1" => Some(Self::Domains),
-            "kernel.domains.governance@1" => Some(Self::DomainsGovernance),
-            SRV_PUBSUB | "kernel.pubsub@1" => Some(Self::Pubsub),
-            SRV_STREAM | "kernel.stream@1" => Some(Self::Stream),
-            "kernel.pkg.read@1" | "kernel.pkg.manage@1" => Some(Self::Pkg),
-            "kernel.host.assets.read@1" | "kernel.host.assets.write@1" => Some(Self::HostAssets),
-            "kernel.media@1" => Some(Self::Media),
-            "kernel.wm@1" => Some(Self::Wm),
-            "kernel.portal.security.space@1" => Some(Self::PortalSecuritySpace),
-            "kernel.portal.security.account@1" => Some(Self::PortalSecurityAccount),
+            "kernel.domains.children.read@1" => {
+                Some((Self::Domains, Some(KernelContract::DomainsChildrenRead)))
+            }
+            "kernel.domains.children.manage@1" => {
+                Some((Self::Domains, Some(KernelContract::DomainsChildrenManage)))
+            }
+            "kernel.domains.read@1" => Some((Self::Domains, Some(KernelContract::DomainsRead))),
+            "kernel.domains.all.read@1" => {
+                Some((Self::Domains, Some(KernelContract::DomainsAllRead)))
+            }
+            "kernel.domains.governance@1" => Some((
+                Self::DomainsGovernance,
+                Some(KernelContract::DomainsGovernance),
+            )),
+            "kernel.pubsub@1" => Some((Self::Pubsub, Some(KernelContract::Pubsub))),
+            "kernel.stream@1" => Some((Self::Stream, Some(KernelContract::Stream))),
+            "kernel.pkg.read@1" => Some((Self::Pkg, Some(KernelContract::PkgRead))),
+            "kernel.pkg.manage@1" => Some((Self::Pkg, Some(KernelContract::PkgManage))),
+            "kernel.host.assets.read@1" => {
+                Some((Self::HostAssets, Some(KernelContract::HostAssetsRead)))
+            }
+            "kernel.host.assets.write@1" => {
+                Some((Self::HostAssets, Some(KernelContract::HostAssetsWrite)))
+            }
+            "kernel.media@1" => Some((Self::Media, None)),
+            "kernel.wm@1" => Some((Self::Wm, Some(KernelContract::Wm))),
+            "kernel.portal.security.space@1" => Some((
+                Self::PortalSecuritySpace,
+                Some(KernelContract::PortalSecuritySpace),
+            )),
+            "kernel.portal.security.account@1" => Some((
+                Self::PortalSecurityAccount,
+                Some(KernelContract::PortalSecurityAccount),
+            )),
             _ => None,
         }
     }

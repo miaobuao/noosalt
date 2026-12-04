@@ -139,7 +139,26 @@ impl ProcessManager {
             });
         }
 
-        // 3. Non-loopback static targets require HTTPS by default.
+        // 3. Public targets MUST match a declared `io:http` host allowlist pattern (exact,
+        //    matching wildcard, or `*`). Undeclared public hosts are denied outright rather than
+        //    triggering unsolicited approval prompts.
+        let declared_matches = proc_ref
+            .declared_capabilities()
+            .iter()
+            .any(|cap| match cap {
+                crate::runtime_services::manifest::GrantedCapability::Io(
+                    crate::runtime_services::manifest::IoGrant::Http(pat),
+                ) => http_host_matches_pattern(&pat.as_pattern_string(), &ep.host),
+                _ => false,
+            });
+        if !declared_matches {
+            return Ok(HttpHostPolicyDecision::Denied {
+                reason: format!("host '{}' is outside declared io:http allowlist", ep.host),
+            });
+        }
+
+        // 4. Non-loopback static targets require HTTPS by default; plaintext HTTP to a declared
+        //    host requires explicit runtime endpoint approval.
         if scheme != HttpEndpointScheme::Https {
             return Ok(HttpHostPolicyDecision::RequiresApproval {
                 host: ep.host,
@@ -158,10 +177,27 @@ impl ProcessManager {
             });
         }
 
-        Ok(HttpHostPolicyDecision::RequiresApproval {
-            host: ep.host,
-            port,
-            scheme: http_scheme_kind_from(scheme),
+        // Declared in manifest but not currently granted (e.g. set to Prompt or Denied).
+        let any_promptable = proc_ref.declared_capabilities().iter().any(|cap| {
+            let crate::runtime_services::manifest::GrantedCapability::Io(
+                crate::runtime_services::manifest::IoGrant::Http(pat),
+            ) = cap
+            else {
+                return false;
+            };
+            http_host_matches_pattern(&pat.as_pattern_string(), &ep.host)
+                && matches!(snap.capabilities.get(cap), Some(GrantState::Prompt))
+        });
+        if any_promptable {
+            return Ok(HttpHostPolicyDecision::RequiresApproval {
+                host: ep.host,
+                port,
+                scheme: http_scheme_kind_from(scheme),
+            });
+        }
+
+        Ok(HttpHostPolicyDecision::Denied {
+            reason: format!("host '{}' is not granted in io:http allowlist", ep.host),
         })
     }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use bashkit::terminal::{Terminal, TerminalSize, TerminalStatus};
 use bashkit::{Bash, BashBuilder, ExecutionLimits, PosixFs};
 use serde::{Deserialize, Serialize};
-use space_fs::{FsPath, Namespace};
+use space_fs::{FsNodeKind, FsPath, Namespace};
 
 use crate::builtins::AppCopyBuiltin;
 use crate::fs_adapter::SpaceNamespaceBackend;
@@ -141,10 +141,6 @@ pub fn build_space_bash_with_policy_and_hook(
         .builtin("app-copy", Box::new(builtin))
 }
 
-fn single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 pub struct ShellSession {
     bash: Bash,
     ns: Arc<Namespace>,
@@ -205,28 +201,36 @@ impl ShellSession {
         if let Some(target_cwd) = cwd_override
             && *target_cwd != self.cwd
         {
-            let cd_cmd = format!("cd -- {}", single_quote(target_cwd.as_str()));
-            match self.bash.exec(&cd_cmd).await {
-                Ok(res) if res.exit_code == 0 => {
-                    self.cwd = target_cwd.clone();
-                }
-                Ok(res) => {
-                    return ShellOutput {
-                        stdout: String::new(),
-                        stderr: res.stderr.to_string(),
-                        exit_code: res.exit_code,
-                        cwd: self.cwd.clone(),
-                    };
-                }
-                Err(err) => {
-                    return ShellOutput {
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                        exit_code: 1,
-                        cwd: self.cwd.clone(),
-                    };
+            if !target_cwd.is_root() {
+                match self.ns.stat(target_cwd).await {
+                    Ok(st) if st.kind == FsNodeKind::Directory => {}
+                    Ok(_) => {
+                        return ShellOutput {
+                            stdout: String::new(),
+                            stderr: format!("cd: {}: not a directory\n", target_cwd.as_str()),
+                            exit_code: 1,
+                            cwd: self.cwd.clone(),
+                        };
+                    }
+                    Err(err) => {
+                        return ShellOutput {
+                            stdout: String::new(),
+                            stderr: format!("cd: {}: {err}\n", target_cwd.as_str()),
+                            exit_code: 1,
+                            cwd: self.cwd.clone(),
+                        };
+                    }
                 }
             }
+            // Update interpreter working directory directly via ShellState snapshot so `$?`
+            // and `OLDPWD` are never clobbered by a synthetic `cd` command.
+            let mut state = self.bash.shell_state();
+            let target_str = target_cwd.as_str().to_owned();
+            state.cwd = PathBuf::from(&target_str);
+            state.env.insert("PWD".to_owned(), target_str.clone());
+            state.variables.insert("PWD".to_owned(), target_str);
+            self.bash.restore_shell_state(&state);
+            self.cwd = target_cwd.clone();
         }
 
         match self.bash.exec(script).await {

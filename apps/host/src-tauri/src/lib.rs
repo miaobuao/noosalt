@@ -646,7 +646,7 @@ mod native_app {
                             handle.shutdown();
                         }
                     }
-                } else if command == "proc_kill" {
+                } else if matches!(command.as_str(), "proc_kill" | "host_proc_kill") {
                     if let Some(nid) = target_node_id
                         && let Some(killed_arr) = resp.result.as_array()
                     {

@@ -588,22 +588,6 @@ pub(crate) async fn handle_domains_governance_call(
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
                 .map_err(|e| ClientError::from_fs("governance createInvitation", &e))?;
-            let digest = compute_params_digest(&[b"createInvitation", space.as_bytes()]);
-            if let Some(pending) = gate_kernel_approval(
-                pm,
-                conn,
-                &proc_ref,
-                KernelContract::DomainsGovernance,
-                "createInvitation",
-                digest,
-                host_approval_id,
-                &GovernanceApprovalDetails {
-                    space_hex: Some(SpaceHex(space)),
-                    ..Default::default()
-                },
-            )? {
-                return Ok(pending);
-            }
             let role = p
                 .role
                 .ok_or_else(|| ClientError::invalid_input("role is required"))?;
@@ -616,6 +600,60 @@ pub(crate) async fn handle_domains_governance_call(
                 return Err(ClientError::invalid_input(
                     "hintSpaceName exceeds 256 bytes",
                 ));
+            }
+            let (aud_kind, aud_arg_bytes): (&[u8], Vec<u8>) = match audience {
+                WireGrantAudience::Targeted { target_user } => {
+                    (b"targeted", target_user.0.as_bytes().to_vec())
+                }
+                WireGrantAudience::Open { max_uses } => (
+                    b"open",
+                    max_uses
+                        .map_or(0u32, NonZeroU32::get)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+            };
+            let exp_tag: &[u8] = if p.expires_at_unix_secs.is_some() {
+                b"exp:1"
+            } else {
+                b"exp:0"
+            };
+            let exp_bytes = p
+                .expires_at_unix_secs
+                .map_or(0u64, NonZeroU64::get)
+                .to_le_bytes();
+            let hint_tag: &[u8] = if p.hint_space_name.is_some() {
+                b"hint:1"
+            } else {
+                b"hint:0"
+            };
+            let hint_bytes = p.hint_space_name.as_deref().unwrap_or("").as_bytes();
+            let digest = compute_params_digest(&[
+                b"createInvitation",
+                space.as_bytes(),
+                role.as_str().as_bytes(),
+                aud_kind,
+                &aud_arg_bytes,
+                exp_tag,
+                &exp_bytes,
+                hint_tag,
+                hint_bytes,
+            ]);
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::DomainsGovernance,
+                "createInvitation",
+                digest,
+                host_approval_id,
+                &GovernanceApprovalDetails {
+                    space_hex: Some(SpaceHex(space)),
+                    role: Some(role),
+                    ..Default::default()
+                },
+            )? {
+                return Ok(pending);
             }
             let domain = space.default_domain();
             let (inv_id, bundle) = fabric
@@ -929,6 +967,51 @@ struct UninstallOutcomeWire<'a> {
     killed_pids: &'a [u64],
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UninstallApprovalDetails<'a> {
+    app_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_space_hex: Option<SpaceHex>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BindingsSetApprovalDetails<'a> {
+    scope: BindingScope,
+    match_kind: BindingMatchKind,
+    key: &'a str,
+    target_package_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_source_space_hex: Option<SpaceHex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_unit_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BindingsClearApprovalDetails<'a> {
+    scope: BindingScope,
+    match_kind: BindingMatchKind,
+    key: &'a str,
+}
+
+const fn binding_scope_tag(scope: BindingScope) -> &'static [u8] {
+    match scope {
+        BindingScope::Global => b"global",
+        BindingScope::Space => b"space",
+    }
+}
+
+const fn binding_match_kind_tag(kind: BindingMatchKind) -> &'static [u8] {
+    match kind {
+        BindingMatchKind::Contract => b"contract",
+        BindingMatchKind::Extension => b"extension",
+        BindingMatchKind::MimeExact => b"mimeExact",
+        BindingMatchKind::MimeFamily => b"mimeFamily",
+    }
+}
+
 /// Handles calls to `kernel.pkg.read@1` and `kernel.pkg.manage@1`.
 #[allow(
     clippy::too_many_arguments,
@@ -1102,6 +1185,26 @@ pub(crate) async fn handle_pkg_call(
             }
             let p: UninstallParams = decode_params(params_json)?;
             let src_space = p.source_space_hex.map(|s| s.to_string());
+            let digest = compute_params_digest(&[
+                b"uninstall",
+                src_space.as_deref().unwrap_or("").as_bytes(),
+                p.app_id.as_bytes(),
+            ]);
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::PkgManage,
+                "uninstall",
+                digest,
+                host_approval_id,
+                &UninstallApprovalDetails {
+                    app_id: p.app_id.as_str(),
+                    source_space_hex: p.source_space_hex,
+                },
+            )? {
+                return Ok(pending);
+            }
             let outcome = pm
                 .uninstall_package_for_pid(conn.pid, src_space.as_deref(), &p.app_id)
                 .await
@@ -1121,14 +1224,49 @@ pub(crate) async fn handle_pkg_call(
             ok_typed(&list)
         }
         "bindingsSet" => {
+            if !proc_ref.has_kernel_contract(KernelContract::PkgManage) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "process lacks kernel.pkg.manage@1 capability",
+                ));
+            }
             let p: BindingsSetParams = decode_params(params_json)?;
+            let target_src_str = p.target_source_space_hex.map(|s| s.to_string());
+            let digest = compute_params_digest(&[
+                b"bindingsSet",
+                binding_scope_tag(p.scope),
+                binding_match_kind_tag(p.match_kind),
+                p.key.as_bytes(),
+                p.target_package_id.as_bytes(),
+                target_src_str.as_deref().unwrap_or("").as_bytes(),
+                p.target_unit_id.as_deref().unwrap_or("").as_bytes(),
+            ]);
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::PkgManage,
+                "bindingsSet",
+                digest,
+                host_approval_id,
+                &BindingsSetApprovalDetails {
+                    scope: p.scope,
+                    match_kind: p.match_kind,
+                    key: p.key.as_str(),
+                    target_package_id: p.target_package_id.as_str(),
+                    target_source_space_hex: p.target_source_space_hex,
+                    target_unit_id: p.target_unit_id.as_deref(),
+                },
+            )? {
+                return Ok(pending);
+            }
             pm.set_binding_for_pid(
                 conn.pid,
                 p.scope,
                 p.match_kind,
                 &p.key,
                 &p.target_package_id,
-                p.target_source_space_hex.map(|s| s.to_string()),
+                target_src_str,
                 p.target_unit_id,
             )
             .await
@@ -1137,7 +1275,35 @@ pub(crate) async fn handle_pkg_call(
             ok_typed(&())
         }
         "bindingsClear" => {
+            if !proc_ref.has_kernel_contract(KernelContract::PkgManage) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "process lacks kernel.pkg.manage@1 capability",
+                ));
+            }
             let p: BindingsClearParams = decode_params(params_json)?;
+            let digest = compute_params_digest(&[
+                b"bindingsClear",
+                binding_scope_tag(p.scope),
+                binding_match_kind_tag(p.match_kind),
+                p.key.as_bytes(),
+            ]);
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::PkgManage,
+                "bindingsClear",
+                digest,
+                host_approval_id,
+                &BindingsClearApprovalDetails {
+                    scope: p.scope,
+                    match_kind: p.match_kind,
+                    key: p.key.as_str(),
+                },
+            )? {
+                return Ok(pending);
+            }
             pm.clear_binding_for_pid(conn.pid, p.scope, p.match_kind, &p.key)
                 .await
                 .map_err(|e| ClientError::from_fs("bindings clear", &e))?;
@@ -1338,12 +1504,9 @@ struct AuthorizedWire {
     authorized: bool,
 }
 
-#[derive(Serialize)]
-struct ActionDetailsWire<'a> {
-    action: &'a str,
-}
-
 /// Handles calls to `kernel.portal.security.{space,account}@1`.
+/// Verifies caller capability and validates that the requested action belongs to the contract
+/// without issuing unused `PendingHostApproval` tickets.
 pub(crate) async fn handle_portal_security_call(
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
@@ -1358,32 +1521,35 @@ pub(crate) async fn handle_portal_security_call(
         )));
     }
     let p: PortalSecurityCheckParams = decode_params(params_json)?;
-    let proc_ref = pm
+    let _proc_ref = pm
         .ensure_security_action(conn.pid, contract)
         .map_err(|e| ClientError::from_fs("security action", &e))?;
-    let digest = compute_params_digest(&[
-        b"securityAction",
-        contract.as_str().as_bytes(),
-        p.action.as_bytes(),
-    ]);
-    let prompt = issue_approval_prompt(
-        pm,
-        conn,
-        &proc_ref,
-        contract,
-        "check",
-        digest,
-        &ActionDetailsWire {
-            action: p.action.as_str(),
-        },
-    )?;
-    let result_json = serde_json::to_string(&AuthorizedWire { authorized: true })
-        .map_err(|e| ClientError::internal(format!("encode security check: {e}")))?;
-    Ok(ServiceCallResponse {
-        result_json,
-        binary: None,
-        pending_approval: Some(prompt),
-    })
+    let valid_action = match contract {
+        KernelContract::PortalSecuritySpace => {
+            matches!(
+                p.action.as_str(),
+                "create_space" | "join_space" | "remove_space"
+            )
+        }
+        KernelContract::PortalSecurityAccount => matches!(
+            p.action.as_str(),
+            "accounts"
+                | "devices_pairing"
+                | "export_recovery"
+                | "rename_account"
+                | "remove_account"
+                | "safe_mode"
+        ),
+        _ => false,
+    };
+    if !valid_action {
+        return Err(ClientError::invalid_input(format!(
+            "action '{}' is not valid for {}",
+            p.action.as_str(),
+            contract.as_str()
+        )));
+    }
+    ok_typed(&AuthorizedWire { authorized: true })
 }
 
 #[derive(Deserialize)]
@@ -1730,7 +1896,12 @@ mod tests {
         assert_eq!(denied.code, ClientErrorCode::PermissionDenied);
 
         let space_hex = hex::encode(space.as_bytes());
-        let prep_params = serde_json::json!({ "spaceHex": space_hex }).to_string();
+        let prep_params = serde_json::json!({
+            "spaceHex": space_hex,
+            "role": "Editor",
+            "audience": { "kind": "open", "maxUses": 1 }
+        })
+        .to_string();
         let gov_conn = ServiceConnectionRecord {
             connection_id: "srv-gov".to_owned(),
             pid: gov_pid,
@@ -1790,12 +1961,42 @@ mod tests {
             "smuggled json approvalId must never commit any grant"
         );
 
-        let commit_json = serde_json::json!({
+        // Tampering with role/audience after approval preparation MUST fail closed (digest mismatch).
+        let escalated_json = serde_json::json!({
             "spaceHex": space_hex,
-            "role": "Editor",
-            "audience": { "kind": "open", "maxUses": 1 }
+            "role": "Manager",
+            "audience": { "kind": "open" }
         })
         .to_string();
+        let tampered_role_err = handle_domains_governance_call(
+            &fabric,
+            &pm,
+            &gov_conn,
+            "createInvitation",
+            &escalated_json,
+            Some(&appr_id),
+        )
+        .await
+        .expect_err("tampered role/audience must be rejected by digest binding");
+        assert_eq!(tampered_role_err.code, ClientErrorCode::PermissionDenied);
+
+        // Re-prepare clean approval ticket because failed verification consumes the single-use ticket.
+        let prep_resp2 = handle_domains_governance_call(
+            &fabric,
+            &pm,
+            &gov_conn,
+            "createInvitation",
+            &prep_params,
+            None,
+        )
+        .await
+        .expect("re-prepare createInvitation");
+        let appr_id = prep_resp2
+            .pending_approval
+            .expect("pending_approval 2")
+            .approval_id;
+
+        let commit_json = prep_params;
         let forged_err = handle_domains_governance_call(
             &fabric,
             &pm,

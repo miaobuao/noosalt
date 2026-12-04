@@ -3,314 +3,154 @@
     reason = "Cargo build script emits cargo::rerun-if-changed directives on stdout"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Debug)]
-enum JsonValue {
-    Null,
-    Bool,
-    Int(i64),
-    Float,
-    Str(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
-}
+use serde_json::{Map, Value};
 
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
+const MAX_PACKAGE_ID_LEN: usize = 128;
+const MAX_CONTRACT_ID_LEN: usize = 128;
 
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
+const FLAG_RAW_ROOT_STORAGE: u8 = 1 << 0;
+const FLAG_HOST_CONTROL_PLANE: u8 = 1 << 1;
 
-    fn parse(mut self) -> Result<JsonValue, String> {
-        let value = self.parse_value()?;
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(format!("trailing bytes at offset {}", self.pos));
-        }
-        Ok(value)
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(JsonValue::Str),
-            Some(b't') => self.expect_literal(b"true", JsonValue::Bool),
-            Some(b'f') => self.expect_literal(b"false", JsonValue::Bool),
-            Some(b'n') => self.expect_literal(b"null", JsonValue::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(ch) => Err(format!(
-                "unexpected byte '{}' at offset {}",
-                ch as char, self.pos
-            )),
-            None => Err("unexpected EOF".to_string()),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(format!("invalid literal at offset {}", self.pos))
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(format!("expected object key string at offset {}", self.pos));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(format!("expected ':' at offset {}", self.pos));
-            }
-            self.pos += 1;
-            let value = self.parse_value()?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1; // '"'
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| "unterminated escape sequence".to_string())?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        let ch = if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(format!(
-                                    "unpaired high surrogate at offset {}",
-                                    self.pos
-                                ));
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(format!(
-                                    "invalid low surrogate at offset {}",
-                                    self.pos
-                                ));
-                            }
-                            let combined = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            char::from_u32(combined).ok_or_else(|| {
-                                format!("invalid unicode scalar at offset {}", self.pos)
-                            })?
-                        } else {
-                            char::from_u32(u32::from(code)).ok_or_else(|| {
-                                format!("invalid unicode scalar at offset {}", self.pos)
-                            })?
-                        };
-                        out.push(ch);
-                    }
-                    _ => {
-                        return Err(format!(
-                            "invalid escape '\\{}' at offset {}",
-                            esc as char, self.pos
-                        ));
-                    }
-                }
-            } else if b < 0x20 {
-                return Err(format!(
-                    "unescaped control byte 0x{b:02x} at offset {}",
-                    self.pos
-                ));
-            } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|e| format!("invalid UTF-8: {e}"))?;
-                let ch = s
-                    .chars()
-                    .next()
-                    .ok_or_else(|| "unexpected EOF".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        Err("unterminated string".to_string())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| "truncated \\uXXXX escape".to_string())?;
-        let hex_str =
-            std::str::from_utf8(slice).map_err(|_| "invalid \\uXXXX escape".to_string())?;
-        let val = u16::from_str_radix(hex_str, 16)
-            .map_err(|_| format!("invalid hex escape '{hex_str}'"))?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        let mut is_float = false;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(format!("invalid number at offset {start}")),
-        }
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("expected digit after '.' at offset {}", self.pos));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("expected exponent digit at offset {}", self.pos));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|e| format!("invalid number UTF-8: {e}"))?;
-        if is_float {
-            raw.parse::<f64>()
-                .map_err(|e| format!("invalid float '{raw}': {e}"))?;
-            Ok(JsonValue::Float)
-        } else {
-            let i = raw
-                .parse::<i64>()
-                .map_err(|e| format!("invalid integer '{raw}': {e}"))?;
-            Ok(JsonValue::Int(i))
-        }
-    }
-}
+const KERNEL_CONTRACTS: &[&str] = &[
+    "kernel.domains.children.read@1",
+    "kernel.domains.children.manage@1",
+    "kernel.domains.read@1",
+    "kernel.domains.all.read@1",
+    "kernel.domains.governance@1",
+    "kernel.pubsub@1",
+    "kernel.stream@1",
+    "kernel.pkg.read@1",
+    "kernel.pkg.manage@1",
+    "kernel.spaces.read@1",
+    "kernel.host.prefs.read@1",
+    "kernel.host.prefs.write@1",
+    "kernel.host.node@1",
+    "kernel.host.storage@1",
+    "kernel.host.assets.read@1",
+    "kernel.host.assets.write@1",
+    "kernel.permissions.read@1",
+    "kernel.permissions.manage@1",
+    "kernel.wm@1",
+    "kernel.media@1",
+    "kernel.portal.open@1",
+    "kernel.portal.pick@1",
+    "kernel.portal.security.space@1",
+    "kernel.portal.security.account@1",
+];
 
 fn is_valid_reverse_dns_id(id: &str) -> bool {
-    let mut count = 0usize;
-    for seg in id.split('.') {
-        count += 1;
-        let bytes = seg.as_bytes();
-        if bytes.is_empty() {
+    if id.is_empty() || id.len() > MAX_PACKAGE_ID_LEN {
+        return false;
+    }
+    let segments: Vec<&str> = id.split('.').collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() || seg.starts_with('-') || seg.ends_with('-') {
             return false;
         }
-        if !bytes[0].is_ascii_lowercase() {
+        let mut bytes = seg.bytes();
+        let Some(first) = bytes.next() else {
             return false;
-        }
-        if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit()
-        {
-            return false;
-        }
-        if !bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        let valid_first = if idx == 0 {
+            first.is_ascii_lowercase()
+        } else {
+            first.is_ascii_lowercase() || first.is_ascii_digit()
+        };
+        if !valid_first || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return false;
         }
     }
-    count >= 2
+    true
+}
+
+fn is_valid_semver(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw || trimmed.len() > 64 {
+        return false;
+    }
+    let core = trimmed.split_once('+').map_or(trimmed, |(left, _)| left);
+    let core = core.split_once('-').map_or(core, |(left, _)| left);
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    for part in parts {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_unit_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_userland_contract(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_CONTRACT_ID_LEN || raw.starts_with("kernel.") {
+        return false;
+    }
+    let Some((name, major_raw)) = raw.rsplit_once('@') else {
+        return false;
+    };
+    if !is_valid_reverse_dns_id(name) {
+        return false;
+    }
+    matches!(major_raw.parse::<u32>(), Ok(v) if v >= 1)
+        && !major_raw.starts_with('+')
+        && (major_raw.len() == 1 || !major_raw.starts_with('0'))
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_http_host_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "*" {
+        return true;
+    }
+    let body = trimmed.strip_prefix("*.").unwrap_or(trimmed.as_str());
+    let (host, port_opt) = match body.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (body, None),
+    };
+    if let Some(port_raw) = port_opt
+        && !matches!(port_raw.parse::<u16>(), Ok(p) if p >= 1)
+    {
+        return false;
+    }
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    labels.iter().all(|l| is_valid_dns_label(l))
 }
 
 fn is_valid_bcp47_key(tag: &str) -> bool {
@@ -330,29 +170,26 @@ fn is_valid_bcp47_key(tag: &str) -> bool {
     })
 }
 
-fn validate_localized_text(val: &JsonValue, field: &str, manifest_path: &Path) {
+fn validate_localized_text(val: &Value, field: &str, manifest_path: &Path) {
     let map = match val {
-        JsonValue::Object(m) if !m.is_empty() => m,
+        Value::Object(m) if !m.is_empty() => m,
         other => panic!(
-            "invalid package.json {}: {field} must be a non-empty BCP-47 locale map object, got {:?}",
-            manifest_path.display(),
-            other
+            "invalid package.json {}: {field} must be a non-empty BCP-47 locale map object, got {other}",
+            manifest_path.display()
         ),
     };
     for (k, v) in map {
         if !is_valid_bcp47_key(k) {
             panic!(
-                "invalid package.json {}: {field} has invalid BCP-47 key {:?}",
-                manifest_path.display(),
-                k
+                "invalid package.json {}: {field} has invalid BCP-47 key {k:?}",
+                manifest_path.display()
             );
         }
         match v {
-            JsonValue::Str(s) if !s.trim().is_empty() => {}
+            Value::String(s) if !s.trim().is_empty() => {}
             other => panic!(
-                "invalid package.json {}: {field}.{k} must be a non-empty string, got {:?}",
-                manifest_path.display(),
-                other
+                "invalid package.json {}: {field}.{k} must be a non-empty string, got {other}",
+                manifest_path.display()
             ),
         }
     }
@@ -361,8 +198,7 @@ fn validate_localized_text(val: &JsonValue, field: &str, manifest_path: &Path) {
 fn validate_safe_rel_entry(entry: &str, manifest_path: &Path) -> PathBuf {
     if entry.is_empty() || entry.starts_with('/') || entry.starts_with('\\') {
         panic!(
-            "Invalid manifest entry {:?} in {}: must be a non-empty relative path",
-            entry,
+            "Invalid manifest entry {entry:?} in {}: must be a non-empty relative path",
             manifest_path.display()
         );
     }
@@ -371,13 +207,426 @@ fn validate_safe_rel_entry(entry: &str, manifest_path: &Path) -> PathBuf {
         match comp {
             Component::Normal(_) => {}
             _ => panic!(
-                "Invalid manifest entry {:?} in {}: path traversal or non-normal segment not allowed",
-                entry,
+                "Invalid manifest entry {entry:?} in {}: path traversal or non-normal segment not allowed",
                 manifest_path.display()
             ),
         }
     }
     rel.to_path_buf()
+}
+
+fn validate_normalized_fs_path(raw: &str, field: &str, manifest_path: &Path) -> usize {
+    if !raw.starts_with('/') || raw.contains('\0') || raw.contains('\\') {
+        panic!(
+            "invalid package.json {}: {field} must be a normalized absolute FS path, got {raw:?}",
+            manifest_path.display()
+        );
+    }
+    if raw == "/" {
+        return 0;
+    }
+    if raw.ends_with('/') {
+        panic!(
+            "invalid package.json {}: {field} must not end with '/', got {raw:?}",
+            manifest_path.display()
+        );
+    }
+    let mut seg_count = 0usize;
+    for seg in raw[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            panic!(
+                "invalid package.json {}: {field} contains invalid path segment {seg:?}",
+                manifest_path.display()
+            );
+        }
+        seg_count += 1;
+    }
+    seg_count
+}
+
+fn is_kernel_contract_tier2(contract: &str) -> bool {
+    matches!(
+        contract,
+        "kernel.domains.all.read@1"
+            | "kernel.domains.governance@1"
+            | "kernel.pkg.manage@1"
+            | "kernel.host.prefs.write@1"
+            | "kernel.host.node@1"
+            | "kernel.host.storage@1"
+            | "kernel.host.assets.write@1"
+            | "kernel.permissions.read@1"
+            | "kernel.permissions.manage@1"
+            | "kernel.wm@1"
+            | "kernel.portal.security.space@1"
+            | "kernel.portal.security.account@1"
+    )
+}
+
+fn is_kernel_contract_ui_or_control_plane(contract: &str) -> bool {
+    matches!(
+        contract,
+        "kernel.wm@1"
+            | "kernel.domains.governance@1"
+            | "kernel.permissions.manage@1"
+            | "kernel.portal.open@1"
+            | "kernel.portal.pick@1"
+            | "kernel.portal.security.space@1"
+            | "kernel.portal.security.account@1"
+    )
+}
+
+fn is_kernel_contract_host_control_plane(contract: &str) -> bool {
+    matches!(contract, "kernel.wm@1" | "kernel.domains.governance@1")
+}
+
+fn validate_unit_capabilities(
+    caps: &[Value],
+    unit_kind: &str,
+    unit_label: &str,
+    manifest_path: &Path,
+) -> u8 {
+    let mut unit_flags = 0u8;
+    for (cidx, cap) in caps.iter().enumerate() {
+        let cap_obj = cap.as_object().unwrap_or_else(|| {
+            panic!(
+                "invalid package.json {}: {unit_label}.capabilities[{cidx}] must be an object",
+                manifest_path.display()
+            )
+        });
+        for key in cap_obj.keys() {
+            if !matches!(key.as_str(), "id" | "arguments" | "reason") {
+                panic!(
+                    "invalid package.json {}: {unit_label}.capabilities[{cidx}] has unknown field {key:?}",
+                    manifest_path.display()
+                );
+            }
+        }
+        let id = cap_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                panic!(
+                    "invalid package.json {}: {unit_label}.capabilities[{cidx}].id must be a string",
+                    manifest_path.display()
+                )
+            });
+        let has_reason = if let Some(reason) = cap_obj.get("reason") {
+            validate_localized_text(
+                reason,
+                &format!("{unit_label}.capabilities[{cidx}].reason"),
+                manifest_path,
+            );
+            true
+        } else {
+            false
+        };
+        let args = cap_obj.get("arguments");
+
+        let mut requires_reason = false;
+        let mut is_ui_or_control = false;
+        match id {
+            "fs:mount" => {
+                requires_reason = true;
+                let mut seg_count = 0usize;
+                if let Some(arg_val) = args {
+                    let arg_obj = arg_val.as_object().unwrap_or_else(|| {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments must be an object",
+                            manifest_path.display()
+                        )
+                    });
+                    for k in arg_obj.keys() {
+                        if !matches!(k.as_str(), "path" | "mode") {
+                            panic!(
+                                "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments has unknown field {k:?}",
+                                manifest_path.display()
+                            );
+                        }
+                    }
+                    if let Some(path_val) = arg_obj.get("path") {
+                        let path_str = path_val.as_str().unwrap_or_else(|| {
+                            panic!(
+                                "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments.path must be a string",
+                                manifest_path.display()
+                            )
+                        });
+                        seg_count = validate_normalized_fs_path(
+                            path_str,
+                            &format!("{unit_label}.capabilities[{cidx}].arguments.path"),
+                            manifest_path,
+                        );
+                    }
+                    if let Some(mode_val) = arg_obj.get("mode") {
+                        let mode = mode_val.as_str().unwrap_or_default();
+                        if !matches!(mode, "ro" | "rw") {
+                            panic!(
+                                "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments.mode must be 'ro' or 'rw'",
+                                manifest_path.display()
+                            );
+                        }
+                    }
+                }
+                if seg_count <= 1 {
+                    unit_flags |= FLAG_RAW_ROOT_STORAGE;
+                }
+            }
+            "fs:local" => {
+                requires_reason = true;
+                if args.is_some() {
+                    panic!(
+                        "invalid package.json {}: {unit_label}.capabilities[{cidx}] 'fs:local' does not accept arguments",
+                        manifest_path.display()
+                    );
+                }
+                unit_flags |= FLAG_RAW_ROOT_STORAGE;
+            }
+            "srv:connect" => {
+                let arg_obj = args.and_then(Value::as_object).unwrap_or_else(|| {
+                    panic!(
+                        "invalid package.json {}: {unit_label}.capabilities[{cidx}] 'srv:connect' requires an arguments object",
+                        manifest_path.display()
+                    )
+                });
+                for k in arg_obj.keys() {
+                    if k != "contracts" {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments has unknown field {k:?}",
+                            manifest_path.display()
+                        );
+                    }
+                }
+                let contracts = arg_obj
+                    .get("contracts")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments.contracts must be a non-empty array",
+                            manifest_path.display()
+                        )
+                    });
+                for raw_c in contracts {
+                    let c = raw_c.as_str().unwrap_or_else(|| {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments.contracts entries must be strings",
+                            manifest_path.display()
+                        )
+                    });
+                    if c == "*" {
+                        requires_reason = true;
+                    } else if KERNEL_CONTRACTS.contains(&c) {
+                        if is_kernel_contract_tier2(c) {
+                            requires_reason = true;
+                        }
+                        if is_kernel_contract_ui_or_control_plane(c) {
+                            is_ui_or_control = true;
+                        }
+                        if is_kernel_contract_host_control_plane(c) {
+                            unit_flags |= FLAG_HOST_CONTROL_PLANE;
+                        }
+                    } else if is_valid_userland_contract(c) {
+                        if matches!(c, "sys.domains@1" | "sys.pubsub@1" | "sys.stream@1") {
+                            panic!(
+                                "invalid package.json {}: {unit_label}.capabilities[{cidx}] legacy service alias {c:?} is forbidden; use canonical kernel.* contract",
+                                manifest_path.display()
+                            );
+                        }
+                    } else {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}] invalid contract {c:?}",
+                            manifest_path.display()
+                        );
+                    }
+                }
+            }
+            "io:http" => {
+                requires_reason = true;
+                let arg_obj = args.and_then(Value::as_object).unwrap_or_else(|| {
+                    panic!(
+                        "invalid package.json {}: {unit_label}.capabilities[{cidx}] 'io:http' requires an arguments object",
+                        manifest_path.display()
+                    )
+                });
+                for k in arg_obj.keys() {
+                    if k != "hosts" {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments has unknown field {k:?}",
+                            manifest_path.display()
+                        );
+                    }
+                }
+                let hosts = arg_obj
+                    .get("hosts")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments.hosts must be a non-empty array",
+                            manifest_path.display()
+                        )
+                    });
+                for raw_h in hosts {
+                    let h = raw_h.as_str().unwrap_or_else(|| {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments.hosts entries must be strings",
+                            manifest_path.display()
+                        )
+                    });
+                    if !is_valid_http_host_pattern(h) {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}] invalid io:http host pattern {h:?}",
+                            manifest_path.display()
+                        );
+                    }
+                }
+            }
+            "io:media" => {
+                requires_reason = true;
+                is_ui_or_control = true;
+                if let Some(arg_val) = args {
+                    let arg_obj = arg_val.as_object().unwrap_or_else(|| {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments must be an object",
+                            manifest_path.display()
+                        )
+                    });
+                    for k in arg_obj.keys() {
+                        if k != "scope" {
+                            panic!(
+                                "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments has unknown field {k:?}",
+                                manifest_path.display()
+                            );
+                        }
+                    }
+                    if let Some(scope_val) = arg_obj.get("scope")
+                        && scope_val.as_str() != Some("microphone")
+                    {
+                        panic!(
+                            "invalid package.json {}: {unit_label}.capabilities[{cidx}].arguments.scope must be 'microphone'",
+                            manifest_path.display()
+                        );
+                    }
+                }
+            }
+            "io:shell" => {
+                requires_reason = true;
+                if args.is_some() {
+                    panic!(
+                        "invalid package.json {}: {unit_label}.capabilities[{cidx}] 'io:shell' does not accept arguments",
+                        manifest_path.display()
+                    );
+                }
+            }
+            other => {
+                panic!(
+                    "invalid package.json {}: {unit_label}.capabilities[{cidx}] unknown capability id {other:?}",
+                    manifest_path.display()
+                );
+            }
+        }
+
+        if unit_kind != "surface" && is_ui_or_control {
+            panic!(
+                "invalid package.json {}: headless {unit_label} cannot request UI/control-plane capability {id:?}",
+                manifest_path.display()
+            );
+        }
+        if requires_reason && !has_reason {
+            panic!(
+                "invalid package.json {}: {unit_label}.capabilities[{cidx}] ({id}) requires a non-empty localized reason",
+                manifest_path.display()
+            );
+        }
+    }
+
+    if (unit_flags & FLAG_RAW_ROOT_STORAGE) != 0 && (unit_flags & FLAG_HOST_CONTROL_PLANE) != 0 {
+        panic!(
+            "invalid package.json {}: {unit_label} violates privilege isolation (cannot combine raw root storage with host control-plane capabilities)",
+            manifest_path.display()
+        );
+    }
+    unit_flags
+}
+
+fn validate_unit_provides(provides_val: Option<&Value>, unit_label: &str, manifest_path: &Path) {
+    let Some(val) = provides_val else {
+        return;
+    };
+    let arr = val.as_array().unwrap_or_else(|| {
+        panic!(
+            "invalid package.json {}: {unit_label}.provides must be an array",
+            manifest_path.display()
+        )
+    });
+    for (pidx, item) in arr.iter().enumerate() {
+        let contract = item.as_str().unwrap_or_else(|| {
+            panic!(
+                "invalid package.json {}: {unit_label}.provides[{pidx}] must be a string",
+                manifest_path.display()
+            )
+        });
+        if !is_valid_userland_contract(contract) {
+            panic!(
+                "invalid package.json {}: {unit_label}.provides[{pidx}] invalid userland contract {contract:?}",
+                manifest_path.display()
+            );
+        }
+    }
+}
+
+fn validate_space_app_fields(space_app_obj: &Map<String, Value>, manifest_path: &Path) {
+    const ALLOWED_KEYS: &[&str] = &[
+        "schemaVersion",
+        "displayName",
+        "description",
+        "icon",
+        "entry",
+        "uiKit",
+        "launchType",
+        "role",
+        "exported",
+        "provides",
+        "capabilities",
+        "triggers",
+        "units",
+        "build",
+    ];
+    for key in space_app_obj.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            panic!(
+                "invalid package.json {}: unknown spaceApp field {key:?}",
+                manifest_path.display()
+            );
+        }
+    }
+}
+
+fn validate_unit_fields(unit_obj: &Map<String, Value>, unit_label: &str, manifest_path: &Path) {
+    const ALLOWED_UNIT_KEYS: &[&str] = &[
+        "id",
+        "kind",
+        "entry",
+        "uiKit",
+        "launchType",
+        "role",
+        "exported",
+        "activation",
+        "idleTimeoutSecs",
+        "maxDurationSecs",
+        "provides",
+        "capabilities",
+        "triggers",
+        "wants",
+        "after",
+    ];
+    for key in unit_obj.keys() {
+        if !ALLOWED_UNIT_KEYS.contains(&key.as_str()) {
+            panic!(
+                "invalid package.json {}: {unit_label} has unknown field {key:?}",
+                manifest_path.display()
+            );
+        }
+    }
 }
 
 fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
@@ -391,72 +640,58 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
     }
     let raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
-    let parsed = JsonParser::new(&raw)
-        .parse()
+    let parsed: Value = serde_json::from_str(&raw)
         .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", manifest_path.display()));
-    let obj = match parsed {
-        JsonValue::Object(map) => map,
-        _ => panic!(
+    let obj = parsed.as_object().unwrap_or_else(|| {
+        panic!(
             "invalid package.json {}: root value must be a JSON object",
             manifest_path.display()
-        ),
-    };
+        )
+    });
 
     let id = match obj.get("name") {
-        Some(JsonValue::Str(s)) => s.as_str(),
+        Some(Value::String(s)) => s.as_str(),
         other => panic!(
-            "invalid package.json {}: name must be a string, got {:?}",
-            manifest_path.display(),
-            other
+            "invalid package.json {}: name must be a string, got {other:?}",
+            manifest_path.display()
         ),
     };
     if id != dir_name {
         panic!(
-            "invalid package.json {}: name {:?} does not match directory name {:?}",
-            manifest_path.display(),
-            id,
-            dir_name
+            "invalid package.json {}: name {id:?} does not match directory name {dir_name:?}",
+            manifest_path.display()
         );
     }
     if !is_valid_reverse_dns_id(id) {
         panic!(
-            "invalid package.json {}: name {:?} is not a valid reverse-DNS identifier",
-            manifest_path.display(),
-            id
+            "invalid package.json {}: name {id:?} is not a valid reverse-DNS identifier",
+            manifest_path.display()
         );
     }
     match obj.get("version") {
-        Some(JsonValue::Str(s)) if !s.is_empty() => {}
+        Some(Value::String(s)) if is_valid_semver(s) => {}
         other => panic!(
-            "invalid package.json {}: version must be a non-empty string, got {:?}",
-            manifest_path.display(),
-            other
+            "invalid package.json {}: version must be a valid SemVer string, got {other:?}",
+            manifest_path.display()
         ),
     }
 
     let space_app_obj = match obj.get("spaceApp") {
-        Some(JsonValue::Object(map)) => map,
+        Some(Value::Object(map)) => map,
         other => panic!(
-            "invalid package.json {}: spaceApp must be a JSON object, got {:?}",
-            manifest_path.display(),
-            other
+            "invalid package.json {}: spaceApp must be a JSON object, got {other:?}",
+            manifest_path.display()
         ),
     };
 
-    match space_app_obj.get("schemaVersion") {
-        Some(JsonValue::Int(1)) => {}
-        other => panic!(
-            "invalid package.json {}: spaceApp.schemaVersion must be integer 1, got {:?}",
-            manifest_path.display(),
-            other
-        ),
-    }
+    validate_space_app_fields(space_app_obj, &manifest_path);
 
-    if space_app_obj.contains_key("accent") {
-        panic!(
-            "invalid package.json {}: deprecated spaceApp.accent field is forbidden",
+    match space_app_obj.get("schemaVersion") {
+        Some(Value::Number(n)) if n.as_u64() == Some(1) => {}
+        other => panic!(
+            "invalid package.json {}: spaceApp.schemaVersion must be integer 1, got {other:?}",
             manifest_path.display()
-        );
+        ),
     }
 
     match space_app_obj.get("displayName") {
@@ -471,13 +706,26 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
     }
 
     let icon_rel = match space_app_obj.get("icon") {
-        Some(JsonValue::Str(s)) => validate_safe_rel_entry(s, &manifest_path),
+        Some(Value::String(s)) => validate_safe_rel_entry(s, &manifest_path),
         other => panic!(
-            "invalid package.json {}: spaceApp.icon must be a non-empty relative path, got {:?}",
-            manifest_path.display(),
-            other
+            "invalid package.json {}: spaceApp.icon must be a non-empty relative path, got {other:?}",
+            manifest_path.display()
         ),
     };
+    let icon_ext = icon_rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(
+        icon_ext.as_deref(),
+        Some("svg" | "png" | "webp" | "jpg" | "jpeg" | "gif")
+    ) {
+        panic!(
+            "invalid package.json {}: unsupported spaceApp.icon extension {:?} (expected .svg, .png, .webp, .jpg, or .gif)",
+            manifest_path.display(),
+            icon_rel
+        );
+    }
     let icon_target = app_dir.join(&icon_rel);
     if !icon_target.is_file() {
         panic!(
@@ -488,126 +736,118 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
         );
     }
 
-    let mut declared_entries: Vec<String> = Vec::new();
-    if let Some(top_entry) = space_app_obj.get("entry") {
-        match top_entry {
-            JsonValue::Str(s) => declared_entries.push(s.clone()),
-            other => panic!(
-                "invalid package.json {}: spaceApp.entry must be a string, got {:?}",
-                manifest_path.display(),
-                other
-            ),
-        }
-    }
+    let has_single_unit_fields = space_app_obj.contains_key("entry")
+        || space_app_obj.contains_key("uiKit")
+        || space_app_obj.contains_key("launchType")
+        || space_app_obj.contains_key("role")
+        || space_app_obj.contains_key("exported")
+        || space_app_obj.contains_key("provides")
+        || space_app_obj.contains_key("capabilities")
+        || space_app_obj.contains_key("triggers");
 
-    if let Some(JsonValue::Array(caps)) = space_app_obj.get("capabilities") {
-        for (cidx, cap) in caps.iter().enumerate() {
-            if let JsonValue::Object(cap_obj) = cap
-                && let Some(reason) = cap_obj.get("reason")
-            {
-                validate_localized_text(
-                    reason,
-                    &format!("spaceApp.capabilities[{cidx}].reason"),
-                    &manifest_path,
-                );
-            }
-        }
-    }
+    let mut declared_entries: Vec<String> = Vec::new();
+    let mut pkg_flags = 0u8;
 
     if let Some(units_val) = space_app_obj.get("units") {
+        if has_single_unit_fields {
+            panic!(
+                "invalid package.json {}: spaceApp cannot combine top-level single-unit fields with 'units'",
+                manifest_path.display()
+            );
+        }
         let units = match units_val {
-            JsonValue::Array(arr) if !arr.is_empty() => arr,
+            Value::Array(arr) if !arr.is_empty() => arr,
             _ => panic!(
                 "invalid package.json {}: spaceApp.units must be a non-empty array",
                 manifest_path.display()
             ),
         };
+        let mut seen_unit_ids = BTreeSet::new();
         for (idx, unit) in units.iter().enumerate() {
-            let unit_obj = match unit {
-                JsonValue::Object(m) => m,
-                _ => panic!(
-                    "invalid package.json {}: spaceApp.units[{idx}] must be an object",
+            let unit_label = format!("spaceApp.units[{idx}]");
+            let unit_obj = unit.as_object().unwrap_or_else(|| {
+                panic!(
+                    "invalid package.json {}: {unit_label} must be an object",
+                    manifest_path.display()
+                )
+            });
+            validate_unit_fields(unit_obj, &unit_label, &manifest_path);
+            let unit_id = unit_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "invalid package.json {}: {unit_label}.id must be a string",
+                        manifest_path.display()
+                    )
+                });
+            if !is_valid_unit_id(unit_id) {
+                panic!(
+                    "invalid package.json {}: {unit_label}.id {unit_id:?} is invalid",
+                    manifest_path.display()
+                );
+            }
+            if !seen_unit_ids.insert(unit_id.to_owned()) {
+                panic!(
+                    "invalid package.json {}: duplicate unit id {unit_id:?}",
+                    manifest_path.display()
+                );
+            }
+            let unit_kind = match unit_obj.get("kind") {
+                None => "surface",
+                Some(Value::String(k))
+                    if matches!(k.as_str(), "surface" | "service" | "oneshot") =>
+                {
+                    k.as_str()
+                }
+                other => panic!(
+                    "invalid package.json {}: {unit_label}.kind must be surface|service|oneshot, got {other:?}",
                     manifest_path.display()
                 ),
             };
             match unit_obj.get("entry") {
-                Some(JsonValue::Str(s)) => declared_entries.push(s.clone()),
+                Some(Value::String(s)) => declared_entries.push(s.clone()),
                 other => panic!(
-                    "invalid package.json {}: spaceApp.units[{idx}].entry must be a string, got {:?}",
-                    manifest_path.display(),
-                    other
+                    "invalid package.json {}: {unit_label}.entry must be a string, got {other:?}",
+                    manifest_path.display()
                 ),
             }
-            if let Some(JsonValue::Array(caps)) = unit_obj.get("capabilities") {
-                for (cidx, cap) in caps.iter().enumerate() {
-                    if let JsonValue::Object(cap_obj) = cap
-                        && let Some(reason) = cap_obj.get("reason")
-                    {
-                        validate_localized_text(
-                            reason,
-                            &format!("spaceApp.units[{idx}].capabilities[{cidx}].reason"),
-                            &manifest_path,
-                        );
-                    }
-                }
+            validate_unit_provides(unit_obj.get("provides"), &unit_label, &manifest_path);
+            if let Some(caps_val) = unit_obj.get("capabilities") {
+                let caps = caps_val.as_array().unwrap_or_else(|| {
+                    panic!(
+                        "invalid package.json {}: {unit_label}.capabilities must be an array",
+                        manifest_path.display()
+                    )
+                });
+                pkg_flags |=
+                    validate_unit_capabilities(caps, unit_kind, &unit_label, &manifest_path);
             }
-            if let Some(JsonValue::Object(storage)) = unit_obj.get("storage") {
-                for key in ["domainData", "sharedVar"] {
-                    if let Some(JsonValue::Object(spec)) = storage.get(key)
-                        && let Some(reason) = spec.get("reason")
-                    {
-                        validate_localized_text(
-                            reason,
-                            &format!("spaceApp.units[{idx}].storage.{key}.reason"),
-                            &manifest_path,
-                        );
-                    }
-                }
-                for key in ["filesMounts", "contextMounts"] {
-                    if let Some(JsonValue::Array(arr)) = storage.get(key) {
-                        for (midx, m) in arr.iter().enumerate() {
-                            if let JsonValue::Object(m_obj) = m {
-                                match m_obj.get("reason") {
-                                    Some(r) => validate_localized_text(
-                                        r,
-                                        &format!(
-                                            "spaceApp.units[{idx}].storage.{key}[{midx}].reason"
-                                        ),
-                                        &manifest_path,
-                                    ),
-                                    None => panic!(
-                                        "invalid package.json {}: missing spaceApp.units[{idx}].storage.{key}[{midx}].reason",
-                                        manifest_path.display()
-                                    ),
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(JsonValue::Array(actions)) = unit_obj.get("actions") {
-                for (aidx, act) in actions.iter().enumerate() {
-                    if let JsonValue::Object(act_obj) = act {
-                        match act_obj.get("description") {
-                            Some(d) => validate_localized_text(
-                                d,
-                                &format!("spaceApp.units[{idx}].actions[{aidx}].description"),
-                                &manifest_path,
-                            ),
-                            None => panic!(
-                                "invalid package.json {}: missing spaceApp.units[{idx}].actions[{aidx}].description",
-                                manifest_path.display()
-                            ),
-                        }
-                    }
-                }
-            }
+        }
+    } else {
+        match space_app_obj.get("entry") {
+            Some(Value::String(s)) => declared_entries.push(s.clone()),
+            other => panic!(
+                "invalid package.json {}: spaceApp.entry must be a string when 'units' is absent, got {other:?}",
+                manifest_path.display()
+            ),
+        }
+        validate_unit_provides(space_app_obj.get("provides"), "spaceApp", &manifest_path);
+        if let Some(caps_val) = space_app_obj.get("capabilities") {
+            let caps = caps_val.as_array().unwrap_or_else(|| {
+                panic!(
+                    "invalid package.json {}: spaceApp.capabilities must be an array",
+                    manifest_path.display()
+                )
+            });
+            pkg_flags |= validate_unit_capabilities(caps, "surface", "spaceApp", &manifest_path);
         }
     }
 
-    if declared_entries.is_empty() {
+    if (pkg_flags & FLAG_RAW_ROOT_STORAGE) != 0 && (pkg_flags & FLAG_HOST_CONTROL_PLANE) != 0 {
         panic!(
-            "invalid package.json {}: no entry declared (expected spaceApp.entry or spaceApp.units[*].entry)",
+            "invalid package.json {}: package violates privilege isolation (cannot combine raw root storage with host control-plane capabilities across units)",
             manifest_path.display()
         );
     }
@@ -617,9 +857,8 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
         let target = app_dir.join(&rel);
         if !target.is_file() {
             panic!(
-                "invalid package.json {}: declared entry {:?} does not exist at {}",
+                "invalid package.json {}: declared entry {entry:?} does not exist at {}",
                 manifest_path.display(),
-                entry,
                 target.display()
             );
         }
@@ -734,16 +973,16 @@ fn validate_builtin_source_parity(repo_root: &Path, dist_dir: &Path) {
         }
         let raw = fs::read_to_string(&pkg_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", pkg_path.display()));
-        let parsed = JsonParser::new(&raw)
-            .parse()
+        let parsed: Value = serde_json::from_str(&raw)
             .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", pkg_path.display()));
-        let app_id = match parsed {
-            JsonValue::Object(ref map) => match map.get("name") {
-                Some(JsonValue::Str(s)) if !s.trim().is_empty() => s.trim().to_owned(),
-                _ => panic!("{} missing non-empty string 'name'", pkg_path.display()),
-            },
-            _ => panic!("{} root must be a JSON object", pkg_path.display()),
-        };
+        let app_id = parsed
+            .as_object()
+            .and_then(|map| map.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| panic!("{} missing non-empty string 'name'", pkg_path.display()))
+            .to_owned();
 
         let dist_app_dir = dist_dir.join("apps").join(&app_id);
         let dist_pkg = dist_app_dir.join("package.json");

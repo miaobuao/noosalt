@@ -21,16 +21,12 @@ use crate::runtime_services::manifest::{
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::ResolvedRunnablePackage;
 
-/// Narrow a package strictly to the specified `UnitSpec` so each unit runs with only its own
-/// declared capabilities and entrypoint.
+/// Narrow a package strictly to the specified `UnitSpec` so each unit runs with its own
+/// entrypoint and launch settings (capability grants are scoped per-unit directly from `GrantStore`).
 pub(super) fn narrow_package_to_unit(
     pkg: &mut ResolvedRunnablePackage,
     unit: UnitSpec,
 ) -> Result<UnitSpec, FsError> {
-    let unit_caps = unit.capability_keys();
-    let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
-    pkg.approved_capabilities
-        .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
     pkg.manifest.entry = unit.entry.clone();
     pkg.manifest.ui_kit = unit.ui_kit;
     pkg.manifest.launch_type = unit.launch_type;
@@ -158,10 +154,11 @@ impl ProcessManager {
         let mut unchanged: BTreeSet<String> = BTreeSet::new();
         let mut changed = false;
         {
-            let mut sm = proc_ref
-                .space_mounts
+            let mut st = proc_ref
+                .mount_state
                 .write()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
+            let sm = &mut st.space_mounts;
 
             let existing_spaces: Vec<(String, AccessDomainId, String, bool)> = sm
                 .iter()
@@ -241,10 +238,11 @@ impl ProcessManager {
         }
 
         if !to_bind.is_empty() {
-            let mut sm = proc_ref
-                .space_mounts
+            let mut st = proc_ref
+                .mount_state
                 .write()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
+            let sm = &mut st.space_mounts;
             for (mp, mount_backend, eff_writable, label, bound) in to_bind {
                 match proc_ref
                     .namespace
@@ -280,11 +278,12 @@ impl ProcessManager {
             return Ok(false);
         }
         let existing_domains: Vec<(String, AccessDomainId, bool, Arc<SpaceFsBackend>)> = {
-            let sm = proc_ref
-                .space_mounts
+            let st = proc_ref
+                .mount_state
                 .read()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            sm.iter()
+            st.space_mounts
+                .iter()
                 .filter(|m| m.mount_point.starts_with("/domains/"))
                 .map(|m| {
                     (
@@ -336,8 +335,8 @@ impl ProcessManager {
             if !allow_read {
                 match proc_ref.namespace.unbind(&mp) {
                     Ok(_) => {
-                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
-                            sm.retain(|m| m.mount_point != mp_str);
+                        if let Ok(mut st) = proc_ref.mount_state.write() {
+                            st.space_mounts.retain(|m| m.mount_point != mp_str);
                         }
                         changed = true;
                     }
@@ -353,8 +352,8 @@ impl ProcessManager {
                     .bind(mp, ro_backend, false, format!("domain:{child_hex}"))
                 {
                     Ok(()) => {
-                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
-                            for m in sm.iter_mut() {
+                        if let Ok(mut st) = proc_ref.mount_state.write() {
+                            for m in &mut st.space_mounts {
                                 if m.mount_point == mp_str {
                                     m.writable = false;
                                 }
@@ -381,11 +380,12 @@ impl ProcessManager {
 
         // 1. Directory handles mounted at `/open/<handle_id>`.
         let dir_handles: Vec<(String, String, AccessDomainId, bool, Arc<SpaceFsBackend>)> = {
-            let sm = proc_ref
-                .space_mounts
+            let st = proc_ref
+                .mount_state
                 .read()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            sm.iter()
+            st.space_mounts
+                .iter()
                 .filter_map(|m| {
                     let handle_id = m.mount_point.strip_prefix("/open/")?;
                     if handle_id.contains('/') || handle_id.is_empty() {
@@ -432,17 +432,15 @@ impl ProcessManager {
                     .bind(mp, ro_backend, false, format!("handle:{handle_id}"))
                 {
                     Ok(()) => {
-                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
-                            for m in sm.iter_mut() {
+                        if let Ok(mut st) = proc_ref.mount_state.write() {
+                            for m in &mut st.space_mounts {
                                 if m.mount_point == mp_str {
                                     m.writable = false;
                                 }
                             }
-                        }
-                        if let Ok(mut dh) = proc_ref.durable_handles.write()
-                            && let Some(g) = dh.get_mut(&handle_id)
-                        {
-                            g.mode = FsMountMode::Ro;
+                            if let Some(g) = st.durable_handles.get_mut(&handle_id) {
+                                g.mode = FsMountMode::Ro;
+                            }
                         }
                         changed = true;
                     }
@@ -463,11 +461,12 @@ impl ProcessManager {
             Option<Arc<SpaceResourceBackend>>,
         );
         let file_handles: Vec<ReconciledFileHandle> = {
-            let oh = proc_ref
-                .open_handles
+            let st = proc_ref
+                .mount_state
                 .read()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            oh.iter()
+            st.open_handles
+                .iter()
                 .filter_map(|h| {
                     let BoundOpenSource::Space {
                         space_path,
@@ -553,8 +552,8 @@ impl ProcessManager {
                     format!("handle:{handle_id}"),
                 ) {
                     Ok(()) => {
-                        if let Ok(mut oh) = proc_ref.open_handles.write() {
-                            for h in oh.iter_mut() {
+                        if let Ok(mut st) = proc_ref.mount_state.write() {
+                            for h in &mut st.open_handles {
                                 if h.target_info.handle_id == handle_id {
                                     h.target_info.writable = false;
                                     h.target_info.action = OpenAction::View;
@@ -565,11 +564,9 @@ impl ProcessManager {
                                     }
                                 }
                             }
-                        }
-                        if let Ok(mut dh) = proc_ref.durable_handles.write()
-                            && let Some(g) = dh.get_mut(&handle_id)
-                        {
-                            g.mode = FsMountMode::Ro;
+                            if let Some(g) = st.durable_handles.get_mut(&handle_id) {
+                                g.mode = FsMountMode::Ro;
+                            }
                         }
                         changed = true;
                     }
@@ -776,25 +773,22 @@ impl ProcessManager {
         sm_entry: Option<BoundSpaceMount>,
         oh_entry: Option<BoundOpenFile>,
     ) -> Result<(), FsError> {
+        let mut st = proc_ref
+            .mount_state
+            .write()
+            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
         if let Some(entry) = sm_entry {
-            let mut sm = proc_ref
-                .space_mounts
-                .write()
-                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            sm.retain(|m| m.mount_point != entry.mount_point);
-            sm.push(entry);
+            st.space_mounts
+                .retain(|m| m.mount_point != entry.mount_point);
+            st.space_mounts.push(entry);
         }
         if let Some(entry) = oh_entry {
-            let mut oh = proc_ref
-                .open_handles
-                .write()
-                .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            oh.retain(|h| h.target_info.handle_id != entry.target_info.handle_id);
-            oh.push(entry);
+            st.open_handles
+                .retain(|h| h.target_info.handle_id != entry.target_info.handle_id);
+            st.open_handles.push(entry);
         }
-        if let Ok(mut dh) = proc_ref.durable_handles.write() {
-            dh.insert(mounted.handle_id.clone(), mounted.clone());
-        }
+        st.durable_handles
+            .insert(mounted.handle_id.clone(), mounted.clone());
         Ok(())
     }
 
@@ -805,17 +799,18 @@ impl ProcessManager {
         let valid_id = validate_handle_id(handle_id)?;
         let mount_root = FsPath::parse(&format!("/open/{valid_id}"))?;
         let mount_root_str = mount_root.as_str().to_owned();
-        proc_ref.revoke_host_handle(&valid_id);
+        let mut st = proc_ref
+            .mount_state
+            .write()
+            .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
+        if let Some(flag) = st.host_handle_revocations.remove(&valid_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let removed = proc_ref.namespace.unbind(&mount_root)?;
-        if let Ok(mut sm) = proc_ref.space_mounts.write() {
-            sm.retain(|m| m.mount_point != mount_root_str);
-        }
-        if let Ok(mut oh) = proc_ref.open_handles.write() {
-            oh.retain(|h| h.target_info.handle_id != valid_id);
-        }
-        if let Ok(mut dh) = proc_ref.durable_handles.write() {
-            dh.remove(&valid_id);
-        }
+        st.space_mounts.retain(|m| m.mount_point != mount_root_str);
+        st.open_handles
+            .retain(|h| h.target_info.handle_id != valid_id);
+        st.durable_handles.remove(&valid_id);
         Ok(removed)
     }
 
@@ -868,11 +863,11 @@ impl ProcessManager {
         let effective_writable = writable && can_write && pid_can_write_domains;
         let norm_mp = mp.as_str().to_owned();
         {
-            let sm = proc_ref
-                .space_mounts
+            let st = proc_ref
+                .mount_state
                 .read()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            if sm.iter().any(|m| {
+            if st.space_mounts.iter().any(|m| {
                 m.mount_point == norm_mp
                     && m.backend.domain() == child_domain
                     && m.writable == effective_writable
@@ -900,12 +895,12 @@ impl ProcessManager {
             format!("domain:{child_hex}"),
         )?;
         {
-            let mut sm = proc_ref
-                .space_mounts
+            let mut st = proc_ref
+                .mount_state
                 .write()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-            sm.retain(|m| m.mount_point != norm_mp);
-            sm.push(BoundSpaceMount {
+            st.space_mounts.retain(|m| m.mount_point != norm_mp);
+            st.space_mounts.push(BoundSpaceMount {
                 backend: child_backend,
                 mount_point: norm_mp.clone(),
                 space_subpath: "/".to_owned(),
@@ -930,17 +925,18 @@ impl ProcessManager {
             return Err(FsError::PermissionDenied);
         }
         let norm_mp = mp.as_str().to_owned();
-        let mut sm = proc_ref
-            .space_mounts
+        let mut st = proc_ref
+            .mount_state
             .write()
             .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
-        let removed_domain = sm
+        let removed_domain = st
+            .space_mounts
             .iter()
             .find(|m| m.mount_point == norm_mp)
             .map(|m| m.backend.domain());
         let removed = proc_ref.namespace.unbind(&mp)?;
         if removed {
-            sm.retain(|m| m.mount_point != norm_mp);
+            st.space_mounts.retain(|m| m.mount_point != norm_mp);
             return Ok(removed_domain);
         }
         Ok(None)

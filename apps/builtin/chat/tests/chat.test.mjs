@@ -466,7 +466,7 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
   let childSeq = 1;
 
   const domainsConn = {
-    serviceId: "sys.domains@1",
+    serviceId: "kernel.domains.children.manage@1",
     connectionId: "dom-1",
     onEvent: () => () => {},
     close: async () => {},
@@ -953,7 +953,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   fs.dirs.add(childMount);
 
   const domainsConn = {
-    serviceId: "sys.domains@1",
+    serviceId: "kernel.domains.children.manage@1",
     connectionId: "dom-sec",
     onEvent: () => () => {},
     close: async () => {},
@@ -1224,7 +1224,7 @@ test("messageId author-scoping, sentAtMs clamp, receipt creator check, and group
     JSON.stringify({ schema_version: 1, conversationId: `priv:${dmHex}`, kind: "PrivateGroup", title: "DM", createdAtMs: 10 }),
   );
   const domainsConn = {
-    serviceId: "sys.domains@1",
+    serviceId: "kernel.domains.children.manage@1",
     connectionId: "dom-w4d",
     onEvent: () => () => {},
     close: async () => {},
@@ -1626,7 +1626,7 @@ test("lazy default channel materialization uses localized title once and never o
   const spaceHex = "22".repeat(32);
   const fs = createMemoryChatFs(alice);
   const domainsConn = {
-    serviceId: "sys.domains@1",
+    serviceId: "kernel.domains.children.manage@1",
     connectionId: "dom-locale",
     onEvent: () => () => {},
     close: async () => {},

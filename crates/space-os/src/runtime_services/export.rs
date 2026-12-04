@@ -46,10 +46,14 @@ const EXPORT_LOG_PAGE_LIMIT: u32 = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPORT_DEPTH: usize = 64;
 
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_EXCLUDED_DIR_NAMES: &[&str] = &[".config", ".local", ".meta"];
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SpaceExportOptions {
     pub source_path: Option<String>,
     pub exclude_dir_names: Vec<String>,
+    pub include_private_dirs: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -189,11 +193,7 @@ impl SpaceExportManifest {
 #[cfg(not(target_arch = "wasm32"))]
 fn is_excluded_secret_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".recovery.json")
-        || lower.ends_with(".recovery")
-        || lower == "identity.key"
-        || lower == "providers.json"
-        || lower == "mcp.json"
+    lower.ends_with(".recovery.json") || lower.ends_with(".recovery") || lower == "identity.key"
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -227,25 +227,43 @@ fn resolve_safe_export_path(base: &Path, rel: &str) -> Result<PathBuf, ClientErr
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+async fn run_blocking_io<T, F>(label: &'static str, f: F) -> Result<T, ClientError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ClientError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        ClientError::new(
+            ClientErrorCode::StorageError,
+            format!("{label} blocking task failed: {e}"),
+        )
+    })?
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn export_regular_file(
     backend: &SpaceFsBackend,
     fs_path: &FsPath,
     dest_file: &Path,
 ) -> Result<(u64, String), ClientError> {
-    if let Some(parent) = dest_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
+    let dest_owned = dest_file.to_path_buf();
+    let mut out = run_blocking_io("create export file", move || {
+        if let Some(parent) = dest_owned.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("mkdir export parent: {e}"),
+                )
+            })?;
+        }
+        File::create(&dest_owned).map_err(|e| {
             ClientError::new(
                 ClientErrorCode::StorageError,
-                format!("mkdir export parent: {e}"),
+                format!("create export file: {e}"),
             )
-        })?;
-    }
-    let mut out = File::create(dest_file).map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("create export file: {e}"),
-        )
-    })?;
+        })
+    })
+    .await?;
     let mut hasher = Sha256::new();
     let mut offset: u64 = 0;
     loop {
@@ -253,27 +271,38 @@ async fn export_regular_file(
             .read_range(fs_path, offset, EXPORT_READ_CHUNK_BYTES)
             .await
             .map_err(|e| ClientError::from_fs("export read_range", &e))?;
-        let data = chunk.data();
+        let eof = chunk.eof();
+        let data = chunk.into_data();
         if !data.is_empty() {
-            out.write_all(data).map_err(|e| {
-                ClientError::new(
-                    ClientErrorCode::StorageError,
-                    format!("write export file: {e}"),
-                )
-            })?;
-            hasher.update(data);
-            offset = offset.saturating_add(data.len() as u64);
+            hasher.update(&data);
+            let step = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            out = run_blocking_io("write export file", move || {
+                out.write_all(&data).map_err(|e| {
+                    ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("write export file: {e}"),
+                    )
+                })?;
+                Ok(out)
+            })
+            .await?;
+            offset = offset.saturating_add(step);
+        } else {
+            break;
         }
-        if chunk.eof() || data.is_empty() {
+        if eof {
             break;
         }
     }
-    out.flush().map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("flush export file: {e}"),
-        )
-    })?;
+    run_blocking_io("flush export file", move || {
+        out.flush().map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("flush export file: {e}"),
+            )
+        })
+    })
+    .await?;
     Ok((offset, hex::encode(hasher.finalize())))
 }
 
@@ -283,20 +312,24 @@ async fn export_append_log(
     fs_path: &FsPath,
     dest_file: &Path,
 ) -> Result<(u64, String), ClientError> {
-    if let Some(parent) = dest_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
+    let dest_owned = dest_file.to_path_buf();
+    let mut out = run_blocking_io("create export log", move || {
+        if let Some(parent) = dest_owned.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("mkdir export log parent: {e}"),
+                )
+            })?;
+        }
+        File::create(&dest_owned).map_err(|e| {
             ClientError::new(
                 ClientErrorCode::StorageError,
-                format!("mkdir export log parent: {e}"),
+                format!("create export log: {e}"),
             )
-        })?;
-    }
-    let mut out = File::create(dest_file).map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("create export log: {e}"),
-        )
-    })?;
+        })
+    })
+    .await?;
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
     let mut cursor: Option<String> = None;
@@ -311,6 +344,7 @@ async fn export_append_log(
             )
             .await
             .map_err(|e| ClientError::from_fs("export read_log", &e))?;
+        let mut page_buf = Vec::new();
         for ev in page.events {
             let (body_utf8, body_base64) = match ev.body() {
                 Some(bytes) => match std::str::from_utf8(bytes) {
@@ -332,29 +366,40 @@ async fn export_append_log(
                 "body_utf8": body_utf8,
                 "body_base64": body_base64,
             });
-            let mut line = serde_json::to_vec(&line_obj)
+            let line = serde_json::to_vec(&line_obj)
                 .map_err(|e| ClientError::internal(format!("serialize export log line: {e}")))?;
-            line.push(b'\n');
-            out.write_all(&line).map_err(|e| {
-                ClientError::new(
-                    ClientErrorCode::StorageError,
-                    format!("write export log: {e}"),
-                )
-            })?;
-            hasher.update(&line);
-            total_bytes = total_bytes.saturating_add(line.len() as u64);
+            page_buf.extend_from_slice(&line);
+            page_buf.push(b'\n');
+        }
+        if !page_buf.is_empty() {
+            hasher.update(&page_buf);
+            let step = u64::try_from(page_buf.len()).unwrap_or(u64::MAX);
+            out = run_blocking_io("write export log", move || {
+                out.write_all(&page_buf).map_err(|e| {
+                    ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("write export log: {e}"),
+                    )
+                })?;
+                Ok(out)
+            })
+            .await?;
+            total_bytes = total_bytes.saturating_add(step);
         }
         match page.next_cursor {
             Some(next) if Some(next.as_str()) != cursor.as_deref() => cursor = Some(next),
             _ => break,
         }
     }
-    out.flush().map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("flush export log: {e}"),
-        )
-    })?;
+    run_blocking_io("flush export log", move || {
+        out.flush().map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("flush export log: {e}"),
+            )
+        })
+    })
+    .await?;
     Ok((total_bytes, hex::encode(hasher.finalize())))
 }
 
@@ -367,12 +412,16 @@ pub async fn export_space_to_directory(
     dest_dir: &Path,
     options: &SpaceExportOptions,
 ) -> Result<SpaceExportManifest, ClientError> {
-    fs::create_dir_all(dest_dir).map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("create export dir: {e}"),
-        )
-    })?;
+    let dest_dir_owned = dest_dir.to_path_buf();
+    run_blocking_io("create export dir", move || {
+        fs::create_dir_all(&dest_dir_owned).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("create export dir: {e}"),
+            )
+        })
+    })
+    .await?;
     let backend = SpaceFsBackend::for_space(Arc::clone(fabric), space);
     let source_root = match options
         .source_path
@@ -385,12 +434,17 @@ pub async fn export_space_to_directory(
         }
         None => FsPath::root(),
     };
-    let excluded_names: BTreeSet<String> = options
+    let mut excluded_names: BTreeSet<String> = options
         .exclude_dir_names
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    if !options.include_private_dirs {
+        for &default_dir in DEFAULT_EXCLUDED_DIR_NAMES {
+            excluded_names.insert(default_dir.to_owned());
+        }
+    }
 
     let mut entries = Vec::new();
     let mut stack: Vec<(FsPath, String, usize)> = vec![(source_root.clone(), String::new(), 0)];
@@ -481,24 +535,27 @@ pub async fn export_space_to_directory(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| ClientError::internal(format!("serialize export manifest: {e}")))?;
     let manifest_path = dest_dir.join("manifest.json");
-    let mut mf = File::create(&manifest_path).map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("create manifest.json: {e}"),
-        )
-    })?;
-    mf.write_all(&manifest_bytes).map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("write manifest.json: {e}"),
-        )
-    })?;
-    mf.flush().map_err(|e| {
-        ClientError::new(
-            ClientErrorCode::StorageError,
-            format!("flush manifest.json: {e}"),
-        )
-    })?;
+    run_blocking_io("write export manifest", move || {
+        let mut mf = File::create(&manifest_path).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("create manifest.json: {e}"),
+            )
+        })?;
+        mf.write_all(&manifest_bytes).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("write manifest.json: {e}"),
+            )
+        })?;
+        mf.flush().map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("flush manifest.json: {e}"),
+            )
+        })
+    })
+    .await?;
 
     Ok(manifest)
 }
@@ -597,6 +654,7 @@ pub async fn export_space_content(
             let options = SpaceExportOptions {
                 source_path,
                 exclude_dir_names,
+                include_private_dirs: false,
             };
             export_space_to_directory(&fabric, space, Path::new(dest_dir.trim()), &options).await
         }
@@ -754,11 +812,8 @@ mod tests {
         ));
         let export_options = SpaceExportOptions {
             source_path: Some("/data".to_owned()),
-            exclude_dir_names: vec![
-                ".config".to_owned(),
-                ".local".to_owned(),
-                ".meta".to_owned(),
-            ],
+            exclude_dir_names: Vec::new(),
+            include_private_dirs: false,
         };
         let manifest = export_space_to_directory(&facade, space, &export_dir, &export_options)
             .await

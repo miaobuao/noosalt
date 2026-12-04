@@ -3,14 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bashkit::{
-    DirEntry, FileSystem, FileType, FsBackend, FsLimits, InMemoryFs, Metadata,
-    Result as BashResult, normalize_path,
-};
+use bashkit::{DirEntry, FileType, FsBackend, Metadata, Result as BashResult, normalize_path};
 use space_fs::{FsError, FsNodeKind, FsPath, Namespace};
-
-const MAX_TMP_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_TMP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn drive<F: std::future::Future>(fut: F) -> F::Output {
@@ -86,23 +80,17 @@ fn meta_from_stat(kind: FsNodeKind, size: u64, readonly: bool) -> Metadata {
     }
 }
 
-/// Bridges a capability-scoped `space_fs::Namespace` plus a bounded session-private
-/// `/tmp` directory into `bashkit::FsBackend`.
+/// Bridges a capability-scoped `space_fs::Namespace` directly into `bashkit::FsBackend`.
+///
+/// Every virtual path — including `/tmp` — routes directly to the process `Namespace` so
+/// shell operations observe the exact same mount tree as `fs.*` syscalls.
 pub struct SpaceNamespaceBackend {
     ns: Arc<Namespace>,
-    tmp: InMemoryFs,
 }
 
 impl SpaceNamespaceBackend {
     pub fn new(ns: Arc<Namespace>) -> Self {
-        let mut limits = FsLimits::new();
-        limits.max_total_bytes = MAX_TMP_BYTES;
-        limits.max_file_size = MAX_TMP_FILE_BYTES;
-        limits.max_file_count = 256;
-        limits.max_dir_count = 64;
-        let tmp = InMemoryFs::with_limits(limits);
-        tmp.add_dir("/tmp", 0o755);
-        Self { ns, tmp }
+        Self { ns }
     }
 
     fn check_valid(&self) -> BashResult<()> {
@@ -185,9 +173,6 @@ impl FsBackend for SpaceNamespaceBackend {
     async fn read(&self, path: &Path) -> BashResult<Vec<u8>> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.read_file(&norm).await;
-        }
         let vp = to_fs_path(&norm)?;
         self.read_fs(&vp).await
     }
@@ -195,9 +180,6 @@ impl FsBackend for SpaceNamespaceBackend {
     async fn write(&self, path: &Path, content: &[u8]) -> BashResult<()> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.write_file(&norm, content).await;
-        }
         let vp = to_fs_path(&norm)?;
         self.write_fs(&vp, content).await
     }
@@ -205,9 +187,6 @@ impl FsBackend for SpaceNamespaceBackend {
     async fn append(&self, path: &Path, content: &[u8]) -> BashResult<()> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.append_file(&norm, content).await;
-        }
         let vp = to_fs_path(&norm)?;
         let mut combined = match self.read_fs(&vp).await {
             Ok(existing) => existing,
@@ -223,9 +202,6 @@ impl FsBackend for SpaceNamespaceBackend {
     async fn mkdir(&self, path: &Path, recursive: bool) -> BashResult<()> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.mkdir(&norm, recursive).await;
-        }
         let vp = to_fs_path(&norm)?;
         if !recursive {
             return self.mkdir_fs(&vp).await;
@@ -251,9 +227,6 @@ impl FsBackend for SpaceNamespaceBackend {
         if norm == Path::new("/tmp") {
             return Err(IoError::new(ErrorKind::PermissionDenied, "cannot remove /tmp").into());
         }
-        if is_tmp_path(&norm) {
-            return self.tmp.remove(&norm, recursive).await;
-        }
         let vp = to_fs_path(&norm)?;
         if recursive {
             self.remove_fs_recursive(&vp).await
@@ -265,9 +238,6 @@ impl FsBackend for SpaceNamespaceBackend {
     async fn stat(&self, path: &Path) -> BashResult<Metadata> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.stat(&norm).await;
-        }
         let vp = to_fs_path(&norm)?;
         if vp.is_root() {
             return Ok(meta_from_stat(FsNodeKind::Directory, 0, true));
@@ -279,9 +249,6 @@ impl FsBackend for SpaceNamespaceBackend {
     async fn read_dir(&self, path: &Path) -> BashResult<Vec<DirEntry>> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.read_dir(&norm).await;
-        }
         let vp = to_fs_path(&norm)?;
         let ns = Arc::clone(&self.ns);
         let vp_owned = vp.clone();
@@ -291,20 +258,13 @@ impl FsBackend for SpaceNamespaceBackend {
             Err(FsError::NotFound) if vp.is_root() => Vec::new(),
             Err(e) => return Err(map_fs_err(e)),
         };
-        let mut out: Vec<DirEntry> = entries
+        let out: Vec<DirEntry> = entries
             .into_iter()
             .map(|e| DirEntry {
                 name: e.name.into_string(),
                 metadata: meta_from_stat(e.kind, e.size, e.readonly),
             })
             .collect();
-        if vp.is_root() && !out.iter().any(|e| e.name == "tmp") {
-            out.push(DirEntry {
-                name: "tmp".to_owned(),
-                metadata: meta_from_stat(FsNodeKind::Directory, 0, false),
-            });
-            out.sort_by(|a, b| a.name.cmp(&b.name));
-        }
         Ok(out)
     }
 
@@ -320,14 +280,6 @@ impl FsBackend for SpaceNamespaceBackend {
         self.check_valid()?;
         let from_norm = normalize_path(from);
         let to_norm = normalize_path(to);
-        if is_tmp_path(&from_norm) && is_tmp_path(&to_norm) {
-            return self.tmp.rename(&from_norm, &to_norm).await;
-        }
-        if is_tmp_path(&from_norm) || is_tmp_path(&to_norm) {
-            let data = self.read(&from_norm).await?;
-            self.write(&to_norm, &data).await?;
-            return self.remove(&from_norm, false).await;
-        }
         let from_vp = to_fs_path(&from_norm)?;
         let to_vp = to_fs_path(&to_norm)?;
         let ns = Arc::clone(&self.ns);
@@ -369,12 +321,9 @@ impl FsBackend for SpaceNamespaceBackend {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn set_modified_time(&self, path: &Path, time: std::time::SystemTime) -> BashResult<()> {
+    async fn set_modified_time(&self, path: &Path, _time: std::time::SystemTime) -> BashResult<()> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.set_modified_time(&norm, time).await;
-        }
         let meta = self.stat(&norm).await?;
         if meta.mode & 0o200 == 0 {
             return Err(IoError::new(ErrorKind::ReadOnlyFilesystem, "read-only filesystem").into());
@@ -383,12 +332,9 @@ impl FsBackend for SpaceNamespaceBackend {
     }
 
     #[cfg(target_arch = "wasm32")]
-    async fn set_modified_time(&self, path: &Path, time: web_time::SystemTime) -> BashResult<()> {
+    async fn set_modified_time(&self, path: &Path, _time: web_time::SystemTime) -> BashResult<()> {
         self.check_valid()?;
         let norm = normalize_path(path);
-        if is_tmp_path(&norm) {
-            return self.tmp.set_modified_time(&norm, time).await;
-        }
         let meta = self.stat(&norm).await?;
         if meta.mode & 0o200 == 0 {
             return Err(IoError::new(ErrorKind::ReadOnlyFilesystem, "read-only filesystem").into());

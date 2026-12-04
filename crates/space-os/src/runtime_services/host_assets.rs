@@ -95,9 +95,27 @@ impl StoredHostAssetMeta {
     }
 }
 
-fn write_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+fn write_mutex_for(
+    fabric: &dyn FabricDataPlane,
+    slot: &HostAssetSlot,
+) -> std::sync::Arc<Mutex<()>> {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex as StdMutex, Weak};
+
+    type SlotLockMap = BTreeMap<([u8; 32], String), Weak<Mutex<()>>>;
+    static LOCKS: OnceLock<StdMutex<SlotLockMap>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| StdMutex::new(BTreeMap::new()));
+    let key = (fabric.store_id(), slot.as_str().to_owned());
+    let mut guard = table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&created));
+    created
 }
 
 fn meta_key(slot: &HostAssetSlot) -> Vec<u8> {
@@ -279,7 +297,8 @@ pub async fn commit_host_asset_from_fs_path(
     }
     let file_name = sanitize_file_name(fs_path.file_name().unwrap_or("asset"));
 
-    let _guard = write_mutex().lock().await;
+    let slot_lock = write_mutex_for(fabric, &slot);
+    let _guard = slot_lock.lock().await;
     let prev = load_meta_for_mutation(fabric, &slot).await?;
     let next_rev = prev.as_ref().map_or(1, |m| m.revision.saturating_add(1));
 
@@ -399,7 +418,8 @@ pub async fn set_host_asset_bytes(
     let clean_name = sanitize_file_name(file_name);
     let (mime, kind) = classify_asset_media(&clean_name, &bytes[..bytes.len().min(4096)])?;
 
-    let _guard = write_mutex().lock().await;
+    let slot_lock = write_mutex_for(fabric, &slot);
+    let _guard = slot_lock.lock().await;
     let prev = load_meta_for_mutation(fabric, &slot).await?;
     let next_rev = prev.as_ref().map_or(1, |m| m.revision.saturating_add(1));
 
@@ -463,7 +483,8 @@ pub async fn clear_host_asset(
 ) -> Result<(), ClientError> {
     let slot = HostAssetSlot::parse(raw_slot)?;
     ensure_can_write_asset(pm, caller_pid)?;
-    let _guard = write_mutex().lock().await;
+    let slot_lock = write_mutex_for(fabric, &slot);
+    let _guard = slot_lock.lock().await;
     let prev = load_meta_for_mutation(fabric, &slot).await?;
     fabric
         .local_kv_delete(&meta_key(&slot))

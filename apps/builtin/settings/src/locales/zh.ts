@@ -230,6 +230,8 @@ export const settingsZh: SettingsDict = {
   permCapHostAssetsWrite: "更换桌面壁纸与背景媒体",
   permCapHostNode: "读取本机设备与节点状态",
   permCapHostStorage: "管理本机存储空间",
+  permCapPermissionsRead: "查看已授予的应用权限",
+  permCapPermissionsManage: "修改或撤销应用权限",
   permCapWindowManager: "管理桌面与窗口",
   permCapGovernance: "管理空间成员与角色",
   permCapDomainsRead: "读取当前空间成员与频道",

@@ -26,8 +26,6 @@ import {
   type PreviewAttachmentItem,
 } from "./AttachmentPreviewModal";
 import {
-  SRV_DOMAINS,
-  SRV_PUBSUB,
   SpaceKernelError,
   createAvatarLoader,
   formatMemberDisplayParts,
@@ -3062,8 +3060,11 @@ export function App() {
         if (disposed) return;
         fsReady = true;
         const [dConn, pConn, persisted, watermarks, spaceList] = await Promise.all([
-          spacekernel.connect(SRV_DOMAINS, "1"),
-          spacekernel.connect(SRV_PUBSUB, "1"),
+          spacekernel.connect(
+            "kernel.domains.children.manage@1",
+            "1",
+          ) as Promise<DomainsServiceConnection>,
+          spacekernel.connect("kernel.pubsub@1", "1") as unknown as Promise<PubsubServiceConnection>,
           loadAllPersistedDrafts(spacekernel.fs).catch(() => ({
             composerByConv: {},
             failedDrafts: [],

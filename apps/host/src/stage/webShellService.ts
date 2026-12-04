@@ -13,7 +13,12 @@ export interface WebShellFsBridge {
 }
 
 interface ShellWasmSession {
-  exec(cwd: string | undefined, command: string, readOnly: boolean): Promise<{
+  exec(
+    cwd: string | undefined,
+    command: string,
+    readOnly: boolean,
+    allowedRoots?: string[],
+  ): Promise<{
     stdout?: string;
     stderr?: string;
     exitCode?: number;
@@ -55,100 +60,6 @@ interface SpaceShellWasmModule {
 interface PtyEntry {
   pid: number;
   term: TerminalWasmSession;
-}
-
-function normalizePath(raw: string): string {
-  const parts: string[] = [];
-  for (const seg of raw.split("/")) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      parts.pop();
-    } else {
-      parts.push(seg);
-    }
-  }
-  return parts.length === 0 ? "/" : `/${parts.join("/")}`;
-}
-
-function wrapScopedFs(base: WebShellFsBridge, allowedRoots: string[]): WebShellFsBridge {
-  const roots = allowedRoots.map(normalizePath);
-  for (const root of roots) {
-    if (root === "/") {
-      throw new HostClientError("PermissionDenied", "allowedRoots cannot include '/'");
-    }
-  }
-  const isAllowed = (p: string) => {
-    const norm = normalizePath(p);
-    return roots.some((r) => norm === r || norm.startsWith(`${r}/`));
-  };
-  const isAncestor = (p: string) => {
-    const norm = normalizePath(p);
-    if (norm === "/") return true;
-    return roots.some((r) => r.startsWith(`${norm}/`));
-  };
-  const ensureAllowed = (p: string) => {
-    if (!isAllowed(p)) {
-      throw new HostClientError("PermissionDenied", `path '${p}' is outside allowedRoots`);
-    }
-  };
-
-  return {
-    async stat(path) {
-      const norm = normalizePath(path);
-      if (isAllowed(norm)) return base.stat(norm);
-      if (isAncestor(norm)) {
-        return { kind: "Directory", size: 0, readonly: true };
-      }
-      throw new HostClientError("PermissionDenied", `path '${path}' is outside allowedRoots`);
-    },
-    async readdir(path) {
-      const norm = normalizePath(path);
-      if (isAllowed(norm)) return base.readdir(norm);
-      if (isAncestor(norm)) {
-        const prefix = norm === "/" ? "/" : `${norm}/`;
-        const children = new Set<string>();
-        for (const r of roots) {
-          if (r.startsWith(prefix)) {
-            const rest = r.slice(prefix.length).split("/")[0];
-            if (rest) children.add(rest);
-          }
-        }
-        return Array.from(children)
-          .sort()
-          .map((name) => ({ name, kind: "Directory", size: 0, readonly: true }));
-      }
-      throw new HostClientError("PermissionDenied", `path '${path}' is outside allowedRoots`);
-    },
-    async read(path) {
-      ensureAllowed(path);
-      return base.read(path);
-    },
-    async write(path, bytes) {
-      ensureAllowed(path);
-      return base.write(path, bytes);
-    },
-    async writeWithPolicy(path, bytes, policy) {
-      ensureAllowed(path);
-      return base.writeWithPolicy(path, bytes, policy);
-    },
-    async mkdir(path) {
-      ensureAllowed(path);
-      return base.mkdir(path);
-    },
-    async mkdirWithPolicy(path, policy) {
-      ensureAllowed(path);
-      return base.mkdirWithPolicy(path, policy);
-    },
-    async remove(path) {
-      ensureAllowed(path);
-      return base.remove(path);
-    },
-    async rename(from, to) {
-      ensureAllowed(from);
-      ensureAllowed(to);
-      return base.rename(from, to);
-    },
-  };
 }
 
 function wrapJsFsForWasm(bridge: WebShellFsBridge): Record<string, unknown> {
@@ -229,33 +140,17 @@ export class WebShellService {
     opts: { cwd?: string; command: string; readOnly?: boolean; allowedRoots?: string[] },
   ): Promise<{ stdout: string; stderr: string; exitCode: number; cwd: string }> {
     const mod = await this.loadModule();
-    if (opts.allowedRoots && opts.allowedRoots.length > 0) {
-      const scoped = wrapScopedFs(fs, opts.allowedRoots);
-      const ephemeral = new mod.WebShellSession(wrapJsFsForWasm(scoped));
-      try {
-        const res = await ephemeral.exec(opts.cwd, opts.command, Boolean(opts.readOnly));
-        return {
-          stdout: res.stdout ?? "",
-          stderr: res.stderr ?? "",
-          exitCode: res.exitCode ?? 0,
-          cwd: res.cwd ?? "/",
-        };
-      } finally {
-        try {
-          ephemeral.invalidate();
-          ephemeral.free();
-        } catch {
-          // Ignore cleanup errors.
-        }
-      }
-    }
-
     let session = this.shellSessions.get(pid);
     if (!session) {
       session = new mod.WebShellSession(wrapJsFsForWasm(fs));
       this.shellSessions.set(pid, session);
     }
-    const res = await session.exec(opts.cwd, opts.command, Boolean(opts.readOnly));
+    const res = await session.exec(
+      opts.cwd,
+      opts.command,
+      Boolean(opts.readOnly),
+      opts.allowedRoots,
+    );
     return {
       stdout: res.stdout ?? "",
       stderr: res.stderr ?? "",

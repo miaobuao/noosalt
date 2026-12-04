@@ -105,6 +105,10 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
       return dict.permCapHostNode;
     case "srv:connect:kernel.host.storage@1":
       return dict.permCapHostStorage;
+    case "srv:connect:kernel.permissions.read@1":
+      return dict.permCapPermissionsRead;
+    case "srv:connect:kernel.permissions.manage@1":
+      return dict.permCapPermissionsManage;
     case "srv:connect:kernel.wm@1":
       return dict.permCapWindowManager;
     case "srv:connect:kernel.domains.governance@1":

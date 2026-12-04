@@ -183,6 +183,16 @@ export function HostStage(props: HostStageProps) {
   let sdkJsText = "";
   let uiKitCssText: string | null = null;
   let loaderJsText: string | null = null;
+
+  async function ensureSdkJsText(): Promise<string> {
+    if (sdkJsText) return sdkJsText;
+    const dec = new TextDecoder("utf-8");
+    const sdkAsset = await props.bridge.invoke("read_sys_asset", {
+      path: "/sys/sdk/spacekernel.js",
+    });
+    sdkJsText = dec.decode(sdkAsset.binary ?? new Uint8Array(0));
+    return sdkJsText;
+  }
   let globalShortcuts: GlobalShortcutSpec[] = [
     { id: "escape", key: "Escape", meta: false, ctrl: false, alt: false, shift: false },
   ];
@@ -259,7 +269,7 @@ export function HostStage(props: HostStageProps) {
     unmountWorker: (pid) => unmountWorkerUnit(pid),
     killProcess: async (pid) => {
       props.onCancelPidOperations?.(props.nodeId, pid);
-      await props.bridge.invoke("proc_kill", { nodeId: props.nodeId, pid }).catch(() => {});
+      await props.bridge.invoke("host_proc_kill", { nodeId: props.nodeId, pid }).catch(() => {});
     },
   });
 
@@ -565,7 +575,8 @@ export function HostStage(props: HostStageProps) {
     const workerId = `wrk_${process.pid}`;
     const bootNonce = mintRandomHex(16);
     const attachNonce = mintRandomHex(32);
-    const html = buildWebWorkerBootstrapHtml({ bootNonce, attachNonce, workerId });
+    const sdkJs = await ensureSdkJsText();
+    const html = buildWebWorkerBootstrapHtml({ bootNonce, attachNonce, workerId, sdkJs });
 
     const iframe = document.createElement("iframe");
     iframe.className = "ns-worker-frame";
@@ -687,7 +698,7 @@ export function HostStage(props: HostStageProps) {
     try {
       await props.bridge.invoke("proc_report_surface_crashed", { nodeId: props.nodeId, pid });
     } catch {
-      await props.bridge.invoke("proc_kill", { nodeId: props.nodeId, pid }).catch(() => {});
+      await props.bridge.invoke("host_proc_kill", { nodeId: props.nodeId, pid }).catch(() => {});
     }
 
     compositor.unregisterSurface(surfaceId);
@@ -880,7 +891,7 @@ export function HostStage(props: HostStageProps) {
     if (isNative) {
       await props.bridge.closeNativeSurface?.(props.nodeId, pid).catch(() => {});
     }
-    await props.bridge.invoke("proc_kill", { nodeId: props.nodeId, pid }).catch(() => {});
+    await props.bridge.invoke("host_proc_kill", { nodeId: props.nodeId, pid }).catch(() => {});
   }
 
   async function mountGuiSurface(
@@ -1825,12 +1836,13 @@ export function HostStage(props: HostStageProps) {
       let spawnedNative = false;
       try {
         if (props.bridge.kind === "tauri" && props.bridge.spawnNativeWorker) {
+          const sdkJs = await ensureSdkJsText();
           const nativeWorker = await props.bridge.spawnNativeWorker({
             nodeId: props.nodeId,
             appId,
             sourceSpaceHex,
             unitId,
-            preludeJs: buildIsolatedWorkerPreludeJs(),
+            preludeJs: buildIsolatedWorkerPreludeJs(sdkJs),
             tokens: props.tokens,
             isDark: props.isDark,
             env: props.appEnv,
@@ -1871,7 +1883,7 @@ export function HostStage(props: HostStageProps) {
             await props.bridge.closeNativeSurface?.(props.nodeId, spawnedPid).catch(() => {});
           }
           await props.bridge
-            .invoke("proc_kill", { nodeId: props.nodeId, pid: spawnedPid })
+            .invoke("host_proc_kill", { nodeId: props.nodeId, pid: spawnedPid })
             .catch(() => {});
         }
         const norm = normalizeRpcError(err);
@@ -2190,10 +2202,7 @@ export function HostStage(props: HostStageProps) {
 
       if (props.bridge.kind !== "tauri") {
         const dec = new TextDecoder("utf-8");
-        const sdkAsset = await props.bridge.invoke("read_sys_asset", {
-          path: "/sys/sdk/spacekernel.js",
-        });
-        sdkJsText = dec.decode(sdkAsset.binary ?? new Uint8Array(0));
+        await ensureSdkJsText();
         try {
           const cssAsset = await props.bridge.invoke("read_sys_asset", {
             path: "/sys/sdk/ui.css",
@@ -2255,7 +2264,7 @@ export function HostStage(props: HostStageProps) {
       for (const pid of pidsToKill) {
         props.onCancelPidOperations?.(props.nodeId, pid);
         void props.bridge
-          .invoke("proc_kill", { nodeId: props.nodeId, pid })
+          .invoke("host_proc_kill", { nodeId: props.nodeId, pid })
           .catch(() => {});
       }
       for (const sid of Array.from(surfacesById.keys())) {

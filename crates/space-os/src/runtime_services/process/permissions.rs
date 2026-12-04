@@ -298,10 +298,10 @@ impl ProcessManager {
                 );
                 if state.is_granted() {
                     let is_mounted = proc_ref
-                        .durable_handles
+                        .mount_state
                         .read()
                         .ok()
-                        .and_then(|dh| dh.get(&handle_id).cloned());
+                        .and_then(|st| st.durable_handles.get(&handle_id).cloned());
                     if let Some(mounted) = is_mounted {
                         return Ok(permission_query_info_from(
                             *state,
@@ -359,8 +359,15 @@ impl ProcessManager {
         let subject = proc_ref.subject_key();
         let kind = match target {
             GrantTarget::Capability(cap) => {
-                // Pre-check privilege isolation invariant before ever presenting a prompt to the user.
-                let mut candidate = self.package_effective_caps_for_subject(&subject, None);
+                // Pre-check privilege isolation invariant against ALL persisted sibling units
+                // (including stopped/dormant units) plus active session grants before prompting.
+                let mut candidate = self
+                    .grants
+                    .package_effective_capabilities_with_sessions(
+                        &subject.actor_hex,
+                        &subject.package_ref_key,
+                    )
+                    .await?;
                 candidate.insert(cap.clone());
                 if let Err(err) = validate_capability_invariants(&candidate) {
                     return Ok(PermissionRequestOutcomeInfo {
@@ -446,9 +453,9 @@ impl ProcessManager {
                             }
                             GrantedCapability::Fs(FsGrant::Space(mount)) => {
                                 if let Some(binding) = space_binding_opt
-                                    && let Ok(mut bindings) = proc_ref.space_bindings.write()
+                                    && let Ok(mut st) = proc_ref.mount_state.write()
                                 {
-                                    bindings.insert(mount.clone(), binding.clone());
+                                    st.space_bindings.insert(mount.clone(), binding.clone());
                                 }
                                 let _ = self
                                     .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
@@ -466,9 +473,9 @@ impl ProcessManager {
                             }
                             GrantedCapability::Fs(FsGrant::Space(mount)) => {
                                 if matches!(state, GrantState::Denied)
-                                    && let Ok(mut bindings) = proc_ref.space_bindings.write()
+                                    && let Ok(mut st) = proc_ref.mount_state.write()
                                 {
-                                    bindings.remove(mount);
+                                    st.space_bindings.remove(mount);
                                 }
                                 let _ = self
                                     .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
@@ -501,11 +508,9 @@ impl ProcessManager {
                                     proc_ref
                                         .namespace
                                         .evict_handles_under(&FsPath::parse("/sys/apps")?)?;
-                                    if !proc_ref.has_kernel_contract(KernelContract::Wm) {
-                                        proc_ref.namespace.evict_handles_under(&FsPath::parse(
-                                            "/sys/packages",
-                                        )?)?;
-                                    }
+                                    proc_ref
+                                        .namespace
+                                        .evict_handles_under(&FsPath::parse("/sys/packages")?)?;
                                 }
                                 if !proc_ref.has_kernel_contract(KernelContract::SpacesRead) {
                                     proc_ref
@@ -650,6 +655,10 @@ impl ProcessManager {
 
     /// Lets a process cleanly revoke its own `/open/<handle>`, HTTP endpoint, or dynamic grant
     /// (immediately unmounting handles and bumping `mount_revocation_epoch`).
+    ///
+    /// Strictly monotonic downward: a target already in `Denied` stays `Denied` as a no-op
+    /// (never transitioning `Denied -> Prompt`), preventing malicious apps from looping
+    /// `revoke -> request` to spam permission prompts.
     pub async fn permissions_revoke_self(
         &self,
         pid: u64,
@@ -658,6 +667,14 @@ impl ProcessManager {
         let proc_ref = self.process(pid)?;
         let subject = proc_ref.subject_key();
         let target = Self::parse_permission_target(input)?;
+        let current = self.permissions_query(pid, input).await?;
+        if current.state == PermissionStateKind::Denied {
+            return Ok(permission_commit_info_from(
+                GrantState::Denied,
+                current.handle,
+                Vec::new(),
+            ));
+        }
         match target.clone() {
             GrantTarget::Handle(handle_id) => {
                 let _ = self
@@ -721,6 +738,169 @@ impl ProcessManager {
         }
     }
 
+    /// Lists all subjects and their grants for the local actor on behalf of a verified calling
+    /// process holding `kernel.permissions.read@1` (or `kernel.permissions.manage@1`).
+    pub async fn permissions_list_for_actor_by_pid(
+        &self,
+        caller_pid: u64,
+    ) -> Result<Vec<SubjectPermissionsInfo>, FsError> {
+        let caller = self.process(caller_pid)?;
+        if !caller.has_kernel_contract(KernelContract::PermissionsRead) {
+            return Err(FsError::PermissionDenied);
+        }
+        self.permissions_list_for_actor().await
+    }
+
+    fn host_permission_mutation_digest(
+        package_ref_key: &str,
+        unit_id: &str,
+        target: &GrantTarget,
+        decision: HostGrantDecision,
+        space_binding: Option<&SpaceBinding>,
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"spacekernel/host-permission-mutation/v1\0");
+        hasher.update(package_ref_key.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(unit_id.trim().as_bytes());
+        hasher.update(b"\0");
+        match target {
+            GrantTarget::Capability(cap) => {
+                hasher.update(b"cap\0");
+                hasher.update(cap.to_key().as_bytes());
+            }
+            GrantTarget::HttpEndpoint(ep) => {
+                hasher.update(b"http\0");
+                hasher.update(ep.canonical_key().as_bytes());
+            }
+            GrantTarget::Handle(hid) => {
+                hasher.update(b"handle\0");
+                hasher.update(hid.as_bytes());
+            }
+        }
+        hasher.update(b"\0");
+        let dec_tag: &[u8] = match decision {
+            HostGrantDecision::GrantSession => b"session",
+            HostGrantDecision::GrantPersistent => b"persistent",
+            HostGrantDecision::Prompt => b"prompt",
+            HostGrantDecision::Deny => b"deny",
+        };
+        hasher.update(dec_tag);
+        hasher.update(b"\0");
+        match space_binding {
+            None => {
+                hasher.update(b"bind:none");
+            }
+            Some(SpaceBinding::All) => {
+                hasher.update(b"bind:all");
+            }
+            Some(SpaceBinding::Selected(spaces)) => {
+                hasher.update(b"bind:selected");
+                for sp in spaces {
+                    hasher.update(b"\0");
+                    hasher.update(sp.as_bytes());
+                }
+            }
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Prepares a single-use kernel-issued confirmation ticket for a process holding
+    /// `kernel.permissions.manage@1` to mutate another unit's permissions via the host modal.
+    pub fn permissions_prepare_host_mutation(
+        &self,
+        caller_pid: u64,
+        package_ref_key: &str,
+        unit_id: &str,
+        input: &PermissionTargetInput,
+        decision: PermissionDecisionKind,
+        space_binding: Option<&SpaceBindingInfo>,
+    ) -> Result<String, FsError> {
+        let caller = self.process(caller_pid)?;
+        if !caller.has_kernel_contract(KernelContract::PermissionsManage) {
+            return Err(FsError::PermissionDenied);
+        }
+        let target = Self::parse_permission_target(input)?;
+        let host_dec = host_grant_decision_from(decision);
+        if matches!(host_dec, HostGrantDecision::GrantSession) {
+            return Err(FsError::InvalidInput(
+                "host settings mutation must be persistent, prompt, or deny".into(),
+            ));
+        }
+        let parsed_binding = space_binding.map(space_binding_from_info).transpose()?;
+        if parsed_binding.is_some()
+            && !matches!(
+                target,
+                GrantTarget::Capability(GrantedCapability::Fs(FsGrant::Space(_)))
+            )
+        {
+            return Err(FsError::InvalidInput(
+                "space_binding is only valid for fs:mount capabilities".into(),
+            ));
+        }
+        let digest = Self::host_permission_mutation_digest(
+            package_ref_key,
+            unit_id,
+            &target,
+            host_dec,
+            parsed_binding.as_ref(),
+        );
+        self.grants.issue_kernel_write_approval(
+            caller_pid,
+            caller.subject_key(),
+            KernelContract::PermissionsManage.as_str(),
+            "setByHost",
+            digest,
+        )
+    }
+
+    /// Commits a host-confirmed permission mutation initiated by `caller_pid` (requiring
+    /// `kernel.permissions.manage@1` AND consuming the matching single-use kernel approval ticket).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "permission mutation requires explicit caller, approval ticket, target, decision, and optional binding"
+    )]
+    pub async fn permissions_set_by_host_for_pid(
+        &self,
+        caller_pid: u64,
+        approval_id: &str,
+        package_ref_key: &str,
+        unit_id: &str,
+        input: &PermissionTargetInput,
+        decision: PermissionDecisionKind,
+        space_binding: Option<&SpaceBindingInfo>,
+    ) -> Result<PermissionCommitInfo, FsError> {
+        let caller = self.process(caller_pid)?;
+        if !caller.has_kernel_contract(KernelContract::PermissionsManage) {
+            return Err(FsError::PermissionDenied);
+        }
+        let target = Self::parse_permission_target(input)?;
+        let host_dec = host_grant_decision_from(decision);
+        if matches!(host_dec, HostGrantDecision::GrantSession) {
+            return Err(FsError::InvalidInput(
+                "host settings mutation must be persistent, prompt, or deny".into(),
+            ));
+        }
+        let parsed_binding = space_binding.map(space_binding_from_info).transpose()?;
+        let digest = Self::host_permission_mutation_digest(
+            package_ref_key,
+            unit_id,
+            &target,
+            host_dec,
+            parsed_binding.as_ref(),
+        );
+        self.grants.consume_kernel_write_approval(
+            approval_id,
+            caller_pid,
+            &caller.subject_key(),
+            KernelContract::PermissionsManage.as_str(),
+            "setByHost",
+            digest,
+        )?;
+        self.permissions_set_by_host(package_ref_key, unit_id, input, decision, space_binding)
+            .await
+    }
+
     /// Lists all subjects and their capabilities, Space bindings, HTTP endpoints, and
     /// `/open/<handle>` grants for the local actor (used by Settings Permissions view and host).
     pub async fn permissions_list_for_actor(&self) -> Result<Vec<SubjectPermissionsInfo>, FsError> {
@@ -738,9 +918,6 @@ impl ProcessManager {
                 }
                 None => PackageRef::bundled(&pkg.app_id),
             };
-            let approved_set =
-                parse_capability_set(pkg.approved_capabilities.iter().map(String::as_str))
-                    .unwrap_or_default();
             for unit in &pkg.units {
                 let subject = SubjectKey::from_unit_subject(&UnitSubject {
                     actor,
@@ -755,28 +932,23 @@ impl ProcessManager {
                         continue;
                     };
                     seen_caps.insert(cap.clone());
-                    let state = snap
-                        .and_then(|s| s.capabilities.get(&cap).copied())
-                        .unwrap_or_else(|| {
-                            if approved_set.contains(&cap) {
-                                if matches!(
-                                    cap,
-                                    GrantedCapability::Srv(
-                                        crate::runtime_services::manifest::SrvGrant::Userland(
-                                            crate::runtime_services::manifest::ContractPattern::Any
-                                        )
-                                    )
-                                ) {
-                                    GrantState::Prompt
-                                } else {
-                                    GrantState::Granted {
-                                        persistence: GrantPersistence::Persistent,
-                                    }
-                                }
-                            } else {
-                                GrantState::Denied
-                            }
-                        });
+                    let state = match snap.and_then(|s| s.capabilities.get(&cap).copied()) {
+                        Some(GrantState::Granted {
+                            persistence: GrantPersistence::Persistent,
+                        }) if matches!(
+                            cap,
+                            GrantedCapability::Srv(
+                                crate::runtime_services::manifest::SrvGrant::Userland(
+                                    crate::runtime_services::manifest::ContractPattern::Any
+                                )
+                            )
+                        ) =>
+                        {
+                            GrantState::Prompt
+                        }
+                        Some(st) => st,
+                        None => GrantState::Denied,
+                    };
                     let binding = match &cap {
                         GrantedCapability::Fs(FsGrant::Space(m)) => {
                             snap.and_then(|s| s.space_bindings.get(m))
@@ -953,20 +1125,13 @@ impl ProcessManager {
                         return Err(FsError::PermissionDenied);
                     }
                 }
-                let mut base_caps = matched_pkg
-                    .and_then(|p| {
-                        parse_capability_set(p.approved_capabilities.iter().map(String::as_str))
-                            .ok()
-                    })
-                    .unwrap_or_default();
                 let snap = self.grants.snapshot_for_subject(&subject, None).await?;
-                for (c, st) in &snap.capabilities {
-                    if st.is_granted() {
-                        base_caps.insert(c.clone());
-                    } else {
-                        base_caps.remove(c);
-                    }
-                }
+                let base_caps: BTreeSet<GrantedCapability> = snap
+                    .capabilities
+                    .iter()
+                    .filter(|&(_, st)| st.is_granted())
+                    .map(|(c, _)| c.clone())
+                    .collect();
                 let effective = self.package_effective_caps_for_subject(&subject, Some(&base_caps));
                 let state = self
                     .grants

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use peer_fabric::SpaceId;
 use space_fs::{
     FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
-    FsWritePolicy, MemoryBackend, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
+    FsWritePolicy, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
 };
 
 use super::lifecycle::SpawnProcessOptions;
@@ -15,9 +15,7 @@ use super::{
     TransferredHandleMount, bind_source_to_process, fs_mount_info_from, picked_handle_info_from,
 };
 use crate::fs::{SpaceControlWatchPolicy, SpaceFsBackend, map_fabric_err};
-use crate::runtime_services::bindings::{
-    BindingMatchKind, BindingScope, list_bindings, set_binding,
-};
+use crate::runtime_services::bindings::{BindingMatchKind, BindingScope};
 use crate::runtime_services::content_type::sniff_content_type;
 use crate::runtime_services::grants::{
     HandleGrant, HandleResourceKind, HostGrantDecision, ResourceRef, derive_space_handle_id,
@@ -35,7 +33,6 @@ use crate::runtime_services::open::{
     OpenAction, OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
     resolve_open_candidates,
 };
-use crate::runtime_services::package::resolve_runnable_package;
 
 const EXTERNAL_WEB_HANDLE_PREFIX: &str = "web_h";
 
@@ -226,16 +223,20 @@ impl ProcessManager {
                     writable: attenuated_writable,
                 })
             }
-            ResolvedCallerSource::NonSpace { .. } => {
+            ResolvedCallerSource::NonSpace {
+                backend,
+                backend_path,
+                ..
+            } => {
                 if handle_kind != HandleResourceKind::File {
                     return Err(FsError::InvalidInput(
                         "non-space directory handles cannot be transferred across services".into(),
                     ));
                 }
-                let bytes = sender_proc.namespace.read(&fs_path).await?;
-                Ok(ResolvedTransferTarget::SnapshotFile {
+                Ok(ResolvedTransferTarget::NonSpaceFile {
+                    backend,
+                    backend_path,
                     display_name,
-                    bytes,
                 })
             }
         }
@@ -308,9 +309,10 @@ impl ProcessManager {
                     receiver_mounts: mounts,
                 })
             }
-            ResolvedTransferTarget::SnapshotFile {
+            ResolvedTransferTarget::NonSpaceFile {
+                backend,
+                backend_path,
                 display_name,
-                bytes,
             } => {
                 let seq = receiver_proc
                     .next_handle_seq
@@ -318,13 +320,11 @@ impl ProcessManager {
                 let mut raw = [0u8; 6];
                 self.fabric.fill_random(&mut raw);
                 let handle_id = format!("sh_{seq}_{}", hex::encode(raw));
-                let mem = Arc::new(MemoryBackend::new());
-                let rel_file = FsPath::parse(&format!("/{display_name}"))?;
-                mem.write(&rel_file, &bytes).await?;
+                let single = SingleFileBackend::new(backend, backend_path, &display_name, false)?;
                 let mount_root = FsPath::parse(&format!("/open/{handle_id}"))?;
                 receiver_proc.namespace.bind(
                     mount_root,
-                    Arc::new(ReadOnlyBackend::new(mem as Arc<dyn FsBackend>)),
+                    Arc::new(ReadOnlyBackend::new(Arc::new(single) as Arc<dyn FsBackend>)),
                     false,
                     format!("srv-handle:{handle_id}"),
                 )?;
@@ -342,9 +342,10 @@ impl ProcessManager {
                         writable: false,
                     },
                 };
-                if let Ok(mut oh) = receiver_proc.open_handles.write() {
-                    oh.retain(|h| h.target_info.handle_id != handle_id);
-                    oh.push(oh_entry);
+                if let Ok(mut st) = receiver_proc.mount_state.write() {
+                    st.open_handles
+                        .retain(|h| h.target_info.handle_id != handle_id);
+                    st.open_handles.push(oh_entry);
                 }
                 let mounts = receiver_proc
                     .namespace
@@ -665,8 +666,8 @@ impl ProcessManager {
         let space_hex = hex::encode(target_space.as_bytes());
         let display_path = format!("/spaces/{space_hex}{}", target_space_path.as_str());
         let content = sniff_content_type(file_seg.as_str(), &[]);
-        if let Ok(mut oh) = proc_ref.open_handles.write() {
-            oh.push(BoundOpenFile {
+        if let Ok(mut st) = proc_ref.mount_state.write() {
+            st.open_handles.push(BoundOpenFile {
                 file_fs_path: full_fs_path,
                 source: BoundOpenSource::Space {
                     space_path: target_space_path,
@@ -747,12 +748,11 @@ impl ProcessManager {
                     writable,
                     format!("host-file:{handle_id}"),
                 )?;
-                if let Ok(mut rev) = proc_ref.host_handle_revocations.write() {
-                    rev.insert(handle_id.clone(), rev_flag);
-                }
                 let content = sniff_content_type(file_seg.as_str(), &[]);
-                if let Ok(mut oh) = proc_ref.open_handles.write() {
-                    oh.push(BoundOpenFile {
+                if let Ok(mut st) = proc_ref.mount_state.write() {
+                    st.host_handle_revocations
+                        .insert(handle_id.clone(), rev_flag);
+                    st.open_handles.push(BoundOpenFile {
                         file_fs_path: full_fs_path,
                         source: BoundOpenSource::NonSpace,
                         target_info: OpenTargetInfo {
@@ -811,8 +811,9 @@ impl ProcessManager {
                     writable,
                     format!("host-dir:{handle_id}"),
                 )?;
-                if let Ok(mut rev) = proc_ref.host_handle_revocations.write() {
-                    rev.insert(handle_id.clone(), rev_flag);
+                if let Ok(mut st) = proc_ref.mount_state.write() {
+                    st.host_handle_revocations
+                        .insert(handle_id.clone(), rev_flag);
                 }
                 let mounts = proc_ref
                     .namespace
@@ -917,8 +918,8 @@ impl ProcessManager {
             };
             sniff_content_type(file_name, &prefix_bytes)
         };
-        let installed = self.list_installed_unlocked().await?;
-        let bindings = list_bindings(&self.local_fs, target_space).await?;
+        let installed = self.packages.list_installed_packages().await?;
+        let bindings = self.bindings.list_bindings(target_space).await?;
 
         let resolution = resolve_open_candidates(
             &installed,
@@ -943,7 +944,6 @@ impl ProcessManager {
         force_chooser: bool,
     ) -> Result<OpenResolution, FsError> {
         let caller = self.process(caller_pid)?;
-        let _guard = self.registry_lock.lock().await;
         let (resolution, _, _, _, _) = self
             .resolve_open_inner(&caller, raw_path, action, force_chooser)
             .await?;
@@ -975,7 +975,6 @@ impl ProcessManager {
             return Err(FsError::PermissionDenied);
         }
 
-        let _guard = self.registry_lock.lock().await;
         let (resolution, fs_path, source, target_space, _can_write) =
             Box::pin(self.resolve_open_inner(&caller, raw_path, action, true)).await?;
         if matches!(resolution.decision, OpenDecision::NoHandler) {
@@ -1036,8 +1035,7 @@ impl ProcessManager {
                     ));
                 }
             };
-            Box::pin(set_binding(
-                &self.local_fs,
+            Box::pin(self.bindings.set_binding(
                 target_space,
                 scope,
                 actual_kind,
@@ -1051,15 +1049,12 @@ impl ProcessManager {
 
         let file_name = fs_path.file_segment().ok_or(FsError::InvalidPath)?;
 
-        let mut resolved_pkg = Box::pin(resolve_runnable_package(
-            &self.sys,
-            &self.local_fs,
+        let mut resolved_pkg = Box::pin(self.packages.resolve_runnable_package(
             chosen_cand.source_space_hex.as_deref(),
             target_app_id,
             desktop.safe_mode,
         ))
         .await?;
-        drop(_guard);
         if resolved_pkg.manifest.provides_contract(CONTRACT_SURFACE_WM) {
             return Err(FsError::PermissionDenied);
         }

@@ -385,8 +385,13 @@ pub fn verify_same_origin(headers: &HeaderMap, require_origin_header: bool) -> b
     origin_auth == host_auth
 }
 
-/// Detect whether the client connected over HTTPS (e.g., behind a TLS reverse proxy).
-pub fn is_secure_request(headers: &HeaderMap) -> bool {
+/// Detect whether the client connected over HTTPS behind an explicitly trusted reverse proxy.
+///
+/// Untrusted `X-Forwarded-Proto` / `Forwarded` headers are ignored unless `trust_proxy` is enabled.
+pub fn is_secure_request(headers: &HeaderMap, trust_proxy: bool) -> bool {
+    if !trust_proxy {
+        return false;
+    }
     if let Some(proto) = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -398,7 +403,14 @@ pub fn is_secure_request(headers: &HeaderMap) -> bool {
         return true;
     }
     if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok())
-        && fwd.to_ascii_lowercase().contains("proto=https")
+        && fwd.split(',').next().is_some_and(|first| {
+            first.split(';').any(|param| {
+                param.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("proto")
+                        && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
+                })
+            })
+        })
     {
         return true;
     }
@@ -545,5 +557,28 @@ mod tests {
         headers.remove(header::ORIGIN);
         assert!(!verify_same_origin(&headers, true));
         assert!(verify_same_origin(&headers, false));
+    }
+
+    #[test]
+    fn forwarded_proto_headers_ignored_unless_trust_proxy_enabled() {
+        let mut h_xfp = HeaderMap::new();
+        h_xfp.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(!is_secure_request(&h_xfp, false));
+        assert!(is_secure_request(&h_xfp, true));
+
+        let mut h_fwd = HeaderMap::new();
+        h_fwd.insert(
+            "forwarded",
+            HeaderValue::from_static("for=1.2.3.4;proto=https"),
+        );
+        assert!(!is_secure_request(&h_fwd, false));
+        assert!(is_secure_request(&h_fwd, true));
+
+        let mut h_spoof = HeaderMap::new();
+        h_spoof.insert(
+            "forwarded",
+            HeaderValue::from_static("for=1.2.3.4;proto=http, for=5.6.7.8;proto=https"),
+        );
+        assert!(!is_secure_request(&h_spoof, true));
     }
 }

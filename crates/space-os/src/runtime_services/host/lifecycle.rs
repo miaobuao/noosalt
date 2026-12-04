@@ -8,7 +8,7 @@ use super::mappers::{map_key_security_tier, map_sync_phase};
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
 use super::{
-    NEXT_NODE_ID, NodeEntry, StagedSpaceRegistry, get_node, get_node_event_parts,
+    NEXT_NODE_ID, NodeEntry, StagedSpaceRegistry, get_node, get_node_event_parts, get_node_fs,
     get_node_fs_watches, get_node_service_bus, get_node_staged_spaces, get_node_streaming,
     has_recorded_subject, mark_recorded_subject, nodes_map, run_on_runtime,
 };
@@ -109,6 +109,13 @@ pub(crate) async fn open_node_with_binding(
             account_binding.clone(),
             data_dir_for_sys,
         ));
+        if fabric.local_user().await.is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort explicit boot seeding when unlocked on node open"
+            )]
+            let _ = pm.ensure_boot_seeded().await;
+        }
         let service_bus = Arc::new(ServiceBusState::new());
         let streaming = Arc::new(StreamingSessionRegistry::new());
         let fs_watches = Arc::new(FsWatchRegistry::new());
@@ -181,7 +188,7 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         entry.service_bus.clear();
         entry.fs_watches.clear();
         #[cfg(not(target_arch = "wasm32"))]
-        entry.shell_state.try_clear();
+        entry.shell_state.clear().await;
         let local_user = entry.fabric.local_user().await.ok();
         for staged in entry.staged_spaces.drain_all() {
             let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == staged.space);
@@ -286,6 +293,13 @@ pub async fn unlock_node(node_id: u64) -> Result<(), ClientError> {
             .await
             .map_err(|e| ClientError::from_fabric("unlock node", &e))?;
         sweep_unmaterialized_spaces(&fabric, &staged_spaces).await;
+        if let Ok((_, pm)) = get_node_fs(node_id) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort explicit boot seeding immediately after node unlock"
+            )]
+            let _ = pm.ensure_boot_seeded().await;
+        }
         Ok(())
     })
     .await

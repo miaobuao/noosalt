@@ -531,6 +531,19 @@ test("pkg.uninstall and bindings.set require explicit host confirmation and flag
         if (cmd === "srv_connect_target") return { result: { connectionId: "conn-pkg" }, binary: null };
         if (cmd === "srv_disconnect") return { result: null, binary: null };
         if (cmd === "srv_call") {
+          if (!args.hostApprovalId) {
+            return {
+              result: {
+                pendingApproval: {
+                  approvalId: `appr-${args.method}`,
+                  kind: "package_manage",
+                  action: String(args.method),
+                  appId: "com.victim.app",
+                },
+              },
+              binary: null,
+            };
+          }
           return { result: { resultJson: JSON.stringify({ removed: true, killedPids: [] }) }, binary: null };
         }
         throw new Error(`unexpected cmd: ${cmd}`);
@@ -560,7 +573,10 @@ test("pkg.uninstall and bindings.set require explicit host confirmation and flag
   assert.equal(confirms.length, 1);
   assert.equal(confirms[0].kind, "uninstall");
   assert.equal(confirms[0].targetAppId, "com.victim.app");
-  assert.equal(bridgeCalls.length, 0);
+  assert.equal(
+    bridgeCalls.some((c) => c.cmd === "srv_call" && Boolean(c.args.hostApprovalId)),
+    false,
+  );
 
   await assert.rejects(
     () =>
@@ -579,7 +595,14 @@ test("pkg.uninstall and bindings.set require explicit host confirmation and flag
   allowAction = true;
   const ok = await dispatchKernelRpc(ctx, 12, "pkg.uninstall", { appId: "com.victim.app" });
   assert.equal(ok.removed, true);
-  assert.ok(bridgeCalls.some((c) => c.cmd === "srv_call" && c.args.method === "uninstall"));
+  assert.ok(
+    bridgeCalls.some(
+      (c) =>
+        c.cmd === "srv_call" &&
+        c.args.method === "uninstall" &&
+        c.args.hostApprovalId === "appr-uninstall",
+    ),
+  );
 });
 
 test("interactive modal RPCs reject background callers when seat focus gate denies", async () => {

@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use super::kernel_services::{DomainHex, ObjectHex, SpaceHex, UserHex};
 use super::manifest::{
-    FsGrant, FsMountMode, GrantedCapability, PackageRef, SpaceMountGrant, UnitSubject,
+    AppManifest, FsGrant, FsMountMode, GrantedCapability, PackageRef, SpaceMountGrant, UnitSubject,
     validate_capability_invariants,
 };
 use crate::fs::LocalFsBackend;
@@ -935,8 +935,10 @@ impl GrantStore {
         Ok(out)
     }
 
-    /// Mutates a capability grant for `subject`, enforcing `validate_capability_invariants`
-    /// across the package's effective capabilities before committing.
+    /// Mutates a capability grant for `subject`, atomically enforcing
+    /// `validate_capability_invariants` inside `io_lock` across ALL persisted sibling units
+    /// belonging to `(actor, package_ref)` (including stopped/dormant units) plus all active
+    /// session grants before committing.
     ///
     /// For `fs:mount` capabilities, `space_binding` sets or updates the user's `SpaceBinding`
     /// (`All | Selected`). When `space_binding` is `None` on a grant, any existing binding is
@@ -957,14 +959,38 @@ impl GrantStore {
                 "space_binding is only valid for fs:mount capabilities".into(),
             ));
         }
-        if matches!(
-            decision,
-            HostGrantDecision::GrantSession | HostGrantDecision::GrantPersistent
-        ) {
+
+        // Serialize both session and persistent capability mutations through `io_lock` so two
+        // concurrent grants across sibling units (or session vs. persistent) can never race
+        // past the package-wide privilege isolation invariant.
+        let _lock = self.io_lock.lock().await;
+        let mut map = self.load_persisted_unlocked().await?;
+
+        let collect_package_candidate = |persisted_map: &PersistedGrantMap,
+                                         session_guard: &SessionGrants|
+         -> BTreeSet<GrantedCapability> {
             let mut candidate = package_effective_caps.clone();
+            for (k, snap) in &persisted_map.subjects {
+                if k.actor_hex == subject.actor_hex && k.package_ref_key == subject.package_ref_key
+                {
+                    for (c, st) in &snap.capabilities {
+                        if st.is_granted() {
+                            candidate.insert(c.clone());
+                        }
+                    }
+                }
+            }
+            for ((_, s, c), st) in &session_guard.capabilities {
+                if s.actor_hex == subject.actor_hex
+                    && s.package_ref_key == subject.package_ref_key
+                    && st.is_granted()
+                {
+                    candidate.insert(c.clone());
+                }
+            }
             candidate.insert(capability.clone());
-            validate_capability_invariants(&candidate)?;
-        }
+            candidate
+        };
 
         match decision {
             HostGrantDecision::GrantSession => {
@@ -978,6 +1004,8 @@ impl GrantStore {
                     .session
                     .write()
                     .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
+                let candidate = collect_package_candidate(&map, &guard);
+                validate_capability_invariants(&candidate)?;
                 if let GrantedCapability::Fs(FsGrant::Space(ref mount)) = capability
                     && let Some(binding) = space_binding
                 {
@@ -1001,12 +1029,16 @@ impl GrantStore {
                     HostGrantDecision::Deny => GrantState::Denied,
                     HostGrantDecision::GrantSession => unreachable!(),
                 };
-                // Clear any conflicting session override for this subject + capability on all PIDs.
                 {
                     let mut guard = self
                         .session
                         .write()
                         .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
+                    if matches!(decision, HostGrantDecision::GrantPersistent) {
+                        let candidate = collect_package_candidate(&map, &guard);
+                        validate_capability_invariants(&candidate)?;
+                    }
+                    // Clear any conflicting session override for this subject + capability on all PIDs.
                     guard
                         .capabilities
                         .retain(|(_, s, c), _| !(s == subject && c == &capability));
@@ -1016,8 +1048,6 @@ impl GrantStore {
                             .retain(|(_, s, m), _| !(s == subject && m == mount));
                     }
                 }
-                let _lock = self.io_lock.lock().await;
-                let mut map = self.load_persisted_unlocked().await?;
                 let entry = map.subjects.entry(subject.clone()).or_default();
                 if let GrantedCapability::Fs(FsGrant::Space(ref mount)) = capability {
                     if matches!(decision, HostGrantDecision::Deny) {
@@ -1031,6 +1061,213 @@ impl GrantStore {
                 Ok(state)
             }
         }
+    }
+
+    /// Returns all persistently granted capabilities for `(actor, package_ref, unit_id)`.
+    pub async fn unit_effective_capabilities(
+        &self,
+        actor: UserId,
+        package_ref: &PackageRef,
+        unit_id: &str,
+    ) -> Result<BTreeSet<GrantedCapability>, FsError> {
+        let subject = SubjectKey::from_unit_subject(&UnitSubject {
+            actor,
+            package_ref: package_ref.clone(),
+            unit_id: unit_id.to_owned(),
+        });
+        let _lock = self.io_lock.lock().await;
+        let persisted = self.load_persisted_unlocked().await?;
+        let mut out = BTreeSet::new();
+        if let Some(snap) = persisted.subjects.get(&subject) {
+            for (cap, st) in &snap.capabilities {
+                if st.is_granted() {
+                    out.insert(cap.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns all persistently granted capabilities across all units of every package for `actor`,
+    /// indexed by `package_ref_key`.
+    pub async fn list_package_effective_caps_by_ref(
+        &self,
+        actor: UserId,
+    ) -> Result<BTreeMap<String, BTreeSet<GrantedCapability>>, FsError> {
+        let actor_hex = hex::encode(actor.as_bytes());
+        let _lock = self.io_lock.lock().await;
+        let persisted = self.load_persisted_unlocked().await?;
+        let mut out: BTreeMap<String, BTreeSet<GrantedCapability>> = BTreeMap::new();
+        for (subject, snap) in persisted.subjects {
+            if subject.actor_hex != actor_hex {
+                continue;
+            }
+            let entry = out.entry(subject.package_ref_key).or_default();
+            for (cap, st) in snap.capabilities {
+                if st.is_granted() {
+                    entry.insert(cap);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the union of all currently granted capabilities across ALL units (persisted,
+    /// including stopped/dormant sibling units, plus active session grants) for
+    /// `(actor_hex, package_ref_key)`.
+    pub async fn package_effective_capabilities_with_sessions(
+        &self,
+        actor_hex: &str,
+        package_ref_key: &str,
+    ) -> Result<BTreeSet<GrantedCapability>, FsError> {
+        let _lock = self.io_lock.lock().await;
+        let persisted = self.load_persisted_unlocked().await?;
+        let mut merged_by_unit: BTreeMap<String, BTreeMap<GrantedCapability, GrantState>> =
+            BTreeMap::new();
+        for (subj, snap) in &persisted.subjects {
+            if subj.actor_hex == actor_hex && subj.package_ref_key == package_ref_key {
+                merged_by_unit
+                    .entry(subj.unit_id.clone())
+                    .or_default()
+                    .extend(snap.capabilities.iter().map(|(c, s)| (c.clone(), *s)));
+            }
+        }
+        {
+            let guard = self
+                .session
+                .read()
+                .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
+            for ((_, subj, cap), st) in &guard.capabilities {
+                if subj.actor_hex == actor_hex && subj.package_ref_key == package_ref_key {
+                    merged_by_unit
+                        .entry(subj.unit_id.clone())
+                        .or_default()
+                        .insert(cap.clone(), *st);
+                }
+            }
+        }
+        let mut effective = BTreeSet::new();
+        for unit_caps in merged_by_unit.values() {
+            for (cap, st) in unit_caps {
+                if st.is_granted() {
+                    effective.insert(cap.clone());
+                }
+            }
+        }
+        Ok(effective)
+    }
+
+    /// Atomically writes persistent capability grants for every unit in `manifest` from a
+    /// package-wide approved capability set (used at install and initial boot seeding).
+    /// Preserves existing HTTP endpoint grants, durable handles, and (optionally) per-mount
+    /// `SpaceBinding` entries for retained `fs:mount` capabilities.
+    pub async fn replace_package_grants(
+        &self,
+        actor: UserId,
+        package_ref: &PackageRef,
+        manifest: &AppManifest,
+        approved_caps: &BTreeSet<GrantedCapability>,
+        space_bindings: &BTreeMap<SpaceMountGrant, SpaceBinding>,
+        preserve_existing_bindings: bool,
+    ) -> Result<(), FsError> {
+        let mut per_unit = BTreeMap::new();
+        for unit in &manifest.units {
+            let unit_declared = unit.granted_capabilities()?;
+            let unit_approved: BTreeSet<GrantedCapability> = approved_caps
+                .iter()
+                .filter(|cap| unit_declared.iter().any(|decl| cap.is_covered_by(decl)))
+                .cloned()
+                .collect();
+            per_unit.insert(unit.id.clone(), unit_approved);
+        }
+        self.replace_per_unit_package_grants(
+            actor,
+            package_ref,
+            manifest,
+            &per_unit,
+            space_bindings,
+            preserve_existing_bindings,
+        )
+        .await
+    }
+
+    /// Atomically replaces persistent capability grants per unit for `package_ref` while
+    /// validating package-wide capability invariants under `io_lock`.
+    pub async fn replace_per_unit_package_grants(
+        &self,
+        actor: UserId,
+        package_ref: &PackageRef,
+        manifest: &AppManifest,
+        per_unit_caps: &BTreeMap<String, BTreeSet<GrantedCapability>>,
+        space_bindings: &BTreeMap<SpaceMountGrant, SpaceBinding>,
+        preserve_existing_bindings: bool,
+    ) -> Result<(), FsError> {
+        let mut union_caps = BTreeSet::new();
+        for caps in per_unit_caps.values() {
+            union_caps.extend(caps.iter().cloned());
+        }
+        validate_capability_invariants(&union_caps).map_err(|_| FsError::PermissionDenied)?;
+
+        let actor_hex = hex::encode(actor.as_bytes());
+        let pkg_key = package_ref.canonical_key();
+        let valid_unit_ids: BTreeSet<&str> = manifest.units.iter().map(|u| u.id.as_str()).collect();
+
+        let _lock = self.io_lock.lock().await;
+        let mut map = self.load_persisted_unlocked().await?;
+
+        // Drop stale units removed by an upgrade.
+        map.subjects.retain(|subj, _| {
+            !(subj.actor_hex == actor_hex
+                && subj.package_ref_key == pkg_key
+                && !valid_unit_ids.contains(subj.unit_id.as_str()))
+        });
+
+        for unit in &manifest.units {
+            let subject = SubjectKey::from_unit_subject(&UnitSubject {
+                actor,
+                package_ref: package_ref.clone(),
+                unit_id: unit.id.clone(),
+            });
+            let unit_caps = per_unit_caps.get(&unit.id).cloned().unwrap_or_default();
+            let entry = map.subjects.entry(subject).or_default();
+            let prev_bindings = if preserve_existing_bindings {
+                std::mem::take(&mut entry.space_bindings)
+            } else {
+                entry.space_bindings.clear();
+                BTreeMap::new()
+            };
+            entry.capabilities.clear();
+            for cap in unit_caps {
+                if let GrantedCapability::Fs(FsGrant::Space(ref mount)) = cap {
+                    if let Some(binding) = space_bindings.get(mount) {
+                        entry.space_bindings.insert(mount.clone(), binding.clone());
+                    } else if let Some(prev) = prev_bindings.get(mount) {
+                        entry.space_bindings.insert(mount.clone(), prev.clone());
+                    }
+                }
+                entry.capabilities.insert(
+                    cap,
+                    GrantState::Granted {
+                        persistence: GrantPersistence::Persistent,
+                    },
+                );
+            }
+        }
+
+        {
+            let mut guard = self
+                .session
+                .write()
+                .map_err(|_| FsError::Backend("grant store lock poisoned".into()))?;
+            guard
+                .capabilities
+                .retain(|(_, s, _), _| !(s.actor_hex == actor_hex && s.package_ref_key == pkg_key));
+            guard
+                .space_bindings
+                .retain(|(_, s, _), _| !(s.actor_hex == actor_hex && s.package_ref_key == pkg_key));
+        }
+
+        self.save_persisted_unlocked(&map).await
     }
 
     /// Persists a batch of initial per-mount `SpaceBinding` policies (typically at install time).

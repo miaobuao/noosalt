@@ -487,8 +487,10 @@ mod wasm {
             cwd: Option<String>,
             command: String,
             read_only: Option<bool>,
+            allowed_roots: Option<Vec<String>>,
         ) -> js_sys::Promise {
             let slot = Rc::clone(&self.session);
+            let ns = Arc::clone(&self.ns);
             let policy = if read_only.unwrap_or(false) {
                 ShellFsPolicy::read_only()
             } else {
@@ -502,6 +504,48 @@ mod wasm {
                     ),
                     None => None,
                 };
+
+                if let Some(raw_roots) = allowed_roots {
+                    if ns.is_invalidated() {
+                        return Err(JsValue::from(JsError::new("fs session invalidated")));
+                    }
+                    let mut parsed_roots = Vec::with_capacity(raw_roots.len());
+                    for raw in raw_roots {
+                        let parsed = FsPath::parse(&raw)
+                            .map_err(|e| JsValue::from(JsError::new(&e.to_string())))?;
+                        if parsed.is_root() {
+                            return Err(JsValue::from(JsError::new(
+                                "shell allowed_roots cannot contain '/'",
+                            )));
+                        }
+                        parsed_roots.push(parsed);
+                    }
+                    let scoped_ns = Arc::new(
+                        ns.fork_scoped(&parsed_roots)
+                            .map_err(|e| JsValue::from(JsError::new(&e.to_string())))?,
+                    );
+                    if let Some(ref cwd_path) = parsed_cwd {
+                        let stat = scoped_ns
+                            .stat(cwd_path)
+                            .await
+                            .map_err(|e| JsValue::from(JsError::new(&e.to_string())))?;
+                        if stat.kind != FsNodeKind::Directory {
+                            return Err(JsValue::from(JsError::new("cwd is not a directory")));
+                        }
+                    }
+                    let mut scoped_shell = ShellSession::new(scoped_ns);
+                    let out = scoped_shell
+                        .execute_with_policy(parsed_cwd.as_ref(), &command, policy)
+                        .await;
+                    return encode_js_json(&JsExecResult {
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                        exit_code: out.exit_code,
+                        cwd: out.cwd.as_str().to_owned(),
+                    })
+                    .map_err(JsValue::from);
+                }
+
                 let taken = slot
                     .borrow_mut()
                     .take()
@@ -946,6 +990,77 @@ mod wasm {
             assert_eq!(
                 map_js_fs_error(&unknown),
                 FsError::Backend("opaque".to_owned())
+            );
+        }
+
+        #[wasm_bindgen_test]
+        async fn web_shell_allowed_roots_enforces_subtree_isolation_and_rejects_root() {
+            let bridge = make_async_fs_bridge();
+            let sh = WebShellSession::new(bridge).unwrap();
+
+            // Seed two directories via unrestricted session.
+            let seed = JsFuture::from(sh.exec(
+                None,
+                "mkdir -p /allowed /secret && echo ok > /allowed/a.txt && echo top > /secret/s.txt"
+                    .to_owned(),
+                Some(false),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                js_sys::Reflect::get(&seed, &"exitCode".into())
+                    .unwrap()
+                    .as_f64(),
+                Some(0.0)
+            );
+
+            // allowed_roots containing '/' must fail closed.
+            let root_err = JsFuture::from(sh.exec(
+                None,
+                "ls /".to_owned(),
+                Some(true),
+                Some(vec!["/".to_owned()]),
+            ))
+            .await;
+            assert!(root_err.is_err(), "allowed_roots containing '/' must fail");
+
+            // Scoped execution can read inside /allowed and cannot read /secret.
+            let ok_read = JsFuture::from(sh.exec(
+                Some("/allowed".to_owned()),
+                "cat /allowed/a.txt".to_owned(),
+                Some(true),
+                Some(vec!["/allowed".to_owned()]),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                js_sys::Reflect::get(&ok_read, &"exitCode".into())
+                    .unwrap()
+                    .as_f64(),
+                Some(0.0)
+            );
+            assert_eq!(
+                js_sys::Reflect::get(&ok_read, &"stdout".into())
+                    .unwrap()
+                    .as_string()
+                    .as_deref(),
+                Some("ok\n")
+            );
+
+            let blocked_read = JsFuture::from(sh.exec(
+                Some("/allowed".to_owned()),
+                "cat /secret/s.txt".to_owned(),
+                Some(true),
+                Some(vec!["/allowed".to_owned()]),
+            ))
+            .await
+            .unwrap();
+            assert_ne!(
+                js_sys::Reflect::get(&blocked_read, &"exitCode".into())
+                    .unwrap()
+                    .as_f64(),
+                Some(0.0)
             );
         }
     }

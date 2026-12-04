@@ -22,6 +22,7 @@ use crate::fs::{
     LocalFsBackend, SpaceControlWatchPolicy, SpaceFsBackend, SpaceResourceBackend, SpaceWatchHub,
     map_fabric_err,
 };
+use crate::runtime_services::bindings::BindingsStore;
 use crate::runtime_services::grants::{
     GrantPersistence, GrantState, GrantStore, HandleGrant, HandleResourceKind, HostGrantDecision,
     HttpEndpointScheme, ResourceRef, SpaceBinding,
@@ -38,7 +39,9 @@ use crate::runtime_services::model::{
     SpaceBindingInfo, SubjectGrantItemInfo,
 };
 use crate::runtime_services::open::OpenAction;
-use crate::runtime_services::package::{PackageSummary, UpdateIfNotExpandedOutcome};
+use crate::runtime_services::package::{
+    PackageRegistryStore, PackageSummary, UpdateIfNotExpandedOutcome,
+};
 use crate::runtime_services::sys_tree::SysTree;
 use crate::runtime_services::sys_views::{
     SysNamespaceBackend, SysRuntimeContext, SysWatchHub, SysWatchTopic,
@@ -278,9 +281,10 @@ enum ResolvedTransferTarget {
         display_name: String,
         writable: bool,
     },
-    SnapshotFile {
+    NonSpaceFile {
+        backend: Arc<dyn FsBackend>,
+        backend_path: FsPath,
         display_name: String,
-        bytes: Vec<u8>,
     },
 }
 
@@ -362,12 +366,14 @@ pub struct ProcessManager {
     sys: Arc<SysTree>,
     local_fs: Arc<LocalFsBackend>,
     grants: Arc<GrantStore>,
+    packages: Arc<PackageRegistryStore>,
+    bindings: Arc<BindingsStore>,
     sys_runtime: Option<Arc<SysRuntimeContext>>,
     sys_watch_hub: Arc<SysWatchHub>,
     space_watch_hub: Arc<SpaceWatchHub>,
     processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
     next_pid: AtomicU64,
-    registry_lock: Mutex<()>,
+    service_spawn_lock: Mutex<()>,
     instances: RwLock<InstanceRegistry>,
 }
 
@@ -375,17 +381,26 @@ impl ProcessManager {
     pub fn with_sys_tree(fabric: Arc<dyn FabricDataPlane>, sys: Arc<SysTree>) -> Self {
         let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&fabric)));
         let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
+        let packages = Arc::new(PackageRegistryStore::new(
+            Arc::clone(&fabric),
+            Arc::clone(&sys),
+            Arc::clone(&local_fs),
+            Arc::clone(&grants),
+        ));
+        let bindings = Arc::new(BindingsStore::new(Arc::clone(&local_fs)));
         Self {
             fabric,
             sys,
             local_fs,
             grants,
+            packages,
+            bindings,
             sys_runtime: None,
             sys_watch_hub: Arc::new(SysWatchHub::new()),
             space_watch_hub: Arc::new(SpaceWatchHub::new()),
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
-            registry_lock: Mutex::new(()),
+            service_spawn_lock: Mutex::new(()),
             instances: RwLock::new(InstanceRegistry::new()),
         }
     }
@@ -400,11 +415,20 @@ impl ProcessManager {
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&data_plane)));
         let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
+        let packages = Arc::new(PackageRegistryStore::new(
+            Arc::clone(&data_plane),
+            Arc::clone(&sys),
+            Arc::clone(&local_fs),
+            Arc::clone(&grants),
+        ));
+        let bindings = Arc::new(BindingsStore::new(Arc::clone(&local_fs)));
         Self {
             fabric: data_plane,
             sys,
             local_fs,
             grants,
+            packages,
+            bindings,
             sys_runtime: Some(Arc::new(SysRuntimeContext {
                 fabric,
                 staged_spaces,
@@ -415,9 +439,15 @@ impl ProcessManager {
             space_watch_hub: Arc::new(SpaceWatchHub::new()),
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
-            registry_lock: Mutex::new(()),
+            service_spawn_lock: Mutex::new(()),
             instances: RwLock::new(InstanceRegistry::new()),
         }
+    }
+
+    /// Explicitly seeds distribution-bundled packages once at node boot/unlock so ordinary
+    /// package registry reads remain strictly read-only.
+    pub async fn ensure_boot_seeded(&self) -> Result<(), FsError> {
+        self.packages.seed_boot_packages().await
     }
 
     pub(crate) fn notify_sys_topic(&self, topic: SysWatchTopic) {
@@ -461,7 +491,7 @@ impl ProcessManager {
         Arc::new(SysNamespaceBackend::new(
             Arc::clone(&self.fabric),
             Arc::clone(&self.sys),
-            Arc::clone(&self.local_fs),
+            Arc::clone(&self.packages),
             self.sys_runtime.as_ref().map(Arc::clone),
             Arc::clone(&self.sys_watch_hub),
             caps,
@@ -597,10 +627,10 @@ impl ProcessManager {
         for p in map.values() {
             if !p.namespace.is_invalidated() {
                 let active_target = p
-                    .open_handles
+                    .mount_state
                     .read()
                     .ok()
-                    .and_then(|hs| hs.last().map(|h| h.target_info.clone()));
+                    .and_then(|st| st.open_handles.last().map(|h| h.target_info.clone()));
                 out.push(ProcessSummary {
                     pid: p.pid,
                     ppid: p.ppid,

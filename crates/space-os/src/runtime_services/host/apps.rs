@@ -79,6 +79,31 @@ pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> 
     .await
 }
 
+pub async fn proc_kill_by_pid(
+    node_id: u64,
+    caller_pid: u64,
+    target_pid: u64,
+) -> Result<Vec<u64>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let caller = pm
+            .process(caller_pid)
+            .map_err(|e| ClientError::from_fs("kill process caller", &e))?;
+        if !caller.has_kernel_contract(crate::runtime_services::manifest::KernelContract::Wm) {
+            return Err(ClientError::new(
+                crate::runtime_services::error::ClientErrorCode::PermissionDenied,
+                "kernel.wm@1 is required to terminate another process",
+            ));
+        }
+        let killed = pm
+            .kill_process(target_pid)
+            .map_err(|e| ClientError::from_fs("kill process", &e))?;
+        cleanup_killed_pids(node_id, fabric.as_ref(), &streaming, &killed).await;
+        Ok(killed)
+    })
+    .await
+}
+
 async fn sync_hot_permission_revocations(
     node_id: u64,
     fabric: &dyn FabricDataPlane,
@@ -312,6 +337,82 @@ pub async fn permissions_list_for_actor(
         pm.permissions_list_for_actor()
             .await
             .map_err(|e| ClientError::from_fs("permissions list for actor", &e))
+    })
+    .await
+}
+
+pub async fn permissions_list_for_actor_by_pid(
+    node_id: u64,
+    caller_pid: u64,
+) -> Result<Vec<SubjectPermissionsInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_fs(node_id)?;
+        pm.permissions_list_for_actor_by_pid(caller_pid)
+            .await
+            .map_err(|e| ClientError::from_fs("permissions list for actor", &e))
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit permission mutation parameters match host confirmation protocol"
+)]
+pub async fn permissions_prepare_host_mutation(
+    node_id: u64,
+    caller_pid: u64,
+    package_ref_key: String,
+    unit_id: String,
+    target: PermissionTargetInput,
+    decision: PermissionDecisionKind,
+    space_binding: Option<SpaceBindingInfo>,
+) -> Result<String, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_fs(node_id)?;
+        pm.permissions_prepare_host_mutation(
+            caller_pid,
+            &package_ref_key,
+            &unit_id,
+            &target,
+            decision,
+            space_binding.as_ref(),
+        )
+        .map_err(|e| ClientError::from_fs("permissions prepare host mutation", &e))
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit permission mutation parameters match host confirmation protocol"
+)]
+pub async fn permissions_set_by_host_for_pid(
+    node_id: u64,
+    caller_pid: u64,
+    approval_id: String,
+    package_ref_key: String,
+    unit_id: String,
+    target: PermissionTargetInput,
+    decision: PermissionDecisionKind,
+    space_binding: Option<SpaceBindingInfo>,
+) -> Result<PermissionCommitInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let outcome = pm
+            .permissions_set_by_host_for_pid(
+                caller_pid,
+                &approval_id,
+                &package_ref_key,
+                &unit_id,
+                &target,
+                decision,
+                space_binding.as_ref(),
+            )
+            .await
+            .map_err(|e| ClientError::from_fs("permissions set by host", &e))?;
+        let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
+        sync_hot_permission_revocations(node_id, fabric.as_ref(), &pm, &streaming, &pids).await;
+        Ok(outcome)
     })
     .await
 }

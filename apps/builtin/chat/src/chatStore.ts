@@ -546,7 +546,7 @@ export async function listAllConversations(params: {
     }
   }
 
-  // 2. Space private channels via sys.domains@1 (ManagedChild)
+  // 2. Space private channels via kernel.domains.children.manage@1 (ManagedChild)
   const mountCache = getMountedChildCache(domainsConn);
   const res = await domainsConn.call(
     "listChildren",

@@ -277,7 +277,8 @@ enum EntryVerdict {
 }
 
 struct CachedProjection<T> {
-    tips: Vec<RecordId>,
+    tips_digest: [u8; 32],
+    last_access: u64,
     proj: Arc<T>,
     genesis: Option<(ObjectGenesisV1, DomainControlId)>,
 }
@@ -296,10 +297,57 @@ impl<T> CachedProjection<T> {
     }
 }
 
+struct CachedTopologyGuards {
+    domain_roots: BTreeSet<ObjectId>,
+    watched_dir_tips: Vec<(ObjectId, [u8; 32])>,
+    last_access: u64,
+    guards: Arc<TopologyGuards>,
+}
+
 #[derive(Default)]
 struct ProjectionCache {
+    access_clock: u64,
     dirs: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<DirProjection>>,
     files: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<FileProjection>>,
+    topology: BTreeMap<(AccessDomainId, Option<ObjectId>), CachedTopologyGuards>,
+}
+
+impl ProjectionCache {
+    fn next_tick(&mut self) -> u64 {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock
+    }
+
+    fn evict_lru_projection<T>(
+        map: &mut BTreeMap<(AccessDomainId, ObjectId), CachedProjection<T>>,
+        incoming_key: &(AccessDomainId, ObjectId),
+    ) {
+        if map.len() < MAX_CACHED_PROJECTIONS || map.contains_key(incoming_key) {
+            return;
+        }
+        if let Some(victim_key) = map
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_access)
+            .map(|(k, _)| *k)
+        {
+            map.remove(&victim_key);
+        }
+    }
+
+    fn evict_lru_topology(&mut self, incoming_key: &(AccessDomainId, Option<ObjectId>)) {
+        const MAX_CACHED_TOPOLOGIES: usize = 64;
+        if self.topology.len() < MAX_CACHED_TOPOLOGIES || self.topology.contains_key(incoming_key) {
+            return;
+        }
+        if let Some(victim_key) = self
+            .topology
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_access)
+            .map(|(k, _)| *k)
+        {
+            self.topology.remove(&victim_key);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -439,25 +487,47 @@ impl SpaceFsBackend {
         *peer_fabric::derive_content_hash(&enc.into_bytes()).as_bytes()
     }
 
-    async fn fetch_exact_tips(
+    async fn fetch_tips_digest(
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> Result<Option<Vec<RecordId>>, FsError> {
-        let page = self
-            .fabric
-            .read_tips(TipsQuery {
-                domain,
-                object,
-                cursor: None,
-                limit: TipsPageLimit::DEFAULT,
-            })
-            .await
-            .map_err(map_fabric_err)?;
-        if page.next_cursor().is_some() || page.items().is_empty() {
-            return Ok(None);
+    ) -> Result<Option<[u8; 32]>, FsError> {
+        const MAX_TIPS_PAGES: usize = 16_384;
+        let limit = TipsPageLimit::new(TipsPageLimit::MAX).unwrap_or(TipsPageLimit::DEFAULT);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"space-os/tips-digest/v1\0");
+        let mut cursor = None;
+        let mut total_tips: u64 = 0;
+
+        for _ in 0..MAX_TIPS_PAGES {
+            let page = self
+                .fabric
+                .read_tips(TipsQuery {
+                    domain,
+                    object,
+                    cursor,
+                    limit,
+                })
+                .await
+                .map_err(map_fabric_err)?;
+            for tip in page.items() {
+                hasher.update(tip.record_id.as_bytes());
+                total_tips = total_tips.saturating_add(1);
+            }
+            let next = page.next_cursor();
+            if next.is_none() {
+                if total_tips == 0 {
+                    return Ok(None);
+                }
+                hasher.update(&total_tips.to_le_bytes());
+                return Ok(Some(*hasher.finalize().as_bytes()));
+            }
+            if next == cursor {
+                return Ok(None);
+            }
+            cursor = next;
         }
-        Ok(Some(page.items().iter().map(|s| s.record_id).collect()))
+        Ok(None)
     }
 
     async fn load_dir_cached(
@@ -473,18 +543,26 @@ impl SpaceFsBackend {
         ),
         FsError,
     > {
-        let exact_tips = self.fetch_exact_tips(domain, object).await?;
-        if let Some(ref tips) = exact_tips
-            && let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.dirs.get(&(domain, object))
-            && cached.tips == *tips
+        let tips_digest = self.fetch_tips_digest(domain, object).await?;
+        if let Some(digest) = tips_digest
+            && let Ok(mut guard) = self.cache.lock()
         {
-            return Ok((
-                Arc::clone(&cached.proj),
-                cached.write_policy(),
-                cached.creator_user_hex(),
-                cached.genesis.clone(),
-            ));
+            let hit = guard
+                .dirs
+                .get(&(domain, object))
+                .is_some_and(|cached| cached.tips_digest == digest);
+            if hit {
+                let tick = guard.next_tick();
+                if let Some(cached) = guard.dirs.get_mut(&(domain, object)) {
+                    cached.last_access = tick;
+                    return Ok((
+                        Arc::clone(&cached.proj),
+                        cached.write_policy(),
+                        cached.creator_user_hex(),
+                        cached.genesis.clone(),
+                    ));
+                }
+            }
         }
         let recs = self
             .fabric
@@ -499,16 +577,17 @@ impl SpaceFsBackend {
             .as_ref()
             .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
         let proj = Arc::new(project_dir(domain, object, &recs));
-        if let Some(tips) = exact_tips
+        if let Some(digest) = tips_digest
             && let Ok(mut guard) = self.cache.lock()
         {
-            if guard.dirs.len() >= MAX_CACHED_PROJECTIONS {
-                guard.dirs.clear();
-            }
+            let key = (domain, object);
+            let tick = guard.next_tick();
+            ProjectionCache::evict_lru_projection(&mut guard.dirs, &key);
             guard.dirs.insert(
-                (domain, object),
+                key,
                 CachedProjection {
-                    tips,
+                    tips_digest: digest,
+                    last_access: tick,
                     proj: Arc::clone(&proj),
                     genesis: genesis.clone(),
                 },
@@ -530,18 +609,26 @@ impl SpaceFsBackend {
         ),
         FsError,
     > {
-        let exact_tips = self.fetch_exact_tips(domain, object).await?;
-        if let Some(ref tips) = exact_tips
-            && let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.files.get(&(domain, object))
-            && cached.tips == *tips
+        let tips_digest = self.fetch_tips_digest(domain, object).await?;
+        if let Some(digest) = tips_digest
+            && let Ok(mut guard) = self.cache.lock()
         {
-            return Ok((
-                Arc::clone(&cached.proj),
-                cached.write_policy(),
-                cached.creator_user_hex(),
-                cached.genesis.clone(),
-            ));
+            let hit = guard
+                .files
+                .get(&(domain, object))
+                .is_some_and(|cached| cached.tips_digest == digest);
+            if hit {
+                let tick = guard.next_tick();
+                if let Some(cached) = guard.files.get_mut(&(domain, object)) {
+                    cached.last_access = tick;
+                    return Ok((
+                        Arc::clone(&cached.proj),
+                        cached.write_policy(),
+                        cached.creator_user_hex(),
+                        cached.genesis.clone(),
+                    ));
+                }
+            }
         }
         let recs = self
             .fabric
@@ -556,16 +643,17 @@ impl SpaceFsBackend {
             .as_ref()
             .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
         let proj = Arc::new(project_file(&recs));
-        if let Some(tips) = exact_tips
+        if let Some(digest) = tips_digest
             && let Ok(mut guard) = self.cache.lock()
         {
-            if guard.files.len() >= MAX_CACHED_PROJECTIONS {
-                guard.files.clear();
-            }
+            let key = (domain, object);
+            let tick = guard.next_tick();
+            ProjectionCache::evict_lru_projection(&mut guard.files, &key);
             guard.files.insert(
-                (domain, object),
+                key,
                 CachedProjection {
-                    tips,
+                    tips_digest: digest,
+                    last_access: tick,
                     proj: Arc::clone(&proj),
                     genesis: genesis.clone(),
                 },
@@ -749,7 +837,7 @@ impl SpaceFsBackend {
         Ok((primary, parent_info))
     }
 
-    async fn collect_topology_guards(&self) -> Result<TopologyGuards, FsError> {
+    async fn collect_topology_guards(&self) -> Result<Arc<TopologyGuards>, FsError> {
         let domain_info = self
             .fabric
             .domain_info(self.domain)
@@ -766,57 +854,114 @@ impl SpaceFsBackend {
             .as_ref()
             .and_then(|i| i.domain_roots.first().copied())
             .or(self.explicit_root);
-        let mut top_level_children: BTreeSet<ObjectId> = BTreeSet::new();
-        let mut managed_child_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
-        if let Some(root_id) = primary_domain_root
-            && let Ok((root_proj, root_policy, _, _)) =
-                self.load_dir_cached(self.domain, root_id).await
-            && root_policy == Some(FsWritePolicy::ManagersOnly)
-        {
-            const MAX_MANAGED_GUARD_DEPTH: usize = 4;
-            let mut visited_managed: BTreeSet<ObjectId> = BTreeSet::new();
-            let mut managed_queue: Vec<(ObjectId, usize)> = Vec::new();
-            visited_managed.insert(root_id);
-            for e in &root_proj.entries {
-                if e.target_domain != self.domain {
-                    continue;
-                }
-                top_level_children.insert(e.target_object);
-                if e.kind == NodeKind::Dir && visited_managed.insert(e.target_object) {
-                    managed_queue.push((e.target_object, 1));
+
+        let cache_key = (self.domain, self.explicit_root);
+        let candidate = self.cache.lock().ok().and_then(|guard| {
+            let entry = guard.topology.get(&cache_key)?;
+            if entry.domain_roots == domain_roots {
+                Some((entry.watched_dir_tips.clone(), Arc::clone(&entry.guards)))
+            } else {
+                None
+            }
+        });
+        if let Some((watched_tips, cached_guards)) = candidate {
+            let mut valid = true;
+            for (dir_id, expected_digest) in &watched_tips {
+                match self.fetch_tips_digest(self.domain, *dir_id).await? {
+                    Some(cur_digest) if cur_digest == *expected_digest => {}
+                    _ => {
+                        valid = false;
+                        break;
+                    }
                 }
             }
-            while let Some((dir_id, depth)) = managed_queue.pop() {
-                let Ok((dir_proj, dir_policy, _, _)) =
-                    self.load_dir_cached(self.domain, dir_id).await
-                else {
-                    continue;
-                };
-                if dir_policy != Some(FsWritePolicy::ManagersOnly) {
-                    continue;
+            if valid {
+                if let Ok(mut guard) = self.cache.lock() {
+                    let tick = guard.next_tick();
+                    if let Some(entry) = guard.topology.get_mut(&cache_key) {
+                        entry.last_access = tick;
+                    }
                 }
-                for e in &dir_proj.entries {
+                return Ok(cached_guards);
+            }
+        }
+
+        let mut top_level_children: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut managed_child_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
+        let mut watched_dir_tips: Vec<(ObjectId, [u8; 32])> = Vec::new();
+        let mut cacheable = true;
+
+        if let Some(root_id) = primary_domain_root {
+            if let Some(root_digest) = self.fetch_tips_digest(self.domain, root_id).await? {
+                watched_dir_tips.push((root_id, root_digest));
+            } else {
+                cacheable = false;
+            }
+            if let Ok((root_proj, root_policy, _, _)) =
+                self.load_dir_cached(self.domain, root_id).await
+                && root_policy == Some(FsWritePolicy::ManagersOnly)
+            {
+                let mut visited_managed: BTreeSet<ObjectId> = BTreeSet::new();
+                let mut managed_queue: Vec<ObjectId> = Vec::new();
+                visited_managed.insert(root_id);
+                for e in &root_proj.entries {
                     if e.target_domain != self.domain {
                         continue;
                     }
-                    managed_child_parents
-                        .entry(e.target_object)
-                        .or_default()
-                        .insert(dir_id);
-                    if e.kind == NodeKind::Dir
-                        && depth < MAX_MANAGED_GUARD_DEPTH
-                        && visited_managed.insert(e.target_object)
-                    {
-                        managed_queue.push((e.target_object, depth + 1));
+                    top_level_children.insert(e.target_object);
+                    if e.kind == NodeKind::Dir && visited_managed.insert(e.target_object) {
+                        managed_queue.push(e.target_object);
+                    }
+                }
+                while let Some(dir_id) = managed_queue.pop() {
+                    let Ok((dir_proj, dir_policy, _, _)) =
+                        self.load_dir_cached(self.domain, dir_id).await
+                    else {
+                        cacheable = false;
+                        continue;
+                    };
+                    if dir_policy != Some(FsWritePolicy::ManagersOnly) {
+                        continue;
+                    }
+                    if let Some(dir_digest) = self.fetch_tips_digest(self.domain, dir_id).await? {
+                        watched_dir_tips.push((dir_id, dir_digest));
+                    } else {
+                        cacheable = false;
+                    }
+                    for e in &dir_proj.entries {
+                        if e.target_domain != self.domain {
+                            continue;
+                        }
+                        managed_child_parents
+                            .entry(e.target_object)
+                            .or_default()
+                            .insert(dir_id);
+                        if e.kind == NodeKind::Dir && visited_managed.insert(e.target_object) {
+                            managed_queue.push(e.target_object);
+                        }
                     }
                 }
             }
         }
-        Ok(TopologyGuards {
-            domain_roots,
+        let guards = Arc::new(TopologyGuards {
+            domain_roots: domain_roots.clone(),
             top_level_children,
             managed_child_parents,
-        })
+        });
+        if cacheable && let Ok(mut guard) = self.cache.lock() {
+            let tick = guard.next_tick();
+            guard.evict_lru_topology(&cache_key);
+            guard.topology.insert(
+                cache_key,
+                CachedTopologyGuards {
+                    domain_roots,
+                    watched_dir_tips,
+                    last_access: tick,
+                    guards: Arc::clone(&guards),
+                },
+            );
+        }
+        Ok(guards)
     }
 
     async fn walk_with_siblings(
@@ -1251,9 +1396,25 @@ impl SpaceFsBackend {
     > {
         match kind {
             NodeKind::Dir => {
-                let (_, write_policy, creator_user_hex, genesis) =
-                    self.load_dir_cached(domain, object).await?;
-                Ok((0, None, write_policy, creator_user_hex, genesis))
+                let Some(head) = self
+                    .fabric
+                    .get_object_head(domain, object)
+                    .await
+                    .map_err(map_fabric_err)?
+                else {
+                    return Err(FsError::MissingObject);
+                };
+                let write_policy = Some(base_policy_to_fs(extract_base_write_policy(
+                    head.genesis.write_policy,
+                )));
+                let creator_user_hex = Some(hex::encode(head.genesis.creator_user.as_bytes()));
+                Ok((
+                    0,
+                    None,
+                    write_policy,
+                    creator_user_hex,
+                    Some((head.genesis, head.genesis_policy_phase)),
+                ))
             }
             NodeKind::File => {
                 let (proj, write_policy, creator_user_hex, genesis) =
@@ -2596,6 +2757,13 @@ impl FsBackend for SpaceFsBackend {
                 })
                 .await
                 .map_err(map_fabric_err)?;
+            let latest_causal_height = self
+                .fabric
+                .get_record(node.domain, rid)
+                .await
+                .map_err(map_fabric_err)?
+                .map(|r| r.causal_height)
+                .unwrap_or(0);
             let sid = event_subkey.subkey_id(node.domain, node.object);
             let rid_hex = hex::encode(rid.as_bytes());
             Ok(FsLogEvent {
@@ -2603,7 +2771,7 @@ impl FsBackend for SpaceFsBackend {
                 subkey_nonce_hex: hex::encode(event_subkey.nonce),
                 subkey_id_hex: hex::encode(sid.as_bytes()),
                 author_user_hex: hex::encode(user.as_bytes()),
-                latest_causal_height: 0,
+                latest_causal_height,
                 latest_record_hex: rid_hex.clone(),
                 active_record_hexes: vec![rid_hex],
                 content: FsLogEventContent::Active(body.to_vec()),
@@ -2842,6 +3010,7 @@ pub struct SpaceResourceBackend {
     object: ObjectId,
     file_name: FsSegment,
     writable: bool,
+    cache: Arc<Mutex<ProjectionCache>>,
     watch_hub: Option<Arc<SpaceWatchHub>>,
 }
 
@@ -2859,6 +3028,7 @@ impl SpaceResourceBackend {
             object,
             file_name,
             writable,
+            cache: Arc::new(Mutex::new(ProjectionCache::default())),
             watch_hub: None,
         }
     }
@@ -2883,7 +3053,15 @@ impl SpaceResourceBackend {
     }
 
     fn helper_backend(&self) -> SpaceFsBackend {
-        SpaceFsBackend::for_domain(Arc::clone(&self.fabric), self.domain)
+        SpaceFsBackend {
+            fabric: Arc::clone(&self.fabric),
+            domain: self.domain,
+            explicit_root: None,
+            nonce_counter: Arc::new(AtomicU64::new(1)),
+            cache: Arc::clone(&self.cache),
+            watch_hub: None,
+            control_watch_policy: SpaceControlWatchPolicy::Deny,
+        }
     }
 
     pub async fn begin_streaming_write(
@@ -2895,20 +3073,16 @@ impl SpaceResourceBackend {
             return Err(FsError::ReadOnly);
         }
         let expected_version = expected_version_hex.map(parse_record_id_hex).transpose()?;
-        let recs = self
-            .fabric
-            .list_object_records(self.domain, self.object)
-            .await
-            .map_err(map_fabric_err)?;
-        let proj = project_file(&recs);
+        let helper = self.helper_backend();
+        let (proj, _, _, genesis) = helper.load_file_cached(self.domain, self.object).await?;
         let tips = proj.tips();
         if let Some(exp_rid) = expected_version
             && (tips.len() != 1 || tips[0] != exp_rid)
         {
             return Err(FsError::Conflict);
         }
-        let flags = extract_object_genesis(&recs)
-            .map(|g| NodeFlags::from_object_flags(g.flags))
+        let flags = genesis
+            .map(|(g, _)| NodeFlags::from_object_flags(g.flags))
             .unwrap_or(NodeFlags::NONE);
         let eff = if flags.is_no_compress() {
             BlobCompressionPolicy::Off
@@ -3005,15 +3179,9 @@ impl FsBackend for SpaceResourceBackend {
             if !self.matches_file(path) {
                 return Err(FsError::NotFound);
             }
-            let recs = self
-                .fabric
-                .list_object_records(self.domain, self.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let proj = project_file(&recs);
-            self.helper_backend()
-                .read_file_content(proj.into_content())
-                .await
+            let helper = self.helper_backend();
+            let (proj, _, _, _) = helper.load_file_cached(self.domain, self.object).await?;
+            helper.read_file_content(proj.content().clone()).await
         })
     }
 
@@ -3030,14 +3198,10 @@ impl FsBackend for SpaceResourceBackend {
             if !self.matches_file(path) {
                 return Err(FsError::NotFound);
             }
-            let recs = self
-                .fabric
-                .list_object_records(self.domain, self.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let proj = project_file(&recs);
-            self.helper_backend()
-                .read_file_content_range(proj.into_content(), offset, len)
+            let helper = self.helper_backend();
+            let (proj, _, _, _) = helper.load_file_cached(self.domain, self.object).await?;
+            helper
+                .read_file_content_range(proj.content().clone(), offset, len)
                 .await
         })
     }
@@ -3095,17 +3259,12 @@ impl FsBackend for SpaceResourceBackend {
             if !self.matches_file(path) {
                 return Err(FsError::PermissionDenied);
             }
-            let recs = self
-                .fabric
-                .list_object_records(self.domain, self.object)
-                .await
-                .map_err(map_fabric_err)?;
-            let genesis = extract_object_genesis(&recs);
+            let helper = self.helper_backend();
+            let (proj, _, _, genesis) = helper.load_file_cached(self.domain, self.object).await?;
             let file_max_parents = genesis
                 .as_ref()
-                .map(|g| g.dag_policy.max_parents())
+                .map(|(g, _)| g.dag_policy.max_parents())
                 .unwrap_or(MAX_MERGEABLE_PARENTS as usize);
-            let proj = project_file(&recs);
             let tips = proj.tips();
             let target_parents = match expected_version_hex {
                 Some(exp_hex) => {
@@ -3121,15 +3280,14 @@ impl FsBackend for SpaceResourceBackend {
                 None => tips.to_vec(),
             };
             let flags = genesis
-                .map(|g| NodeFlags::from_object_flags(g.flags))
+                .map(|(g, _)| NodeFlags::from_object_flags(g.flags))
                 .unwrap_or(NodeFlags::NONE);
             let compression = if flags.is_no_compress() {
                 BlobCompressionPolicy::Off
             } else {
                 BlobCompressionPolicy::default()
             };
-            let (payload, retained) = self
-                .helper_backend()
+            let (payload, retained) = helper
                 .encode_file_payload(self.domain, data, compression)
                 .await?;
             let rid = SpaceFsBackend::append_with_parent_reduction(

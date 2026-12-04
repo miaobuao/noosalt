@@ -17,7 +17,7 @@ use super::{
 };
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::kernel_services::{NonEmptyStr, decode_params, ok_typed};
-use crate::runtime_services::manifest::SRV_STREAM;
+use crate::runtime_services::manifest::KernelContract;
 use crate::runtime_services::model::{ServiceCallResponse, ServiceEvent};
 use crate::runtime_services::process::{FsPathAnchor, ProcessManager};
 
@@ -182,7 +182,7 @@ fn spawn_stream_reader(ctx: StreamReaderContext) -> AbortOnDropHandle<()> {
                     service_bus.emit_local_event(ServiceEvent {
                         pid,
                         connection_id: connection_id.clone(),
-                        service_id: SRV_STREAM.to_owned(),
+                        service_id: KernelContract::Stream.as_str().to_owned(),
                         event_json: encode_event_wire(&ServiceBusEventWire::StreamData {
                             stream_id: &stream_id,
                         }),
@@ -211,7 +211,7 @@ fn spawn_stream_reader(ctx: StreamReaderContext) -> AbortOnDropHandle<()> {
         service_bus.emit_local_event(ServiceEvent {
             pid,
             connection_id,
-            service_id: SRV_STREAM.to_owned(),
+            service_id: KernelContract::Stream.as_str().to_owned(),
             event_json: encode_event_wire(&ServiceBusEventWire::StreamClosed {
                 stream_id: &stream_id,
                 reason: close_reason,
@@ -369,7 +369,7 @@ pub(super) async fn handle_stream_call(
                     sb_accept.emit_local_event(ServiceEvent {
                         pid,
                         connection_id: conn_id_accept.clone(),
-                        service_id: SRV_STREAM.to_owned(),
+                        service_id: KernelContract::Stream.as_str().to_owned(),
                         event_json: encode_event_wire(&ServiceBusEventWire::StreamIncoming {
                             listener_id: &listener_id_accept,
                             stream_id: &stream_id,
