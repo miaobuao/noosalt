@@ -185,6 +185,34 @@ pub async fn portal_grant_picked_space_save_file(
     .await
 }
 
+pub async fn portal_register_external_mount(
+    node_id: u64,
+    pid: u64,
+    handle_id: String,
+    writable: bool,
+    source_label: Option<String>,
+) -> Result<Vec<FsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_fs(node_id)?;
+        pm.register_external_mount(pid, &handle_id, writable, source_label.as_deref())
+            .map_err(|e| ClientError::from_fs("register external mount", &e))
+    })
+    .await
+}
+
+pub async fn portal_unregister_external_mount(
+    node_id: u64,
+    pid: u64,
+    handle_id: String,
+) -> Result<Vec<FsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_fs(node_id)?;
+        pm.unregister_external_mount(pid, &handle_id)
+            .map_err(|e| ClientError::from_fs("unregister external mount", &e))
+    })
+    .await
+}
+
 /// Trusted native-only portal grant binding a real OS path selected by a platform file dialog.
 /// Intentionally excluded from `host_dispatch.rs` so WebView / remote RPC callers can NEVER
 /// supply raw filesystem paths.

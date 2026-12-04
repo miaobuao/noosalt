@@ -1444,7 +1444,8 @@ mod tests {
                                     "kernel.wm@1",
                                     "kernel.spaces.read@1",
                                     "kernel.host.node@1",
-                                    "kernel.pkg.read@1"
+                                    "kernel.pkg.read@1",
+                                    "kernel.portal.pick@1"
                                 ]
                             },
                             "reason": { "en": "Read live kernel views and manage workspace" }
@@ -1723,6 +1724,75 @@ mod tests {
             .expect("/dev/mounts watch must fire on namespace bind");
         assert_eq!(mount_ev.watch_id, w_mounts.watch_id);
         assert_eq!(mount_ev.path, "/dev/mounts");
+
+        // External Web handle registration enforces PortalPick + `web_h` prefix, keeps
+        // `/dev/mounts` `stat.size == read.len()`, exposes `/open/web_h*`, and wakes `/dev/mounts`.
+        assert!(matches!(
+            pm.register_external_mount(min_launched.pid, "web_h_denied", false, None),
+            Err(FsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            pm.register_external_mount(wb.pid, "h_not_web", false, None),
+            Err(FsError::InvalidInput(_))
+        ));
+        let after_reg = pm
+            .register_external_mount(wb.pid, "web_h_demo1", false, Some("device-web"))
+            .expect("register external web mount");
+        assert!(
+            after_reg
+                .iter()
+                .any(|m| m.mount_point == "/open/web_h_demo1"
+                    && m.readonly
+                    && m.source == "device-web")
+        );
+        let reg_ev = backend_rx
+            .try_recv()
+            .expect("/dev/mounts watch must fire when registering external Web mount");
+        assert_eq!(reg_ev.watch_id, w_mounts.watch_id);
+        assert_eq!(reg_ev.path, "/dev/mounts");
+
+        let dev_mounts_stat = wb_proc
+            .namespace
+            .stat(&FsPath::parse("/dev/mounts").expect("mounts"))
+            .await
+            .expect("stat /dev/mounts");
+        let dev_mounts_bytes = wb_proc
+            .namespace
+            .read(&FsPath::parse("/dev/mounts").expect("mounts"))
+            .await
+            .expect("read /dev/mounts");
+        assert_eq!(dev_mounts_stat.size, dev_mounts_bytes.len() as u64);
+        let dev_mounts_doc: serde_json::Value =
+            serde_json::from_slice(&dev_mounts_bytes).expect("parse /dev/mounts");
+        assert!(
+            dev_mounts_doc["mounts"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| m["mountPoint"] == "/open/web_h_demo1"))
+        );
+        let open_entries = wb_proc
+            .namespace
+            .readdir(&FsPath::parse("/open").expect("open"))
+            .await
+            .expect("readdir /open");
+        assert!(
+            open_entries
+                .iter()
+                .any(|e| e.name.as_str() == "web_h_demo1")
+        );
+
+        let after_unreg = pm
+            .unregister_external_mount(wb.pid, "web_h_demo1")
+            .expect("unregister external web mount");
+        assert!(
+            !after_unreg
+                .iter()
+                .any(|m| m.mount_point == "/open/web_h_demo1")
+        );
+        let unreg_ev = backend_rx
+            .try_recv()
+            .expect("/dev/mounts watch must fire when unregistering external Web mount");
+        assert_eq!(unreg_ev.watch_id, w_mounts.watch_id);
+        assert_eq!(unreg_ev.path, "/dev/mounts");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
