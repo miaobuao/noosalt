@@ -14,7 +14,9 @@ import {
   Sun,
   Users,
 } from "lucide-solid";
+import { normalizeMemberName } from "@spacekernel/sdk";
 import type { HostMessageDict } from "../i18n/en.ts";
+import { ensurePersonalSpaceInitialized } from "../spaceVolume.ts";
 import { isCameraQrScanSupported, QrScannerDialog } from "./QrScannerDialog.tsx";
 import {
   type AccountSessionInfo,
@@ -22,6 +24,7 @@ import {
   type EnrolleePairingInfo,
   type HostBridge,
   HostClientError,
+  type NodeInit,
   type NodeStatus,
   type RecoveryCardPreview,
 } from "../transport/types.ts";
@@ -182,11 +185,19 @@ export function OnboardingScreen(props: OnboardingScreenProps) {
     setBusy(true);
     setErrorText(null);
     try {
-      const name = displayName().trim();
-      await props.bridge.invoke("create_node_identity", {
-        nodeId: props.nodeId,
-        displayName: name.length > 0 ? name : null,
-      });
+      const normalizedName = normalizeMemberName(displayName());
+      const init = (
+        await props.bridge.invoke<NodeInit>("create_node_identity", {
+          nodeId: props.nodeId,
+        })
+      ).result;
+      await ensurePersonalSpaceInitialized(
+        props.bridge,
+        props.nodeId,
+        init.userHex,
+        init.personalSpaceHex,
+        normalizedName,
+      );
       await props.onIdentityReady();
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -281,15 +292,26 @@ export function OnboardingScreen(props: OnboardingScreenProps) {
     setErrorText(null);
     try {
       const assist = assistBundle().trim();
-      await props.bridge.invoke(
-        "recover_node_identity",
-        {
-          nodeId: props.nodeId,
-          password: isPlaintextCard() ? "" : recoverPassword(),
-          assistBundleHex: assist.length > 0 ? assist : null,
-        },
-        bytes,
-      );
+      const init = (
+        await props.bridge.invoke<NodeInit>(
+          "recover_node_identity",
+          {
+            nodeId: props.nodeId,
+            password: isPlaintextCard() ? "" : recoverPassword(),
+            assistBundleHex: assist.length > 0 ? assist : null,
+          },
+          bytes,
+        )
+      ).result;
+      if (init.standalone) {
+        await ensurePersonalSpaceInitialized(
+          props.bridge,
+          props.nodeId,
+          init.userHex,
+          init.personalSpaceHex,
+          init.recoveryLabel,
+        );
+      }
       await props.onIdentityReady();
     } catch (err) {
       if (err instanceof HostClientError && err.code === "WrongPassword") {

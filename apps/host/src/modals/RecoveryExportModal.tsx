@@ -43,6 +43,7 @@ export interface RecoveryExportModalProps {
   nodeId: number | null;
   hasSealedRoot: boolean;
   messages: HostMessageDict;
+  resolveExportLabel?: () => Promise<string | null>;
   onClose: () => void;
   onOpenDevices: () => void;
   onExported: () => Promise<void>;
@@ -95,10 +96,12 @@ export function RecoveryExportModal(props: RecoveryExportModalProps) {
     setErrorText(null);
     try {
       const trimmedHint = hint().trim();
+      const exportLabel = (await props.resolveExportLabel?.().catch(() => null)) ?? null;
       const res = await props.bridge.invoke<ExportedRecoveryCard>("export_recovery_card", {
         nodeId: props.nodeId,
         password: pwd.length > 0 ? pwd : null,
         hint: trimmedHint.length > 0 ? trimmedHint : null,
+        label: exportLabel,
       });
       setExported(res.result);
       setCopied(false);

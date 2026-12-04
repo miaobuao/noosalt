@@ -331,7 +331,13 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     ]);
     let space = nodes[0]
         .os
-        .create_space(domain, "Chaos Space", "/", members, [0xD6; 32])
+        .create_space_with_policy(
+            domain,
+            "/",
+            node_substrate::BaseWritePolicy::DomainEditors,
+            members,
+            [0xD6; 32],
+        )
         .await
         .expect("create chaos space");
     let dom = nodes[0]
@@ -1696,15 +1702,19 @@ async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
     let space = SpaceId::from_domain(domain);
     nodes[0]
         .os
-        .create_space(
-            domain,
-            "Hundred-Client Chaos Space",
-            "/space",
-            BTreeMap::new(),
-            space_nonce,
-        )
+        .create_space(domain, "/space", BTreeMap::new(), space_nonce)
         .await
         .expect("owner create space");
+    space_os::fs::SpaceFsBackend::for_space(
+        Arc::clone(&nodes[0].fabric) as Arc<dyn FabricDataPlane>,
+        space,
+    )
+    .mkdir_with_policy(
+        &FsPath::parse("/data").expect("p"),
+        space_fs::FsWritePolicy::DomainEditors,
+    )
+    .await
+    .expect("mkdir /data");
 
     let (_inv_id, invite_bundle) = nodes[0]
         .fabric

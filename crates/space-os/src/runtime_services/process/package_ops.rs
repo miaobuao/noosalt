@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use peer_fabric::SpaceId;
-use space_fs::{FsError, FsPath};
+use space_fs::FsError;
 
 use super::{
     PackageInstallOutcome, PackageUninstallOutcome, PackageUpdateOutcome, ProcessManager,
@@ -72,11 +72,17 @@ impl ProcessManager {
         source_path: &str,
     ) -> Result<PackageSummary, FsError> {
         let proc_ref = self.ensure_pkg_read(pid)?;
-        let apps_path = FsPath::parse("/data/apps")?;
+        let locator = parse_source_package_path(source_path)?;
         if let Some(raw_src) = source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             let src_space = parse_space_id_hex(raw_src)?;
+            let has_path_mount = match &locator {
+                PackageSourceLocator::Space { app_src, .. } => {
+                    proc_ref.has_fs_mount(app_src, false)
+                }
+                PackageSourceLocator::Bundled { .. } => false,
+            };
             if !proc_ref.has_domain_mount(src_space.default_domain(), false)
-                && !proc_ref.has_fs_mount(&apps_path, false)
+                && !has_path_mount
                 && !proc_ref.has_pkg_manage()
             {
                 return Err(FsError::PermissionDenied);

@@ -2368,9 +2368,9 @@ test("@mention detection, candidate filtering, insertion, extraction, and body l
   const bobHex = "22".repeat(32);
   const carolHex = "33".repeat(32);
   const members = [
-    { userHex: aliceHex, role: "Owner", displayName: "Alice Lin", hasSpaceNameOverride: false, hasSpaceAvatarOverride: false },
-    { userHex: bobHex, role: "Editor", displayName: "Bob", localAlias: "Bobby", hasSpaceNameOverride: false, hasSpaceAvatarOverride: false },
-    { userHex: carolHex, role: "Viewer", displayName: "张伟", hasSpaceNameOverride: false, hasSpaceAvatarOverride: false },
+    { userHex: aliceHex, role: "Owner", displayName: "Alice Lin" },
+    { userHex: bobHex, role: "Editor", displayName: "Bob", localAlias: "Bobby" },
+    { userHex: carolHex, role: "Viewer", displayName: "张伟" },
   ];
 
   // Trigger detection

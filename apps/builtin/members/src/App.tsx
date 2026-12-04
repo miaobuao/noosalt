@@ -146,8 +146,8 @@ export function App() {
         kind: "spaceProfile";
         userHex: string;
         draft: string;
-        hasNameOverride: boolean;
-        hasAvatarOverride: boolean;
+        hasSpaceName: boolean;
+        hasSpaceAvatar: boolean;
         saving: boolean;
       }
     | {
@@ -210,7 +210,7 @@ export function App() {
     const d = dict();
     return {
       change: d.avatarChangeAction,
-      remove: d.resetAvatarToDefault,
+      remove: d.clearSpaceAvatar,
       cropTitle: d.avatarCropTitle,
       cropHint: d.avatarCropHint,
       zoom: d.avatarCropZoom,
@@ -444,6 +444,7 @@ export function App() {
         role: selectedRole(),
         audience,
         expiresAtUnixSecs: resolveExpiresAtUnixSecs(expiryDraft()),
+        hintSpaceName: activeSpace()?.name,
         spaceHex: spHex,
       });
       if (res.status === "created") {
@@ -571,8 +572,8 @@ export function App() {
       cur.kind === "spaceProfile"
         ? {
             ...cur,
-            hasNameOverride: updated.hasSpaceNameOverride,
-            hasAvatarOverride: updated.hasSpaceAvatarOverride,
+            hasSpaceName: Boolean(updated.spaceDisplayName),
+            hasSpaceAvatar: Boolean(updated.spaceAvatar),
           }
         : cur,
     );
@@ -992,12 +993,11 @@ export function App() {
                                     m.profileName ??
                                     m.displayName ??
                                     "",
-                                  hasNameOverride: Boolean(
-                                    prof?.hasSpaceNameOverride ?? m.hasSpaceNameOverride,
+                                  hasSpaceName: Boolean(
+                                    prof?.spaceDisplayName ?? m.profileName,
                                   ),
-                                  hasAvatarOverride: Boolean(
-                                    prof?.hasSpaceAvatarOverride ??
-                                      m.hasSpaceAvatarOverride,
+                                  hasSpaceAvatar: Boolean(
+                                    prof?.spaceAvatar ?? m.avatar,
                                   ),
                                   saving: false,
                                 });
@@ -1058,7 +1058,7 @@ export function App() {
               <Show
                 when={
                   editModal().kind === "spaceProfile" &&
-                  (editModal() as { hasNameOverride?: boolean }).hasNameOverride
+                  (editModal() as { hasSpaceName?: boolean }).hasSpaceName
                 }
               >
                 <NsButton
@@ -1072,7 +1072,7 @@ export function App() {
                     saveSpaceNickname(null).catch(() => {});
                   }}
                 >
-                  {dict().resetToDefault}
+                  {dict().clearSpaceName}
                 </NsButton>
               </Show>
               <Show
@@ -1166,9 +1166,9 @@ export function App() {
                   <AvatarEditor
                     testId="members-space-avatar-editor"
                     userHex={modal().userHex}
-                    name={modal().draft || selfProfile()?.defaultDisplayName}
+                    name={modal().draft || null}
                     src={memberAvatarUrl(modal().userHex)}
-                    hasAvatar={modal().hasAvatarOverride}
+                    hasAvatar={modal().hasSpaceAvatar}
                     size={56}
                     labels={spaceAvatarEditorLabels()}
                     onPickFiles={async () => {

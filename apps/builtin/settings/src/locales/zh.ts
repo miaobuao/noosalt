@@ -55,7 +55,7 @@ export const settingsZh: SettingsDict = {
   profileSectionLabel: "默认个人资料",
   profileDisplayNameLabel: "显示名称",
   profileDisplayNamePlaceholder: "你的默认显示名称",
-  profileDisplayNameHint: "在各个空间中默认展示，可在单个空间内单独设置昵称覆盖。",
+  profileDisplayNameHint: "创建或加入新空间时将自动预填，不会覆盖已有空间中的资料。",
   profileSaveAction: "保存",
   profileClearNameAction: "清除",
   profileSaved: "已保存",
@@ -204,6 +204,8 @@ export const settingsZh: SettingsDict = {
     rw ? "访问空间数据与文件（可读写）" : "访问空间数据与文件（只读）",
   permCapMountMeta: (rw: boolean) =>
     rw ? "访问空间元信息与成员（可读写）" : "访问空间元信息与成员（只读）",
+  permCapSpaceMeta: (rw: boolean) =>
+    rw ? "读取或更新空间元信息" : "读取空间元信息",
   permCapMountPath: (path: string, rw: boolean) =>
     rw ? `挂载路径 ${path}（可读写）` : `挂载路径 ${path}（只读）`,
   permCapMembers: "读取或更新成员资料",

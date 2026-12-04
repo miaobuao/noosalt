@@ -26,7 +26,7 @@ use super::bindings::{BindingMatchKind, BindingScope};
 use super::error::{ClientError, ClientErrorCode};
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::get_node_shell_state;
-use super::host::{build_space_info, get_node_service_bus};
+use super::host::{StagedSpaceRegistry, build_space_info, get_node_service_bus, is_space_visible};
 use super::host_assets;
 use super::manifest::KernelContract;
 use super::media::{self, SafeImageBounds};
@@ -37,9 +37,7 @@ use super::model::{
 use super::package::{PackageSummary, UpdateIfNotExpandedOutcome};
 use super::process::{AppProcess, ProcessManager};
 use super::service_bus::ServiceConnectionRecord;
-use super::space_meta::{self, SpaceIconCache};
 use super::streaming::StreamingSessionRegistry;
-use crate::fs::SpaceFsBackend;
 
 // =============================================================================
 // Shared Narrowed Wire Primitives (reused by `service_bus.rs` kernel handlers)
@@ -449,6 +447,8 @@ struct CreateInvitationParams {
     audience: Option<WireGrantAudience>,
     #[serde(default)]
     expires_at_unix_secs: Option<NonZeroU64>,
+    #[serde(default, deserialize_with = "de_opt_non_empty")]
+    hint_space_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -610,9 +610,13 @@ pub(crate) async fn handle_domains_governance_call(
             let audience = p
                 .audience
                 .ok_or_else(|| ClientError::invalid_input("audience is required"))?;
-            let backend =
-                SpaceFsBackend::for_space(Arc::clone(fabric) as Arc<dyn FabricDataPlane>, space);
-            let hint_space_name = space_meta::read_space_name(&backend).await.ok().flatten();
+            if let Some(ref hint) = p.hint_space_name
+                && hint.len() > 256
+            {
+                return Err(ClientError::invalid_input(
+                    "hintSpaceName exceeds 256 bytes",
+                ));
+            }
             let domain = space.default_domain();
             let (inv_id, bundle) = fabric
                 .create_invitation(
@@ -621,7 +625,7 @@ pub(crate) async fn handle_domains_governance_call(
                     role.into(),
                     audience.into(),
                     p.expires_at_unix_secs,
-                    hint_space_name,
+                    p.hint_space_name,
                 )
                 .await
                 .map_err(|e| ClientError::from_fabric("governance createInvitation", &e))?;
@@ -1394,20 +1398,18 @@ struct SpaceSummaryWire {
     space_hex: String,
     domain_hex: String,
     root_resource_hex: String,
-    name: String,
     owner_hex: String,
     role: Option<&'static str>,
     can_write: bool,
     is_personal: bool,
     crypto_ready: bool,
     member_count: u64,
-    icon_data_url: Option<String>,
 }
 
 /// Handles calls to `kernel.spaces.read@1`.
 pub(crate) async fn handle_spaces_read_call(
     fabric: &Arc<dyn FabricDataPlane>,
-    icon_cache: &Arc<SpaceIconCache>,
+    staged_spaces: &StagedSpaceRegistry,
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
     method: &str,
@@ -1441,10 +1443,10 @@ pub(crate) async fn handle_spaces_read_call(
         let Ok(Some(info)) = fabric.domain_info(domain).await else {
             continue;
         };
-        if info.parent_domain.is_some() {
+        if !is_space_visible(Some(local_user), staged_spaces, &info) {
             continue;
         }
-        let sp = build_space_info(fabric, icon_cache, Some(local_user), info).await;
+        let sp = build_space_info(Some(local_user), info);
         let role = sp.role.map(|r| match r {
             MemberRole::Owner => "Owner",
             MemberRole::Manager => "Manager",
@@ -1459,14 +1461,12 @@ pub(crate) async fn handle_spaces_read_call(
             space_hex: sp.space_hex,
             domain_hex: sp.domain_hex,
             root_resource_hex: sp.root_resource_hex,
-            name: sp.name,
             owner_hex: sp.owner_hex,
             role,
             can_write,
             is_personal: sp.is_personal,
             crypto_ready: sp.crypto_ready,
             member_count: sp.member_count,
-            icon_data_url: sp.icon_data_url,
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.is_personal));
@@ -1600,7 +1600,6 @@ mod tests {
         let _personal_h = os
             .create_space(
                 personal.default_domain(),
-                "Personal",
                 "/personal",
                 BTreeMap::new(),
                 [1; 32],
@@ -1609,13 +1608,7 @@ mod tests {
             .expect("create personal");
         let space = SpaceId::from_bytes([0x77; 32]);
         let _space_h = os
-            .create_space(
-                space.default_domain(),
-                "Team Space",
-                "/space",
-                BTreeMap::new(),
-                [2; 32],
-            )
+            .create_space(space.default_domain(), "/space", BTreeMap::new(), [2; 32])
             .await
             .expect("create space");
 
@@ -2038,7 +2031,7 @@ mod tests {
         .await
         .expect("clear");
 
-        let icon_cache = Arc::new(SpaceIconCache::default());
+        let staged_spaces = StagedSpaceRegistry::default();
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let spaces_conn = ServiceConnectionRecord {
             connection_id: "srv-spaces".to_owned(),
@@ -2046,7 +2039,7 @@ mod tests {
             endpoint: ServiceEndpoint::Kernel(ServiceKind::Spaces),
         };
         let spaces_resp =
-            handle_spaces_read_call(&data_plane, &icon_cache, &pm, &spaces_conn, "list", "{}")
+            handle_spaces_read_call(&data_plane, &staged_spaces, &pm, &spaces_conn, "list", "{}")
                 .await
                 .expect("spaces.read list");
         let spaces_json: Value = serde_json::from_str(&spaces_resp.result_json).expect("json");
@@ -2055,9 +2048,11 @@ mod tests {
         assert_eq!(arr[0]["isPersonal"], true);
         assert_eq!(arr[0]["role"], "Owner");
         assert_eq!(arr[0]["canWrite"], true);
-        assert_eq!(arr[1]["name"], "Team Space");
+        assert_eq!(arr[1]["spaceHex"], space_hex);
         assert_eq!(arr[1]["isPersonal"], false);
         assert_eq!(arr[1]["canWrite"], true);
+        assert!(arr[1].get("name").is_none());
+        assert!(arr[1].get("iconDataUrl").is_none());
 
         let wild_spaces_conn = ServiceConnectionRecord {
             connection_id: "srv-spaces-wild".to_owned(),
@@ -2066,7 +2061,7 @@ mod tests {
         };
         let wild_spaces_err = handle_spaces_read_call(
             &data_plane,
-            &icon_cache,
+            &staged_spaces,
             &pm,
             &wild_spaces_conn,
             "list",

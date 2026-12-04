@@ -427,16 +427,16 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     let domain = AccessDomainId::from_bytes([0xAA; 32]);
     let space = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             domain,
-            "Team Workspace",
             "/space",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
             [1; 32],
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.data_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.root_dir, "/space").await;
 
     // 1. User-space Chat Channel built 100% over uniform 9P FS (File + Dir + AppendLog + TMP)
     let ns_a = alice.os.namespace();
@@ -464,7 +464,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     // TMP flag propagation (9P QTTMP <-> L1 ObjectFlags::NO_ARCHIVE)
     let _ = create_file_in_dir(
         &alice,
-        (domain, space.data_dir),
+        (domain, space.root_dir),
         "scratch.tmp",
         b"ephemeral cache",
         BlobCompressionPolicy::default(),
@@ -475,7 +475,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     let alice_backend = SpaceFsBackend::new(
         Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
         domain,
-        space.data_dir,
+        space.root_dir,
     );
     assert!(
         alice_backend
@@ -518,7 +518,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     // Write identical plaintext with Policy::Off -> MUST NOT reuse compressed chunk via dedup!
     let (secret_obj, _) = create_file_in_dir(
         &alice,
-        (domain, space.data_dir),
+        (domain, space.root_dir),
         "secret.env",
         &big_payload,
         BlobCompressionPolicy::Off,
@@ -649,7 +649,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
             Arc::new(SpaceFsBackend::new(
                 Arc::clone(&bob.fabric) as Arc<dyn FabricDataPlane>,
                 domain,
-                space.data_dir,
+                space.root_dir,
             )),
             false,
             "space-ro",
@@ -680,16 +680,16 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
     let domain = AccessDomainId::from_bytes([0xBB; 32]);
     let space = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             domain,
-            "Docs",
             "/space",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([(bob.user.user_id(), GrantableRole::Manager)]),
             [2; 32],
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob], domain, space.data_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], domain, space.root_dir, "/space").await;
 
     let doc_path = FsPath::parse("/space/doc.bin").expect("p");
     let shared_path = FsPath::parse("/space/shared.txt").expect("p");
@@ -943,10 +943,10 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
     let domain_b = AccessDomainId::from_bytes([0xC2; 32]);
     let space_a = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             domain_a,
-            "Space A",
             "/space_a",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([
                 (bob.user.user_id(), GrantableRole::Editor),
                 (carol.user.user_id(), GrantableRole::Editor),
@@ -957,10 +957,10 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
         .expect("space A");
     let space_b = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             domain_b,
-            "Space B",
             "/space_b",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
             [4; 32],
         )
@@ -986,11 +986,11 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
         &alice,
         &[&bob, &carol],
         domain_a,
-        space_a.data_dir,
+        space_a.root_dir,
         "/space_a",
     )
     .await;
-    share_domain_bootstrap(&alice, &[&bob], domain_b, space_b.data_dir, "/space_b").await;
+    share_domain_bootstrap(&alice, &[&bob], domain_b, space_b.root_dir, "/space_b").await;
     share_domain_bootstrap(&alice, &[&bob], child_dm, dm.root_dir, "/dm").await;
 
     // 1. P0(Bob in Space A) -> P1(Alice revokes Bob from Space A)
@@ -1208,10 +1208,10 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     let domain = AccessDomainId::from_bytes([0xE1; 32]);
     let space = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             domain,
-            "Sync Space",
             "/space",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([
                 (bob.user.user_id(), GrantableRole::Editor),
                 (viewer.user.user_id(), GrantableRole::Viewer),
@@ -1220,7 +1220,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         )
         .await
         .expect("space");
-    share_domain_bootstrap(&alice, &[&bob, &viewer], domain, space.data_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob, &viewer], domain, space.root_dir, "/space").await;
 
     // 1. Silent Gossip Drop (NO Lagged!) + Crash/Restart Recovery
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, true);
@@ -1291,14 +1291,14 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.data_dir, note_obj, obj_a])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.root_dir, note_obj, obj_a])),
         })
         .await
         .expect("aoi alice");
     bob.fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.data_dir, note_obj, obj_b])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.root_dir, note_obj, obj_b])),
         })
         .await
         .expect("aoi bob");
@@ -1403,7 +1403,13 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
     let domain = AccessDomainId::from_bytes([0xF1; 32]);
     let _space = alice
         .os
-        .create_space(domain, "GC Race", "/space", BTreeMap::new(), [21; 32])
+        .create_space_with_policy(
+            domain,
+            "/space",
+            BaseWritePolicy::DomainEditors,
+            BTreeMap::new(),
+            [21; 32],
+        )
         .await
         .expect("space");
 
@@ -1561,7 +1567,13 @@ async fn kernel_hardening_and_persist_before_commit() {
     let domain = AccessDomainId::from_bytes([0xF2; 32]);
     let space = alice
         .os
-        .create_space(domain, "Hardening", "/space", BTreeMap::new(), [22; 32])
+        .create_space_with_policy(
+            domain,
+            "/space",
+            BaseWritePolicy::DomainEditors,
+            BTreeMap::new(),
+            [22; 32],
+        )
         .await
         .expect("space");
 
@@ -1715,7 +1727,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     // 4. Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on FS AND rejects compressed blobs in L1!
     let (vault_obj, vault_gen_rid) = create_file_in_dir(
         &alice,
-        (domain, space.data_dir),
+        (domain, space.root_dir),
         "vault.key",
         &compressible,
         BlobCompressionPolicy::Auto(BlobCompressionPreset::High), // Even if caller asks High!
@@ -1726,7 +1738,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     let alice_backend = SpaceFsBackend::new(
         Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
         domain,
-        space.data_dir,
+        space.root_dir,
     );
     assert!(
         alice_backend
@@ -2093,7 +2105,13 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
     let domain = AccessDomainId::from_bytes([0xF3; 32]);
     let space = alice
         .os
-        .create_space(domain, "Pin TTL", "/space", BTreeMap::new(), [23; 32])
+        .create_space_with_policy(
+            domain,
+            "/space",
+            BaseWritePolicy::DomainEditors,
+            BTreeMap::new(),
+            [23; 32],
+        )
         .await
         .expect("space");
 
@@ -2119,7 +2137,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
     let path = FsPath::parse("/space/pinned.bin").expect("p");
     let (obj, _) = create_file_in_dir(
         &alice,
-        (domain, space.data_dir),
+        (domain, space.root_dir),
         "pinned.bin",
         &vec![b'P'; 80 * 1024],
         BlobCompressionPolicy::Off,
@@ -2223,16 +2241,16 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     let domain = AccessDomainId::from_bytes([0xF4; 32]);
     let space = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             domain,
-            "Conflicts",
             "/space",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([(bob.user.user_id(), GrantableRole::Manager)]),
             [24; 32],
         )
         .await
         .expect("space");
-    share_domain_bootstrap(&alice, &[&bob], domain, space.data_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], domain, space.root_dir, "/space").await;
 
     let f = FsPath::parse("/space/item.txt").expect("p");
     let log_path = FsPath::parse("/space/chat.log").expect("p");
@@ -2284,7 +2302,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         LogPayloadV1::Put(b"late-edit-must-not-resurrect".to_vec()),
         vec![RetentionRef::Object {
             domain,
-            object: space.data_dir,
+            object: space.root_dir,
         }],
     )
     .await
@@ -2316,13 +2334,13 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     // 1. Verify Dir OR-Set Rename-Wins + has_conflict + 100% arrival-order independence!
     let dir_recs = alice
         .fabric
-        .list_object_records(domain, space.data_dir)
+        .list_object_records(domain, space.root_dir)
         .await
         .expect("dir recs");
     let mut dir_recs_rev = dir_recs.clone();
     dir_recs_rev.reverse();
-    let proj_fwd = project_dir(domain, space.data_dir, &dir_recs);
-    let proj_rev = project_dir(domain, space.data_dir, &dir_recs_rev);
+    let proj_fwd = project_dir(domain, space.root_dir, &dir_recs);
+    let proj_rev = project_dir(domain, space.root_dir, &dir_recs_rev);
     assert_eq!(proj_fwd, proj_rev, "project_dir must be order-independent");
     let item_entry = proj_fwd
         .entries
@@ -2370,10 +2388,10 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
     let space_id = AccessDomainId::from_bytes([0xE9; 32]);
     let space = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             space_id,
-            "Company",
             "/space",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([
                 (dave.user.user_id(), GrantableRole::Manager),
                 (carol.user.user_id(), GrantableRole::Editor),
@@ -2388,7 +2406,7 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
         &alice,
         &[&carol, &dave, &bob, &outsider],
         space_id,
-        space.data_dir,
+        space.root_dir,
         "/space",
     )
     .await;
@@ -2860,16 +2878,16 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
     let space_id = AccessDomainId::from_bytes([0x77; 32]);
     let space = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             space_id,
-            "Ejectable Space",
             "/space",
+            BaseWritePolicy::DomainEditors,
             BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
             [7; 32],
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob], space_id, space.data_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], space_id, space.root_dir, "/space").await;
 
     let ns_alice = alice.os.namespace();
     ns_alice

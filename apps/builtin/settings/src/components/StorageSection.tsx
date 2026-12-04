@@ -1,10 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import type {
-  HostLargeFile,
-  HostNodeStatus,
-  HostSpaceStorage,
-  HostStorageOverview,
-  HostStorageReclaimResult,
+import {
+  resolveSpaceDisplayName,
+  type HostLargeFile,
+  type HostNodeStatus,
+  type HostSpaceStorage,
+  type HostStorageOverview,
+  type HostStorageReclaimResult,
 } from "@spacekernel/sdk";
 import {
   CheckIcon,
@@ -36,6 +37,7 @@ export type StorageSubView =
 export interface StorageSectionProps {
   dict: SettingsDict;
   overview: HostStorageOverview | null;
+  spaceNames: ReadonlyMap<string, string>;
   loading: boolean;
   nodeStatus: HostNodeStatus | null;
   subView: StorageSubView;
@@ -164,47 +166,35 @@ function CapacityLegend(props: { segments: BarSegment[] }) {
   );
 }
 
-function SpaceAvatar(props: { space: HostSpaceStorage; size?: "sm" | "md" }) {
+function SpaceAvatar(props: { space: HostSpaceStorage; name: string; size?: "sm" | "md" }) {
   const boxClass = () =>
     props.size === "md"
       ? "h-9 w-9 rounded-[10px] text-[0.875rem]"
       : "h-8 w-8 rounded-[9px] text-[0.8125rem]";
 
   return (
-    <Show
-      when={props.space.iconDataUrl}
-      fallback={
-        <div
-          class={cn(
-            "flex shrink-0 items-center justify-center font-semibold",
-            boxClass(),
-            props.space.isPersonal
-              ? "bg-ui-primary-container/80 text-ui-on-primary-container"
-              : spaceAccentClass(props.space.spaceHex),
-          )}
-        >
-          <Show
-            when={!props.space.isPersonal}
-            fallback={<LockIcon size={props.size === "md" ? 16 : 14} />}
-          >
-            <span>{spaceMonogram(props.space.name)}</span>
-          </Show>
-        </div>
-      }
-    >
-      {(url) => (
-        <img
-          src={url()}
-          alt=""
-          class={cn("shrink-0 object-cover ring-1 ring-ui-border", boxClass())}
-        />
+    <div
+      class={cn(
+        "flex shrink-0 items-center justify-center font-semibold",
+        boxClass(),
+        props.space.isPersonal
+          ? "bg-ui-primary-container/80 text-ui-on-primary-container"
+          : spaceAccentClass(props.space.spaceHex),
       )}
-    </Show>
+    >
+      <Show
+        when={!props.space.isPersonal}
+        fallback={<LockIcon size={props.size === "md" ? 16 : 14} />}
+      >
+        <span>{spaceMonogram(props.name)}</span>
+      </Show>
+    </div>
   );
 }
 
 function LargeItemRow(props: {
   item: HostLargeFile;
+  spaceName?: string;
   showSpaceBadge?: boolean;
   copiedKey: string | null;
   copyLabel: string;
@@ -230,9 +220,9 @@ function LargeItemRow(props: {
             <span class="truncate text-[0.8438rem] font-semibold text-ui-ink">
               {props.item.fileName}
             </span>
-            <Show when={props.showSpaceBadge}>
+            <Show when={props.showSpaceBadge && props.spaceName}>
               <span class="shrink-0 rounded-full bg-ui-surface-container px-2 py-0.5 text-[0.6875rem] font-medium text-ui-muted">
-                {props.item.spaceName}
+                {props.spaceName}
               </span>
             </Show>
           </div>
@@ -267,6 +257,10 @@ export function StorageSection(props: StorageSectionProps) {
   const [actionError, setActionError] = createSignal<string | null>(null);
   const [freedFeedback, setFreedFeedback] = createSignal<string | null>(null);
   let feedbackTimer: number | null = null;
+
+  const resolveSpaceName = (spaceHex: string, isPersonal = false): string =>
+    props.spaceNames.get(spaceHex.toLowerCase()) ??
+    resolveSpaceDisplayName(spaceHex, isPersonal, null);
 
   const selectedSpace = createMemo<HostSpaceStorage | null>(() => {
     const view = props.subView;
@@ -569,10 +563,13 @@ export function StorageSection(props: StorageSectionProps) {
                         }
                       >
                         <div class="flex min-w-0 flex-1 items-center gap-3">
-                          <SpaceAvatar space={sp} />
+                          <SpaceAvatar
+                            space={sp}
+                            name={resolveSpaceName(sp.spaceHex, sp.isPersonal)}
+                          />
                           <div class="min-w-0 flex-1">
                             <div class="truncate text-[0.8438rem] font-semibold text-ui-ink">
-                              {sp.name}
+                              {resolveSpaceName(sp.spaceHex, sp.isPersonal)}
                             </div>
                             <div class="mt-0.5 text-[0.75rem] text-ui-muted">
                               {sp.isPersonal
@@ -726,11 +723,15 @@ export function StorageSection(props: StorageSectionProps) {
                   <div class="rounded-2xl border border-ui-border bg-ui-surface-low/60 px-5 py-5 space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-3">
                       <div class="flex min-w-0 items-center gap-3">
-                        <SpaceAvatar space={sp()} size="md" />
+                        <SpaceAvatar
+                          space={sp()}
+                          name={resolveSpaceName(sp().spaceHex, sp().isPersonal)}
+                          size="md"
+                        />
                         <div class="min-w-0">
                           <div class="flex flex-wrap items-center gap-2">
                             <h2 class="truncate text-[1.125rem] font-bold tracking-[-0.02em] text-ui-ink">
-                              {sp().name}
+                              {resolveSpaceName(sp().spaceHex, sp().isPersonal)}
                             </h2>
                             <span class="inline-flex items-center gap-1 rounded-full bg-ui-surface-container px-2 py-0.5 text-[0.6875rem] font-medium text-ui-muted">
                               <Show
@@ -919,6 +920,7 @@ export function StorageSection(props: StorageSectionProps) {
                     {(item) => (
                       <LargeItemRow
                         item={item}
+                        spaceName={resolveSpaceName(item.spaceHex)}
                         showSpaceBadge
                         copiedKey={props.copiedKey}
                         copyLabel={props.dict.storageCopyPath}

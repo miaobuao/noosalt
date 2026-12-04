@@ -72,21 +72,13 @@ pub(crate) fn parse_source_package_path(raw: &str) -> Result<PackageSourceLocato
             return Ok(PackageSourceLocator::Bundled { app_id });
         }
     }
-    let data_root = FsPath::parse("/data")?;
-    let default_apps_root = FsPath::parse("/data/apps")?;
-    let app_src = if !trimmed.starts_with('/') {
-        validate_package_id(trimmed)?;
-        default_apps_root.join_segment(trimmed)?
-    } else {
-        let parsed = FsPath::parse(trimmed)?;
-        let Some(rel_under_data) = parsed.strip_prefix(&data_root) else {
-            return Err(FsError::InvalidPath);
-        };
-        if rel_under_data.is_root() {
-            return Err(FsError::InvalidPath);
-        }
-        parsed
-    };
+    if !trimmed.starts_with('/') {
+        return Err(FsError::InvalidPath);
+    }
+    let app_src = FsPath::parse(trimmed)?;
+    if app_src.segments().count() < 2 {
+        return Err(FsError::InvalidPath);
+    }
     let app_id = app_src.file_name().ok_or(FsError::InvalidPath)?.to_owned();
     validate_package_id(&app_id)?;
     Ok(PackageSourceLocator::Space { app_src, app_id })
@@ -611,11 +603,7 @@ async fn snapshot_verified_source_tree(
     ),
     FsError,
 > {
-    let data_dir = FsPath::parse("/data")?;
-    let Some(rel_under_data) = app_src.strip_prefix(&data_dir) else {
-        return Err(FsError::PermissionDenied);
-    };
-    if rel_under_data.is_root() {
+    if app_src.segments().count() < 2 {
         return Err(FsError::InvalidPath);
     }
 
@@ -627,8 +615,8 @@ async fn snapshot_verified_source_tree(
         if st.kind != FsNodeKind::Directory {
             return Err(FsError::PermissionDenied);
         }
-        // Top-level `/data` is `DomainEditors`; every package directory ancestor below `/data`
-        // (e.g. `/data/apps` and `/data/apps/<app_id>`) must be `ManagersOnly`.
+        // Every ancestor below the top-level volume directory (including the package root itself)
+        // must be cryptographically protected as `ManagersOnly`.
         if depth > 0 && st.write_policy != Some(FsWritePolicy::ManagersOnly) {
             return Err(FsError::PermissionDenied);
         }

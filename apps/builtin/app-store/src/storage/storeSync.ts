@@ -15,6 +15,7 @@ import {
   type FsBeginWriteOptions,
   type FsDirEntry,
   type FsFileTip,
+  type FsMkdirOptions,
   type FsReadChunk,
   type FsWriteChunkAck,
   type FsWriteSession,
@@ -124,7 +125,7 @@ export interface StoreSyncFsAdapter {
 
 export interface PublishFsAdapter {
   readdir(path: string, opts?: CallOptions): Promise<FsDirEntry[]>;
-  mkdir(path: string, opts?: CallOptions): Promise<void>;
+  mkdir(path: string, opts?: FsMkdirOptions): Promise<void>;
   open(
     path: string,
     opts?: { writable?: boolean; signal?: AbortSignal },
@@ -794,7 +795,14 @@ export async function publishPackageBetweenSpaces(
   const dstRoot = `/spaces/${dstHex}/data/apps/${dirName}`;
 
   if (!input.overwrite) {
-    const existingTargetEntries = await fs.readdir(`/spaces/${dstHex}/data/apps`, opts);
+    let existingTargetEntries: FsDirEntry[] = [];
+    try {
+      existingTargetEntries = await fs.readdir(`/spaces/${dstHex}/data/apps`, opts);
+    } catch (err) {
+      if (!(isNotFoundFsError(err) || hasErrorCode(err, "NotFound"))) {
+        throw err;
+      }
+    }
     if (existingTargetEntries.some((e) => e.name === dirName)) {
       throw new PublishPackageError(
         "already_exists",
@@ -887,7 +895,7 @@ export async function publishPackageBetweenSpaces(
     const entries = await fs.readdir(srcDir, opts);
     dirsCreated += 1;
     try {
-      await fs.mkdir(dstDir, opts);
+      await fs.mkdir(dstDir, { ...opts, writePolicy: "managers_only" });
     } catch (err) {
       if (!(input.overwrite && hasErrorCode(err, "AlreadyExists"))) {
         throw err;

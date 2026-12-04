@@ -37,6 +37,10 @@ import { WebPickedFileStore } from "./webHostFiles.ts";
 import { WebHostHttpProxy } from "./webHttpProxy.ts";
 import { assembleFlatWebSrcdocHtml, mintRandomHex } from "./webSandbox.ts";
 import { WebShellService } from "./webShellService.ts";
+import {
+  hasPendingJoinProfiles,
+  isSpaceMetaResourceUpdate,
+} from "../spaceVolume.ts";
 import { WorkerPoolRuntime } from "./workerPool.ts";
 import { buildWebWorkerBootstrapHtml } from "./workerSandbox.ts";
 
@@ -56,6 +60,7 @@ export interface HostStageProps {
   nodeStatus: NodeStatus | null;
   onUpdatePreferences: (next: ClientPreferences) => Promise<ClientPreferences>;
   onSpacesDirty: () => Promise<SpaceInfo[]>;
+  onFlushPendingJoinProfiles?: () => Promise<void>;
   onHostAssetUpdated: (slot: string, asset: HostAssetInfo | null) => void;
   onSafeModeTriggered: () => void;
   uiModals: HostUiModalsDelegate;
@@ -1765,6 +1770,8 @@ export function HostStage(props: HostStageProps) {
   function handleWatchBatch(batch: WatchBatch): void {
     if (disposed) return;
     let spacesNeedRefresh = Boolean(batch.lagged);
+    let pendingJoinNeedsFlush = Boolean(batch.lagged);
+    const activeAccountId = props.workspace?.activeAccountId ?? null;
     for (const ev of batch.events) {
       if (
         ev.kind === "spaceChanged" ||
@@ -1772,10 +1779,20 @@ export function HostStage(props: HostStageProps) {
         ev.kind === "invitationUpdated"
       ) {
         spacesNeedRefresh = true;
+        pendingJoinNeedsFlush = true;
+      } else if (ev.kind === "resourceUpdated") {
+        if (isSpaceMetaResourceUpdate(ev.domainHex, ev.resourceHex)) {
+          spacesNeedRefresh = true;
+        }
+        if (hasPendingJoinProfiles(activeAccountId)) {
+          pendingJoinNeedsFlush = true;
+        }
       }
     }
     if (spacesNeedRefresh) {
       void broadcastSpacesChanged();
+    } else if (pendingJoinNeedsFlush && hasPendingJoinProfiles(activeAccountId)) {
+      void props.onFlushPendingJoinProfiles?.();
     }
 
     for (const wev of batch.fsWatchEvents ?? []) {

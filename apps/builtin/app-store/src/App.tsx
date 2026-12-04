@@ -300,9 +300,10 @@ export function App() {
       for (const entry of entries) {
         if (entry.kind !== "Directory") continue;
         try {
-          const summary = await spacekernel.pkg.inspectSource(entry.name, {
-            sourceSpaceHex,
-          });
+          const summary = await spacekernel.pkg.inspectSource(
+            `/data/apps/${entry.name}`,
+            { sourceSpaceHex },
+          );
           discovered.push(summary);
         } catch {
           // Ignore non-package or invalid directories under /spaces/<spaceHex>/data/apps.
@@ -448,8 +449,15 @@ export function App() {
     }
   }
 
-  function packageSourceLocator(appId: string, sourceSpaceHex: string | null): string {
-    return sourceSpaceHex ? appId : `/sys/apps/${appId}`;
+  function packageSourceLocator(
+    appId: string,
+    sourceSpaceHex: string | null,
+    sourcePath?: string | null,
+  ): string {
+    if (!sourceSpaceHex) return `/sys/apps/${appId}`;
+    const trimmed = sourcePath?.trim();
+    if (trimmed && trimmed.startsWith("/")) return trimmed;
+    return `/data/apps/${appId}`;
   }
 
   async function handleUpdateAll() {
@@ -460,7 +468,7 @@ export function App() {
       for (const pkg of pending) {
         try {
           await spacekernel.pkg.updateIfNotExpanded(
-            packageSourceLocator(pkg.appId, pkg.sourceSpaceHex ?? null),
+            packageSourceLocator(pkg.appId, pkg.sourceSpaceHex ?? null, pkg.sourcePath),
             pkg.sourceSpaceHex ? { sourceSpaceHex: pkg.sourceSpaceHex } : undefined,
           );
         } catch (err) {
@@ -669,7 +677,7 @@ export function App() {
           (p) => p.appId === id && (p.sourceSpaceHex ?? null) === sourceSpaceHex,
         );
         const res = await spacekernel.pkg.installFromSource(
-          packageSourceLocator(id, sourceSpaceHex),
+          packageSourceLocator(id, sourceSpaceHex, pkg?.sourcePath),
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         );
         if (!wasPackageInstallCommitted(res)) {
@@ -691,12 +699,15 @@ export function App() {
       });
     },
     onUpdate: (id: string, sourceSpaceHex: string | null) => {
-      void runAction(() =>
-        spacekernel.pkg.updateIfNotExpanded(
-          packageSourceLocator(id, sourceSpaceHex),
+      void runAction(() => {
+        const pkg = catalog().find(
+          (p) => p.appId === id && (p.sourceSpaceHex ?? null) === sourceSpaceHex,
+        );
+        return spacekernel.pkg.updateIfNotExpanded(
+          packageSourceLocator(id, sourceSpaceHex, pkg?.sourcePath),
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
-        ),
-      );
+        );
+      });
     },
     onUninstall: (id: string, sourceSpaceHex: string | null) => {
       requestUninstall(id, sourceSpaceHex);

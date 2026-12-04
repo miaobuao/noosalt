@@ -11,7 +11,7 @@ use super::app_process::{slice_backend_subtree, space_mount_point};
 use super::{
     AppProcess, BoundOpenFile, BoundOpenSource, BoundSpaceMount, OpenTargetInfo, ProcessManager,
 };
-use crate::fs::{SpaceFsBackend, SpaceResourceBackend, ensure_meta_members_layout, map_fabric_err};
+use crate::fs::{SpaceFsBackend, SpaceResourceBackend, map_fabric_err};
 use crate::runtime_services::grants::{
     HandleGrant, HandleResourceKind, SpaceBinding, validate_handle_id,
 };
@@ -95,17 +95,6 @@ impl ProcessManager {
         let mp = FsPath::parse(&mp_str)?;
         let sp_hex = hex::encode(sp.as_bytes());
         let label = format!("space:{sp_hex}:{}", subpath.as_str());
-
-        if writable
-            && let Ok(meta_members) = FsPath::parse("/.meta/members")
-            && subpath.strip_prefix(&meta_members).is_some()
-        {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort layout initialization before mounting writable .meta/members"
-            )]
-            let _ = ensure_meta_members_layout(&self.fabric, sp.default_domain()).await;
-        }
 
         let space_backend = Arc::new(SpaceFsBackend::for_space(Arc::clone(&self.fabric), sp));
         let mount_backend = slice_backend_subtree(
@@ -683,7 +672,7 @@ impl ProcessManager {
                 oh_entry = Some(BoundOpenFile {
                     file_fs_path: full_fs_path.clone(),
                     source: BoundOpenSource::Space {
-                        space_path: FsPath::parse(&format!("/data/{}", grant.display_name))?,
+                        space_path: FsPath::parse(&format!("/{}", grant.display_name))?,
                         space_backend,
                         resource: Some(res_backend),
                     },

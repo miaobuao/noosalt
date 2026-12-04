@@ -77,9 +77,14 @@ import {
   CONTRACT_MEMBERS_DIRECTORY,
   readSelfProfileFromFs,
   resolveSpaceMembersFromFs,
-  setSelfProfileAndPropagateFs,
+  setSelfProfileFs,
   setSpaceMemberProfileFs,
 } from "./memberProfiles.ts";
+import {
+  readSpaceMetaFromFs,
+  resolveSpaceDisplayName,
+  spaceInfoPath,
+} from "./spaceMeta.ts";
 
 export const SPACEKERNEL_FRAME_MIME = "application/x-spacekernel-frame";
 
@@ -1073,7 +1078,15 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     }
     if (msg.event === "spaces-changed") {
       const list = Array.isArray(msg.spaces)
-        ? (msg.spaces as SpaceStatusSummary[])
+        ? (msg.spaces as Array<Omit<SpaceStatusSummary, "name"> & { name?: string }>).map(
+            (item) => ({
+              ...item,
+              name:
+                typeof item.name === "string" && item.name.trim().length > 0
+                  ? item.name.trim()
+                  : resolveSpaceDisplayName(item.spaceHex, Boolean(item.isPersonal), null),
+            }),
+          )
         : [];
       notifySet(spacesListeners, list);
       return true;
@@ -2577,13 +2590,12 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           ),
       },
       log: {
-        create: (path, opts) =>
-          call(
-            "fs.createLog",
-            opts?.flags !== undefined ? { path, flags: opts.flags } : { path },
-            undefined,
-            opts,
-          ),
+        create: (path, opts) => {
+          const params: Record<string, unknown> = { path };
+          if (opts?.flags !== undefined) params.flags = opts.flags;
+          if (opts?.writePolicy !== undefined) params.writePolicy = opts.writePolicy;
+          return call("fs.createLog", params, undefined, opts);
+        },
         append: async (path, content, opts) => {
           const res = await call<Record<string, unknown>>(
             "fs.appendLog",
@@ -2846,7 +2858,48 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       },
     },
     spaces: {
-      list: (opts) => call<SpaceStatusSummary[]>("spaces.list", {}, undefined, opts),
+      list: async (opts) => {
+        const raw = await call<Array<Omit<SpaceStatusSummary, "name"> & { name?: string }>>(
+          "spaces.list",
+          {},
+          undefined,
+          opts,
+        );
+        if (!Array.isArray(raw)) return [];
+        const needsMeta = raw.some(
+          (item) => typeof item.name !== "string" || item.name.trim().length === 0,
+        );
+        const mounts = needsMeta
+          ? await api.fs.mounts(opts).catch(() => sessionMeta.mounts)
+          : sessionMeta.mounts;
+        return Promise.all(
+          raw.map(async (item) => {
+            const existingName =
+              typeof item.name === "string" && item.name.trim().length > 0
+                ? item.name.trim()
+                : null;
+            if (existingName !== null) {
+              return { ...item, name: existingName } as SpaceStatusSummary;
+            }
+            const targetInfoPath = spaceInfoPath(item.spaceHex);
+            const canReadMeta = mounts.some((m) => {
+              const mp = m.mountPoint.replace(/\/+$/, "") || "/";
+              return mp === "/" || targetInfoPath === mp || targetInfoPath.startsWith(`${mp}/`);
+            });
+            let metaName: string | null = null;
+            if (canReadMeta) {
+              const meta = await readSpaceMetaFromFs(api.fs, item.spaceHex, opts).catch(
+                () => null,
+              );
+              metaName = meta?.name ?? null;
+            }
+            return {
+              ...item,
+              name: resolveSpaceDisplayName(item.spaceHex, item.isPersonal, metaName),
+            } as SpaceStatusSummary;
+          }),
+        );
+      },
       subscribe: (fn) => {
         if (typeof fn !== "function") return () => {};
         spacesListeners.add(fn);
@@ -3095,10 +3148,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         return resolveSpaceMembersFromFs(api, opts);
       },
       getSelfProfile: (opts) => readSelfProfileFromFs(api, opts),
-      setSelfProfile: (patch, opts) =>
-        setSelfProfileAndPropagateFs(api, patch, opts),
-      setSpaceProfile: (patch, opts) =>
-        setSpaceMemberProfileFs(api, patch, opts),
+      setSelfProfile: (patch, opts) => setSelfProfileFs(api, patch, opts),
+      setSpaceProfile: (patch, opts) => setSpaceMemberProfileFs(api, patch, opts),
       createInvite: (opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as unknown as Record<string, unknown>,

@@ -10,7 +10,6 @@ use space_fs::{
 use crate::runtime_services::bindings::{BindingMatchKind, BindingScope};
 use crate::runtime_services::grants::{HandleResourceKind, HttpEndpointScheme};
 use crate::runtime_services::manifest::LaunchType;
-use crate::runtime_services::media::SafeRasterImage;
 use crate::runtime_services::model::*;
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::process::{
@@ -293,19 +292,5 @@ pub(super) fn map_launched_process(l: LaunchedProcess) -> LaunchedProcessInfo {
         mounts: map_mounts(l.mounts),
         capabilities: l.capabilities,
         http_hosts: l.http_hosts,
-    }
-}
-
-pub(super) fn map_safe_raster(img: SafeRasterImage) -> SafeRasterImageInfo {
-    SafeRasterImageInfo {
-        bytes: img.bytes,
-        mime: img.mime.as_str().to_owned(),
-        digest: img.digest.to_canonical_string(),
-        width: img.width,
-        height: img.height,
-        size_bytes: img.size_bytes,
-        frames: img.frames,
-        animated: img.animated,
-        creator_user_hex: img.creator_user_hex,
     }
 }

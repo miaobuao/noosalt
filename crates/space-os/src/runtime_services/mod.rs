@@ -17,14 +17,12 @@ pub mod instances;
 pub mod kernel_services;
 pub mod manifest;
 pub mod media;
-pub mod member_profiles;
 pub mod model;
 pub mod open;
 pub mod package;
 pub mod process;
 pub mod service_bus;
 pub mod shell;
-pub mod space_meta;
 pub mod storage;
 pub mod streaming;
 pub mod sys_tree;
@@ -34,16 +32,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlId,
-    DomainControlOp, DomainGenesisSpec, EphemeralPublishRequest, FabricDataPlane, FabricError,
-    FabricEvent, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
-    Role, TypeId, UserId, WritePolicy,
+    AccessDomainId, BaseWritePolicy, DomainControlId, DomainControlOp, DomainGenesisSpec,
+    EphemeralPublishRequest, FabricDataPlane, FabricError, FabricEvent, GrantableRole, ObjectId,
+    Role, UserId,
 };
 use space_fs::{FsError, FsPath, Namespace};
 use tokio::sync::broadcast;
 
-use crate::fs::{SpaceFsBackend, ensure_volume_layout};
-use crate::projectors::{SpaceName, TYPE_CORE_DIR};
+use crate::fs::{SpaceFsBackend, ensure_domain_root};
 
 pub use driver::{
     NetworkReconcileHook, OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver,
@@ -83,7 +79,6 @@ impl std::error::Error for SpaceOsError {}
 pub struct SpaceHandle {
     pub domain: AccessDomainId,
     pub root_dir: ObjectId,
-    pub data_dir: ObjectId,
     pub mount_path: FsPath,
 }
 
@@ -104,19 +99,36 @@ impl SpaceOs {
         &self.namespace
     }
 
-    /// Creates a new root Space (`AccessDomain` + two-root `data/` + `.meta/` layout)
-    /// and mounts its `data/` directory at `mount_point`.
+    /// Creates a new root Space (`AccessDomain` + `ManagersOnly` root `core.dir@1`)
+    /// and mounts its root directory at `mount_point`.
     pub async fn create_space(
         &self,
         domain: AccessDomainId,
-        space_name: &str,
         mount_point: &str,
         initial_members: BTreeMap<UserId, GrantableRole>,
         creation_nonce: [u8; 32],
     ) -> Result<SpaceHandle, SpaceOsError> {
+        self.create_space_with_policy(
+            domain,
+            mount_point,
+            BaseWritePolicy::ManagersOnly,
+            initial_members,
+            creation_nonce,
+        )
+        .await
+    }
+
+    /// Creates a new root Space (`AccessDomain` + root `core.dir@1` with explicit `root_policy`)
+    /// and mounts its root directory at `mount_point`.
+    pub async fn create_space_with_policy(
+        &self,
+        domain: AccessDomainId,
+        mount_point: &str,
+        root_policy: BaseWritePolicy,
+        initial_members: BTreeMap<UserId, GrantableRole>,
+        creation_nonce: [u8; 32],
+    ) -> Result<SpaceHandle, SpaceOsError> {
         let mount_path = FsPath::parse(mount_point)?;
-        let parsed_name = SpaceName::parse(space_name)
-            .map_err(|_| FsError::InvalidInput("invalid space name".into()))?;
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain,
@@ -126,19 +138,18 @@ impl SpaceOs {
             .await?;
 
         let user = self.fabric.local_user().await?;
-        let layout = ensure_volume_layout(
+        let root_dir = ensure_domain_root(
             &self.fabric,
             domain,
-            Some(parsed_name),
             user,
+            root_policy,
             Some(creation_nonce),
         )
         .await?;
-        self.mount_space(domain, layout.data_dir, mount_path.clone())?;
+        self.mount_space(domain, root_dir, mount_path.clone())?;
         Ok(SpaceHandle {
             domain,
-            root_dir: layout.domain_root,
-            data_dir: layout.data_dir,
+            root_dir,
             mount_path,
         })
     }
@@ -163,48 +174,21 @@ impl SpaceOs {
             })
             .await?;
 
-        let root_dir = self.init_root_dir(child_domain, creation_nonce).await?;
+        let user = self.fabric.local_user().await?;
+        let root_dir = ensure_domain_root(
+            &self.fabric,
+            child_domain,
+            user,
+            BaseWritePolicy::DomainEditors,
+            Some(creation_nonce),
+        )
+        .await?;
         self.mount_space(child_domain, root_dir, mount_path.clone())?;
         Ok(SpaceHandle {
             domain: child_domain,
             root_dir,
-            data_dir: root_dir,
             mount_path,
         })
-    }
-
-    async fn init_root_dir(
-        &self,
-        domain: AccessDomainId,
-        creation_nonce: [u8; 32],
-    ) -> Result<ObjectId, SpaceOsError> {
-        let user = self.fabric.local_user().await?;
-        let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| FsError::Backend(e.to_string()))?;
-        let spec = ObjectGenesisV1 {
-            type_id: dir_type,
-            write_policy: WritePolicy::SubkeyAuthorOnly {
-                base: BaseWritePolicy::DomainEditors,
-            },
-            dag_policy: DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
-                .map_err(|e| FsError::Backend(format!("dag policy: {e:?}")))?,
-            flags: ObjectFlags::NONE,
-            creator_user: user,
-            creation_nonce,
-            initial_content_root: None,
-        };
-        let (root_dir, _) = self
-            .fabric
-            .create_object(domain, spec, None, BoundedCanonicalSet::empty())
-            .await?;
-        self.fabric
-            .apply_domain_control(
-                domain,
-                DomainControlOp::SetDomainRoot {
-                    root_object: root_dir,
-                },
-            )
-            .await?;
-        Ok(root_dir)
     }
 
     pub fn mount_space(

@@ -6,10 +6,8 @@ use space_os::runtime_services::manifest::{
     AppManifest, GrantedCapability, http_host_matches_pattern, validate_http_host_pattern,
     validate_package_id, validate_semver,
 };
+use space_os::runtime_services::media::{validate_and_encode_icon, validate_safe_svg};
 use space_os::runtime_services::process::is_loopback_or_private_literal;
-use space_os::runtime_services::space_meta::{
-    SpaceManifest, validate_and_encode_icon, validate_safe_svg,
-};
 
 fn escape_json_str(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -43,7 +41,6 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // 2. Raw manifest parsing on arbitrary bytes.
-    let _ = SpaceManifest::parse_validated(data);
     let _ = AppManifest::parse_validated(data, "org.example.fuzzed");
 
     // 3. Direct fuzzing of pure manifest & routing validators.
@@ -91,7 +88,7 @@ fuzz_target!(|data: &[u8]| {
         let pkg_esc = escape_json_str(&pkg);
         let ver_esc = escape_json_str(&ver);
         let host_esc = escape_json_str(&host);
-        let mount_esc = escape_json_str(&mount);
+        let _ = escape_json_str(&mount);
 
         let mut caps = Vec::new();
         if with_wm {
@@ -122,9 +119,5 @@ fuzz_target!(|data: &[u8]| {
                 "privilege isolation violated: fs:mount(/data) combined with kernel.wm@1"
             );
         }
-
-        let space_json =
-            format!(r#"{{"schemaVersion":1,"name":"{pkg_esc}","icon":"{mount_esc}"}}"#);
-        let _ = SpaceManifest::parse_validated(space_json.as_bytes());
     }
 });

@@ -160,6 +160,15 @@ impl FsBackend for ReadOnlyBackend {
         Box::pin(async { Err(FsError::ReadOnly) })
     }
 
+    fn create_log_with_policy<'a>(
+        &'a self,
+        _path: &'a FsPath,
+        _flags: FsLogFlags,
+        _policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
     fn append_log<'a>(
         &'a self,
         _path: &'a FsPath,
@@ -402,6 +411,20 @@ impl FsBackend for SubtreeBackend {
         Box::pin(async move {
             let full = self.translate(path);
             self.inner.create_log(&full, flags).await
+        })
+    }
+
+    fn create_log_with_policy<'a>(
+        &'a self,
+        path: &'a FsPath,
+        flags: FsLogFlags,
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            let full = self.translate(path);
+            self.inner
+                .create_log_with_policy(&full, flags, policy)
+                .await
         })
     }
 

@@ -17,9 +17,9 @@ use super::host;
 use super::model::{
     BindingScopeKind, ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode,
     FsLogMutationOpInfo, FsLogReadDirectionKind, FsWritePolicy, HandleResourceKindInfo,
-    HttpSchemeKind, LaunchOriginKind, NetworkPreferences, OpenActionKind, PermissionDecisionKind,
-    PermissionTargetInput, SaveBindingSpec, ServiceFrameInput, ServiceHandleAttachmentInput,
-    ServiceTargetInput, SpaceBindingInfo, TargetKindInfo, UiScalePct,
+    HostSpaceFsTarget, HttpSchemeKind, LaunchOriginKind, NetworkPreferences, OpenActionKind,
+    PermissionDecisionKind, PermissionTargetInput, SaveBindingSpec, ServiceFrameInput,
+    ServiceHandleAttachmentInput, ServiceTargetInput, SpaceBindingInfo, TargetKindInfo, UiScalePct,
 };
 
 #[derive(Debug)]
@@ -231,6 +231,10 @@ struct ExportSpaceParams {
     node_id: u64,
     space_hex: String,
     dest_dir: String,
+    #[serde(default)]
+    source_path: Option<String>,
+    #[serde(default)]
+    exclude_dir_names: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,20 +252,14 @@ struct InspectRecoveryCardParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateNodeIdentityParams {
-    node_id: u64,
-    #[serde(default)]
-    display_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExportRecoveryCardRequestParams {
     node_id: u64,
     #[serde(default)]
     password: Option<String>,
     #[serde(default)]
     hint: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -308,9 +306,17 @@ struct CeremonyHexParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateSpaceParams {
+struct BeginCreateSpaceParams {
     node_id: u64,
-    name: String,
+    #[serde(default)]
+    space_hex: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StagedSpaceParams {
+    node_id: u64,
+    staging_id: String,
 }
 
 #[derive(Deserialize)]
@@ -318,16 +324,6 @@ struct CreateSpaceParams {
 struct SpaceHexParams {
     node_id: u64,
     space_hex: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SetSpaceIconParams {
-    node_id: u64,
-    space_hex: String,
-    file_name: String,
-    #[serde(default)]
-    bytes: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -768,6 +764,86 @@ struct FsCreateLogParams {
     path: String,
     #[serde(default)]
     flags: u8,
+    #[serde(default)]
+    write_policy: Option<FsWritePolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostSpaceFsPathParams {
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostSpaceFsWriteParams {
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    #[serde(default)]
+    data: Option<Vec<u8>>,
+    #[serde(default)]
+    write_policy: Option<FsWritePolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostSpaceFsMkdirParams {
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    #[serde(default)]
+    write_policy: Option<FsWritePolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostSpaceFsCreateLogParams {
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    #[serde(default)]
+    flags: u8,
+    #[serde(default)]
+    write_policy: Option<FsWritePolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostSpaceFsAppendLogParams {
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    #[serde(default)]
+    body: Option<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostSpaceFsMutateLogParams {
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    owner_hex: String,
+    nonce_hex: String,
+    parent_record_hexes: Vec<String>,
+    op: FsLogMutationOpInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostSpaceFsReadLogParams {
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default = "default_log_limit")]
+    limit: u32,
+    #[serde(default = "default_log_direction")]
+    direction: FsLogReadDirectionKind,
 }
 
 #[derive(Deserialize)]
@@ -1010,7 +1086,14 @@ async fn dispatch_accounts_and_node(
         }
         "export_space_content" => {
             let p: ExportSpaceParams = parse_params(params)?;
-            let out = host::export_space_content(p.node_id, p.space_hex, p.dest_dir).await?;
+            let out = host::export_space_content(
+                p.node_id,
+                p.space_hex,
+                p.dest_dir,
+                p.source_path,
+                p.exclude_dir_names,
+            )
+            .await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         _ => Ok(None),
@@ -1028,6 +1111,11 @@ async fn dispatch_identity_and_spaces(
             let out = bundle::inspect_pairing_bundle(&p.bundle_hex)?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
+        "inspect_invitation_bundle" => {
+            let p: BundleHexParams = parse_params(params)?;
+            let out = bundle::inspect_invitation_bundle(&p.bundle_hex)?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
         "inspect_recovery_assist_bundle" => {
             let p: BundleHexParams = parse_params(params)?;
             let out = bundle::inspect_recovery_assist_bundle(&p.bundle_hex)?;
@@ -1040,13 +1128,13 @@ async fn dispatch_identity_and_spaces(
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         "create_node_identity" => {
-            let p: CreateNodeIdentityParams = parse_params(params)?;
-            let out = host::create_node_identity(p.node_id, p.display_name).await?;
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::create_node_identity(p.node_id).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         "export_recovery_card" => {
             let p: ExportRecoveryCardRequestParams = parse_params(params)?;
-            let out = host::export_recovery_card(p.node_id, p.password, p.hint).await?;
+            let out = host::export_recovery_card(p.node_id, p.password, p.hint, p.label).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         "export_recovery_card_file" => {
@@ -1128,49 +1216,25 @@ async fn dispatch_identity_and_spaces(
             let out = host::list_spaces(p.node_id).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
-        "create_space" => {
-            let p: CreateSpaceParams = parse_params(params)?;
-            let out = host::create_space(p.node_id, p.name).await?;
+        "begin_create_space" => {
+            let p: BeginCreateSpaceParams = parse_params(params)?;
+            let out = host::begin_create_space(p.node_id, p.space_hex).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "commit_create_space" => {
+            let p: StagedSpaceParams = parse_params(params)?;
+            let out = host::commit_create_space(p.node_id, p.staging_id).await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "abort_create_space" => {
+            let p: StagedSpaceParams = parse_params(params)?;
+            host::abort_create_space(p.node_id, p.staging_id).await?;
+            Ok(Some(HostDispatchResponse::empty()))
         }
         "remove_space" => {
             let p: SpaceHexParams = parse_params(params)?;
             host::remove_space(p.node_id, p.space_hex).await?;
             Ok(Some(HostDispatchResponse::empty()))
-        }
-        "set_space_icon" => {
-            let p: SetSpaceIconParams = parse_params(params)?;
-            let bytes = take_bytes(binary, p.bytes, "bytes")?;
-            let out = host::set_space_icon(p.node_id, p.space_hex, p.file_name, bytes).await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
-        }
-        "clear_space_icon" => {
-            let p: SpaceHexParams = parse_params(params)?;
-            let out = host::clear_space_icon(p.node_id, p.space_hex).await?;
-            Ok(Some(HostDispatchResponse::json(out)?))
-        }
-        "get_self_avatar_bytes" => {
-            let p: NodeIdParams = parse_params(params)?;
-            let out = host::get_self_avatar_bytes(p.node_id).await?;
-            match out {
-                Some(img) => {
-                    let bytes = img.bytes;
-                    Ok(Some(HostDispatchResponse::json_with_binary(
-                        json!({
-                            "mime": img.mime,
-                            "digest": img.digest,
-                            "width": img.width,
-                            "height": img.height,
-                            "sizeBytes": img.size_bytes,
-                            "frames": img.frames,
-                            "animated": img.animated,
-                            "creatorUserHex": img.creator_user_hex,
-                        }),
-                        Some(bytes),
-                    )?))
-                }
-                None => Ok(Some(HostDispatchResponse::empty())),
-            }
         }
         "claim_invitation" => {
             let p: NodeBundleHexParams = parse_params(params)?;
@@ -1646,8 +1710,81 @@ async fn dispatch_fs_and_shell(
         }
         "fs_create_log" => {
             let p: FsCreateLogParams = parse_params(params)?;
-            host::fs_create_log(p.node_id, p.pid, p.path, p.flags).await?;
+            host::fs_create_log(p.node_id, p.pid, p.path, p.flags, p.write_policy).await?;
             Ok(Some(HostDispatchResponse::empty()))
+        }
+        "host_space_fs_stat" => {
+            let p: HostSpaceFsPathParams = parse_params(params)?;
+            let out = host::host_space_fs_stat(p.node_id, p.target, p.path).await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "host_space_fs_readdir" => {
+            let p: HostSpaceFsPathParams = parse_params(params)?;
+            let out = host::host_space_fs_readdir(p.node_id, p.target, p.path).await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "host_space_fs_read" => {
+            let p: HostSpaceFsPathParams = parse_params(params)?;
+            let bytes = host::host_space_fs_read(p.node_id, p.target, p.path).await?;
+            Ok(Some(HostDispatchResponse::json_with_binary(
+                json!({ "size": bytes.len() }),
+                Some(bytes),
+            )?))
+        }
+        "host_space_fs_write" => {
+            let p: HostSpaceFsWriteParams = parse_params(params)?;
+            let bytes = take_bytes(binary, p.data, "data")?;
+            host::host_space_fs_write(p.node_id, p.target, p.path, bytes, p.write_policy).await?;
+            Ok(Some(HostDispatchResponse::empty()))
+        }
+        "host_space_fs_mkdir" => {
+            let p: HostSpaceFsMkdirParams = parse_params(params)?;
+            host::host_space_fs_mkdir(p.node_id, p.target, p.path, p.write_policy).await?;
+            Ok(Some(HostDispatchResponse::empty()))
+        }
+        "host_space_fs_remove" => {
+            let p: HostSpaceFsPathParams = parse_params(params)?;
+            host::host_space_fs_remove(p.node_id, p.target, p.path).await?;
+            Ok(Some(HostDispatchResponse::empty()))
+        }
+        "host_space_fs_create_log" => {
+            let p: HostSpaceFsCreateLogParams = parse_params(params)?;
+            host::host_space_fs_create_log(p.node_id, p.target, p.path, p.flags, p.write_policy)
+                .await?;
+            Ok(Some(HostDispatchResponse::empty()))
+        }
+        "host_space_fs_append_log" => {
+            let p: HostSpaceFsAppendLogParams = parse_params(params)?;
+            let bytes = take_bytes(binary, p.body, "body")?;
+            let out = host::host_space_fs_append_log(p.node_id, p.target, p.path, bytes).await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "host_space_fs_mutate_log" => {
+            let p: HostSpaceFsMutateLogParams = parse_params(params)?;
+            let out = host::host_space_fs_mutate_log(
+                p.node_id,
+                p.target,
+                p.path,
+                p.owner_hex,
+                p.nonce_hex,
+                p.parent_record_hexes,
+                p.op,
+            )
+            .await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "host_space_fs_read_log" => {
+            let p: HostSpaceFsReadLogParams = parse_params(params)?;
+            let out = host::host_space_fs_read_log(
+                p.node_id,
+                p.target,
+                p.path,
+                p.cursor,
+                p.limit,
+                p.direction,
+            )
+            .await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
         }
         "fs_append_log" => {
             let p: FsAppendLogParams = parse_params(params)?;

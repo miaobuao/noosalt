@@ -608,6 +608,17 @@ impl AppProcess {
         self.namespace.create_log(path, flags).await
     }
 
+    pub async fn fs_create_log_with_policy(
+        &self,
+        path: &FsPath,
+        flags: FsLogFlags,
+        policy: FsWritePolicy,
+    ) -> Result<(), FsError> {
+        self.namespace
+            .create_log_with_policy(path, flags, policy)
+            .await
+    }
+
     pub async fn fs_append_log(&self, path: &FsPath, body: &[u8]) -> Result<FsLogEvent, FsError> {
         self.namespace.append_log(path, body).await
     }
@@ -735,31 +746,39 @@ pub(super) fn space_mount_point(space: SpaceId, path: &FsPath) -> String {
     }
 }
 
-/// Ensures missing ancestor directories for a writable `/data/<...>` mount root exist on demand.
-/// Returns `Ok(true)` if at least one directory was materialized, `Ok(false)` if the path is not
-/// a descendant of `/data` or already existed.
-pub(super) async fn ensure_data_mount_root(
+/// Ensures missing descendant directories for a writable subpath mount (`depth >= 2`) exist on
+/// demand beneath an already-initialized top-level volume directory.
+/// Returns `Ok(true)` if at least one directory was materialized, `Ok(false)` otherwise.
+pub(super) async fn ensure_mount_root(
     backend: &dyn FsBackend,
     mount_root: &FsPath,
+    requested_policy: Option<FsWritePolicy>,
 ) -> Result<bool, FsError> {
     let segs: Vec<&str> = mount_root.segments().collect();
-    if segs.len() < 2 || segs[0] != crate::fs::DATA_DIR_NAME {
+    if segs.len() < 2 {
         return Ok(false);
     }
-    let mut current = FsPath::parse("/data")?;
+    let mut current = FsPath::root().join_segment(segs[0])?;
+    match backend.stat(&current).await {
+        Ok(st) if st.kind == FsNodeKind::Directory => {}
+        Ok(_) => return Err(FsError::NotADirectory),
+        Err(FsError::NotFound) => return Ok(false),
+        Err(e) => return Err(e),
+    }
     let mut created_any = false;
-    for (idx, &seg) in segs.iter().skip(1).enumerate() {
+    for &seg in segs.iter().skip(1) {
         current = current.join_segment(seg)?;
         match backend.stat(&current).await {
             Ok(st) if st.kind == FsNodeKind::Directory => continue,
             Ok(_) => return Err(FsError::NotADirectory),
             Err(FsError::NotFound) => {
-                let res = if idx == 0 && seg == "apps" {
-                    backend
-                        .mkdir_with_policy(&current, FsWritePolicy::ManagersOnly)
-                        .await
-                } else {
-                    backend.mkdir(&current).await
+                let res = match requested_policy {
+                    Some(FsWritePolicy::ManagersOnly) => {
+                        backend
+                            .mkdir_with_policy(&current, FsWritePolicy::ManagersOnly)
+                            .await
+                    }
+                    _ => backend.mkdir(&current).await,
                 };
                 match res {
                     Ok(()) => created_any = true,
@@ -773,15 +792,15 @@ pub(super) async fn ensure_data_mount_root(
     Ok(created_any)
 }
 
-/// Writable subtree adapter for `/data/<...>` mounts that lazily materializes missing mount-root
-/// directories on the first write/mkdir/create_log without polluting untouched Spaces on mount.
-struct LazyDataSubtreeBackend {
+/// Writable subtree adapter for subpath mounts (`depth >= 2`) that lazily materializes missing
+/// mount-root directories on the first write/mkdir/create_log without polluting untouched Spaces.
+struct LazySubtreeBackend {
     inner: Arc<dyn FsBackend>,
     root: FsPath,
     subtree: SubtreeBackend,
 }
 
-impl LazyDataSubtreeBackend {
+impl LazySubtreeBackend {
     fn new(inner: Arc<dyn FsBackend>, root: FsPath) -> Self {
         let subtree = SubtreeBackend::new(Arc::clone(&inner), root.clone());
         Self {
@@ -792,7 +811,7 @@ impl LazyDataSubtreeBackend {
     }
 }
 
-impl FsBackend for LazyDataSubtreeBackend {
+impl FsBackend for LazySubtreeBackend {
     fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         self.subtree.stat(path)
     }
@@ -816,7 +835,7 @@ impl FsBackend for LazyDataSubtreeBackend {
         Box::pin(async move {
             match self.subtree.write(path, data).await {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, None).await? =>
                 {
                     self.subtree.write(path, data).await
                 }
@@ -829,7 +848,7 @@ impl FsBackend for LazyDataSubtreeBackend {
         Box::pin(async move {
             match self.subtree.mkdir(path).await {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, None).await? =>
                 {
                     self.subtree.mkdir(path).await
                 }
@@ -850,7 +869,7 @@ impl FsBackend for LazyDataSubtreeBackend {
         Box::pin(async move {
             match self.subtree.rename(from, to).await {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, None).await? =>
                 {
                     self.subtree.rename(from, to).await
                 }
@@ -880,7 +899,7 @@ impl FsBackend for LazyDataSubtreeBackend {
                 .await
             {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, None).await? =>
                 {
                     self.subtree
                         .begin_write_stream(path, expected_version_hex)
@@ -904,7 +923,7 @@ impl FsBackend for LazyDataSubtreeBackend {
                 .await
             {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, None).await? =>
                 {
                     self.subtree
                         .write_cas(path, data, expected_version_hex)
@@ -923,7 +942,7 @@ impl FsBackend for LazyDataSubtreeBackend {
         Box::pin(async move {
             match self.subtree.mkdir_with_policy(path, policy).await {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, Some(policy)).await? =>
                 {
                     self.subtree.mkdir_with_policy(path, policy).await
                 }
@@ -941,7 +960,7 @@ impl FsBackend for LazyDataSubtreeBackend {
         Box::pin(async move {
             match self.subtree.write_with_policy(path, data, policy).await {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, Some(policy)).await? =>
                 {
                     self.subtree.write_with_policy(path, data, policy).await
                 }
@@ -1000,9 +1019,33 @@ impl FsBackend for LazyDataSubtreeBackend {
         Box::pin(async move {
             match self.subtree.create_log(path, flags).await {
                 Err(FsError::NotFound)
-                    if ensure_data_mount_root(self.inner.as_ref(), &self.root).await? =>
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, None).await? =>
                 {
                     self.subtree.create_log(path, flags).await
+                }
+                other => other,
+            }
+        })
+    }
+
+    fn create_log_with_policy<'a>(
+        &'a self,
+        path: &'a FsPath,
+        flags: FsLogFlags,
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            match self
+                .subtree
+                .create_log_with_policy(path, flags, policy)
+                .await
+            {
+                Err(FsError::NotFound)
+                    if ensure_mount_root(self.inner.as_ref(), &self.root, Some(policy)).await? =>
+                {
+                    self.subtree
+                        .create_log_with_policy(path, flags, policy)
+                        .await
                 }
                 other => other,
             }
@@ -1050,12 +1093,8 @@ pub(super) fn slice_backend_subtree(
 ) -> Arc<dyn FsBackend> {
     let sliced: Arc<dyn FsBackend> = match subpath {
         Some(sub) if !sub.is_root() => {
-            let is_data_subdir = {
-                let mut segs = sub.segments();
-                segs.next() == Some(crate::fs::DATA_DIR_NAME) && segs.next().is_some()
-            };
-            if writable && is_data_subdir {
-                Arc::new(LazyDataSubtreeBackend::new(root_backend, sub))
+            if writable && sub.segments().count() >= 2 {
+                Arc::new(LazySubtreeBackend::new(root_backend, sub))
             } else {
                 Arc::new(SubtreeBackend::new(root_backend, sub))
             }

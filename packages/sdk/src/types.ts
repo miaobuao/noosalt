@@ -97,6 +97,7 @@ export interface FsLogReadPage {
 
 export interface FsCreateLogOptions extends CallOptions {
   flags?: number;
+  writePolicy?: FsWritePolicy;
 }
 
 export interface FsReadLogOptions extends CallOptions {
@@ -635,7 +636,6 @@ export type HostStorageItemCategory = "file" | "app_data";
 
 export interface HostLargeFile {
   spaceHex: string;
-  spaceName: string;
   path: string;
   fileName: string;
   sizeBytes: number;
@@ -644,10 +644,8 @@ export interface HostLargeFile {
 
 export interface HostSpaceStorage {
   spaceHex: string;
-  name: string;
   isPersonal: boolean;
   canRemove: boolean;
-  iconDataUrl: string | null;
   totalBytes: number;
   filesBytes: number;
   appDataBytes: number;
@@ -1039,8 +1037,6 @@ export interface MemberInfo {
   profileName?: string | null;
   localAlias?: string | null;
   avatar?: MemberAvatarInfo | null;
-  hasSpaceNameOverride: boolean;
-  hasSpaceAvatarOverride: boolean;
 }
 
 export interface SelfProfileInfo {
@@ -1048,8 +1044,6 @@ export interface SelfProfileInfo {
   defaultAvatar: MemberAvatarInfo | null;
   spaceDisplayName: string | null;
   spaceAvatar: MemberAvatarInfo | null;
-  hasSpaceNameOverride: boolean;
-  hasSpaceAvatarOverride: boolean;
 }
 
 export interface ProfilePatch {
@@ -1915,6 +1909,7 @@ export interface SpaceKernelApi {
       role: GrantableRole;
       audience: GrantAudienceInput;
       expiresAtUnixSecs?: number | null;
+      hintSpaceName?: string | null;
       spaceHex?: string;
       signal?: AbortSignal;
     }) => Promise<InviteCreateResult>;

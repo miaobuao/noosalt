@@ -1028,11 +1028,13 @@ export async function dispatchKernelRpc(
     ).result;
   }
   if (method === "fs.createLog") {
+    const wp = encodeFsWritePolicy(params.writePolicy);
     await bridge.invoke("fs_create_log", {
       nodeId,
       pid,
       path: requireString(params, "path"),
       flags: Number(params.flags ?? 0),
+      ...(isPresent(wp) ? { writePolicy: wp } : {}),
     });
     return null;
   }
@@ -1431,6 +1433,7 @@ export async function dispatchKernelRpc(
       typeof params.expiresAtUnixSecs === "number" && params.expiresAtUnixSecs > 0
         ? Math.floor(params.expiresAtUnixSecs)
         : null;
+    const hintSpaceName = optionalTrimmedString(params.hintSpaceName) ?? space.name;
     const prep = await callKernelServiceRaw(
       ctx,
       pid,
@@ -1446,7 +1449,7 @@ export async function dispatchKernelRpc(
     }
     const approvalId = prep.pendingApproval.approvalId;
     const result = await ctx.uiModals.showTrustedInvite({
-      spaceName: space.name,
+      spaceName: hintSpaceName,
       requestedRole,
       audience,
       expiresAtUnixSecs,
@@ -1464,6 +1467,7 @@ export async function dispatchKernelRpc(
                 : { kind: "open", ...(isPresent(aud.maxUses) ? { maxUses: aud.maxUses } : {}) },
             ...(isPresent(expAt) ? { expiresAtUnixSecs: expAt } : {}),
             ...(requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {}),
+            ...(hintSpaceName ? { hintSpaceName } : {}),
           },
           { hostApprovalId: approvalId },
         )) as Record<string, unknown>;
@@ -2325,7 +2329,7 @@ export async function dispatchKernelRpc(
       }
     }
     return {
-      accountLabel: activeAcct?.label ?? status?.defaultDisplayName ?? null,
+      accountLabel: activeAcct?.label ?? null,
       userHex: status?.identity.kind === "unlocked" ? status.identity.userHex : null,
       localAccountCount: ws?.accounts.length ?? 1,
       online,

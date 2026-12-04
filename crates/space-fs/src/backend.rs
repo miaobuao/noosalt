@@ -595,6 +595,16 @@ pub trait FsBackend: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    fn create_log_with_policy<'a>(
+        &'a self,
+        path: &'a FsPath,
+        _flags: FsLogFlags,
+        _policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        let _ = path;
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
     fn append_log<'a>(
         &'a self,
         path: &'a FsPath,

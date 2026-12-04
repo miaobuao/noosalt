@@ -173,9 +173,15 @@ async fn install_test_app(
         )
         .await
         .expect("write html");
-    pm.install_from_source(Some(space), app_id, approved_caps, vec![], 1_000)
-        .await
-        .expect("install app");
+    pm.install_from_source(
+        Some(space),
+        &format!("/data/apps/{app_id}"),
+        approved_caps,
+        vec![],
+        1_000,
+    )
+    .await
+    .expect("install app");
 }
 
 #[tokio::test]
@@ -220,19 +226,20 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
     let space = SpaceId::from_bytes([0x55; 32]);
     let os = crate::SpaceOs::new(Arc::clone(&facade));
     let _space_handle = os
-        .create_space(
-            space.default_domain(),
-            "PubSub Space",
-            "/space",
-            BTreeMap::new(),
-            [9; 32],
-        )
+        .create_space(space.default_domain(), "/space", BTreeMap::new(), [9; 32])
         .await
         .expect("create space");
 
     let pm = make_workbench_pm(&facade).await;
     let space_hex = hex::encode(space.as_bytes());
     let space_backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
+    space_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
     space_backend
         .mkdir_with_policy(
             &FsPath::parse("/data/apps").expect("p"),
@@ -630,19 +637,20 @@ async fn fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
     let space = SpaceId::from_bytes([0x66; 32]);
     let os = crate::SpaceOs::new(Arc::clone(&facade));
     let _space_handle = os
-        .create_space(
-            space.default_domain(),
-            "WatchSpace",
-            "/space",
-            BTreeMap::new(),
-            [19; 32],
-        )
+        .create_space(space.default_domain(), "/space", BTreeMap::new(), [19; 32])
         .await
         .expect("create space");
 
     let pm = make_workbench_pm(&facade).await;
     let space_hex = hex::encode(space.as_bytes());
     let space_backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
+    space_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
     space_backend
         .mkdir_with_policy(
             &FsPath::parse("/data/apps").expect("p"),
@@ -970,7 +978,7 @@ async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation(
     let domain = space.default_domain();
     let alice_os = crate::SpaceOs::new(Arc::clone(&alice_facade));
     let _space_handle = alice_os
-        .create_space(domain, "StreamSpace", "/space", BTreeMap::new(), [29; 32])
+        .create_space(domain, "/space", BTreeMap::new(), [29; 32])
         .await
         .expect("create space");
     let (_, invite_bundle) = alice_fabric
@@ -994,6 +1002,13 @@ async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation(
         .expect("bob sync");
 
     let alice_backend = SpaceFsBackend::for_space(Arc::clone(&alice_facade), space);
+    alice_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
     alice_backend
         .mkdir_with_policy(
             &FsPath::parse("/data/apps").expect("p"),
@@ -1046,7 +1061,7 @@ async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation(
     bob_pm
         .install_from_source(
             Some(space),
-            "org.example.streamer",
+            "/data/apps/org.example.streamer",
             vec![
                 GrantedCapability::kernel_srv(KernelContract::Stream).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::Pubsub).to_key(),
@@ -1356,7 +1371,6 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     let bob = peer_fabric::UserId::from_bytes([0xBB; 32]);
     os.create_space(
         space.default_domain(),
-        "DomainsTest",
         "/space",
         BTreeMap::from([(bob, GrantableRole::Editor)]),
         [92; 32],
@@ -1418,6 +1432,13 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     ));
     let space_hex = hex::encode(space.as_bytes());
     let space_backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
+    space_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
     space_backend
         .mkdir_with_policy(
             &FsPath::parse("/data/apps").expect("p"),
@@ -1498,9 +1519,15 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
             .map(|c| GrantedCapability::kernel_srv(*c).to_key())
             .collect();
         approved_caps.push("fs:mount:ro:/data".to_owned());
-        pm.install_from_source(Some(space), app_id, approved_caps, vec![], 1_000)
-            .await
-            .expect("install");
+        pm.install_from_source(
+            Some(space),
+            &format!("/data/apps/{app_id}"),
+            approved_caps,
+            vec![],
+            1_000,
+        )
+        .await
+        .expect("install");
     }
 
     install_domain_app(
@@ -1837,9 +1864,15 @@ async fn install_test_space_package(
         let p = FsPath::parse(&format!("/data/apps/{app_id}/{rel}")).expect("file path");
         space_backend.write(&p, bytes).await.expect("write file");
     }
-    pm.install_from_source(Some(space), app_id, approved_caps, vec![], 1_000)
-        .await
-        .expect("install package");
+    pm.install_from_source(
+        Some(space),
+        &format!("/data/apps/{app_id}"),
+        approved_caps,
+        vec![],
+        1_000,
+    )
+    .await
+    .expect("install package");
 }
 
 async fn setup_userland_bus_fixture() -> (
@@ -1894,7 +1927,6 @@ async fn setup_userland_bus_fixture() -> (
     let _ = os
         .create_space(
             personal.default_domain(),
-            "Home",
             "/home",
             BTreeMap::new(),
             [45u8; 32],
@@ -1906,7 +1938,6 @@ async fn setup_userland_bus_fixture() -> (
     let _ = os
         .create_space(
             space_a.default_domain(),
-            "Space A",
             "/space_a",
             BTreeMap::new(),
             [46u8; 32],
@@ -1918,7 +1949,6 @@ async fn setup_userland_bus_fixture() -> (
     let _ = os
         .create_space(
             space_b.default_domain(),
-            "Space B",
             "/space_b",
             BTreeMap::new(),
             [47u8; 32],
@@ -1987,6 +2017,26 @@ async fn setup_userland_bus_fixture() -> (
     let bus = Arc::new(ServiceBusState::new());
     let sb_a = SpaceFsBackend::for_space(Arc::clone(&facade), space_a);
     let sb_b = SpaceFsBackend::for_space(Arc::clone(&facade), space_b);
+    let sb_personal = SpaceFsBackend::for_space(Arc::clone(&facade), personal);
+    sb_personal
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data personal");
+    sb_a.mkdir_with_policy(
+        &FsPath::parse("/data").expect("p"),
+        FsWritePolicy::DomainEditors,
+    )
+    .await
+    .expect("mkdir data a");
+    sb_b.mkdir_with_policy(
+        &FsPath::parse("/data").expect("p"),
+        FsWritePolicy::DomainEditors,
+    )
+    .await
+    .expect("mkdir data b");
     sb_a.mkdir_with_policy(
         &FsPath::parse("/data/apps").expect("p"),
         FsWritePolicy::ManagersOnly,

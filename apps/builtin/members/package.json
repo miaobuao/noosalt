@@ -62,6 +62,17 @@
           {
             "id": "fs:mount",
             "arguments": {
+              "path": "/.meta/space",
+              "mode": "ro"
+            },
+            "reason": {
+              "en": "Display collaborative Space names in the Members sidebar and invitation dialogs",
+              "zh": "在成员列表侧栏与邀请确认中展示协作空间名称"
+            }
+          },
+          {
+            "id": "fs:mount",
+            "arguments": {
               "path": "/.meta/members",
               "mode": "rw"
             },

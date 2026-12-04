@@ -17,6 +17,7 @@ export * from "./crdtBundle.ts";
 export * from "./hostAssets.ts";
 export * from "./avatarLoader.ts";
 export * from "./memberProfiles.ts";
+export * from "./spaceMeta.ts";
 
 export const CONTRACT_SURFACE_WM = "sys.surface.wm@1" as const;
 export const CONTRACT_SURFACE_FILES = "sys.surface.files@1" as const;
@@ -78,6 +79,8 @@ export const CAP_FS_MOUNT_ROOT_RW = "fs:mount:rw:/" as const;
 export const CAP_FS_MOUNT_DATA_RW = "fs:mount:rw:/data" as const;
 export const CAP_FS_MOUNT_APPS_RW = "fs:mount:rw:/data/apps" as const;
 export const CAP_FS_MOUNT_META_RW = "fs:mount:rw:/.meta" as const;
+export const CAP_FS_MOUNT_SPACE_META_RO = "fs:mount:ro:/.meta/space" as const;
+export const CAP_FS_MOUNT_SPACE_META_RW = "fs:mount:rw:/.meta/space" as const;
 export const CAP_FS_MOUNT_MEMBERS_RW = "fs:mount:rw:/.meta/members" as const;
 export const CAP_FS_MOUNT_MEMBERS_RO = "fs:mount:ro:/.meta/members" as const;
 

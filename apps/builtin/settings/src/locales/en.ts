@@ -55,7 +55,7 @@ export const settingsEn = {
   profileDisplayNameLabel: "Display name",
   profileDisplayNamePlaceholder: "Your default display name",
   profileDisplayNameHint:
-    "Shown across your Spaces unless overridden with a Space-specific nickname.",
+    "Pre-filled when you create or join a new Space. Existing Spaces keep their own profiles.",
   profileSaveAction: "Save",
   profileClearNameAction: "Clear",
   profileSaved: "Saved",
@@ -214,6 +214,8 @@ export const settingsEn = {
     rw ? "Space files & folders (read & write)" : "Space files & folders (read-only)",
   permCapMountMeta: (rw: boolean): string =>
     rw ? "Space metadata & members (read & write)" : "Space metadata & members (read-only)",
+  permCapSpaceMeta: (rw: boolean): string =>
+    rw ? "Space metadata (read & write)" : "Space metadata (read-only)",
   permCapMountPath: (path: string, rw: boolean): string =>
     rw ? `Mount ${path} (read & write)` : `Mount ${path} (read-only)`,
   permCapMembers: "Member profiles",

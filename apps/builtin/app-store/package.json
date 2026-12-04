@@ -38,6 +38,17 @@
           {
             "id": "fs:mount",
             "arguments": {
+              "path": "/.meta/space",
+              "mode": "ro"
+            },
+            "reason": {
+              "en": "Display source Space names alongside discoverable applications",
+              "zh": "在应用列表中展示来源空间名称"
+            }
+          },
+          {
+            "id": "fs:mount",
+            "arguments": {
               "path": "/data/.config/app-store",
               "mode": "rw"
             },

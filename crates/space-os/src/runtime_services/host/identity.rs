@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsString;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,10 +11,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use peer_fabric::{
-    CLIENT_IDENTITY_PROFILE, DeviceId, DeviceRef, DomainGenesisSpec, EncryptedRecoveryCard,
-    EnrolleePairingPhase, FabricDataPlane, ObjectId, OperationId, PairingBundleV1,
-    PairingCeremonyId, RecoveryAssistBundleV1, RecoveryCard, RecoveryPhrase, SpaceId, UserId,
-    WireValue,
+    CLIENT_IDENTITY_PROFILE, DeviceId, DeviceRef, EncryptedRecoveryCard, EnrolleePairingPhase,
+    OperationId, PairingBundleV1, PairingCeremonyId, RecoveryAssistBundleV1, RecoveryCard,
+    RecoveryPhrase, SpaceId, WireValue,
 };
 use zeroize::Zeroizing;
 
@@ -27,14 +25,12 @@ use super::{
     ENROLLEE_PAIRING_MAX_POLL_ATTEMPTS, ENROLLEE_PAIRING_SLOW_POLL_MS, get_node,
     has_recorded_subject, mark_recorded_subject, nodes_map, parse_id_hex, rand_32, run_on_runtime,
 };
-use crate::projectors::SpaceName;
 use crate::runtime_services::accounts::{
     ensure_no_duplicate_user, now_epoch_ms, record_bound_identity,
 };
 use crate::runtime_services::error::ClientError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::error::ClientErrorCode;
-use crate::runtime_services::member_profiles;
 use crate::runtime_services::model::*;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -160,6 +156,7 @@ pub async fn export_recovery_card(
     node_id: u64,
     password: Option<String>,
     hint: Option<String>,
+    label: Option<String>,
 ) -> Result<ExportedRecoveryCard, ClientError> {
     let password = password.and_then(|s| (!s.is_empty()).then(|| Zeroizing::new(s)));
     let hint = hint.and_then(|s| {
@@ -170,6 +167,21 @@ pub async fn export_recovery_card(
             Some(trimmed.to_owned())
         }
     });
+    let card_label = label.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+    if let Some(ref text) = card_label
+        && text.chars().count() > 128
+    {
+        return Err(ClientError::invalid_input(
+            "recovery card label must be at most 128 characters",
+        ));
+    }
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
         let root_entropy = fabric
@@ -179,11 +191,6 @@ pub async fn export_recovery_card(
             .ok_or_else(|| {
                 ClientError::not_found("sovereign recovery root is not available on this device")
             })?;
-        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-        let display_name = member_profiles::read_default_display_name(&data_plane)
-            .await
-            .ok()
-            .flatten();
         let exported_at_ms = now_epoch_ms();
         let exported = {
             #[cfg(not(target_arch = "wasm32"))]
@@ -193,7 +200,7 @@ pub async fn export_recovery_card(
                         root_entropy,
                         password,
                         hint,
-                        display_name,
+                        card_label,
                         exported_at_ms,
                     )
                 })
@@ -206,7 +213,7 @@ pub async fn export_recovery_card(
                     root_entropy,
                     password,
                     hint,
-                    display_name,
+                    card_label,
                     exported_at_ms,
                 )?
             }
@@ -353,37 +360,7 @@ pub fn export_recovery_card_file(
     }
 }
 
-pub(super) async fn ensure_root_space_initialized(
-    fabric: &Arc<dyn FabricDataPlane>,
-    space: SpaceId,
-    name: &str,
-    owner: UserId,
-) -> Result<ObjectId, ClientError> {
-    let domain = space.default_domain();
-    let parsed_name =
-        SpaceName::parse(name).map_err(|_| ClientError::invalid_input("invalid space name"))?;
-    if fabric.domain_info(domain).await.ok().flatten().is_none() {
-        fabric
-            .create_domain(DomainGenesisSpec {
-                domain,
-                parent_domain: None,
-                initial_members: BTreeMap::new(),
-            })
-            .await
-            .map_err(|e| ClientError::from_fabric("create space domain", &e))?;
-    }
-    let layout = crate::fs::ensure_volume_layout(fabric, domain, Some(parsed_name), owner, None)
-        .await
-        .map_err(|e| ClientError::from_fs("init volume layout", &e))?;
-
-    Ok(layout.domain_root)
-}
-
-pub async fn create_node_identity(
-    node_id: u64,
-    display_name: Option<String>,
-) -> Result<NodeInit, ClientError> {
-    let initial_display_name = member_profiles::normalize_member_name(display_name.as_deref())?;
+pub async fn create_node_identity(node_id: u64) -> Result<NodeInit, ClientError> {
     let root_entropy = Zeroizing::new(rand_32()?);
     let device_seed = Zeroizing::new(rand_32()?);
     let preview_user = RecoveryPhrase::from_entropy(*root_entropy)
@@ -398,17 +375,6 @@ pub async fn create_node_identity(
             .await
             .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
         let personal = SpaceId::personal(subject.user);
-        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-        let _ =
-            ensure_root_space_initialized(&data_plane, personal, "Personal", subject.user).await?;
-        if let Some(ref name) = initial_display_name {
-            member_profiles::initialize_default_display_name(
-                &data_plane,
-                Some(name),
-                now_epoch_ms(),
-            )
-            .await?;
-        }
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
         let status = fabric
@@ -420,7 +386,9 @@ pub async fn create_node_identity(
             user_hex: hex::encode(subject.user.as_bytes()),
             device_hex: hex::encode(subject.device.as_bytes()),
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
-            display_name: initial_display_name,
+            personal_space_hex: hex::encode(personal.as_bytes()),
+            recovery_label: None,
+            standalone: true,
         })
     })
     .await
@@ -471,7 +439,7 @@ pub async fn recover_node_identity(
         let root_entropy = recovery_card
             .root_entropy()
             .map_err(|e| ClientError::from_recovery("extract root entropy", &e))?;
-        let card_display_name = recovery_card.display_name().map(str::to_owned);
+        let card_label = recovery_card.display_name().map(str::to_owned);
         let fabric = get_node(node_id)?;
         stop_enrollee_pairing_poller(node_id)?;
         let (subject, standalone) = match assist {
@@ -490,29 +458,7 @@ pub async fn recover_node_identity(
                 true,
             ),
         };
-        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-        if standalone {
-            let personal = SpaceId::personal(subject.user);
-            let _ = ensure_root_space_initialized(&data_plane, personal, "Personal", subject.user)
-                .await?;
-        }
-        let existing_profile_name = member_profiles::read_default_display_name(&data_plane)
-            .await
-            .ok()
-            .flatten();
-        if existing_profile_name.is_none()
-            && let Some(ref name) = card_display_name
-        {
-            drop(
-                member_profiles::initialize_default_display_name(
-                    &data_plane,
-                    Some(name),
-                    now_epoch_ms(),
-                )
-                .await,
-            );
-        }
-        let resolved_display_name = existing_profile_name.or(card_display_name);
+        let personal = SpaceId::personal(subject.user);
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
         let status = fabric
@@ -524,7 +470,9 @@ pub async fn recover_node_identity(
             user_hex: hex::encode(subject.user.as_bytes()),
             device_hex: hex::encode(subject.device.as_bytes()),
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
-            display_name: resolved_display_name,
+            personal_space_hex: hex::encode(personal.as_bytes()),
+            recovery_label: card_label,
+            standalone,
         })
     })
     .await

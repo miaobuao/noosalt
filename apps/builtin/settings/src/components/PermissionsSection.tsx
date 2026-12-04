@@ -71,6 +71,7 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
     if (mount.path === "/") return dict.permCapMountRoot(rw);
     if (mount.path === "/data") return dict.permCapMountData(rw);
     if (mount.path === "/.meta") return dict.permCapMountMeta(rw);
+    if (mount.path === "/.meta/space") return dict.permCapSpaceMeta(rw);
     if (mount.path === "/.meta/members") return dict.permCapMembers;
     if (mount.path === "/data/apps") return dict.permCapSpaceApps;
     return dict.permCapMountPath(mount.path, rw);

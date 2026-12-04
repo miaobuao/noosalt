@@ -10,6 +10,7 @@ import {
   User,
   Users,
 } from "lucide-solid";
+import { SPACE_DATA_DIR } from "@spacekernel/sdk";
 import { FileTypeIcon, NsButton, NsIconButton } from "@spacekernel/ui";
 import type { HostMessageDict } from "../i18n/en.ts";
 import { pickBrowserTargets, sanitizeSuggestedFileName } from "../stage/webHostFiles.ts";
@@ -34,17 +35,27 @@ function pickDefaultSpace(spaces: SpaceInfo[], initialSpaceHex?: string | null):
   return spaces.find((s) => !s.isPersonal) ?? spaces[0] ?? null;
 }
 
+const PICKER_ROOT_PATH = SPACE_DATA_DIR;
+
 function parentPathOf(subpath: string): string {
   const clean = subpath.replace(/\/+$/, "");
-  if (!clean || clean === "/") return "/";
+  if (!clean || clean === "/" || clean === PICKER_ROOT_PATH) return PICKER_ROOT_PATH;
   const idx = clean.lastIndexOf("/");
-  return idx <= 0 ? "/" : clean.slice(0, idx);
+  if (idx <= 0) return PICKER_ROOT_PATH;
+  const parent = clean.slice(0, idx);
+  return parent.startsWith(PICKER_ROOT_PATH) ? parent : PICKER_ROOT_PATH;
 }
 
 function breadcrumbSegments(subpath: string): Array<{ label: string; path: string }> {
-  const parts = subpath.split("/").filter(Boolean);
+  const clean = subpath.replace(/\/+$/, "");
+  const relative = clean.startsWith(`${PICKER_ROOT_PATH}/`)
+    ? clean.slice(PICKER_ROOT_PATH.length)
+    : clean === PICKER_ROOT_PATH
+      ? ""
+      : clean;
+  const parts = relative.split("/").filter(Boolean);
   const out: Array<{ label: string; path: string }> = [];
-  let acc = "";
+  let acc = PICKER_ROOT_PATH;
   for (const part of parts) {
     acc += `/${part}`;
     out.push({ label: part, path: acc });
@@ -127,7 +138,7 @@ export interface PortalPickerDialogProps {
 export function PortalPickerDialog(props: PortalPickerDialogProps) {
   const [sourceTab, setSourceTab] = createSignal<"space" | "device">("space");
   const [spaceHex, setSpaceHex] = createSignal("");
-  const [currentPath, setCurrentPath] = createSignal("/");
+  const [currentPath, setCurrentPath] = createSignal<string>(PICKER_ROOT_PATH);
   const [entries, setEntries] = createSignal<SpacePickerEntryInfo[]>([]);
   const [selectedFilePath, setSelectedFilePath] = createSignal<string | null>(null);
   const [fileName, setFileName] = createSignal("untitled.txt");
@@ -174,14 +185,14 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
     const def = pickDefaultSpace(availSpaces, req.initialSpaceHex);
     const spHex = def?.spaceHex ?? "";
     setSpaceHex(spHex);
-    setCurrentPath("/");
+    setCurrentPath(PICKER_ROOT_PATH);
     setSelectedFilePath(null);
     setFileName(sanitizeSuggestedFileName(req.suggestedName));
     setWritable(req.intent === "save" ? true : req.writable);
     setPersistent(req.intent === "save" ? false : req.persistent);
     setErrorText(null);
     if (spHex) {
-      void loadEntries(spHex, "/");
+      void loadEntries(spHex, PICKER_ROOT_PATH);
     } else {
       setEntries([]);
     }
@@ -260,7 +271,7 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
       });
       return;
     }
-    const subpath = req.kind === "directory" ? currentPath() : (selectedFilePath() ?? "/");
+    const subpath = req.kind === "directory" ? currentPath() : (selectedFilePath() ?? PICKER_ROOT_PATH);
     props.onResolve({
       kind: "space",
       spaceHex: spaceHex(),
@@ -292,13 +303,13 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
   const selectSpaceLocation = (nextHex: string) => {
     setErrorText(null);
     setSourceTab("space");
-    if (spaceHex() === nextHex && currentPath() === "/") {
+    if (spaceHex() === nextHex && currentPath() === PICKER_ROOT_PATH) {
       return;
     }
     setSpaceHex(nextHex);
-    setCurrentPath("/");
+    setCurrentPath(PICKER_ROOT_PATH);
     setSelectedFilePath(null);
-    void loadEntries(nextHex, "/");
+    void loadEntries(nextHex, PICKER_ROOT_PATH);
   };
 
   const navigateToPath = (nextPath: string) => {
@@ -314,7 +325,11 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
     const spaceName = activeSpace()?.name ?? "";
     if (!spaceName) return "";
     if (req.kind === "directory") {
-      return currentPath() === "/" ? spaceName : `${spaceName}${currentPath()}`;
+      if (currentPath() === PICKER_ROOT_PATH) return spaceName;
+      const rel = currentPath().startsWith(`${PICKER_ROOT_PATH}/`)
+        ? currentPath().slice(PICKER_ROOT_PATH.length)
+        : currentPath();
+      return `${spaceName}${rel}`;
     }
     const sel = selectedFilePath();
     if (!sel) return "";
@@ -624,7 +639,7 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
                   <NsIconButton
                     variant="ghost"
                     size="xs"
-                    disabled={currentPath() === "/"}
+                    disabled={currentPath() === PICKER_ROOT_PATH}
                     aria-label={props.messages.parentFolderLabel}
                     title={props.messages.parentFolderLabel}
                     onClick={() => navigateToPath(parentPathOf(currentPath()))}
@@ -641,7 +656,7 @@ export function PortalPickerDialog(props: PortalPickerDialogProps) {
                           : "text-ui-muted hover:text-ui-ink hover:bg-ui-surface-high/60"
                       }`}
                       onClick={() => {
-                        if (currentPath() !== "/") navigateToPath("/");
+                        if (currentPath() !== PICKER_ROOT_PATH) navigateToPath(PICKER_ROOT_PATH);
                       }}
                     >
                       {activeSpace()?.name ?? props.messages.allFilesRoot}
