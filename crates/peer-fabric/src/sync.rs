@@ -101,13 +101,35 @@ impl FabricNode {
         domain: AccessDomainId,
         records: Vec<SignedRecordV1>,
     ) -> Result<(u32, Vec<SignedRecordV1>), FabricError> {
+        let (admitted, _newly, pending) = self
+            .admit_synced_records_topo_counted(domain, records, true)
+            .await?;
+        Ok((admitted, pending))
+    }
+
+    pub(crate) async fn admit_synced_records_topo_counted(
+        &self,
+        domain: AccessDomainId,
+        records: Vec<SignedRecordV1>,
+        refresh_lru: bool,
+    ) -> Result<(u32, u32, Vec<SignedRecordV1>), FabricError> {
         let mut pending = topo_sort_records(
             records
                 .into_iter()
                 .filter(|rec| rec.context.domain == domain)
                 .collect(),
         );
+        let candidate_ids: Vec<RecordId> = pending.iter().map(SignedRecordV1::record_id).collect();
+        let already_known = if candidate_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.node
+                .domain_has_records_batch_async(domain, &candidate_ids)
+                .await?
+        };
+        let mut newly_admitted_ids: BTreeSet<RecordId> = BTreeSet::new();
         let mut admitted_total = 0u32;
+        let mut newly_admitted_total = 0u32;
         for _ in 0..8 {
             if pending.is_empty() {
                 break;
@@ -121,9 +143,19 @@ impl FabricNode {
             for (rec, outcome) in pending.into_iter().zip(outcomes) {
                 let obj_id = rec.context.object;
                 match outcome {
-                    AcceptOutcome::Admitted { record_id, .. } => {
+                    AcceptOutcome::Admitted {
+                        record_id,
+                        is_genesis_idempotent_replay,
+                        ..
+                    } => {
                         progressed = true;
                         admitted_total = admitted_total.saturating_add(1);
+                        let is_newly_admitted = !already_known.contains(&record_id)
+                            && !is_genesis_idempotent_replay
+                            && newly_admitted_ids.insert(record_id);
+                        if is_newly_admitted {
+                            newly_admitted_total = newly_admitted_total.saturating_add(1);
+                        }
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "watch channel may have no subscribers"
@@ -144,7 +176,21 @@ impl FabricNode {
                 break;
             }
         }
-        Ok((admitted_total, pending))
+        if refresh_lru && newly_admitted_total > 0 {
+            let drop_mode = if self.has_blind_drop_targets() {
+                crate::hot_cold::DropReconcileMode::SpawnOnChange
+            } else {
+                crate::hot_cold::DropReconcileMode::None
+            };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort domain LRU refresh after admitting genuinely new synced records"
+            )]
+            let _ = self
+                .record_domain_activity_and_reconcile(domain, drop_mode)
+                .await;
+        }
+        Ok((admitted_total, newly_admitted_total, pending))
     }
 
     pub(crate) async fn process_peer_request(
@@ -495,6 +541,17 @@ impl FabricNode {
         peer: EndpointId,
         domain: AccessDomainId,
     ) -> Result<(), FabricError> {
+        let _ = self.sync_with_peer_counted(peer, domain).await?;
+        Ok(())
+    }
+
+    /// Runs [`Self::sync_with_peer`] and returns `true` iff any genuinely new domain control or
+    /// record was admitted locally during this sync round.
+    pub(crate) async fn sync_with_peer_counted(
+        &self,
+        peer: EndpointId,
+        domain: AccessDomainId,
+    ) -> Result<bool, FabricError> {
         let (verified, stream) = self.open_authenticated_peer_stream(peer).await?;
         if self.node.domain_state(domain)?.is_some()
             && self
@@ -505,6 +562,11 @@ impl FabricNode {
             stream.close().await;
             return Err(FabricError::Unauthorized);
         }
+
+        let control_tips_before = self
+            .node
+            .domain_state(domain)?
+            .map(|dom| dom.tips().clone());
 
         let (local_aoi_version, local_aoi) = self
             .state
@@ -523,6 +585,11 @@ impl FabricNode {
                 return Err(err);
             }
         };
+        let control_tips_after = self
+            .node
+            .domain_state(domain)?
+            .map(|dom| dom.tips().clone());
+        let controls_progressed = control_tips_before != control_tips_after;
 
         let rbsr_scope = if negotiated_shared_objects.is_subset_of(&local_aoi) {
             negotiated_shared_objects.clone()
@@ -638,6 +705,7 @@ impl FabricNode {
         let mut fetch_remaining: Vec<RecordId> = to_fetch.into_iter().collect();
         let mut deferred_pending: Vec<SignedRecordV1> = Vec::new();
         let mut consecutive_empty_rounds: usize = 0;
+        let mut newly_admitted_records: u32 = 0;
         while !fetch_remaining.is_empty() {
             let take = fetch_remaining.len().min(MAX_SYNC_RECORDS_PER_ROUND);
             let req_ids: Vec<RecordId> = fetch_remaining.drain(..take).collect();
@@ -690,16 +758,18 @@ impl FabricNode {
                 }
             }
             if !batch_to_admit.is_empty() {
-                let (_, still_pending) = self
-                    .admit_synced_records_topo(domain, batch_to_admit)
+                let (_, newly, still_pending) = self
+                    .admit_synced_records_topo_counted(domain, batch_to_admit, true)
                     .await?;
+                newly_admitted_records = newly_admitted_records.saturating_add(newly);
                 deferred_pending = still_pending;
             }
         }
         if !deferred_pending.is_empty() {
-            let _ = self
-                .admit_synced_records_topo(domain, deferred_pending)
+            let (_, newly, _) = self
+                .admit_synced_records_topo_counted(domain, deferred_pending, true)
                 .await?;
+            newly_admitted_records = newly_admitted_records.saturating_add(newly);
         }
 
         // Recursive Merkle B-tree Blob Closure for full replicas; inline + tree-root-only
@@ -846,6 +916,6 @@ impl FabricNode {
             verified_ack.as_ref(),
         )
         .await?;
-        Ok(())
+        Ok(controls_progressed || newly_admitted_records > 0)
     }
 }

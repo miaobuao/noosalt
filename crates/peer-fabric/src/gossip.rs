@@ -200,6 +200,10 @@ impl FabricNode {
             self.leave_domain_topic(domain).await;
             return Ok(());
         }
+        if !self.is_domain_in_hot_set(domain)? {
+            self.leave_domain_topic(domain).await;
+            return Ok(());
+        }
         self.join_domain_topic_with_drain(domain, benign_drain)
             .await
     }
@@ -345,7 +349,7 @@ impl FabricNode {
         self.join_domain_topic_with_drain(domain, true).await
     }
 
-    async fn join_domain_topic_with_drain(
+    pub(crate) async fn join_domain_topic_with_drain(
         &self,
         domain: AccessDomainId,
         benign_drain: bool,
@@ -385,7 +389,36 @@ impl FabricNode {
             return Err(FabricError::Unauthorized);
         }
         match scope {
-            TopicScope::DomainRoot => self.join_scoped_topic(domain, TopicScope::DomainRoot).await,
+            TopicScope::DomainRoot => {
+                {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .map_err(|_| FabricError::Transport("fabric state lock poisoned".into()))?;
+                    let _ = st.topics.inc_domain_root_ephemeral(domain);
+                }
+                let drop_mode = if self.has_blind_drop_targets() {
+                    crate::hot_cold::DropReconcileMode::AwaitOnChange
+                } else {
+                    crate::hot_cold::DropReconcileMode::None
+                };
+                if let Err(err) = self
+                    .record_domain_activity_and_reconcile(domain, drop_mode)
+                    .await
+                {
+                    if let Ok(mut st) = self.state.lock() {
+                        let _ = st.topics.dec_domain_root_ephemeral(domain);
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = self.join_scoped_topic(domain, TopicScope::DomainRoot).await {
+                    if let Ok(mut st) = self.state.lock() {
+                        let _ = st.topics.dec_domain_root_ephemeral(domain);
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
             TopicScope::Object(oid) => {
                 let refcount = {
                     let mut st = self
@@ -394,6 +427,20 @@ impl FabricNode {
                         .map_err(|_| FabricError::Transport("fabric state lock poisoned".into()))?;
                     st.topics.inc_object_sub(domain, oid)?
                 };
+                let drop_mode = if self.has_blind_drop_targets() {
+                    crate::hot_cold::DropReconcileMode::AwaitOnChange
+                } else {
+                    crate::hot_cold::DropReconcileMode::None
+                };
+                if let Err(err) = self
+                    .record_domain_activity_and_reconcile(domain, drop_mode)
+                    .await
+                {
+                    if let Ok(mut st) = self.state.lock() {
+                        let _ = st.topics.dec_object_sub(domain, oid);
+                    }
+                    return Err(err);
+                }
                 if let Err(err) = self
                     .join_scoped_topic(domain, TopicScope::Object(oid))
                     .await
@@ -417,33 +464,56 @@ impl FabricNode {
         }
     }
 
-    /// Decrements reference count for an object sub-topic and leaves it once no local subscribers remain.
+    /// Decrements reference count for an ephemeral scope and leaves unreferenced object sub-topics.
+    /// Releases the ephemeral hot-set pin once no local ephemeral subscribers remain on `domain`.
     pub async fn unsubscribe_ephemeral_scope(
         &self,
         domain: AccessDomainId,
         scope: TopicScope,
     ) -> Result<(), FabricError> {
-        let TopicScope::Object(oid) = scope else {
-            return Ok(());
-        };
-        let topic_to_leave = self.state.lock().ok().and_then(|mut st| {
-            let remaining = st.topics.dec_object_sub(domain, oid);
-            if remaining == 0 {
-                let removed = st.topics.remove_scope(domain, TopicScope::Object(oid));
-                if let Some(t) = removed {
-                    st.topic_bootstrapped_peers.remove(&t);
-                }
-                removed
-            } else {
-                None
+        let (topic_to_leave, unpinned) = match scope {
+            TopicScope::DomainRoot => {
+                let unpinned = self.state.lock().ok().is_some_and(|mut st| {
+                    let _ = st.topics.dec_domain_root_ephemeral(domain);
+                    !st.topics.has_domain_ephemeral_subscribers(domain)
+                });
+                (None, unpinned)
             }
-        });
+            TopicScope::Object(oid) => self
+                .state
+                .lock()
+                .ok()
+                .map(|mut st| {
+                    let remaining = st.topics.dec_object_sub(domain, oid);
+                    let removed = if remaining == 0 {
+                        let r = st.topics.remove_scope(domain, TopicScope::Object(oid));
+                        if let Some(t) = r {
+                            st.topic_bootstrapped_peers.remove(&t);
+                        }
+                        r
+                    } else {
+                        None
+                    };
+                    let unpinned = !st.topics.has_domain_ephemeral_subscribers(domain);
+                    (removed, unpinned)
+                })
+                .unwrap_or((None, false)),
+        };
         if let Some(old_t) = topic_to_leave {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort leave of unreferenced object sub-topic"
             )]
             let _ = self.node.raw_net().leave_topic(old_t).await;
+        }
+        if unpinned {
+            let changed = {
+                let _gate = self.hot_reconcile_gate.lock().await;
+                self.reconcile_hot_domains_locked(true).await?
+            };
+            if changed && let Some(fabric) = self.weak_self().upgrade() {
+                fabric.reconcile_drop_subscriptions().await;
+            }
         }
         Ok(())
     }
@@ -489,6 +559,9 @@ impl FabricNode {
                             "active object sub-topic limit reached".into(),
                         ));
                     }
+                }
+                if scope == TopicScope::DomainRoot && !self.is_domain_in_hot_set(domain)? {
+                    return Ok(());
                 }
                 self.join_scoped_topic(domain, scope).await?;
                 let refreshed = self
@@ -1201,7 +1274,28 @@ impl FabricNode {
                             )
                             .await?
                         {
-                            (AcceptOutcome::Admitted { record_id, .. }, retained_refs_opt) => {
+                            (
+                                AcceptOutcome::Admitted {
+                                    record_id,
+                                    is_genesis_idempotent_replay,
+                                    ..
+                                },
+                                retained_refs_opt,
+                            ) => {
+                                if !is_genesis_idempotent_replay {
+                                    let drop_mode = if self.has_blind_drop_targets() {
+                                        crate::hot_cold::DropReconcileMode::SpawnOnChange
+                                    } else {
+                                        crate::hot_cold::DropReconcileMode::None
+                                    };
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "best-effort domain LRU refresh after admitting new gossip record"
+                                    )]
+                                    let _ = self
+                                        .record_domain_activity_and_reconcile(domain, drop_mode)
+                                        .await;
+                                }
                                 if let Some(retained_refs) = retained_refs_opt {
                                     let mut missing = Vec::new();
                                     for r in retained_refs {
@@ -1624,8 +1718,10 @@ impl FabricNode {
                 }
             }
             MeshEvent::NetworkChanged => {
+                let now_ms = self.node.env().monotonic_ms();
                 let has_active_subtopics = self.state.lock().ok().is_some_and(|mut st| {
                     st.last_emitted_digest.clear();
+                    st.hot_cold.reset_all_cold_patrols(now_ms);
                     !st.topics.active_subscribed_objects().is_empty()
                 });
                 if has_active_subtopics {

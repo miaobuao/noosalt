@@ -370,6 +370,7 @@ impl FabricNode {
             value: Bytes::from(obl.to_canonical_bytes()),
         };
 
+        let already_known = self.node.has_record_async(domain, record_id).await?;
         let outcome = self
             .node
             .admit_record_with_fabric_ops(signed.clone(), AdmissionOrigin::Local, vec![fabric_op])
@@ -416,11 +417,29 @@ impl FabricNode {
         }
 
         match outcome {
-            AcceptOutcome::Admitted { .. } => {
+            AcceptOutcome::Admitted {
+                is_genesis_idempotent_replay,
+                ..
+            } => {
                 if let Ok(mut st) = self.state.lock() {
                     st.obligations.insert(record_id, obl);
                 }
                 self.invalidate_shared_cache_for_object(domain, object);
+
+                if !already_known && !is_genesis_idempotent_replay {
+                    let drop_mode = if self.has_blind_drop_targets() {
+                        crate::hot_cold::DropReconcileMode::AwaitOnChange
+                    } else {
+                        crate::hot_cold::DropReconcileMode::None
+                    };
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort domain LRU promotion on local record admission"
+                    )]
+                    let _ = self
+                        .record_domain_activity_and_reconcile(domain, drop_mode)
+                        .await;
+                }
 
                 #[expect(
                     clippy::let_underscore_must_use,

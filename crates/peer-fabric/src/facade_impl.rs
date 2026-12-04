@@ -98,6 +98,7 @@ impl FabricCeremonies for FabricNode {
                 st.topic_bootstrapped_peers.clear();
                 st.full_uc_synced_head.clear();
                 st.last_emitted_digest.clear();
+                st.hot_cold.clear_runtime_patrols();
                 let topics = st.topics.clear_returning_topics();
                 (leases, topics)
             } else {
@@ -157,13 +158,11 @@ impl FabricCeremonies for FabricNode {
             let _ = self.hydrate_pending_invitations().await;
             self.ensure_dht_signer_hydrated().await?;
             self.hydrate_blind_access_tokens().await?;
-            for domain in self.node.list_domains()? {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort rejoin of domain gossip topics on unlock"
-                )]
-                let _ = self.refresh_or_leave_domain_topic(domain).await;
-            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort hot-domain gossip reconciliation on unlock"
+            )]
+            let _ = self.reconcile_hot_domains().await;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "watch channel may have no subscribers"
@@ -749,7 +748,14 @@ impl FabricDataPlane for FabricNode {
                     false,
                 )
                 .await?;
-            self.join_domain_topic(spec.domain).await?;
+            let drop_mode = if self.has_blind_drop_targets() {
+                crate::hot_cold::DropReconcileMode::AwaitOnChange
+            } else {
+                crate::hot_cold::DropReconcileMode::None
+            };
+            let _ = self
+                .record_domain_activity_and_reconcile(spec.domain, drop_mode)
+                .await?;
             Ok(spec.domain)
         })
     }
@@ -793,116 +799,153 @@ impl FabricDataPlane for FabricNode {
             let mut obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
             let mut drop_obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
 
-            self.cancel_streams_for_domains(&target_set);
-            for &(_, dom) in &targets {
-                self.leave_domain_topic(dom).await;
+            // 1. Collect mailbox buckets belonging to forgotten domains while secrets still exist.
+            let mut forgotten_buckets: BTreeSet<crate::drop::DropBucketId> = self
+                .drop
+                .lock()
+                .map(|st| {
+                    st.bucket_domain_map
+                        .iter()
+                        .filter(|(_, d)| target_set.contains(*d))
+                        .map(|(&b, _)| b)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(local_user) = self.node.local_user_opt() {
+                for &dom in &target_set {
+                    if let Ok(Some(dom_state)) = self.node.domain_state(dom)
+                        && let Ok(Some(sec)) = self.node.domain_phase_secret(dom, dom_state.head())
+                    {
+                        forgotten_buckets
+                            .insert(crate::drop::derive_domain_blind_mailbox(dom, &sec).mailbox_id);
+                        forgotten_buckets.insert(
+                            crate::drop::derive_user_blind_mailbox(dom, &sec, local_user)
+                                .mailbox_id,
+                        );
+                    }
+                }
             }
 
+            // 2. Serialize domain forget, Gossip leave, DomainActivity purge, and hot-slot refill
+            //    under `hot_reconcile_gate` so concurrent activity writes cannot resurrect rows.
             {
-                let forgotten_buckets: BTreeSet<crate::drop::DropBucketId> = self
-                    .drop
-                    .lock()
-                    .map(|st| {
-                        st.bucket_domain_map
-                            .iter()
-                            .filter(|(_, d)| target_set.contains(*d))
-                            .map(|(&b, _)| b)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut subs = self.drop_subscriptions.lock().await;
-                subs.retain(|_, sub| !sub.buckets.iter().any(|b| forgotten_buckets.contains(b)));
-            }
-
-            if let Ok(mut gates) = self.domain_control_gates.lock() {
-                for &dom in &target_set {
-                    gates.remove(&dom);
+                let _hot_gate = self.hot_reconcile_gate.lock().await;
+                self.cancel_streams_for_domains(&target_set);
+                for &(_, dom) in &targets {
+                    self.node.forget_domain(dom).await?;
                 }
-            }
-
-            if let Ok(mut st) = self.state.lock() {
-                for &dom in &target_set {
-                    st.aoi.remove(&dom);
-                    st.last_emitted_digest.remove(&dom);
-                    st.completed_obligations.remove(&dom);
-                    st.sparse_peers.remove_domain(dom);
+                for &(_, dom) in &targets {
+                    self.leave_domain_topic(dom).await;
                 }
-                st.recent_peer_offers
-                    .retain(|(d, _), _| !target_set.contains(d));
-                st.recent_peer_queries
-                    .retain(|(d, _), _| !target_set.contains(d));
-                st.converged_shared
-                    .retain(|(_, d), _| !target_set.contains(d));
-                st.full_uc_synced_head
-                    .retain(|(_, d), _| !target_set.contains(d));
-                st.pending_object_leases
-                    .retain(|(d, _), _| !target_set.contains(d));
-                st.obligations.retain(|rid, entry| {
-                    if target_set.contains(&entry.domain) {
-                        obl_keys_to_delete.push(rid.as_bytes().to_vec());
-                        false
-                    } else {
-                        true
+
+                if let Ok(mut gates) = self.domain_control_gates.lock() {
+                    for &dom in &target_set {
+                        gates.remove(&dom);
                     }
-                });
-                #[cfg(not(target_arch = "wasm32"))]
-                st.in_flight_syncs.retain(|(_, d)| !target_set.contains(d));
-            }
+                }
 
-            if let Ok(mut drop_st) = self.drop.lock() {
-                drop_st
-                    .bucket_domain_map
-                    .retain(|_, d| !target_set.contains(d));
-                drop_st
-                    .pending_gap_sync_domains
-                    .retain(|d| !target_set.contains(d));
-                drop_st.offline_obligations.retain(|rid, obl| {
-                    if target_set.contains(&obl.domain) || target_set.contains(&obl.parent_domain) {
-                        drop_obl_keys_to_delete.push(rid.as_bytes().to_vec());
-                        false
-                    } else {
-                        true
+                if let Ok(mut st) = self.state.lock() {
+                    for &dom in &target_set {
+                        st.aoi.remove(&dom);
+                        st.last_emitted_digest.remove(&dom);
+                        st.completed_obligations.remove(&dom);
+                        st.sparse_peers.remove_domain(dom);
                     }
-                });
-                drop_st.prune_delivered_offline_for_domains(&target_set);
-            }
+                    st.hot_cold.remove_domains(&target_set);
+                    st.recent_peer_offers
+                        .retain(|(d, _), _| !target_set.contains(d));
+                    st.recent_peer_queries
+                        .retain(|(d, _), _| !target_set.contains(d));
+                    st.converged_shared
+                        .retain(|(_, d), _| !target_set.contains(d));
+                    st.full_uc_synced_head
+                        .retain(|(_, d), _| !target_set.contains(d));
+                    st.pending_object_leases
+                        .retain(|(d, _), _| !target_set.contains(d));
+                    st.obligations.retain(|rid, entry| {
+                        if target_set.contains(&entry.domain) {
+                            obl_keys_to_delete.push(rid.as_bytes().to_vec());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    #[cfg(not(target_arch = "wasm32"))]
+                    st.in_flight_syncs.retain(|(_, d)| !target_set.contains(d));
+                }
 
-            if let Ok(mut cer) = self.ceremonies.lock() {
-                cer.pending_invitations
-                    .retain(|_, entry| !target_set.contains(&entry.domain));
-            }
+                if let Ok(mut drop_st) = self.drop.lock() {
+                    drop_st
+                        .bucket_domain_map
+                        .retain(|_, d| !target_set.contains(d));
+                    drop_st
+                        .pending_gap_sync_domains
+                        .retain(|d| !target_set.contains(d));
+                    drop_st.offline_obligations.retain(|rid, obl| {
+                        if target_set.contains(&obl.domain)
+                            || target_set.contains(&obl.parent_domain)
+                        {
+                            drop_obl_keys_to_delete.push(rid.as_bytes().to_vec());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    drop_st.prune_delivered_offline_for_domains(&target_set);
+                }
 
-            let mut kv_ops = Vec::with_capacity(
-                obl_keys_to_delete.len() + drop_obl_keys_to_delete.len() + target_set.len(),
-            );
-            for key in obl_keys_to_delete {
-                kv_ops.push(FabricKvOp::Delete {
-                    bucket: FabricBucket::Obligations as u8,
-                    key,
-                });
-            }
-            for key in drop_obl_keys_to_delete {
-                kv_ops.push(FabricKvOp::Delete {
-                    bucket: FabricBucket::OfflineObl as u8,
-                    key,
-                });
-            }
-            for &dom in &target_set {
-                kv_ops.push(FabricKvOp::Delete {
-                    bucket: FabricBucket::DropGapSync as u8,
-                    key: dom.as_bytes().to_vec(),
-                });
-            }
-            if !kv_ops.is_empty() {
+                if let Ok(mut cer) = self.ceremonies.lock() {
+                    cer.pending_invitations
+                        .retain(|_, entry| !target_set.contains(&entry.domain));
+                }
+
+                let mut kv_ops = Vec::with_capacity(
+                    obl_keys_to_delete.len() + drop_obl_keys_to_delete.len() + target_set.len() * 2,
+                );
+                for key in obl_keys_to_delete {
+                    kv_ops.push(FabricKvOp::Delete {
+                        bucket: FabricBucket::Obligations as u8,
+                        key,
+                    });
+                }
+                for key in drop_obl_keys_to_delete {
+                    kv_ops.push(FabricKvOp::Delete {
+                        bucket: FabricBucket::OfflineObl as u8,
+                        key,
+                    });
+                }
+                for &dom in &target_set {
+                    kv_ops.push(FabricKvOp::Delete {
+                        bucket: FabricBucket::DropGapSync as u8,
+                        key: dom.as_bytes().to_vec(),
+                    });
+                    kv_ops.push(FabricKvOp::Delete {
+                        bucket: FabricBucket::DomainActivity as u8,
+                        key: dom.as_bytes().to_vec(),
+                    });
+                }
+                if !kv_ops.is_empty() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort fabric KV purge during domain removal"
+                    )]
+                    let _ = self.node.fabric_kv().commit(kv_ops).await;
+                }
+
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "best-effort fabric KV purge during domain removal"
+                    reason = "best-effort refill of freed hot-set slot after forgetting domains"
                 )]
-                let _ = self.node.fabric_kv().commit(kv_ops).await;
+                let _ = self.reconcile_hot_domains_locked(true).await;
             }
 
-            for (_, dom) in targets {
-                self.node.forget_domain(dom).await?;
+            // 3. After releasing `hot_reconcile_gate`, reconcile live BlindDrop subscriptions
+            //    atomically under `drop_reconcile_gate` (incrementally removing forgotten buckets
+            //    and adding any cold domain promoted into the freed hot slot, with zero reconnect).
+            if (!forgotten_buckets.is_empty() || self.has_blind_drop_targets())
+                && let Some(fabric) = self.weak_self().upgrade()
+            {
+                fabric.reconcile_drop_subscriptions().await;
             }
 
             #[expect(
@@ -1581,6 +1624,13 @@ impl FabricDataPlane for FabricNode {
             }
             Ok(())
         })
+    }
+
+    fn touch_domain_hot(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { FabricNode::touch_domain_hot(self, domain).await })
     }
 }
 

@@ -1318,7 +1318,7 @@ impl FabricNode {
         if req.claimer_endpoint != transport_peer {
             return Err(FabricError::Unauthorized);
         }
-        self.admit_verified_invitation_claim(req).await
+        Box::pin(self.admit_verified_invitation_claim(req)).await
     }
 
     async fn admit_verified_invitation_claim(
@@ -2187,11 +2187,18 @@ impl FabricNode {
                 .await?;
         }
         self.add_peer(bundle.invitation.issuer_endpoint);
+        let drop_mode = if self.has_blind_drop_targets() {
+            crate::hot_cold::DropReconcileMode::SpawnOnChange
+        } else {
+            crate::hot_cold::DropReconcileMode::None
+        };
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "best-effort mesh topic join after space admission"
+            reason = "best-effort hot-domain promotion after space admission"
         )]
-        let _ = self.join_domain_topic(bundle.invitation.domain).await;
+        let _ = self
+            .record_domain_activity_and_reconcile(bundle.invitation.domain, drop_mode)
+            .await;
         if let Some(head) = last_head {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -2253,82 +2260,80 @@ impl FabricNode {
             list
         };
 
-        let reply_pages: Vec<OfflineInviteAdmissionV1> = match self
-            .admit_verified_invitation_claim(offline_claim.claim)
-            .await
-        {
-            Ok((all_ucs, all_beacons, all_dcs, all_secrets)) => {
-                // Persist updated secret map in case single-use / max_uses grant was evicted.
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort persistence after offline grant admission"
-                )]
-                let _ = self.persist_issued_invitation_secrets().await;
-                let secrets_vec: Vec<_> = all_secrets.into_iter().collect();
-                let mut chunks = Vec::new();
-                let mut u_off = 0usize;
-                let mut b_off = 0usize;
-                let mut d_off = 0usize;
-                let mut s_off = 0usize;
-                loop {
-                    let u_end = u_off
-                        .saturating_add(INVITATION_PAGE_ITEMS)
-                        .min(all_ucs.len());
-                    let b_end = b_off
-                        .saturating_add(INVITATION_PAGE_ITEMS)
-                        .min(all_beacons.len());
-                    let d_end = d_off
-                        .saturating_add(INVITATION_PAGE_ITEMS)
-                        .min(all_dcs.len());
-                    let s_end = s_off
-                        .saturating_add(INVITATION_PAGE_ITEMS)
-                        .min(secrets_vec.len());
-                    let page_secrets: BTreeMap<_, _> = secrets_vec[s_off..s_end]
-                        .iter()
-                        .map(|(cid, sec)| (*cid, sec.clone()))
-                        .collect();
-                    chunks.push((
-                        all_ucs[u_off..u_end].to_vec(),
-                        all_beacons[b_off..b_end].to_vec(),
-                        all_dcs[d_off..d_end].to_vec(),
-                        page_secrets,
-                    ));
-                    u_off = u_end;
-                    b_off = b_end;
-                    d_off = d_end;
-                    s_off = s_end;
-                    if u_off >= all_ucs.len()
-                        && b_off >= all_beacons.len()
-                        && d_off >= all_dcs.len()
-                        && s_off >= secrets_vec.len()
-                    {
-                        break;
-                    }
-                }
-                let total_pages =
-                    u16::try_from(chunks.len()).unwrap_or(crate::drop::MAX_OFFLINE_INVITE_PAGES);
-                chunks
-                    .into_iter()
-                    .enumerate()
-                    .take(usize::from(total_pages))
-                    .map(|(idx, (ucs, beacons, dcs, secs))| {
-                        OfflineInviteAdmissionV1::AdmittedPage {
-                            invitation_id: grant_id,
-                            page_index: u16::try_from(idx).unwrap_or(u16::MAX),
-                            total_pages,
-                            member_user_controls: ucs,
-                            member_endpoint_beacons: beacons,
-                            domain_controls: dcs,
-                            phase_secrets: secs,
+        let reply_pages: Vec<OfflineInviteAdmissionV1> =
+            match Box::pin(self.admit_verified_invitation_claim(offline_claim.claim)).await {
+                Ok((all_ucs, all_beacons, all_dcs, all_secrets)) => {
+                    // Persist updated secret map in case single-use / max_uses grant was evicted.
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort persistence after offline grant admission"
+                    )]
+                    let _ = self.persist_issued_invitation_secrets().await;
+                    let secrets_vec: Vec<_> = all_secrets.into_iter().collect();
+                    let mut chunks = Vec::new();
+                    let mut u_off = 0usize;
+                    let mut b_off = 0usize;
+                    let mut d_off = 0usize;
+                    let mut s_off = 0usize;
+                    loop {
+                        let u_end = u_off
+                            .saturating_add(INVITATION_PAGE_ITEMS)
+                            .min(all_ucs.len());
+                        let b_end = b_off
+                            .saturating_add(INVITATION_PAGE_ITEMS)
+                            .min(all_beacons.len());
+                        let d_end = d_off
+                            .saturating_add(INVITATION_PAGE_ITEMS)
+                            .min(all_dcs.len());
+                        let s_end = s_off
+                            .saturating_add(INVITATION_PAGE_ITEMS)
+                            .min(secrets_vec.len());
+                        let page_secrets: BTreeMap<_, _> = secrets_vec[s_off..s_end]
+                            .iter()
+                            .map(|(cid, sec)| (*cid, sec.clone()))
+                            .collect();
+                        chunks.push((
+                            all_ucs[u_off..u_end].to_vec(),
+                            all_beacons[b_off..b_end].to_vec(),
+                            all_dcs[d_off..d_end].to_vec(),
+                            page_secrets,
+                        ));
+                        u_off = u_end;
+                        b_off = b_end;
+                        d_off = d_end;
+                        s_off = s_end;
+                        if u_off >= all_ucs.len()
+                            && b_off >= all_beacons.len()
+                            && d_off >= all_dcs.len()
+                            && s_off >= secrets_vec.len()
+                        {
+                            break;
                         }
-                    })
-                    .collect()
-            }
-            Err(err) => vec![OfflineInviteAdmissionV1::Rejected {
-                invitation_id: grant_id,
-                reason: err.to_string(),
-            }],
-        };
+                    }
+                    let total_pages = u16::try_from(chunks.len())
+                        .unwrap_or(crate::drop::MAX_OFFLINE_INVITE_PAGES);
+                    chunks
+                        .into_iter()
+                        .enumerate()
+                        .take(usize::from(total_pages))
+                        .map(|(idx, (ucs, beacons, dcs, secs))| {
+                            OfflineInviteAdmissionV1::AdmittedPage {
+                                invitation_id: grant_id,
+                                page_index: u16::try_from(idx).unwrap_or(u16::MAX),
+                                total_pages,
+                                member_user_controls: ucs,
+                                member_endpoint_beacons: beacons,
+                                domain_controls: dcs,
+                                phase_secrets: secs,
+                            }
+                        })
+                        .collect()
+                }
+                Err(err) => vec![OfflineInviteAdmissionV1::Rejected {
+                    invitation_id: grant_id,
+                    reason: err.to_string(),
+                }],
+            };
 
         for page in reply_pages {
             for &anchor in &reply_anchors {
@@ -3034,15 +3039,15 @@ impl FabricNode {
             for d in roots.into_iter().chain(children) {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "best-effort post-enrollment topic join and initial sync"
-                )]
-                let _ = self.join_domain_topic(d).await;
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort post-enrollment topic join and initial sync"
+                    reason = "best-effort post-enrollment initial sync"
                 )]
                 let _ = self.sync_with_peer(peer, d).await;
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort hot-domain gossip reconciliation after enrollment sync"
+            )]
+            let _ = self.reconcile_hot_domains().await;
         }
     }
 }
