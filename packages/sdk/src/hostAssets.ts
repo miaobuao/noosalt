@@ -1,4 +1,5 @@
 import type { CallOptions, HostAssetInfo, SpaceKernelApi } from "./types.ts";
+import { SpaceKernelError } from "./errors.ts";
 import { CONTRACT_HOST_BACKDROP } from "./memberProfiles.ts";
 
 export interface ResolvedHostAssetMedia {
@@ -36,12 +37,7 @@ export async function setHostBackdropViaService(
       return { status: "cancelled" };
     }
   } else if (query.state === "denied") {
-    const err = new Error(`permission denied: ${capability}`) as Error & {
-      code: string;
-    };
-    err.name = "SpaceKernelError";
-    err.code = "PermissionDenied";
-    throw err;
+    throw new SpaceKernelError("PermissionDenied", `permission denied: ${capability}`);
   }
   const conn = await api.srv.connect(
     { kind: "contract", contract: CONTRACT_HOST_BACKDROP },
@@ -89,7 +85,7 @@ export async function resolveHostAssetMedia(
       revoke: () => {},
     };
   }
-  const chunks: Uint8Array[] = [];
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
   let offset = 0;
   while (!opts?.signal?.aborted) {
     const part = await api.host.readAssetRange(
@@ -99,7 +95,9 @@ export async function resolveHostAssetMedia(
       opts,
     );
     if (part.data.byteLength > 0) {
-      chunks.push(new Uint8Array(part.data));
+      const copy = new Uint8Array(part.data.byteLength);
+      copy.set(part.data);
+      chunks.push(copy);
       offset += part.data.byteLength;
     }
     if (part.eof || part.data.byteLength === 0) break;
@@ -107,13 +105,7 @@ export async function resolveHostAssetMedia(
   if (opts?.signal?.aborted) {
     return null;
   }
-  const merged = new Uint8Array(offset);
-  let pos = 0;
-  for (const c of chunks) {
-    merged.set(c, pos);
-    pos += c.byteLength;
-  }
-  const blob = new Blob([merged.buffer], {
+  const blob = new Blob(chunks, {
     type: snap.asset.mime || "application/octet-stream",
   });
   const url = URL.createObjectURL(blob);

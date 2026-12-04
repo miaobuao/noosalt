@@ -81,8 +81,8 @@
               ]
             },
             "reason": {
-              "en": "Read display preferences, render the device-local workbench backdrop, and commit backdrop assets received over /srv",
-              "zh": "读取显示偏好、渲染设备本地工作台背景，并接收 /srv 传入的背景媒体句柄"
+              "en": "Read display preferences, render the device-local workbench backdrop, and apply backdrop media from other apps",
+              "zh": "读取显示偏好、渲染设备本地工作台背景，并应用来自其他应用的背景媒体"
             }
           },
           {

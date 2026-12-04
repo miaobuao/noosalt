@@ -10,10 +10,12 @@ import type {
 } from "../core/adapter.ts";
 import {
   boardCrdtCodec,
+  createBoardHlcClock,
   decodeBoardPresence,
   encodeBoardPresence,
-  mergeBoardStates,
+  resolveBoardDeltaHlc,
   type BoardCrdtDelta,
+  type BoardCrdtDeltaInput,
   type BoardCrdtState,
   type BoardPresencePacket,
 } from "../core/model.ts";
@@ -29,27 +31,50 @@ export interface SpaceKernelBoardAdapterOptions {
   onMutated?: () => void;
 }
 
+interface PendingLocalOp {
+  opId: number;
+  delta: BoardCrdtDelta;
+  authorUserHex: string;
+}
+
+interface EphemeralOverlayOp {
+  receivedAt: number;
+  delta: BoardCrdtDelta;
+  authorUserHex: string;
+}
+
+const MAX_PENDING_LOCAL_OPS = 512;
+const MAX_EPHEMERAL_OVERLAY_OPS = 256;
+const EPHEMERAL_OVERLAY_TTL_MS = 15_000;
+const REFRESH_COALESCE_COOLDOWN_MS = 40;
+
 /**
  * Space Kernel backend adapter bridging `@spacekernel/board` onto `@spacekernel/sdk`'s
  * user-space CRDT Bundle (`AppendLog` WAL + CAS `snapshot` + `pubsub` ephemeral gossip).
  *
- * Updates local state optimistically on every `applyDelta` and awaits the initial
- * bundle open promise before persisting, guaranteeing zero dropped strokes even
- * when a user begins drawing immediately after opening a board.
+ * Maintains a strict separation between `persistedState` (backed by real kernel records)
+ * and transient `pendingLocalDeltas` / `ephemeralOverlays` queues so optimistic local
+ * edits render immediately, survive concurrent refreshes without clobbering, and never
+ * inject synthetic record hashes into persisted CRDT state.
  */
 export function createSpaceKernelBoardAdapter(
   options: SpaceKernelBoardAdapterOptions,
 ): BoardSyncAdapter {
   const selfAuthorId = options.selfUserHex.trim().toLowerCase();
   const canWrite = options.canWrite;
+  const hlcClock = createBoardHlcClock();
 
-  let localState: BoardCrdtState = boardCrdtCodec.createInitialState();
+  let persistedState: BoardCrdtState = boardCrdtCodec.createInitialState();
+  let viewState: BoardCrdtState = persistedState;
+  const pendingLocalDeltas = new Map<number, PendingLocalOp>();
+  let ephemeralOverlays: EphemeralOverlayOp[] = [];
+  let nextOpId = 1;
+
   let bundle: CrdtBundleHandle<BoardCrdtState, BoardCrdtDelta> | null = null;
   let disposed = false;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshInFlight = false;
   let refreshPending = false;
-  const REFRESH_COALESCE_COOLDOWN_MS = 40;
 
   const stateListeners = new Set<(state: BoardCrdtState) => void>();
   const presenceListeners = new Set<(ev: BoardRemotePresenceEvent) => void>();
@@ -57,13 +82,51 @@ export function createSpaceKernelBoardAdapter(
   let lastError: Error | null = null;
   let openError: Error | null = null;
 
+  function recomputeViewState() {
+    let next = persistedState;
+    const now = Date.now();
+    if (ephemeralOverlays.length > 0) {
+      ephemeralOverlays = ephemeralOverlays.filter(
+        (item) => now - item.receivedAt < EPHEMERAL_OVERLAY_TTL_MS,
+      );
+      for (let i = 0; i < ephemeralOverlays.length; i += 1) {
+        const item = ephemeralOverlays[i]!;
+        next = boardCrdtCodec.applyDelta(next, item.delta, {
+          recordHex: "",
+          authorUserHex: item.authorUserHex,
+        });
+      }
+    }
+    if (pendingLocalDeltas.size > 0) {
+      for (const op of pendingLocalDeltas.values()) {
+        next = boardCrdtCodec.applyDelta(next, op.delta, {
+          recordHex: "",
+          authorUserHex: op.authorUserHex,
+        });
+      }
+    }
+    viewState = next;
+  }
+
   function emitState() {
-    for (const fn of stateListeners) fn(localState);
+    for (const fn of stateListeners) fn(viewState);
   }
 
   function emitError(err: Error | null) {
     lastError = err;
     for (const fn of errorListeners) fn(err);
+  }
+
+  function updatePersistedState(next: BoardCrdtState, clearEphemeralBeforeMs?: number) {
+    persistedState = next;
+    hlcClock.observeState(persistedState);
+    if (clearEphemeralBeforeMs !== undefined && ephemeralOverlays.length > 0) {
+      ephemeralOverlays = ephemeralOverlays.filter(
+        (item) => item.receivedAt >= clearEphemeralBeforeMs,
+      );
+    }
+    recomputeViewState();
+    emitState();
   }
 
   function runCoalescedRefresh() {
@@ -74,12 +137,12 @@ export function createSpaceKernelBoardAdapter(
     }
     refreshInFlight = true;
     refreshPending = false;
+    const startedAt = Date.now();
     bundle
       .refresh()
       .then((next) => {
         if (disposed) return;
-        localState = next;
-        emitState();
+        updatePersistedState(next, startedAt);
       })
       .catch(() => {})
       .finally(() => {
@@ -118,16 +181,21 @@ export function createSpaceKernelBoardAdapter(
           return null;
         }
         bundle = opened;
-        localState = mergeBoardStates(opened.getState(), localState);
-        emitState();
+        updatePersistedState(opened.getState());
 
         opened.onEphemeralDelta((delta, raw) => {
           if (disposed) return;
+          hlcClock.observe(delta.hlc);
           const sender = String(raw.senderUserHex || "").trim().toLowerCase();
-          localState = boardCrdtCodec.applyDelta(localState, delta, {
-            recordHex: `ephemeral_${Date.now()}`,
+          if (ephemeralOverlays.length >= MAX_EPHEMERAL_OVERLAY_OPS) {
+            ephemeralOverlays.shift();
+          }
+          ephemeralOverlays.push({
+            receivedAt: Date.now(),
+            delta,
             authorUserHex: sender,
           });
+          recomputeViewState();
           emitState();
           scheduleRefresh();
         });
@@ -155,7 +223,8 @@ export function createSpaceKernelBoardAdapter(
   return {
     canWrite,
     selfAuthorId,
-    getState: () => localState,
+    getState: () => viewState,
+    nextHlc: () => hlcClock.tick(),
     subscribeState(fn) {
       stateListeners.add(fn);
       return () => {
@@ -175,30 +244,50 @@ export function createSpaceKernelBoardAdapter(
         errorListeners.delete(fn);
       };
     },
-    async applyDelta(delta) {
+    async applyDelta(input: BoardCrdtDeltaInput) {
       if (!canWrite || disposed) return;
-      // Apply optimistically immediately so zero frames or initial strokes are dropped
-      localState = boardCrdtCodec.applyDelta(localState, delta, {
-        recordHex: `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      const delta = resolveBoardDeltaHlc(input, hlcClock);
+      const opId = nextOpId++;
+      if (pendingLocalDeltas.size >= MAX_PENDING_LOCAL_OPS) {
+        const oldestKey = pendingLocalDeltas.keys().next().value;
+        if (oldestKey !== undefined) {
+          pendingLocalDeltas.delete(oldestKey);
+        }
+      }
+      pendingLocalDeltas.set(opId, {
+        opId,
+        delta,
         authorUserHex: selfAuthorId,
       });
+      recomputeViewState();
       emitState();
 
       const opened = bundle ?? (await readyPromise);
-      if (disposed) return;
+      if (disposed) {
+        pendingLocalDeltas.delete(opId);
+        return;
+      }
       if (!opened) {
+        pendingLocalDeltas.delete(opId);
+        recomputeViewState();
+        emitState();
         const err = openError ?? new Error("Board storage unavailable");
         emitError(err);
         throw err;
       }
       try {
         const res = await opened.applyDelta(delta);
+        pendingLocalDeltas.delete(opId);
         if (disposed) return;
         if (lastError) emitError(null);
-        localState = mergeBoardStates(res.state, localState);
-        emitState();
+        updatePersistedState(res.state);
         options.onMutated?.();
       } catch (err) {
+        pendingLocalDeltas.delete(opId);
+        if (!disposed) {
+          recomputeViewState();
+          emitState();
+        }
         const normalized = err instanceof Error ? err : new Error(String(err));
         if (!disposed) emitError(normalized);
         throw normalized;
@@ -211,10 +300,10 @@ export function createSpaceKernelBoardAdapter(
     async refresh() {
       const opened = bundle ?? (await readyPromise);
       if (!opened || disposed) return;
+      const startedAt = Date.now();
       const next = await opened.refresh();
       if (disposed) return;
-      localState = next;
-      emitState();
+      updatePersistedState(next, startedAt);
     },
     dispose() {
       if (disposed) return;
@@ -228,6 +317,8 @@ export function createSpaceKernelBoardAdapter(
         bundle.dispose();
         bundle = null;
       }
+      pendingLocalDeltas.clear();
+      ephemeralOverlays = [];
       stateListeners.clear();
       presenceListeners.clear();
       errorListeners.clear();

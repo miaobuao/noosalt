@@ -618,3 +618,64 @@ test("memberProfiles aligns avatar bounds with Rust SafeImageBounds::AVATAR_DEFA
   );
   assert.equal(await fs.readText(aliasesFilePath), v2Raw);
 });
+
+test("readSpaceProfilesFromFs reads backward and resolves late-edited profiles beyond 20,000 events without silent truncation", async () => {
+  const TOTAL_EVENTS = 22_500;
+  const lateMemberHex = "99".repeat(32);
+  const earlyMemberHex = "88".repeat(32);
+  const allEvents = [];
+
+  for (let i = 0; i < TOTAL_EVENTS; i += 1) {
+    const isFirst = i === 0;
+    const isLast = i === TOTAL_EVENTS - 1;
+    const author = isFirst
+      ? earlyMemberHex
+      : isLast
+        ? lateMemberHex
+        : i.toString(16).padStart(64, "0");
+    const recHex = (i + 1).toString(16).padStart(64, "0");
+    allEvents.push({
+      subkeyOwnerHex: author,
+      subkeyNonceHex: (i + 1).toString(16).padStart(32, "0"),
+      subkeyIdHex: recHex,
+      authorUserHex: author,
+      latestCausalHeight: i + 1,
+      latestRecordHex: recHex,
+      activeRecordHexes: [recHex],
+      hasConflict: false,
+      redacted: false,
+      body: enc.encode(
+        JSON.stringify({
+          schema_version: 1,
+          profile_rev: isLast ? 5 : 1,
+          display_name: isLast ? "Late Member" : isFirst ? "Early Member" : `User ${i}`,
+          updated_at_ms: i,
+        }),
+      ),
+    });
+  }
+
+  const directionsSeen = [];
+  const paginatedFs = {
+    log: {
+      async read(_path, opts = {}) {
+        directionsSeen.push(opts.direction);
+        const limit = opts.limit ?? 200;
+        const ordered = opts.direction === "Backward" ? [...allEvents].reverse() : allEvents;
+        const start = opts.cursor ? Number(opts.cursor) : 0;
+        const slice = ordered.slice(start, start + limit);
+        const nextCursor = start + slice.length < ordered.length ? String(start + slice.length) : null;
+        return { events: slice, nextCursor };
+      },
+    },
+  };
+
+  const { readSpaceProfilesFromFs } = await import("../src/memberProfiles.ts");
+  const profiles = await readSpaceProfilesFromFs(paginatedFs, spaceMembersBasePath(SPACE_A));
+  assert.ok(directionsSeen.length > 100, "must paginate past the old 100-page / 20k limit");
+  assert.equal(directionsSeen[0], "Backward", "must read backward from latest");
+  assert.equal(profiles.size, TOTAL_EVENTS);
+  assert.equal(profiles.get(lateMemberHex)?.entry.displayName, "Late Member");
+  assert.equal(profiles.get(lateMemberHex)?.entry.profileRev, 5);
+  assert.equal(profiles.get(earlyMemberHex)?.entry.displayName, "Early Member");
+});

@@ -1,5 +1,3 @@
-import { validateJsSyntaxBalance } from "../utils/syntaxBalance.ts";
-
 export interface WorkerLockdownOptions {
   /**
    * True for ephemeral computation sandboxes (`codemode`) that disallow timers.
@@ -15,6 +13,8 @@ export interface WorkerLockdownOptions {
 }
 
 export type WorkerSandboxWireMessage =
+  | { __wsb: 1; kind: "load_user_module"; url: string }
+  | { __wsb: 1; kind: "module_error"; name: string; message: string }
   | { __wsb: 1; kind: "rpc_req"; id: number; method: string; params: unknown }
   | { __wsb: 1; kind: "rpc_res"; id: number; ok: true; value: unknown }
   | { __wsb: 1; kind: "rpc_res"; id: number; ok: false; error: string }
@@ -24,6 +24,14 @@ function parseWorkerSandboxWireMessage(raw: unknown): WorkerSandboxWireMessage |
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (obj.__wsb !== 1) return null;
+  if (obj.kind === "module_error") {
+    return {
+      __wsb: 1,
+      kind: "module_error",
+      name: typeof obj.name === "string" && obj.name ? obj.name : "Error",
+      message: typeof obj.message === "string" ? obj.message : String(obj.message ?? ""),
+    };
+  }
   if (obj.kind === "rpc_req") {
     if (
       typeof obj.id !== "number" ||
@@ -78,18 +86,60 @@ export interface WorkerLike {
   onerror: ((ev: ErrorEvent) => void) | null;
 }
 
-export type WorkerFactory = (workerSource: string) => {
+export interface SealedWorkerBundle {
+  readonly __sealedWorkerBundle: 1;
+  /**
+   * Trusted bootstrap compilation unit.
+   * Sets up lockdown, host messaging, and runtime bridge without interpolating
+   * any untrusted user source text.
+   */
+  readonly bootstrapSource: string;
+  /**
+   * Isolated ES module compilation unit for browser module workers, exporting
+   * the user entrypoint as `export default`.
+   */
+  readonly userModuleSource: string;
+  /**
+   * Isolated classic script compilation unit for non-ESM VM test harnesses,
+   * evaluating to the user entrypoint function in a separate compile step.
+   */
+  readonly userScriptSource: string;
+}
+
+export function isSealedWorkerBundle(value: unknown): value is SealedWorkerBundle {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    (value as Record<string, unknown>).__sealedWorkerBundle === 1 &&
+    typeof (value as Record<string, unknown>).bootstrapSource === "string" &&
+    typeof (value as Record<string, unknown>).userModuleSource === "string" &&
+    typeof (value as Record<string, unknown>).userScriptSource === "string"
+  );
+}
+
+export type WorkerFactory = (workerBundle: SealedWorkerBundle) => {
   worker: WorkerLike;
   cleanupUrl?: () => void;
 };
 
-export interface SealedWorkerScriptOptions {
+export interface SealedWorkerUserWrapper {
+  /** Whether the user entrypoint function is `async`. Defaults to `true`. */
+  async?: boolean;
+  /** Trusted parameter names exposed to the user entrypoint function. */
+  params?: ReadonlyArray<string>;
+  /** Trusted prelude statements placed before `userSource` inside the user function body. */
+  bodyPrelude?: string;
+  /** Trusted epilogue statements placed after `userSource` inside the user function body. */
+  bodyEpilogue?: string;
+}
+
+export interface SealedWorkerBundleOptions {
   userSource: string;
   blockTimers: boolean;
   preserveGlobals?: ReadonlyArray<string>;
   config?: unknown;
   runtimeBody: string;
-  userWrapper?: string | ((validatedUserSource: string) => string);
+  userWrapper?: SealedWorkerUserWrapper;
 }
 
 export interface WorkerSandboxCallOptions {
@@ -107,6 +157,7 @@ export type WorkerSandboxEventHandler = (payload: unknown) => void;
 export type WorkerSandboxErrorInfo =
   | {
       kind: "error";
+      name?: string;
       message: string;
       event?: ErrorEvent;
     }
@@ -122,7 +173,7 @@ export type WorkerSandboxErrorInfo =
 export type WorkerSandboxErrorHandler = (error: WorkerSandboxErrorInfo) => void;
 
 export interface SpawnWorkerSandboxOptions {
-  source: string;
+  source: SealedWorkerBundle;
   workerFactory?: WorkerFactory;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -300,55 +351,101 @@ export function buildWorkerLockdownPrelude(opts: WorkerLockdownOptions): string 
 }
 
 /**
- * Default browser worker factory backed by a CSP-compatible `blob:` Worker URL.
- * Resolves Worker/Blob/URL globals dynamically at call time so test shims work cleanly.
+ * Default browser worker factory backed by two isolated CSP-compatible `blob:`
+ * ES module URLs:
+ * 1. `bootstrapBlobUrl` runs trusted lockdown + RPC runtime inside a module Worker.
+ * 2. `userBlobUrl` is dynamically imported as a separate ES module compilation unit
+ *    after lockdown completes, so untrusted user code is never lexically
+ *    concatenated into the privileged bootstrap scope.
  */
-export const defaultBlobWorkerFactory: WorkerFactory = (workerSource: string) => {
+export const defaultBlobWorkerFactory: WorkerFactory = (bundle: SealedWorkerBundle) => {
   if (typeof Worker === "undefined" || typeof Blob === "undefined") {
     throw new Error("Web Worker sandbox is unavailable in this environment.");
   }
-  const blob = new Blob([workerSource], { type: "text/javascript" });
-  const blobUrl = URL.createObjectURL(blob);
+  const bootstrapBlob = new Blob([bundle.bootstrapSource], { type: "text/javascript" });
+  const userBlob = new Blob([bundle.userModuleSource], { type: "text/javascript" });
+  const bootstrapBlobUrl = URL.createObjectURL(bootstrapBlob);
+  let userBlobUrl: string;
+  try {
+    userBlobUrl = URL.createObjectURL(userBlob);
+  } catch (err) {
+    try {
+      URL.revokeObjectURL(bootstrapBlobUrl);
+    } catch {
+      // Ignore revoke race
+    }
+    throw err;
+  }
+
   let revoked = false;
   const cleanupUrl = () => {
     if (revoked) return;
     revoked = true;
-    try {
-      URL.revokeObjectURL(blobUrl);
-    } catch {
-      // Ignore revoke race
+    for (const url of [bootstrapBlobUrl, userBlobUrl]) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke race
+      }
     }
   };
+
+  let worker: WorkerLike | null = null;
   try {
-    const worker = new Worker(blobUrl) as unknown as WorkerLike;
+    worker = new Worker(bootstrapBlobUrl, { type: "module" }) as unknown as WorkerLike;
+    worker.postMessage({
+      __wsb: 1,
+      kind: "load_user_module",
+      url: userBlobUrl,
+    });
     return { worker, cleanupUrl };
   } catch (err) {
+    if (worker) {
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore terminate race
+      }
+    }
     cleanupUrl();
     throw err;
   }
 };
 
-/**
- * Wraps validated user JS into ONE sealed `"use strict"` IIFE that:
- * - pre-validates lexical delimiter balance to block wrapper escapes,
- * - captures host messaging (`postMessage`, `addEventListener("message", ...)` or
- *   non-writable/non-configurable `globalThis.onmessage` fallback) and pristine intrinsics,
- * - executes `buildWorkerLockdownPrelude(...)`,
- * - provides closure-private bidirectional RPC (`callHost`, `onHostCall`) & events (`emit`, `onEvent`),
- * - evaluates `runtimeBody` inside the sealed scope while passing `userWrapper` in from outside.
- */
-export function createSealedWorkerScript(opts: SealedWorkerScriptOptions): string {
-  validateJsSyntaxBalance(opts.userSource);
+const JS_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
+/**
+ * Produces a two-unit sealed worker bundle that strictly isolates trusted
+ * bootstrap/RPC runtime code from untrusted user source:
+ * - `bootstrapSource` (Unit #1): captures host messaging and pristine intrinsics,
+ *   executes `buildWorkerLockdownPrelude(...)`, installs closure-private RPC/events,
+ *   evaluates `runtimeBody`, and loads the user entrypoint from a separate module
+ *   (`import(blobUrl)`) or second VM compilation unit.
+ * - `userModuleSource` / `userScriptSource` (Unit #2): standalone compilation unit
+ *   containing user source with zero lexical access to privileged bootstrap bindings.
+ */
+export function createSealedWorkerBundle(
+  opts: SealedWorkerBundleOptions,
+): SealedWorkerBundle {
   const lockdownPrelude = buildWorkerLockdownPrelude({
     blockTimers: opts.blockTimers,
     preserveGlobals: opts.preserveGlobals,
   });
 
-  const wrappedUser =
-    typeof opts.userWrapper === "function"
-      ? opts.userWrapper(opts.userSource)
-      : (opts.userWrapper ?? `async function () {\n${opts.userSource}\n}`);
+  const isAsync = opts.userWrapper?.async ?? true;
+  const rawParams = opts.userWrapper?.params ?? [];
+  for (const param of rawParams) {
+    if (!JS_IDENTIFIER_RE.test(param)) {
+      throw new Error(`Invalid sandbox user wrapper parameter identifier: "${param}"`);
+    }
+  }
+  const paramsList = rawParams.join(", ");
+  const fnPrefix = isAsync ? "async function" : "function";
+  const bodyParts: string[] = [];
+  if (opts.userWrapper?.bodyPrelude) bodyParts.push(opts.userWrapper.bodyPrelude);
+  bodyParts.push(opts.userSource);
+  if (opts.userWrapper?.bodyEpilogue) bodyParts.push(opts.userWrapper.bodyEpilogue);
+  const userBody = bodyParts.join("\n");
 
   let serializedConfig = "undefined";
   if (opts.config !== undefined) {
@@ -358,7 +455,7 @@ export function createSealedWorkerScript(opts: SealedWorkerScriptOptions): strin
     }
   }
 
-  return `"use strict";
+  const bootstrapSource = `"use strict";
 (function (__configJson) {
   const __origPostMessage = globalThis.postMessage.bind(globalThis);
   const __post = (msg) => __origPostMessage(msg);
@@ -383,6 +480,9 @@ export function createSealedWorkerScript(opts: SealedWorkerScriptOptions): strin
   const __eventListeners = new __Map();
   let __rpcSeq = 0;
   let __hostCallHandler = null;
+  let __moduleLoadStarted = false;
+  let __booted = false;
+  let __boot = null;
 
   function __errMsg(err) {
     if (err instanceof __Error) return err.message;
@@ -390,9 +490,63 @@ export function createSealedWorkerScript(opts: SealedWorkerScriptOptions): strin
     return String(err);
   }
 
+  function __errName(err) {
+    if (err instanceof __Error && typeof err.name === "string" && err.name) return err.name;
+    if (err && typeof err === "object" && typeof err.name === "string" && err.name) return err.name;
+    return "Error";
+  }
+
+  function __runBoot(userEntry) {
+    if (__booted) return;
+    __booted = true;
+    __moduleLoadStarted = true;
+    if (typeof __boot === "function") return __boot(userEntry);
+    if (typeof userEntry === "function") return userEntry();
+  }
+
   function __dispatchHostMessage(ev) {
     const msg = ev && ev.data;
     if (!msg || typeof msg !== "object" || msg.__wsb !== 1) return;
+
+    if (msg.kind === "load_user_module") {
+      if (__moduleLoadStarted) return;
+      __moduleLoadStarted = true;
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!url.startsWith("blob:")) {
+        __post({
+          __wsb: 1,
+          kind: "module_error",
+          name: "TypeError",
+          message: "Invalid sandbox user module URL",
+        });
+        return;
+      }
+      __promiseThen.call(
+        import(url),
+        (mod) => {
+          try {
+            const entry = mod && typeof mod.default === "function" ? mod.default : undefined;
+            __runBoot(entry);
+          } catch (err) {
+            __post({
+              __wsb: 1,
+              kind: "module_error",
+              name: __errName(err),
+              message: __errMsg(err),
+            });
+          }
+        },
+        (err) => {
+          __post({
+            __wsb: 1,
+            kind: "module_error",
+            name: __errName(err),
+            message: __errMsg(err),
+          });
+        },
+      );
+      return;
+    }
 
     if (msg.kind === "rpc_res") {
       const entry = __pendingRpc.get(msg.id);
@@ -505,21 +659,35 @@ export function createSealedWorkerScript(opts: SealedWorkerScriptOptions): strin
     };
   }
 
-  const __boot = (function () {
+  __boot = (function () {
 ${opts.runtimeBody}
   })();
 
-  let __booted = false;
-  return function __runBoot(userEntry) {
-    if (__booted) return;
-    __booted = true;
-    if (typeof __boot === "function") return __boot(userEntry);
-    if (typeof userEntry === "function") return userEntry();
-  };
-})(${serializedConfig})(
-${wrappedUser}
-);
+  return __runBoot;
+})(${serializedConfig});
 `;
+
+  const userModuleSource = `"use strict";
+export default ${fnPrefix} (${paramsList}) {
+${userBody}
+}
+`;
+
+  const userScriptSource = `"use strict";
+{
+  ${fnPrefix} __wsbUserEntry(${paramsList}) {
+${userBody}
+  }
+  __wsbUserEntry;
+}
+`;
+
+  return {
+    __sealedWorkerBundle: 1,
+    bootstrapSource,
+    userModuleSource,
+    userScriptSource,
+  };
 }
 
 /**
@@ -634,6 +802,15 @@ export function spawnWorkerSandbox(opts: SpawnWorkerSandboxOptions): WorkerSandb
       const msg = parseWorkerSandboxWireMessage(ev?.data);
       if (!msg) return;
 
+      if (msg.kind === "module_error") {
+        fail({
+          kind: "error",
+          name: msg.name,
+          message: msg.message || `${prefix} module load error`,
+        });
+        return;
+      }
+
       if (msg.kind === "rpc_res") {
         const entry = pendingCalls.get(msg.id);
         if (!entry) return;
@@ -702,6 +879,8 @@ export function spawnWorkerSandbox(opts: SpawnWorkerSandboxOptions): WorkerSandb
           );
         return;
       }
+
+      if (msg.kind !== "event") return;
 
       const set = eventListeners.get(msg.event);
       if (!set) return;

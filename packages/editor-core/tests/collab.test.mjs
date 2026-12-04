@@ -4,6 +4,9 @@ import {
   applyStringDiffToYText,
   createEditorCollabSession,
   createSeededYDoc,
+  EDITOR_CRDT_CHANNEL,
+  MAX_REASSEMBLY_BYTES,
+  MAX_REASSEMBLY_CHUNKS,
   mergeTextCrdt,
 } from "../src/collab.ts";
 
@@ -415,5 +418,184 @@ test("delayed mesh NeighborUp + concurrent early typing converges across epochs 
     }
   } finally {
     alice.dispose();
+  }
+});
+
+test("dispose() flushes pending batched local updates before tearing down", async () => {
+  const bus = createMockPubsubBus();
+  const aliceConn = bus.createConnection("aaaa1111", "devA");
+  const bobConn = bus.createConnection("bbbb2222", "devB");
+
+  const alice = createEditorCollabSession({
+    path: "/spaces/s1/data/flush.md",
+    baseVersionHex: "v1",
+    baseText: "Hello",
+    writable: true,
+    identity: { userHex: "aaaa1111", displayName: "Alice" },
+    pubsub: aliceConn,
+  });
+  const bob = createEditorCollabSession({
+    path: "/spaces/s1/data/flush.md",
+    baseVersionHex: "v1",
+    baseText: "Hello",
+    writable: true,
+    identity: { userHex: "bbbb2222", displayName: "Bob" },
+    pubsub: bobConn,
+  });
+
+  try {
+    await waitFor(() => alice.getPeers().length === 1 && bob.getPeers().length === 1);
+    // Type an edit and immediately dispose before the 60ms batch timer fires.
+    alice.getBinding().doc.transact(() => {
+      alice.getBinding().ytext.insert(5, " world!");
+    }, null);
+    alice.dispose();
+
+    await waitFor(() => bob.getText() === "Hello world!", 1500);
+    assert.equal(bob.getText(), "Hello world!");
+  } finally {
+    alice.dispose();
+    bob.dispose();
+  }
+});
+
+test("notifyCommitted updates seedBaseText so later epoch adoption does not replay committed edits", async () => {
+  const bus = createMockPubsubBus();
+  const aliceConn = bus.createConnection("aaaa1111", "devA");
+  const bobConn = bus.createConnection("bbbb2222", "devB");
+
+  // Partition during setup so Bob starts at v1, edits locally, commits v2, and later adopts Alice's room.
+  bus.setPartitioned(true);
+  const alice = createEditorCollabSession({
+    path: "/spaces/s1/data/commit-seed.md",
+    baseVersionHex: "v0",
+    baseText: "Line 0\n",
+    writable: true,
+    identity: { userHex: "aaaa1111", displayName: "Alice" },
+    pubsub: aliceConn,
+  });
+  const bob = createEditorCollabSession({
+    path: "/spaces/s1/data/commit-seed.md",
+    baseVersionHex: "v1",
+    baseText: "Line 0\n",
+    writable: true,
+    identity: { userHex: "bbbb2222", displayName: "Bob" },
+    pubsub: bobConn,
+  });
+
+  try {
+    await sleep(30);
+    // Alice already committed Bob's epoch "v1" and progressed further to "Line 0\nAlice\n".
+    alice.getBinding().doc.transact(() => {
+      alice.getBinding().ytext.insert(alice.getText().length, "Alice\n");
+    }, null);
+    alice.notifyCommitted("v1", "Line 0\nAlice\n");
+
+    // Bob commits a local edit while partitioned, updating seedBaseText to match his current buffer.
+    bob.getBinding().doc.transact(() => {
+      bob.getBinding().ytext.insert(bob.getText().length, "CommittedAlready\n");
+    }, null);
+    bob.notifyCommitted("v2", "Line 0\nCommittedAlready\n");
+
+    // Now heal partition: Bob adopts Alice's v0 room. Because Bob's seedBaseText matches his
+    // committed buffer, hadEarlyLocalEdits is false and "CommittedAlready" is not spuriously
+    // re-diffed against stale v1 base text.
+    bus.setPartitioned(false);
+    await waitFor(() => bob.getEpoch() === "v0", 2500);
+    assert.equal(bob.getText(), "Line 0\nAlice\n");
+  } finally {
+    bob.dispose();
+    alice.dispose();
+  }
+});
+
+test("untrusted peer frames exceeding chunkCount or total reassembly byte caps are rejected safely", async () => {
+  const listeners = new Set();
+  const mockConn = {
+    serviceId: "sys.pubsub@1",
+    connectionId: "conn-sec",
+    async call(method, params) {
+      if (method === "subscribe") {
+        return { subId: `sub-${params.channel}`, path: params.path, channel: params.channel };
+      }
+      return { published: true };
+    },
+    onEvent(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    async close() {},
+  };
+
+  const session = createEditorCollabSession({
+    path: "/spaces/s1/data/bounds.md",
+    baseVersionHex: "v1",
+    baseText: "safe",
+    writable: true,
+    identity: { userHex: "aaaa1111" },
+    pubsub: mockConn,
+  });
+
+  function buildRawFrame(transferId, chunkIndex, chunkCount, epoch, payload) {
+    const enc = new TextEncoder();
+    const epochBytes = enc.encode(epoch);
+    const headerLen = 2 + 4 + 2 + 2 + 1 + epochBytes.byteLength + 1;
+    const out = new Uint8Array(headerLen + payload.byteLength);
+    const view = new DataView(out.buffer);
+    let offset = 0;
+    out[offset++] = 1; // WIRE_VERSION
+    out[offset++] = 3; // MSG_UPDATE
+    view.setUint32(offset, transferId, false);
+    offset += 4;
+    view.setUint16(offset, chunkIndex, false);
+    offset += 2;
+    view.setUint16(offset, chunkCount, false);
+    offset += 2;
+    out[offset++] = epochBytes.byteLength;
+    out.set(epochBytes, offset);
+    offset += epochBytes.byteLength;
+    out[offset++] = 0; // persistedVersionHex len
+    out.set(payload, offset);
+    return out;
+  }
+
+  function emitFrame(bytes) {
+    for (const fn of listeners) {
+      fn({
+        connectionId: "conn-sec",
+        serviceId: "sys.pubsub@1",
+        channel: EDITOR_CRDT_CHANNEL,
+        senderUserHex: "evil",
+        senderDeviceHex: "devEvil",
+        payload: bytes,
+        raw: {
+          kind: "ephemeral",
+          subId: `sub-${EDITOR_CRDT_CHANNEL}`,
+          path: "/spaces/s1/data/bounds.md",
+          channel: EDITOR_CRDT_CHANNEL,
+          mode: "write",
+          authorUserHex: "evil",
+          authorDeviceHex: "devEvil",
+          publishedAtMs: Date.now(),
+        },
+      });
+    }
+  }
+
+  try {
+    await sleep(20);
+    // 1. Malicious header claiming 65535 chunks must be rejected immediately without huge allocation.
+    const hugeChunkCountFrame = buildRawFrame(1, 0, Math.min(0xffff, MAX_REASSEMBLY_CHUNKS + 1000), "v1", new Uint8Array(16));
+    emitFrame(hugeChunkCountFrame);
+
+    // 2. Multi-chunk transfer whose cumulative bytes exceed MAX_REASSEMBLY_BYTES must be dropped.
+    const bigChunkSize = Math.floor(MAX_REASSEMBLY_BYTES / 2) + 1024;
+    const oversizeChunk = new Uint8Array(bigChunkSize);
+    emitFrame(buildRawFrame(2, 0, 2, "v1", oversizeChunk));
+    emitFrame(buildRawFrame(2, 1, 2, "v1", oversizeChunk));
+
+    assert.equal(session.getText(), "safe");
+  } finally {
+    session.dispose();
   }
 });

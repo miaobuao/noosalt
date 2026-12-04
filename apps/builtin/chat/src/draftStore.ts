@@ -52,9 +52,23 @@ export interface DraftFsAdapter {
   remove(path: string): Promise<void>;
 }
 
+/**
+ * Lightweight descriptor for a persisted draft attachment whose chunk bytes
+ * remain on disk under `/var/drafts` until lazily read for preview or upload.
+ */
+export interface PersistedDraftAttachmentRef {
+  readonly prefix: string;
+  readonly name: string;
+  readonly size: number;
+  readonly chunkCount: number;
+  readonly generation: string;
+  readonly blobId?: string;
+}
+
 export type DraftAttachment =
   | { kind: "none" }
   | { kind: "ready"; file: ChatAttachmentFile }
+  | { kind: "persisted"; ref: PersistedDraftAttachmentRef }
   | { kind: "corrupt"; name: string };
 
 export const NO_DRAFT_ATTACHMENT: DraftAttachment = { kind: "none" };
@@ -87,6 +101,7 @@ interface AttachmentMetaV1 {
   size: number;
   chunkCount: number;
   generation: string;
+  blobId?: string;
 }
 
 interface ComposerDraftRecordV1 {
@@ -117,10 +132,31 @@ interface FailedDraftRecordV1 {
 const textEncoder = new TextEncoder();
 let generationSeq = 0;
 
+/**
+ * Tracks immutable shared attachment blobs already written for an in-memory
+ * `Uint8Array` payload so repeated composer debounced saves, `commitOutgoingSendIntent`,
+ * and failed-draft updates reuse the existing on-disk chunks instead of rewriting
+ * multi-megabyte attachments multiple times.
+ */
+const persistedMetaByBytes = new WeakMap<Uint8Array, AttachmentMetaV1>();
+
 export const EMPTY_CONVERSATION_DRAFT: ConversationDraft = {
   text: "",
   attachment: NO_DRAFT_ATTACHMENT,
 };
+
+export function draftAttachmentName(att: DraftAttachment): string {
+  if (att.kind === "ready") return att.file.name;
+  if (att.kind === "persisted") return att.ref.name;
+  if (att.kind === "corrupt") return att.name;
+  return "";
+}
+
+export function draftAttachmentSize(att: DraftAttachment): number {
+  if (att.kind === "ready") return att.file.bytes.byteLength;
+  if (att.kind === "persisted") return att.ref.size;
+  return 0;
+}
 
 export function normalizeDraftAttachments(
   draft: Pick<ConversationDraft, "attachment" | "attachments"> | undefined,
@@ -227,8 +263,68 @@ function metaPath(prefix: string): string {
   return `${DRAFTS_DIR}/${prefix}.json`;
 }
 
-function chunkPath(prefix: string, generation: string, index: number): string {
-  return `${DRAFTS_DIR}/${prefix}.g_${generation}.part.${index}`;
+function sharedChunkFileName(blobId: string, index: number): string {
+  return `a_${blobId}.part.${index}`;
+}
+
+function legacyChunkFileName(prefix: string, generation: string, index: number): string {
+  return `${prefix}.g_${generation}.part.${index}`;
+}
+
+function attachmentChunkFileName(
+  prefix: string,
+  meta: Pick<AttachmentMetaV1, "generation" | "blobId">,
+  index: number,
+): string {
+  if (meta.blobId) {
+    return sharedChunkFileName(meta.blobId, index);
+  }
+  return legacyChunkFileName(prefix, meta.generation, index);
+}
+
+function attachmentChunkPath(
+  prefix: string,
+  meta: Pick<AttachmentMetaV1, "generation" | "blobId">,
+  index: number,
+): string {
+  return `${DRAFTS_DIR}/${attachmentChunkFileName(prefix, meta, index)}`;
+}
+
+function isSafeToken(raw: unknown): raw is string {
+  return (
+    typeof raw === "string" &&
+    raw.length > 0 &&
+    !raw.includes("/") &&
+    !raw.includes("\\") &&
+    !raw.includes("..")
+  );
+}
+
+function isValidAttachmentMeta(meta: AttachmentMetaV1 | null | undefined): meta is AttachmentMetaV1 {
+  if (!meta || typeof meta !== "object") return false;
+  if (typeof meta.name !== "string") return false;
+  if (!isSafeToken(meta.generation)) return false;
+  if (meta.blobId !== undefined && !isSafeToken(meta.blobId)) return false;
+  const size = Number(meta.size);
+  const chunkCount = Number(meta.chunkCount);
+  if (!Number.isInteger(size) || size < 0 || !Number.isInteger(chunkCount) || chunkCount < 0) {
+    return false;
+  }
+  if (size > 0 && chunkCount === 0) return false;
+  return true;
+}
+
+function allExpectedChunksExist(
+  prefix: string,
+  meta: Pick<AttachmentMetaV1, "generation" | "blobId" | "chunkCount">,
+  existingEntryNames: ReadonlySet<string>,
+): boolean {
+  for (let i = 0; i < meta.chunkCount; i += 1) {
+    if (!existingEntryNames.has(attachmentChunkFileName(prefix, meta, i))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 async function ensureDraftsDir(fs: DraftFsAdapter): Promise<void> {
@@ -236,6 +332,15 @@ async function ensureDraftsDir(fs: DraftFsAdapter): Promise<void> {
     await fs.mkdir(DRAFTS_DIR);
   } catch {
     // Directory already exists or will be verified by subsequent operations.
+  }
+}
+
+async function listDraftEntryNames(fs: DraftFsAdapter): Promise<Set<string>> {
+  try {
+    const entries = await fs.readdir(DRAFTS_DIR);
+    return new Set(entries.map((e) => e.name));
+  } catch {
+    return new Set();
   }
 }
 
@@ -247,10 +352,27 @@ async function removeQuietly(fs: DraftFsAdapter, path: string): Promise<void> {
   }
 }
 
-async function cleanupSupersededParts(
+function extractRecordMetas(obj: Record<string, unknown>): AttachmentMetaV1[] {
+  if (Array.isArray(obj.attachments) && obj.attachments.length > 0) {
+    return obj.attachments.filter(
+      (a): a is AttachmentMetaV1 => Boolean(a && typeof a === "object"),
+    );
+  }
+  if (obj.attachment && typeof obj.attachment === "object") {
+    return [obj.attachment as AttachmentMetaV1];
+  }
+  return [];
+}
+
+/**
+ * Reference-counted garbage collector for draft attachment chunk files.
+ * Keeps every chunk referenced by any live composer (`d_*.json`) or outgoing/failed
+ * (`f_*.json`) metadata record so transitioning a draft across states never deletes
+ * shared attachment chunks prematurely.
+ */
+async function cleanupUnreferencedParts(
   fs: DraftFsAdapter,
-  prefix: string,
-  activeGenerations: ReadonlyMap<string, number>,
+  touchedPrefix: string,
 ): Promise<void> {
   let entries: Array<{ name: string; kind: string }> = [];
   try {
@@ -258,138 +380,311 @@ async function cleanupSupersededParts(
   } catch {
     return;
   }
-  const genPrefix = `${prefix}.g_`;
-  const legacyPrefix = `${prefix}.part.`;
+
+  const hasPartFiles = entries.some((e) => e.name.includes(".part."));
+  if (!hasPartFiles) {
+    return;
+  }
+
+  const referencedParts = new Set<string>();
+  let sawFutureSchemaVersion = false;
 
   for (const entry of entries) {
-    if (entry.name.startsWith(legacyPrefix)) {
-      await removeQuietly(fs, `${DRAFTS_DIR}/${entry.name}`);
+    if (!entry.name.endsWith(".json")) continue;
+    const recPrefix = entry.name.slice(0, -".json".length);
+    if (!recPrefix.startsWith("d_") && !recPrefix.startsWith("f_")) continue;
+    let raw: string;
+    try {
+      raw = await fs.readText(`${DRAFTS_DIR}/${entry.name}`);
+    } catch {
       continue;
     }
-    if (!entry.name.startsWith(genPrefix)) continue;
-    const afterGen = entry.name.slice(genPrefix.length);
-    const partMarker = afterGen.indexOf(".part.");
-    if (partMarker > 0) {
-      const gen = afterGen.slice(0, partMarker);
-      const expectedCount = activeGenerations.get(gen);
-      if (expectedCount !== undefined) {
-        const idxStr = afterGen.slice(partMarker + ".part.".length);
-        const idx = Number.parseInt(idxStr, 10);
-        if (Number.isInteger(idx) && idx >= 0 && idx < expectedCount) {
-          continue;
-        }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.schema_version === "number" &&
+      obj.schema_version > DRAFT_SCHEMA_VERSION
+    ) {
+      sawFutureSchemaVersion = true;
+      continue;
+    }
+    if (obj.schema_version !== DRAFT_SCHEMA_VERSION) continue;
+    for (const meta of extractRecordMetas(obj)) {
+      if (!isValidAttachmentMeta(meta)) continue;
+      for (let i = 0; i < meta.chunkCount; i += 1) {
+        referencedParts.add(attachmentChunkFileName(recPrefix, meta, i));
       }
     }
-    await removeQuietly(fs, `${DRAFTS_DIR}/${entry.name}`);
+  }
+
+  const legacyGenPrefix = `${touchedPrefix}.g_`;
+  const legacyFlatPrefix = `${touchedPrefix}.part.`;
+
+  for (const entry of entries) {
+    const name = entry.name;
+    if (!name.includes(".part.")) continue;
+    if (referencedParts.has(name)) continue;
+
+    if (name.startsWith(legacyFlatPrefix) || name.startsWith(legacyGenPrefix)) {
+      await removeQuietly(fs, `${DRAFTS_DIR}/${name}`);
+      continue;
+    }
+    if (!sawFutureSchemaVersion && name.startsWith("a_")) {
+      await removeQuietly(fs, `${DRAFTS_DIR}/${name}`);
+    }
   }
 }
 
-async function cleanupGenerationParts(
+async function cleanupNewlyWrittenMetas(
   fs: DraftFsAdapter,
   prefix: string,
   metas: readonly AttachmentMetaV1[],
 ): Promise<void> {
   for (const meta of metas) {
     for (let i = 0; i < meta.chunkCount; i += 1) {
-      await removeQuietly(fs, chunkPath(prefix, meta.generation, i));
+      await removeQuietly(fs, attachmentChunkPath(prefix, meta, i));
     }
   }
 }
 
-async function writeImmutableAttachmentChunks(
+async function writeOrReuseAttachmentChunks(
   fs: DraftFsAdapter,
-  prefix: string,
-  attachment: ChatAttachmentFile | null,
+  targetPrefix: string,
+  att: DraftAttachment,
   chunkBytes: number,
-): Promise<AttachmentMetaV1 | null> {
-  if (!attachment) {
+  existingEntryNames: Set<string>,
+): Promise<{ meta: AttachmentMetaV1; newlyWritten: boolean } | null> {
+  if (att.kind === "persisted") {
+    const ref = att.ref;
+    const refMeta: AttachmentMetaV1 = {
+      name: ref.name,
+      size: ref.size,
+      chunkCount: ref.chunkCount,
+      generation: ref.generation,
+      ...(ref.blobId ? { blobId: ref.blobId } : {}),
+    };
+    if (ref.blobId && allExpectedChunksExist(ref.prefix, refMeta, existingEntryNames)) {
+      return { meta: refMeta, newlyWritten: false };
+    }
+    if (
+      !ref.blobId &&
+      ref.prefix === targetPrefix &&
+      allExpectedChunksExist(ref.prefix, refMeta, existingEntryNames)
+    ) {
+      return { meta: refMeta, newlyWritten: false };
+    }
+    // Migrate legacy prefix-scoped chunks into a shared immutable blob if moved across prefixes.
+    const blobId = nextAttachmentGeneration();
+    const migratedMeta: AttachmentMetaV1 = {
+      name: ref.name,
+      size: ref.size,
+      chunkCount: ref.chunkCount,
+      generation: blobId,
+      blobId,
+    };
+    try {
+      for (let i = 0; i < ref.chunkCount; i += 1) {
+        const bytes = await fs.readBytes(attachmentChunkPath(ref.prefix, refMeta, i));
+        const destFile = sharedChunkFileName(blobId, i);
+        await fs.writeBytes(`${DRAFTS_DIR}/${destFile}`, bytes.slice());
+        existingEntryNames.add(destFile);
+      }
+    } catch (err) {
+      await cleanupNewlyWrittenMetas(fs, targetPrefix, [migratedMeta]);
+      throw err;
+    }
+    return { meta: migratedMeta, newlyWritten: true };
+  }
+
+  if (att.kind !== "ready") {
     return null;
   }
-  const generation = nextAttachmentGeneration();
+
+  const file = att.file;
+  const total = file.bytes.byteLength;
+  const cached = persistedMetaByBytes.get(file.bytes);
+  if (
+    cached &&
+    cached.blobId &&
+    cached.name === file.name &&
+    cached.size === total &&
+    allExpectedChunksExist(targetPrefix, cached, existingEntryNames)
+  ) {
+    return { meta: cached, newlyWritten: false };
+  }
+
+  const blobId = nextAttachmentGeneration();
   const safeChunkSize = Math.max(1, Math.floor(chunkBytes));
-  const total = attachment.bytes.byteLength;
   const chunkCount = total === 0 ? 0 : Math.ceil(total / safeChunkSize);
+  const writtenMeta: AttachmentMetaV1 = {
+    name: file.name,
+    size: total,
+    chunkCount,
+    generation: blobId,
+    blobId,
+  };
   try {
     for (let i = 0; i < chunkCount; i += 1) {
       const start = i * safeChunkSize;
       const end = Math.min(total, start + safeChunkSize);
+      const destFile = sharedChunkFileName(blobId, i);
       // Always slice into an independent copy so MessagePort/postMessage
       // Transferable collection never detaches the caller's live Uint8Array.
-      await fs.writeBytes(
-        chunkPath(prefix, generation, i),
-        attachment.bytes.slice(start, end),
-      );
+      await fs.writeBytes(`${DRAFTS_DIR}/${destFile}`, file.bytes.slice(start, end));
+      existingEntryNames.add(destFile);
     }
   } catch (err) {
-    for (let i = 0; i < chunkCount; i += 1) {
-      await removeQuietly(fs, chunkPath(prefix, generation, i));
-    }
+    await cleanupNewlyWrittenMetas(fs, targetPrefix, [writtenMeta]);
     throw err;
   }
-  return {
-    name: attachment.name,
-    size: total,
-    chunkCount,
-    generation,
-  };
+  persistedMetaByBytes.set(file.bytes, writtenMeta);
+  return { meta: writtenMeta, newlyWritten: true };
 }
 
-async function readAttachmentChunks(
-  fs: DraftFsAdapter,
-  prefix: string,
-  meta: AttachmentMetaV1 | null,
-): Promise<DraftAttachment> {
-  if (!meta) {
-    return NO_DRAFT_ATTACHMENT;
+/**
+ * Streams chunks for a persisted draft attachment directly from FS without
+ * concatenating the entire attachment into JS heap memory.
+ */
+export async function streamPersistedDraftAttachmentChunks(
+  fs: Pick<DraftFsAdapter, "readBytes">,
+  ref: PersistedDraftAttachmentRef,
+  onChunk: (chunk: Uint8Array, offset: number) => Promise<void> | void,
+): Promise<{ totalBytes: number }> {
+  const meta: AttachmentMetaV1 = {
+    name: ref.name,
+    size: ref.size,
+    chunkCount: ref.chunkCount,
+    generation: ref.generation,
+    ...(ref.blobId ? { blobId: ref.blobId } : {}),
+  };
+  if (!isValidAttachmentMeta(meta)) {
+    throw new Error(`Corrupt draft attachment metadata for "${ref.name}"`);
   }
-  const fallbackName =
-    typeof meta.name === "string" && meta.name.length > 0
-      ? meta.name
-      : "attachment";
-  if (
-    typeof meta.name !== "string" ||
-    typeof meta.generation !== "string" ||
-    meta.generation.length === 0 ||
-    meta.generation.includes("/") ||
-    meta.generation.includes("..")
-  ) {
-    return { kind: "corrupt", name: fallbackName };
+  if (ref.size === 0 && ref.chunkCount === 0) {
+    return { totalBytes: 0 };
   }
-  const expectedSize = Number(meta.size);
-  const chunkCount = Number(meta.chunkCount);
-  if (
-    !Number.isInteger(expectedSize) ||
-    expectedSize < 0 ||
-    !Number.isInteger(chunkCount) ||
-    chunkCount < 0
-  ) {
-    return { kind: "corrupt", name: fallbackName };
+  let offset = 0;
+  for (let i = 0; i < ref.chunkCount; i += 1) {
+    const chunk = await fs.readBytes(attachmentChunkPath(ref.prefix, meta, i));
+    await onChunk(chunk, offset);
+    offset += chunk.byteLength;
   }
-  if (expectedSize === 0 && chunkCount === 0) {
-    return { kind: "ready", file: { name: meta.name, bytes: new Uint8Array(0) } };
+  if (offset !== ref.size) {
+    throw new Error(
+      `Draft attachment "${ref.name}" size mismatch: expected ${ref.size} bytes, read ${offset}`,
+    );
+  }
+  return { totalBytes: offset };
+}
+
+/**
+ * Lazily reads all chunk bytes for a persisted draft attachment into a single
+ * `Uint8Array` (used on demand for inline image/audio preview or fallback upload).
+ */
+export async function readPersistedDraftAttachmentBytes(
+  fs: Pick<DraftFsAdapter, "readBytes">,
+  ref: PersistedDraftAttachmentRef,
+): Promise<Uint8Array> {
+  if (ref.size === 0 && ref.chunkCount === 0) {
+    return new Uint8Array(0);
   }
   const parts: Uint8Array[] = [];
-  let actualSize = 0;
-  for (let i = 0; i < chunkCount; i += 1) {
-    let chunk: Uint8Array;
-    try {
-      chunk = await fs.readBytes(chunkPath(prefix, meta.generation, i));
-    } catch {
-      return { kind: "corrupt", name: fallbackName };
-    }
-    parts.push(chunk);
-    actualSize += chunk.byteLength;
+  const { totalBytes } = await streamPersistedDraftAttachmentChunks(
+    fs,
+    ref,
+    (chunk) => {
+      parts.push(chunk);
+    },
+  );
+  if (parts.length === 1) {
+    return parts[0]!;
   }
-  if (actualSize !== expectedSize) {
-    return { kind: "corrupt", name: fallbackName };
-  }
-  const combined = new Uint8Array(actualSize);
+  const combined = new Uint8Array(totalBytes);
   let offset = 0;
   for (const part of parts) {
     combined.set(part, offset);
     offset += part.byteLength;
   }
-  return { kind: "ready", file: { name: meta.name, bytes: combined } };
+  return combined;
+}
+
+/**
+ * Materializes a lazy `{ kind: "persisted" }` draft attachment into `{ kind: "ready" }`
+ * on demand, returning `{ kind: "corrupt" }` if any backing chunk is missing or truncated.
+ */
+export async function readPersistedDraftAttachment(
+  fs: Pick<DraftFsAdapter, "readBytes">,
+  att: DraftAttachment,
+): Promise<DraftAttachment> {
+  if (att.kind !== "persisted") {
+    return att;
+  }
+  try {
+    const bytes = await readPersistedDraftAttachmentBytes(fs, att.ref);
+    persistedMetaByBytes.set(bytes, {
+      name: att.ref.name,
+      size: att.ref.size,
+      chunkCount: att.ref.chunkCount,
+      generation: att.ref.generation,
+      ...(att.ref.blobId ? { blobId: att.ref.blobId } : {}),
+    });
+    return {
+      kind: "ready",
+      file: {
+        name: att.ref.name,
+        bytes,
+      },
+    };
+  } catch {
+    return {
+      kind: "corrupt",
+      name: att.ref.name || "attachment",
+    };
+  }
+}
+
+function inspectAttachmentMetasLazy(
+  prefix: string,
+  obj: Record<string, unknown>,
+  existingEntryNames: ReadonlySet<string>,
+): { primary: DraftAttachment; all: DraftAttachment[] } {
+  const rawMetas = extractRecordMetas(obj);
+  const loaded: DraftAttachment[] = [];
+  for (const meta of rawMetas) {
+    const fallbackName =
+      typeof meta.name === "string" && meta.name.length > 0
+        ? meta.name
+        : "attachment";
+    if (!isValidAttachmentMeta(meta)) {
+      loaded.push({ kind: "corrupt", name: fallbackName });
+      continue;
+    }
+    if (!allExpectedChunksExist(prefix, meta, existingEntryNames)) {
+      loaded.push({ kind: "corrupt", name: fallbackName });
+      continue;
+    }
+    loaded.push({
+      kind: "persisted",
+      ref: {
+        prefix,
+        name: meta.name,
+        size: meta.size,
+        chunkCount: meta.chunkCount,
+        generation: meta.generation,
+        ...(meta.blobId ? { blobId: meta.blobId } : {}),
+      },
+    });
+  }
+  return {
+    primary: loaded[0] ?? NO_DRAFT_ATTACHMENT,
+    all: loaded,
+  };
 }
 
 async function readExistingDraftUnknownFields(
@@ -417,16 +712,7 @@ async function readExistingDraftUnknownFields(
     const env = parseVersionedJson(raw, {
       documentName,
       knownKeys,
-      validate: (obj) => {
-        if (Array.isArray(obj.attachments) && obj.attachments.length > 0) {
-          return obj.attachments.filter(
-            (a): a is AttachmentMetaV1 => Boolean(a && typeof a === "object"),
-          );
-        }
-        return obj.attachment && typeof obj.attachment === "object"
-          ? [obj.attachment as AttachmentMetaV1]
-          : [];
-      },
+      validate: (obj) => extractRecordMetas(obj),
     });
     return { unknownFields: env.unknownFields, attachments: env.data };
   } catch (err) {
@@ -480,12 +766,15 @@ export async function saveComposerDraft(
     return;
   }
   await ensureDraftsDir(fs);
-  const existing = await readExistingDraftUnknownFields(
-    fs,
-    metaPath(prefix),
-    COMPOSER_DRAFT_KNOWN_KEYS,
-    "composer draft",
-  );
+  const [existing, existingEntryNames] = await Promise.all([
+    readExistingDraftUnknownFields(
+      fs,
+      metaPath(prefix),
+      COMPOSER_DRAFT_KNOWN_KEYS,
+      "composer draft",
+    ),
+    listDraftEntryNames(fs),
+  ]);
 
   const writtenMetas: AttachmentMetaV1[] = [];
   const newlyWrittenMetas: AttachmentMetaV1[] = [];
@@ -504,21 +793,24 @@ export async function saveComposerDraft(
             generation: `corrupt_${i}`,
           },
         );
-      } else if (att.kind === "ready") {
-        const meta = await writeImmutableAttachmentChunks(
+      } else {
+        const res = await writeOrReuseAttachmentChunks(
           fs,
           prefix,
-          att.file,
+          att,
           chunkBytes,
+          existingEntryNames,
         );
-        if (meta) {
-          writtenMetas.push(meta);
-          newlyWrittenMetas.push(meta);
+        if (res) {
+          writtenMetas.push(res.meta);
+          if (res.newlyWritten) {
+            newlyWrittenMetas.push(res.meta);
+          }
         }
       }
     }
   } catch (err) {
-    await cleanupGenerationParts(fs, prefix, newlyWrittenMetas);
+    await cleanupNewlyWrittenMetas(fs, prefix, newlyWrittenMetas);
     throw err;
   }
 
@@ -541,15 +833,11 @@ export async function saveComposerDraft(
       ),
     );
   } catch (err) {
-    await cleanupGenerationParts(fs, prefix, newlyWrittenMetas);
+    await cleanupNewlyWrittenMetas(fs, prefix, newlyWrittenMetas);
     throw err;
   }
   if (!hasPreservedCorrupt) {
-    const activeGens = new Map<string, number>();
-    for (const m of writtenMetas) {
-      activeGens.set(m.generation, m.chunkCount);
-    }
-    await cleanupSupersededParts(fs, prefix, activeGens);
+    await cleanupUnreferencedParts(fs, prefix);
   }
 }
 
@@ -561,7 +849,7 @@ export async function deleteComposerDraft(
   if (!cleanId) return;
   const prefix = composerBasePrefix(cleanId);
   await removeQuietly(fs, metaPath(prefix));
-  await cleanupSupersededParts(fs, prefix, new Map());
+  await cleanupUnreferencedParts(fs, prefix);
 }
 
 export async function saveFailedDraft(
@@ -574,27 +862,37 @@ export async function saveFailedDraft(
   if (!cleanMsgId) return;
   const prefix = failedBasePrefix(cleanMsgId);
   await ensureDraftsDir(fs);
-  const existing = await readExistingDraftUnknownFields(
-    fs,
-    metaPath(prefix),
-    FAILED_DRAFT_KNOWN_KEYS,
-    "failed draft",
-  );
+  const [existing, existingEntryNames] = await Promise.all([
+    readExistingDraftUnknownFields(
+      fs,
+      metaPath(prefix),
+      FAILED_DRAFT_KNOWN_KEYS,
+      "failed draft",
+    ),
+    listDraftEntryNames(fs),
+  ]);
   const normalizedAtts = normalizeDraftAttachments(draft);
   const writtenMetas: AttachmentMetaV1[] = [];
+  const newlyWrittenMetas: AttachmentMetaV1[] = [];
   try {
     for (const att of normalizedAtts) {
-      if (att.kind !== "ready") continue;
-      const meta = await writeImmutableAttachmentChunks(
+      if (att.kind !== "ready" && att.kind !== "persisted") continue;
+      const res = await writeOrReuseAttachmentChunks(
         fs,
         prefix,
-        att.file,
+        att,
         chunkBytes,
+        existingEntryNames,
       );
-      if (meta) writtenMetas.push(meta);
+      if (res) {
+        writtenMetas.push(res.meta);
+        if (res.newlyWritten) {
+          newlyWrittenMetas.push(res.meta);
+        }
+      }
     }
   } catch (err) {
-    await cleanupGenerationParts(fs, prefix, writtenMetas);
+    await cleanupNewlyWrittenMetas(fs, prefix, newlyWrittenMetas);
     throw err;
   }
 
@@ -622,14 +920,10 @@ export async function saveFailedDraft(
       ),
     );
   } catch (err) {
-    await cleanupGenerationParts(fs, prefix, writtenMetas);
+    await cleanupNewlyWrittenMetas(fs, prefix, newlyWrittenMetas);
     throw err;
   }
-  const activeGens = new Map<string, number>();
-  for (const m of writtenMetas) {
-    activeGens.set(m.generation, m.chunkCount);
-  }
-  await cleanupSupersededParts(fs, prefix, activeGens);
+  await cleanupUnreferencedParts(fs, prefix);
 }
 
 export async function deleteFailedDraft(
@@ -640,15 +934,14 @@ export async function deleteFailedDraft(
   if (!cleanMsgId) return;
   const prefix = failedBasePrefix(cleanMsgId);
   await removeQuietly(fs, metaPath(prefix));
-  await cleanupSupersededParts(fs, prefix, new Map());
+  await cleanupUnreferencedParts(fs, prefix);
 }
 
 /**
  * Durably transition a composer draft into a persistent outgoing send intent BEFORE
  * removing the composer draft or invoking the network RPC, guaranteeing a crash or
  * tab close mid-send never loses the message or its idempotent `clientMessageId`,
- * and any interrupted cleanup between intent write and composer delete is reconciled
- * on reload via `supersedesComposerNonce`.
+ * and reusing any already-persisted attachment chunks without rewriting them.
  */
 export async function commitOutgoingSendIntent(
   fs: DraftFsAdapter,
@@ -661,32 +954,12 @@ export async function commitOutgoingSendIntent(
   await deleteComposerDraft(fs, composerKey);
 }
 
-async function readAttachmentMetas(
-  fs: DraftFsAdapter,
-  prefix: string,
-  obj: Record<string, unknown>,
-): Promise<{ primary: DraftAttachment; all: DraftAttachment[] }> {
-  const rawMetas: AttachmentMetaV1[] =
-    Array.isArray(obj.attachments) && obj.attachments.length > 0
-      ? obj.attachments.filter(
-          (a): a is AttachmentMetaV1 => Boolean(a && typeof a === "object"),
-        )
-      : obj.attachment && typeof obj.attachment === "object"
-        ? [obj.attachment as AttachmentMetaV1]
-        : [];
-  const loaded: DraftAttachment[] = [];
-  for (const meta of rawMetas) {
-    const att = await readAttachmentChunks(fs, prefix, meta);
-    if (att.kind !== "none") {
-      loaded.push(att);
-    }
-  }
-  return {
-    primary: loaded[0] ?? NO_DRAFT_ATTACHMENT,
-    all: loaded,
-  };
-}
-
+/**
+ * Loads all persisted composer and failed outgoing drafts on boot without reading
+ * attachment chunk bytes into JS RAM. Each valid attachment is returned as a lazy
+ * `{ kind: "persisted", ref }` descriptor whose backing chunks have been verified
+ * against the `/var/drafts` directory listing.
+ */
 export async function loadAllPersistedDrafts(
   fs: DraftFsAdapter,
 ): Promise<PersistedDraftsState> {
@@ -697,6 +970,7 @@ export async function loadAllPersistedDrafts(
     return { composerByConv: {}, failedDrafts: [] };
   }
 
+  const existingEntryNames = new Set(entries.map((e) => e.name));
   const composerEntries: Array<{
     convId: string;
     draftNonce?: string;
@@ -728,7 +1002,11 @@ export async function loadAllPersistedDrafts(
       const convId = typeof obj.conversationId === "string" ? obj.conversationId : "";
       const text = typeof obj.text === "string" ? obj.text : "";
       if (!convId) continue;
-      const { primary, all } = await readAttachmentMetas(fs, prefix, obj);
+      const { primary, all } = inspectAttachmentMetasLazy(
+        prefix,
+        obj,
+        existingEntryNames,
+      );
       const replyTo = sanitizeMessageReplyRef(obj.replyTo) ?? undefined;
       const draftNonce =
         typeof obj.draftNonce === "string" && obj.draftNonce.length > 0
@@ -773,7 +1051,11 @@ export async function loadAllPersistedDrafts(
         }
         set.add(obj.supersedesComposerNonce);
       }
-      const { primary, all } = await readAttachmentMetas(fs, prefix, obj);
+      const { primary, all } = inspectAttachmentMetasLazy(
+        prefix,
+        obj,
+        existingEntryNames,
+      );
       const replyTo = sanitizeMessageReplyRef(obj.replyTo) ?? undefined;
       if (all.length === 0 && body.length === 0) continue;
       const updatedAtMs =

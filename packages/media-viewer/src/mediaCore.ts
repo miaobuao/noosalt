@@ -1,3 +1,17 @@
+import {
+  extractExifTiffRange,
+  isGifBytes,
+  isJpegBytes,
+  isPngBytes,
+  isWebpBytes,
+  readTiffOrientation,
+  readUint16BE,
+  readUint16LE,
+  readUint32BE,
+  readUint32LE,
+  walkJpegSegments,
+} from "./imageHeaders.ts";
+
 export interface ImageDimensions {
   width: number;
   height: number;
@@ -437,34 +451,6 @@ export function sanitizeImageMeta(raw: unknown): ImageMeta | undefined {
   };
 }
 
-function readUint16BE(bytes: Uint8Array, offset: number): number {
-  return ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
-}
-
-function readUint16LE(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
-}
-
-function readUint32BE(bytes: Uint8Array, offset: number): number {
-  return (
-    (((bytes[offset] ?? 0) << 24) |
-      ((bytes[offset + 1] ?? 0) << 16) |
-      ((bytes[offset + 2] ?? 0) << 8) |
-      (bytes[offset + 3] ?? 0)) >>>
-    0
-  );
-}
-
-function readUint32LE(bytes: Uint8Array, offset: number): number {
-  return (
-    ((bytes[offset] ?? 0) |
-      ((bytes[offset + 1] ?? 0) << 8) |
-      ((bytes[offset + 2] ?? 0) << 16) |
-      ((bytes[offset + 3] ?? 0) << 24)) >>>
-    0
-  );
-}
-
 const KNOWN_MP4_BRANDS = new Set([
   "isom",
   "iso2",
@@ -478,6 +464,10 @@ const KNOWN_MP4_BRANDS = new Set([
   "3gp4",
   "3gp5",
 ]);
+
+const MAX_JPEG_EOI_ZERO_PADDING = 4096;
+const MAX_WEBP_TRAILER_PADDING = 4096;
+const MAX_MOTION_FALLBACK_SCAN_BYTES = 8 * 1024 * 1024;
 
 function isValidFtypBoxAt(bytes: Uint8Array, offset: number): boolean {
   if (offset < 16 || offset + 16 > bytes.byteLength) return false;
@@ -555,18 +545,52 @@ function findXmpMotionVideoOffset(bytes: Uint8Array): number | null {
   return null;
 }
 
+function endsWithJpegEoi(bytes: Uint8Array): boolean {
+  let end = bytes.byteLength;
+  const minEnd = Math.max(2, end - MAX_JPEG_EOI_ZERO_PADDING);
+  while (end > minEnd && bytes[end - 1] === 0x00) {
+    end -= 1;
+  }
+  return end >= 2 && bytes[end - 2] === 0xff && bytes[end - 1] === 0xd9;
+}
+
+function findFtypInRange(
+  bytes: Uint8Array,
+  startOffset: number,
+  endOffset: number,
+): number | null {
+  const limit = Math.min(endOffset, bytes.byteLength - 12);
+  let pos = Math.max(20, startOffset);
+  while (pos < limit) {
+    const idx = bytes.indexOf(0x66, pos); // 'f'
+    if (idx === -1 || idx >= limit) return null;
+    if (
+      bytes[idx + 1] === 0x74 &&
+      bytes[idx + 2] === 0x79 &&
+      bytes[idx + 3] === 0x70
+    ) {
+      const candidate = idx - 4;
+      if (
+        isValidFtypBoxAt(bytes, candidate) &&
+        bytes.byteLength - candidate >= 64 &&
+        hasMoovAtom(bytes, candidate)
+      ) {
+        return candidate;
+      }
+    }
+    pos = idx + 1;
+  }
+  return null;
+}
+
 /**
  * Extract the embedded MP4 video stream from a single-file Motion Photo / Live Photo
  * (JPEG or WebP container carrying XMP Motion Photo v1/v2 metadata or an appended ISO BMFF MP4).
  */
 export function extractMotionPhotoVideo(bytes: Uint8Array): ExtractedMotionVideo | null {
   if (!bytes || bytes.byteLength < 128) return null;
-  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8;
-  const isWebp =
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46;
+  const isJpeg = isJpegBytes(bytes);
+  const isWebp = isWebpBytes(bytes);
   if (!isJpeg && !isWebp) return null;
 
   const xmpOffset = findXmpMotionVideoOffset(bytes);
@@ -578,26 +602,46 @@ export function extractMotionPhotoVideo(bytes: Uint8Array): ExtractedMotionVideo
     };
   }
 
-  for (let i = 20; i + 12 < bytes.byteLength; i++) {
-    if (
-      bytes[i] === 0x66 &&
-      bytes[i + 1] === 0x74 &&
-      bytes[i + 2] === 0x79 &&
-      bytes[i + 3] === 0x70
-    ) {
-      const candidate = i - 4;
-      if (
-        isValidFtypBoxAt(bytes, candidate) &&
-        bytes.byteLength - candidate >= 64 &&
-        hasMoovAtom(bytes, candidate)
-      ) {
-        return {
-          videoBytes: bytes.subarray(candidate),
-          mime: "video/mp4",
-          offset: candidate,
-        };
-      }
+  if (isWebp) {
+    const riffPayloadSize = readUint32LE(bytes, 4);
+    const webpEnd = 8 + riffPayloadSize + (riffPayloadSize % 2);
+    if (webpEnd < 16 || bytes.byteLength - webpEnd < 64) {
+      return null;
     }
+    const candidate = findFtypInRange(
+      bytes,
+      webpEnd + 4,
+      Math.min(bytes.byteLength, webpEnd + MAX_WEBP_TRAILER_PADDING + 4),
+    );
+    if (candidate !== null) {
+      return {
+        videoBytes: bytes.subarray(candidate),
+        mime: "video/mp4",
+        offset: candidate,
+      };
+    }
+    return null;
+  }
+
+  // O(1) fast-path for normal JPEGs ending with EOI (0xff 0xd9): no appended MP4 exists.
+  if (endsWithJpegEoi(bytes)) {
+    return null;
+  }
+
+  // Bounded tail scan for stripped-XMP Motion Photos (never scans 64 MiB of pixel entropy data).
+  const sosOffset = walkJpegSegments(bytes, () => {});
+  const scanStart = Math.max(
+    20,
+    sosOffset,
+    bytes.byteLength - MAX_MOTION_FALLBACK_SCAN_BYTES,
+  );
+  const candidate = findFtypInRange(bytes, scanStart, bytes.byteLength);
+  if (candidate !== null) {
+    return {
+      videoBytes: bytes.subarray(candidate),
+      mime: "video/mp4",
+      offset: candidate,
+    };
   }
   return null;
 }
@@ -607,19 +651,7 @@ export function isMotionPhotoBytes(bytes: Uint8Array): boolean {
 }
 
 function parsePngDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (bytes.byteLength < 24) return null;
-  if (
-    bytes[0] !== 0x89 ||
-    bytes[1] !== 0x50 ||
-    bytes[2] !== 0x4e ||
-    bytes[3] !== 0x47 ||
-    bytes[4] !== 0x0d ||
-    bytes[5] !== 0x0a ||
-    bytes[6] !== 0x1a ||
-    bytes[7] !== 0x0a
-  ) {
-    return null;
-  }
+  if (!isPngBytes(bytes)) return null;
   const width = readUint32BE(bytes, 16);
   const height = readUint32BE(bytes, 20);
   if (
@@ -634,17 +666,7 @@ function parsePngDimensions(bytes: Uint8Array): ImageDimensions | null {
 }
 
 function parseGifDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (bytes.byteLength < 10) return null;
-  if (
-    bytes[0] !== 0x47 ||
-    bytes[1] !== 0x49 ||
-    bytes[2] !== 0x46 ||
-    bytes[3] !== 0x38 ||
-    (bytes[4] !== 0x37 && bytes[4] !== 0x39) ||
-    bytes[5] !== 0x61
-  ) {
-    return null;
-  }
+  if (!isGifBytes(bytes)) return null;
   const width = readUint16LE(bytes, 6);
   const height = readUint16LE(bytes, 8);
   if (width < 1 || height < 1) return null;
@@ -668,19 +690,7 @@ function parseBmpDimensions(bytes: Uint8Array): ImageDimensions | null {
 }
 
 function parseWebpDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (bytes.byteLength < 30) return null;
-  if (
-    bytes[0] !== 0x52 ||
-    bytes[1] !== 0x49 ||
-    bytes[2] !== 0x46 ||
-    bytes[3] !== 0x46 ||
-    bytes[8] !== 0x57 ||
-    bytes[9] !== 0x45 ||
-    bytes[10] !== 0x42 ||
-    bytes[11] !== 0x50
-  ) {
-    return null;
-  }
+  if (bytes.byteLength < 30 || !isWebpBytes(bytes)) return null;
   const c0 = bytes[12];
   const c1 = bytes[13];
   const c2 = bytes[14];
@@ -717,83 +727,36 @@ function parseWebpDimensions(bytes: Uint8Array): ImageDimensions | null {
   return null;
 }
 
-function readExifOrientation(
-  bytes: Uint8Array,
-  segmentStart: number,
-  segmentLen: number,
-): number {
-  const end = Math.min(bytes.byteLength, segmentStart + segmentLen);
-  if (segmentStart + 14 > end) return 1;
-  if (
-    bytes[segmentStart] !== 0x45 ||
-    bytes[segmentStart + 1] !== 0x78 ||
-    bytes[segmentStart + 2] !== 0x69 ||
-    bytes[segmentStart + 3] !== 0x66 ||
-    bytes[segmentStart + 4] !== 0x00 ||
-    bytes[segmentStart + 5] !== 0x00
-  ) {
-    return 1;
-  }
-  const tiff = segmentStart + 6;
-  const little = bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49;
-  const big = bytes[tiff] === 0x4d && bytes[tiff + 1] === 0x4d;
-  if (!little && !big) return 1;
-  const r16 = (off: number) => (little ? readUint16LE(bytes, off) : readUint16BE(bytes, off));
-  const r32 = (off: number) => (little ? readUint32LE(bytes, off) : readUint32BE(bytes, off));
-  if (r16(tiff + 2) !== 0x002a) return 1;
-  const ifd0Offset = r32(tiff + 4);
-  const ifd0 = tiff + ifd0Offset;
-  if (ifd0 + 2 > end) return 1;
-  const count = r16(ifd0);
-  for (let i = 0; i < count; i++) {
-    const entry = ifd0 + 2 + i * 12;
-    if (entry + 12 > end) break;
-    if (r16(entry) === 0x0112) {
-      return r16(entry + 8);
-    }
-  }
-  return 1;
-}
-
 function parseJpegDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
-  let offset = 2;
+  if (!isJpegBytes(bytes)) return null;
   let orientation = 1;
-  while (offset + 4 <= bytes.byteLength) {
-    if (bytes[offset] !== 0xff) {
-      offset += 1;
-      continue;
-    }
-    while (offset < bytes.byteLength && bytes[offset] === 0xff) {
-      offset += 1;
-    }
-    if (offset >= bytes.byteLength) break;
-    const marker = bytes[offset] ?? 0;
-    offset += 1;
-    if (marker === 0xd9 || marker === 0xda) break;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-    if (offset + 2 > bytes.byteLength) break;
-    const length = readUint16BE(bytes, offset);
-    if (length < 2 || offset + length > bytes.byteLength) break;
-    if (marker === 0xe1) {
-      orientation = readExifOrientation(bytes, offset + 2, length - 2);
+  let result: ImageDimensions | null = null;
+  walkJpegSegments(bytes, (seg) => {
+    if (seg.marker === 0xe1) {
+      const tiff = extractExifTiffRange(bytes, seg.payloadStart, seg.payloadLen);
+      if (tiff) {
+        orientation = readTiffOrientation(bytes, tiff.start, tiff.len);
+      }
+      return;
     }
     const isSof =
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf);
-    if (isSof && length >= 7) {
-      const height = readUint16BE(bytes, offset + 3);
-      const width = readUint16BE(bytes, offset + 5);
-      if (width < 1 || height < 1) return null;
-      return orientation >= 5 && orientation <= 8
-        ? { width: height, height: width }
-        : { width, height };
+      (seg.marker >= 0xc0 && seg.marker <= 0xc3) ||
+      (seg.marker >= 0xc5 && seg.marker <= 0xc7) ||
+      (seg.marker >= 0xc9 && seg.marker <= 0xcb) ||
+      (seg.marker >= 0xcd && seg.marker <= 0xcf);
+    if (isSof && seg.payloadLen >= 5) {
+      const height = readUint16BE(bytes, seg.payloadStart + 1);
+      const width = readUint16BE(bytes, seg.payloadStart + 3);
+      if (width >= 1 && height >= 1) {
+        result =
+          orientation >= 5 && orientation <= 8
+            ? { width: height, height: width }
+            : { width, height };
+      }
+      return false;
     }
-    offset += length;
-  }
-  return null;
+  });
+  return result;
 }
 
 /**

@@ -41,17 +41,48 @@ export interface SpaceServicesService {
   getCachedDescription(contract: string): unknown | undefined;
 }
 
-function isUserlandContract(raw: string): boolean {
+export interface SpaceServicesDiscoveryOptions {
+  /**
+   * Optional explicit allowlist of `sys.*` control-surface contracts to expose.
+   * By default, all `sys.*` and `kernel.*` contracts are excluded from automatic
+   * discovery and invocation.
+   */
+  allowedSysContracts?: ReadonlyArray<string>;
+}
+
+function buildAllowedSysSet(
+  raw: ReadonlyArray<string> | undefined,
+): ReadonlySet<string> | undefined {
+  if (!raw || raw.length === 0) return undefined;
+  const set = new Set<string>();
+  for (const entry of raw) {
+    const trimmed = entry.trim();
+    if (trimmed && (trimmed === "sys" || trimmed.startsWith("sys."))) {
+      set.add(trimmed);
+    }
+  }
+  return set.size > 0 ? set : undefined;
+}
+
+function isUserlandContract(
+  raw: string,
+  allowedSysContracts?: ReadonlySet<string>,
+): boolean {
   const c = raw.trim();
   if (!c || c === "*" || c === "kernel" || c.startsWith("kernel.")) {
     return false;
+  }
+  if (c === "sys" || c.startsWith("sys.")) {
+    return Boolean(allowedSysContracts?.has(c));
   }
   return true;
 }
 
 export function extractExportedUserlandContracts(
   packages: ReadonlyArray<PackageSummary>,
+  options?: SpaceServicesDiscoveryOptions,
 ): DiscoveredServiceContract[] {
+  const allowedSysContracts = buildAllowedSysSet(options?.allowedSysContracts);
   const byContract = new Map<string, DiscoveredServiceProvider[]>();
   for (const pkg of packages) {
     const appName = resolveLocalizedText(pkg.name, "en") || pkg.appId;
@@ -60,7 +91,7 @@ export function extractExportedUserlandContracts(
     for (const unit of units) {
       if (unit.exported === false) continue;
       for (const rawContract of unit.provides ?? []) {
-        if (!isUserlandContract(rawContract)) continue;
+        if (!isUserlandContract(rawContract, allowedSysContracts)) continue;
         seenFromUnits.add(rawContract);
         const list = byContract.get(rawContract) ?? [];
         list.push({
@@ -76,7 +107,7 @@ export function extractExportedUserlandContracts(
     // Fallback for summary records without populated per-unit entries.
     if (units.length === 0) {
       for (const rawContract of pkg.provides ?? []) {
-        if (!isUserlandContract(rawContract) || seenFromUnits.has(rawContract)) continue;
+        if (!isUserlandContract(rawContract, allowedSysContracts) || seenFromUnits.has(rawContract)) continue;
         const list = byContract.get(rawContract) ?? [];
         list.push({
           appId: pkg.appId,
@@ -131,8 +162,9 @@ async function ensureUserlandContractPermission(
   contract: string,
   reason: string | undefined,
   signal: AbortSignal | undefined,
+  allowedSysContracts?: ReadonlySet<string>,
 ): Promise<{ granted: true } | { granted: false; state: PermissionState; message: string }> {
-  if (!isUserlandContract(contract)) {
+  if (!isUserlandContract(contract, allowedSysContracts)) {
     return {
       granted: false,
       state: "denied",
@@ -140,7 +172,11 @@ async function ensureUserlandContractPermission(
     };
   }
   if (!api.permissions) {
-    return { granted: true };
+    return {
+      granted: false,
+      state: "denied",
+      message: `Permission API is unavailable; refusing to connect to "${contract}" without explicit authorization.`,
+    };
   }
   const key = `srv:connect:${contract}`;
   const queried = await api.permissions.query(
@@ -191,7 +227,11 @@ function parseHandleInputs(raw: unknown): SrvHandleInput[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-export function createSpaceServicesPlugin(api: SpaceServicesApiSubset): Plugin {
+export function createSpaceServicesPlugin(
+  api: SpaceServicesApiSubset,
+  options?: SpaceServicesDiscoveryOptions,
+): Plugin {
+  const allowedSysContracts = buildAllowedSysSet(options?.allowedSysContracts);
   return {
     id: "feature:space-services",
     name: "Userland /srv Dynamic Discovery & Orchestration Plugin",
@@ -213,6 +253,7 @@ export function createSpaceServicesPlugin(api: SpaceServicesApiSubset): Plugin {
           const packages = await api.pkg.listInstalled({ signal });
           cachedContracts = extractExportedUserlandContracts(
             Array.isArray(packages) ? packages : [],
+            options,
           );
           contextRegistry.markDirty("space-services:refreshed", {
             layer: "instruction",
@@ -276,7 +317,7 @@ export function createSpaceServicesPlugin(api: SpaceServicesApiSubset): Plugin {
 
               const enriched = await Promise.all(
                 matched.map(async (entry) => {
-                  let permission: PermissionState = "prompt";
+                  let permission: PermissionState = api.permissions ? "prompt" : "denied";
                   if (api.permissions) {
                     try {
                       const q = await api.permissions.query(
@@ -285,7 +326,7 @@ export function createSpaceServicesPlugin(api: SpaceServicesApiSubset): Plugin {
                       );
                       permission = q.state;
                     } catch {
-                      permission = "prompt";
+                      permission = "denied";
                     }
                   }
                   let instances: SrvInstanceInfo[] | undefined;
@@ -358,6 +399,7 @@ export function createSpaceServicesPlugin(api: SpaceServicesApiSubset): Plugin {
                 contract,
                 reason,
                 signal,
+                allowedSysContracts,
               );
               if (!perm.granted) {
                 return {
@@ -457,6 +499,7 @@ export function createSpaceServicesPlugin(api: SpaceServicesApiSubset): Plugin {
                 contract,
                 reason,
                 signal,
+                allowedSysContracts,
               );
               if (!perm.granted) {
                 return {

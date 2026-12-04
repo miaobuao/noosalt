@@ -220,7 +220,7 @@ test("strips AbortSignal from RPC params in portal.pick (save/open) and createIn
   });
   await api.ready();
 
-  // 1. portal.pick (intent: "save", strips AbortSignal and cancels cleanly)
+  // 1. portal.pick (intent: "save", strips AbortSignal and cancels cleanly with port cancel message)
   const saveAc = new AbortController();
   const saveP = api.portal.pick({
     intent: "save",
@@ -234,8 +234,11 @@ test("strips AbortSignal from RPC params in portal.pick (save/open) and createIn
   assert.equal(port.sent[0].payload.method, "portal.pick");
   assert.equal(port.sent[0].payload.params.intent, "save");
   assert.equal(port.sent[0].payload.params.suggestedName, "note.txt");
+  const saveId = port.sent[0].payload.id;
   saveAc.abort();
   await assert.rejects(saveP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
+  assert.equal(port.sent.length, 2);
+  assert.deepEqual(port.sent[1].payload, { type: "cancel", id: saveId });
 
   // 2. portal.pick (directory, strips AbortSignal and cancels cleanly)
   const pickAc = new AbortController();
@@ -246,12 +249,15 @@ test("strips AbortSignal from RPC params in portal.pick (save/open) and createIn
     signal: pickAc.signal,
   });
   await Promise.resolve();
-  assert.equal(port.sent.length, 2);
-  assert.equal("signal" in port.sent[1].payload.params, false);
-  assert.equal(port.sent[1].payload.method, "portal.pick");
-  assert.equal(port.sent[1].payload.params.kind, "directory");
+  assert.equal(port.sent.length, 3);
+  assert.equal("signal" in port.sent[2].payload.params, false);
+  assert.equal(port.sent[2].payload.method, "portal.pick");
+  assert.equal(port.sent[2].payload.params.kind, "directory");
+  const pickId = port.sent[2].payload.id;
   pickAc.abort();
   await assert.rejects(pickP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
+  assert.equal(port.sent.length, 4);
+  assert.deepEqual(port.sent[3].payload, { type: "cancel", id: pickId });
 
   // 3. members.createInvite
   const inviteAc = new AbortController();
@@ -261,12 +267,15 @@ test("strips AbortSignal from RPC params in portal.pick (save/open) and createIn
     signal: inviteAc.signal,
   });
   await Promise.resolve();
-  assert.equal(port.sent.length, 3);
-  assert.equal("signal" in port.sent[2].payload.params, false);
-  assert.equal(port.sent[2].payload.params.role, "Editor");
-  assert.deepEqual(port.sent[2].payload.params.audience, { kind: "open", maxUses: 1 });
+  assert.equal(port.sent.length, 5);
+  assert.equal("signal" in port.sent[4].payload.params, false);
+  assert.equal(port.sent[4].payload.params.role, "Editor");
+  assert.deepEqual(port.sent[4].payload.params.audience, { kind: "open", maxUses: 1 });
+  const inviteId = port.sent[4].payload.id;
   inviteAc.abort();
   await assert.rejects(inviteP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
+  assert.equal(port.sent.length, 6);
+  assert.deepEqual(port.sent[5].payload, { type: "cancel", id: inviteId });
 });
 
 test("collects deduplicated transferable ArrayBuffers for full views and skips sub-slices", async () => {
@@ -295,15 +304,29 @@ test("collects deduplicated transferable ArrayBuffers for full views and skips s
   const writeP = api.fs.writeBytes("/space/bin.dat", bytes);
   await Promise.resolve();
   assert.equal(port.sent.length, 1);
-  assert.deepEqual(port.sent[0].transferables, [bytes.buffer]);
+  assert.equal(port.sent[0].transferables.length, 1);
+  assert.notEqual(
+    port.sent[0].transferables[0],
+    bytes.buffer,
+    "MessagePort transport must clone owned ArrayBuffer so caller buffer is never neutered",
+  );
+  assert.equal(port.sent[0].transferables[0].byteLength, 3);
+  structuredClone(port.sent[0].payload, { transfer: port.sent[0].transferables });
+  assert.deepEqual(Array.from(bytes), [10, 20, 30], "caller buffer stays intact after transfer");
   port.respond({ id: port.sent[0].payload.id, ok: true, result: undefined });
   await writeP;
 
-  const partial = new Uint8Array(10).subarray(2, 5);
+  const parentBuf = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const partial = parentBuf.subarray(2, 5);
   const partialP = api.fs.writeBytes("/space/slice.dat", partial);
   await Promise.resolve();
   assert.equal(port.sent.length, 2);
-  assert.equal(port.sent[1].transferables, undefined);
+  assert.equal(port.sent[1].transferables.length, 1);
+  assert.notEqual(port.sent[1].transferables[0], parentBuf.buffer);
+  assert.equal(port.sent[1].transferables[0].byteLength, 3, "subarray must only transfer its exact slice");
+  assert.deepEqual(Array.from(port.sent[1].payload.params.bytes), [2, 3, 4]);
+  structuredClone(port.sent[1].payload, { transfer: port.sent[1].transferables });
+  assert.equal(parentBuf.byteLength, 10, "parent buffer must remain intact");
   port.respond({ id: port.sent[1].payload.id, ok: true, result: undefined });
   await partialP;
 });
@@ -2164,4 +2187,325 @@ test("spaces.list refreshes fs.mounts so Spaces created after boot resolve userl
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(unwatchedIds.includes(watchIdsByPath.get("/sys/spaces")));
   assert.ok(unwatchedIds.includes(watchIdsByPath.get("/sys/packages")));
+});
+
+test("runtime preserves DiskFull, QuotaExceeded, IndeterminateCommit, and Unavailable without coercing to Internal", async () => {
+  const { api, win, parentWindow } = createMockRuntimeHarness();
+  const port = createMockPort("err-codes");
+  win.dispatch("message", {
+    source: parentWindow,
+    data: { type: "spacekernel:init", meta: { appId: "sys.files" } },
+    ports: [port],
+  });
+  await api.ready();
+
+  for (const code of ["DiskFull", "QuotaExceeded", "IndeterminateCommit", "Unavailable"]) {
+    const p = api.fs.stat("/data/test");
+    await Promise.resolve();
+    const last = port.sent[port.sent.length - 1];
+    port.respond({
+      id: last.payload.id,
+      ok: false,
+      errorCode: code,
+      errorMessage: `${code} failure`,
+    });
+    await assert.rejects(
+      p,
+      (err) => err.name === "SpaceKernelError" && err.code === code,
+      `${code} must be preserved verbatim`,
+    );
+  }
+});
+
+test("/srv backpressure drives srv.ack from consumer pull, flushes small bursts, and cleans up earlySrvClientFrames", async () => {
+  const { api, win, parentWindow } = createMockRuntimeHarness();
+  const port = createMockPort("srv-bp");
+  win.dispatch("message", {
+    source: parentWindow,
+    data: { type: "spacekernel:init", meta: { pid: 11, appId: "org.example.client" } },
+    ports: [port],
+  });
+  await api.ready();
+
+  const acks = [];
+  const origPost = port.postMessage.bind(port);
+  let callSeq = 1;
+  port.postMessage = (payload, transfers) => {
+    origPost(payload, transfers);
+    queueMicrotask(() => {
+      if (payload.method === "srv.connect") {
+        port.respond({
+          id: payload.id,
+          ok: true,
+          result: {
+            connectionId: "conn-bp",
+            serviceId: "org.example.stream@1",
+            endpointKind: "userland",
+          },
+        });
+      } else if (payload.method === "srv.call") {
+        if (payload.params.method === "fail_call") {
+          port.respond({
+            id: payload.id,
+            ok: false,
+            errorCode: "Unavailable",
+            errorMessage: "service busy",
+          });
+          return;
+        }
+        port.respond({
+          id: payload.id,
+          ok: true,
+          result: { callId: `c-${callSeq++}` },
+        });
+      } else if (payload.method === "srv.ack") {
+        acks.push(payload.params);
+        port.respond({ id: payload.id, ok: true, result: null });
+      } else {
+        port.respond({ id: payload.id, ok: true, result: null });
+      }
+    });
+  };
+
+  const conn = await api.srv.connect({ kind: "contract", contract: "org.example.stream@1" });
+  const stream = conn.callStream("burst");
+  const cid = await stream.callId;
+
+  // Push 5 chunks BEFORE consumer calls next() -> ZERO srv.ack should be sent!
+  for (let i = 0; i < 5; i += 1) {
+    port.respond({
+      event: "srv-event",
+      connectionId: "conn-bp",
+      serviceId: "org.example.stream@1",
+      data: { kind: "srv.chunk", callId: cid, data: { idx: i } },
+      payload: new Uint8Array([1, 2, 3, 4]),
+    });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(acks.length, 0, "srv.ack must NOT be sent until consumer pulls chunks");
+
+  // Pull 2 chunks -> small burst (<16 frames) must flush credits via microtask batch
+  const iter = stream[Symbol.asyncIterator]();
+  const c0 = await iter.next();
+  const c1 = await iter.next();
+  assert.equal(c0.value.data.idx, 0);
+  assert.equal(c1.value.data.idx, 1);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(acks.length >= 1, "small burst <16 frames must flush credits");
+  const totalAckedAfter2 = acks.reduce((acc, a) => acc + a.frameCount, 0);
+  assert.equal(totalAckedAfter2, 2, "only pulled frames may be acked");
+
+  // Finish remaining 3 chunks + reply
+  port.respond({
+    event: "srv-event",
+    connectionId: "conn-bp",
+    serviceId: "org.example.stream@1",
+    data: { kind: "srv.reply", callId: cid, data: { done: true } },
+  });
+  for (let i = 2; i < 5; i += 1) {
+    const step = await iter.next();
+    assert.equal(step.value.data.idx, i);
+  }
+  const end = await iter.next();
+  assert.equal(end.done, true);
+  await new Promise((r) => setTimeout(r, 15));
+  const totalAckedAll = acks.reduce((acc, a) => acc + a.frameCount, 0);
+  assert.equal(totalAckedAll, 5, "all 5 consumed frames must be acked by stream end");
+
+  // Failed call cleans up early buffered frames cleanly
+  port.respond({
+    event: "srv-event",
+    connectionId: "conn-bp",
+    serviceId: "org.example.stream@1",
+    data: { kind: "srv.chunk", callId: "orphan-early", data: { stale: true } },
+    payload: new Uint8Array([9]),
+  });
+  await assert.rejects(
+    conn.call("fail_call"),
+    (err) => err.name === "SpaceKernelError" && err.code === "Unavailable",
+  );
+  await conn.disconnect();
+});
+
+test("DOM-free createWorkerSpaceKernelApi works without window or document", async () => {
+  const { createWorkerSpaceKernelApi } = await import("../src/runtimeCore.ts");
+  const port = createMockPort("worker-core");
+  const api = createWorkerSpaceKernelApi(port, { pid: 55, appId: "org.worker.svc" });
+  await api.ready();
+  assert.equal(api.info().appId, "org.worker.svc");
+  const statP = api.fs.stat("/data/hello.txt");
+  await Promise.resolve();
+  assert.equal(port.sent[0].payload.method, "fs.stat");
+  port.respond({
+    id: port.sent[0].payload.id,
+    ok: true,
+    result: { path: "/data/hello.txt", kind: "File", size: 12, readonly: false },
+  });
+  const st = await statP;
+  assert.equal(st.size, 12);
+});
+
+test("spaces.subscribe performs O(1) incremental meta updates and watches >32 spaces without cliff", async () => {
+  const SPACE_COUNT = 40;
+  const spaceHexes = Array.from({ length: SPACE_COUNT }, (_, i) =>
+    (i + 1).toString(16).padStart(64, "0"),
+  );
+  const spaceNames = new Map(spaceHexes.map((hex, i) => [hex, `Space ${i + 1}`]));
+  const harness = createMockRuntimeHarness();
+  const port = createMockPort("spaces-incremental");
+  harness.win.dispatch("message", {
+    source: harness.parentWindow,
+    data: {
+      type: "spacekernel:init",
+      meta: {
+        pid: 70,
+        appId: "sys.workbench",
+        mounts: spaceHexes.map((hex) => ({
+          mountPoint: `/spaces/${hex}/.meta`,
+          writable: true,
+          source: "space",
+        })),
+      },
+    },
+    ports: [port],
+  });
+  await harness.api.ready();
+
+  const metaReads = [];
+  let sysSpacesReads = 0;
+  const watchIdsByPath = new Map();
+  let wSeq = 1;
+  const origPost = port.postMessage.bind(port);
+  port.postMessage = (payload, transfers) => {
+    origPost(payload, transfers);
+    queueMicrotask(() => {
+      if (payload.method === "fs.read") {
+        const p = payload.params.path;
+        if (p === "/sys/spaces") {
+          sysSpacesReads += 1;
+          port.respond({
+            id: payload.id,
+            ok: true,
+            result: {
+              text: JSON.stringify({
+                schemaVersion: 1,
+                spaces: spaceHexes.map((hex, idx) => ({
+                  spaceHex: hex,
+                  domainHex: hex,
+                  rootResourceHex: hex,
+                  ownerHex: spaceHexes[0],
+                  role: "Owner",
+                  canWrite: true,
+                  isPersonal: idx === 0,
+                  cryptoReady: true,
+                  memberCount: 1,
+                  syncState: "synced",
+                  syncProgress: null,
+                })),
+              }),
+            },
+          });
+          return;
+        }
+        if (p === "/dev/mounts") {
+          port.respond({
+            id: payload.id,
+            ok: true,
+            result: {
+              text: JSON.stringify({
+                schemaVersion: 1,
+                mounts: spaceHexes.map((hex) => ({
+                  mountPoint: `/spaces/${hex}/.meta`,
+                  writable: true,
+                  readonly: false,
+                  source: "space",
+                })),
+              }),
+            },
+          });
+          return;
+        }
+        const m = /^\/spaces\/([0-9a-f]{64})\/\.meta\/space\/info\.json$/.exec(p);
+        if (m?.[1]) {
+          metaReads.push(m[1]);
+          port.respond({
+            id: payload.id,
+            ok: true,
+            result: {
+              text: JSON.stringify({
+                schema_version: 1,
+                name: spaceNames.get(m[1]) ?? "Fallback",
+              }),
+            },
+          });
+          return;
+        }
+        port.respond({ id: payload.id, ok: false, errorCode: "NotFound", errorMessage: "missing" });
+      } else if (payload.method === "fs.watch") {
+        const watchId = `w-${wSeq++}`;
+        watchIdsByPath.set(payload.params.path, watchId);
+        port.respond({ id: payload.id, ok: true, result: { watchId, path: payload.params.path } });
+      } else if (payload.method === "fs.unwatch") {
+        port.respond({ id: payload.id, ok: true, result: true });
+      }
+    });
+  };
+
+  const updates = [];
+  const off = harness.api.spaces.subscribe((list) => updates.push(list));
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Verify ALL 40 spaces (beyond old 32-space cliff) registered meta watches!
+  const watchedMetaSpaces = Array.from(watchIdsByPath.keys()).filter((p) =>
+    p.endsWith("/.meta/space"),
+  );
+  assert.equal(watchedMetaSpaces.length, SPACE_COUNT, "all 40 spaces must be watched");
+
+  // Seed initial /sys/spaces snapshot
+  port.respond({
+    event: "fs-watch",
+    watchId: watchIdsByPath.get("/sys/spaces"),
+    path: "/sys/spaces",
+    lagged: false,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].length, SPACE_COUNT);
+  assert.equal(updates[0][39].name, "Space 40");
+
+  // Rename ONLY Space #40 (past index 32) and fire ONLY Space #40's meta watch
+  metaReads.length = 0;
+  const prevSysReads = sysSpacesReads;
+  const targetHex = spaceHexes[39];
+  spaceNames.set(targetHex, "Space Forty Renamed");
+  port.respond({
+    event: "fs-watch",
+    watchId: watchIdsByPath.get(`/spaces/${targetHex}/.meta/space`),
+    path: `/spaces/${targetHex}/.meta/space/info.json`,
+    lagged: false,
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(updates.length, 2);
+  assert.equal(updates[1][39].name, "Space Forty Renamed");
+  assert.deepEqual(
+    metaReads,
+    [targetHex],
+    "renaming one space must read ONLY that space's info.json (O(1))",
+  );
+  assert.equal(sysSpacesReads, prevSysReads, "meta rename must not re-read /sys/spaces");
+
+  // Subsequent /sys/spaces sync tick must reuse cached meta names without O(N) info.json fan-out
+  metaReads.length = 0;
+  port.respond({
+    event: "fs-watch",
+    watchId: watchIdsByPath.get("/sys/spaces"),
+    path: "/sys/spaces",
+    lagged: false,
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(updates.length, 3);
+  assert.equal(metaReads.length, 0, "subsequent /sys/spaces updates must not re-read all info.json files");
+
+  off();
 });

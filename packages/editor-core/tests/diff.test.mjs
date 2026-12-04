@@ -286,3 +286,29 @@ test("autoMergeMultiTipCrdt uses DAG LCA to auto-merge offline forks (including 
     },
   ]);
 });
+
+test("autoMergeLocalConflictCrdt is deterministic and commutative for same-position edits with canonical keys", async () => {
+  const runMerge = async (oursText, theirsText, oursKey, theirsKey) => {
+    const mockFs = {
+      readText: async () => theirsText,
+      versions: {
+        list: async () => [],
+        tips: async () => [{ versionHex: theirsKey, size: theirsText.length }],
+        readText: async () => theirsText,
+        writeCas: async () => "v-merged",
+        merge: async () => "v-merged",
+      },
+    };
+    return autoMergeLocalConflictCrdt(mockFs, "/same-anchor.md", {
+      baseText: "Hello world",
+      baseVersionHex: "v0",
+      oursText,
+      oursKey,
+    });
+  };
+
+  const ab = await runMerge("Hello Alice world", "Hello Bob world", "key-a", "key-b");
+  const ba = await runMerge("Hello Bob world", "Hello Alice world", "key-b", "key-a");
+  assert.equal(ab.mergedText, ba.mergedText);
+  assert.ok(ab.mergedText.includes("Alice") && ab.mergedText.includes("Bob"));
+});

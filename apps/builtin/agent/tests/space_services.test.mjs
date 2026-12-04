@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bootstrapAgentKernel } from "../src/bootstrap.ts";
+import { createKernel } from "../src/kernel/kernel.ts";
 import { TOKENS } from "../src/kernel/tokens.ts";
+import { createContextRegistryPlugin } from "../src/plugins/core/contextRegistryPlugin.ts";
+import { eventBusPlugin } from "../src/plugins/core/eventBusPlugin.ts";
+import { createToolRegistryPlugin } from "../src/plugins/core/toolRegistryPlugin.ts";
+import {
+  createSpaceServicesPlugin,
+  extractExportedUserlandContracts,
+} from "../src/plugins/features/services/spaceServicesPlugin.ts";
 
 function createMinimalFs() {
   const files = new Map();
@@ -321,4 +329,219 @@ test("spaceServicesPlugin discovers userland contracts, enforces permission prom
   assert.equal(hangOut.isError, true);
 
   await kernel.dispose();
+});
+
+test("spaceServicesPlugin fails closed without api.permissions and excludes sys.* control surfaces unless explicitly opted in", async () => {
+  const packages = [
+    {
+      appId: "sys.workbench",
+      name: { en: "Workbench" },
+      version: "0.1.0",
+      entry: "index.html",
+      sourcePath: "/sys/apps/sys.workbench",
+      installStatus: "Installed",
+      sourceHashHex: null,
+      uiKit: true,
+      launchType: "singleton",
+      requestedCapabilities: [],
+      approvedCapabilities: [],
+      fileHandlers: [],
+      services: [],
+      provides: ["sys.surface.wm@1", "sys.host.backdrop@1"],
+      units: [
+        {
+          id: "main",
+          kind: "Surface",
+          activation: "OnDemand",
+          launchType: "singleton",
+          exported: true,
+          provides: ["sys.surface.wm@1", "sys.host.backdrop@1"],
+        },
+      ],
+    },
+    {
+      appId: "org.example.notes",
+      name: { en: "Notes" },
+      version: "1.0.0",
+      entry: "index.html",
+      sourcePath: `/spaces/${"bb".repeat(32)}/data/apps/org.example.notes`,
+      installStatus: "Installed",
+      sourceHashHex: null,
+      uiKit: true,
+      launchType: "singleton",
+      requestedCapabilities: [],
+      approvedCapabilities: [],
+      fileHandlers: [],
+      services: [],
+      provides: ["org.example.notes@1"],
+      units: [
+        {
+          id: "svc",
+          kind: "Service",
+          activation: "OnDemand",
+          launchType: "singleton",
+          exported: true,
+          provides: ["org.example.notes@1"],
+        },
+      ],
+    },
+  ];
+
+  // 1) Default extraction hides sys.* control surfaces and exposes only userland contracts
+  assert.deepEqual(
+    extractExportedUserlandContracts(packages).map((c) => c.contract),
+    ["org.example.notes@1"],
+  );
+  // Explicit opt-in exposes only the allowlisted sys.* contract
+  assert.deepEqual(
+    extractExportedUserlandContracts(packages, {
+      allowedSysContracts: ["sys.surface.wm@1"],
+    }).map((c) => c.contract),
+    ["org.example.notes@1", "sys.surface.wm@1"],
+  );
+
+  // 2) Missing api.permissions MUST fail closed (never connect)
+  let connectCount = 0;
+  const noPermApi = {
+    fs: createMinimalFs(),
+    http: {
+      async fetch() {
+        throw new Error("unused");
+      },
+      async stream() {
+        throw new Error("unused");
+      },
+    },
+    shell: {
+      async exec() {
+        return { stdout: "", stderr: "", exitCode: 0, cwd: "/" };
+      },
+    },
+    pkg: {
+      async listInstalled() {
+        return packages;
+      },
+    },
+    srv: {
+      async listInstances() {
+        return [];
+      },
+      async connect() {
+        connectCount += 1;
+        throw new Error("should never connect without api.permissions");
+      },
+    },
+  };
+
+  const noPermKernel = await bootstrapAgentKernel({ api: noPermApi, initialStorageMode: "local" });
+  const noPermTools = noPermKernel.require(TOKENS.tools);
+  const ctx = makeToolRunContext();
+
+  const discoverNoPerm = await noPermTools.executeToolCall(ctx, "srv_discover", {});
+  assert.equal(discoverNoPerm.isError, undefined);
+  assert.deepEqual(
+    discoverNoPerm.details.contracts.map((c) => ({ contract: c.contract, permission: c.permission })),
+    [{ contract: "org.example.notes@1", permission: "denied" }],
+  );
+
+  const callNoPerm = await noPermTools.executeToolCall(ctx, "srv_call", {
+    contract: "org.example.notes@1",
+    method: "list",
+  });
+  assert.equal(callNoPerm.isError, true);
+  assert.equal(callNoPerm.details.state, "denied");
+  assert.equal(connectCount, 0);
+
+  const describeNoPerm = await noPermTools.executeToolCall(ctx, "srv_describe", {
+    contract: "org.example.notes@1",
+  });
+  assert.equal(describeNoPerm.isError, true);
+  assert.equal(connectCount, 0);
+
+  // 3) Even when permissions are granted, sys.* contracts are blocked unless explicitly opted in
+  const grantedCalls = [];
+  const grantedApi = {
+    pkg: {
+      async listInstalled() {
+        return packages;
+      },
+    },
+    permissions: {
+      async query() {
+        return { state: "granted", persistence: "always" };
+      },
+      async request() {
+        return { state: "granted", persistence: "always" };
+      },
+    },
+    srv: {
+      async listInstances() {
+        return [];
+      },
+      async connect(target) {
+        grantedCalls.push(target);
+        return {
+          serviceId: typeof target === "string" ? target : target.contract,
+          connectionId: "c1",
+          endpointKind: "userland",
+          providerAppId: "sys.workbench",
+          async call(method) {
+            return { data: { ok: true, method }, handles: [] };
+          },
+          callStream() {
+            throw new Error("unused");
+          },
+          onEvent() {
+            return () => {};
+          },
+          async disconnect() {},
+          async close() {},
+        };
+      },
+    },
+  };
+
+  const defaultKernel = createKernel();
+  await defaultKernel.use(eventBusPlugin);
+  await defaultKernel.use(createContextRegistryPlugin());
+  await defaultKernel.use(createToolRegistryPlugin(createMinimalFs()));
+  await defaultKernel.use(createSpaceServicesPlugin(grantedApi));
+  const defaultTools = defaultKernel.require(TOKENS.tools);
+
+  const sysBlocked = await defaultTools.executeToolCall(ctx, "srv_call", {
+    contract: "sys.surface.wm@1",
+    method: "focusWindow",
+  });
+  assert.equal(sysBlocked.isError, true);
+  assert.equal(grantedCalls.length, 0);
+
+  // Opt-in allows ONLY the allowlisted sys.* contract, keeping other sys.* contracts blocked
+  const optInKernel = createKernel();
+  await optInKernel.use(eventBusPlugin);
+  await optInKernel.use(createContextRegistryPlugin());
+  await optInKernel.use(createToolRegistryPlugin(createMinimalFs()));
+  await optInKernel.use(
+    createSpaceServicesPlugin(grantedApi, {
+      allowedSysContracts: ["sys.surface.wm@1"],
+    }),
+  );
+  const optInTools = optInKernel.require(TOKENS.tools);
+
+  const allowedSysCall = await optInTools.executeToolCall(ctx, "srv_call", {
+    contract: "sys.surface.wm@1",
+    method: "focusWindow",
+  });
+  assert.equal(allowedSysCall.isError, undefined);
+  assert.equal(grantedCalls.length, 1);
+
+  const nonAllowedSysCall = await optInTools.executeToolCall(ctx, "srv_call", {
+    contract: "sys.host.backdrop@1",
+    method: "set",
+  });
+  assert.equal(nonAllowedSysCall.isError, true);
+  assert.equal(grantedCalls.length, 1);
+
+  await noPermKernel.dispose();
+  await defaultKernel.dispose();
+  await optInKernel.dispose();
 });

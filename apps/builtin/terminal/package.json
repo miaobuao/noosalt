@@ -1,7 +1,7 @@
 {
   "name": "sys.terminal",
   "version": "0.1.0",
-  "description": "Sandboxed bashkit shell terminal bound to Space FS mounts",
+  "description": "Sandboxed shell terminal bound to authorized Space files",
   "private": true,
   "type": "module",
   "spaceApp": {
@@ -50,8 +50,8 @@
               ]
             },
             "reason": {
-              "en": "Read system application bundles under /sys/apps for app-copy workflows",
-              "zh": "读取 /sys/apps 下的系统应用包以便执行 app-copy 二开工作流"
+              "en": "Read installed system application bundles for copying and customization workflows",
+              "zh": "读取已安装的系统应用包，以便复制和自定义开发"
             }
           },
           {
@@ -61,8 +61,8 @@
               "mode": "rw"
             },
             "reason": {
-              "en": "Mount authorized Space volumes under /spaces/<spaceHex>",
-              "zh": "将已授权空间卷挂载到 /spaces/<spaceHex>"
+              "en": "Access authorized Space folders and files from the shell",
+              "zh": "在终端中访问已授权的空间目录与文件"
             }
           }
         ]

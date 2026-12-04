@@ -3,7 +3,6 @@ import { Show, createMemo } from "solid-js";
 export interface AppIconProps {
   appId: string;
   iconDataUrl?: string | null;
-  accent?: string | null;
   size?: number;
   radius?: number;
   class?: string;
@@ -18,6 +17,9 @@ const PALETTES: ReadonlyArray<readonly [string, string]> = [
   ["#EDA22E", "#B8620B"],
 ];
 
+const SAFE_ICON_DATA_URL_RE =
+  /^data:image\/(?:svg\+xml|png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
+
 function hashAppId(appId: string): number {
   let h = 0;
   for (let i = 0; i < appId.length; i++) {
@@ -26,18 +28,12 @@ function hashAppId(appId: string): number {
   return h;
 }
 
-export function resolveAppAccent(appId: string, accent?: string | null): string {
-  if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) {
-    return accent;
-  }
+export function resolveAppAccent(appId: string): string {
   const palette = PALETTES[hashAppId(appId) % PALETTES.length] ?? PALETTES[0]!;
   return palette[0];
 }
 
-function fallbackGradient(appId: string, accent?: string | null): string {
-  if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) {
-    return `linear-gradient(155deg, color-mix(in srgb, ${accent} 82%, #ffffff), ${accent} 55%, color-mix(in srgb, ${accent} 78%, #000000))`;
-  }
+function fallbackGradient(appId: string): string {
   const palette =
     PALETTES[hashAppId(appId) % PALETTES.length] ?? PALETTES[0] ?? ["#3B82F6", "#1D4ED8"];
   const [from, to] = palette;
@@ -76,10 +72,7 @@ export function AppIcon(props: AppIconProps) {
   };
   const safeSrc = createMemo(() => {
     const url = props.iconDataUrl;
-    if (
-      typeof url === "string" &&
-      /^data:image\/(?:svg\+xml|png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(url)
-    ) {
+    if (typeof url === "string" && SAFE_ICON_DATA_URL_RE.test(url)) {
       return url;
     }
     return null;
@@ -94,7 +87,7 @@ export function AppIcon(props: AppIconProps) {
         width: `${size()}px`,
         height: `${size()}px`,
         "border-radius": `${radius()}px`,
-        background: safeSrc() ? "transparent" : fallbackGradient(props.appId, props.accent),
+        background: safeSrc() ? "transparent" : fallbackGradient(props.appId),
       }}
     >
       <Show when={safeSrc()} fallback={<FallbackAppGlyph size={size()} />}>

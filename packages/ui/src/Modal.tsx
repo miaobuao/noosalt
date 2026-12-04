@@ -1,6 +1,7 @@
 import { Show, createEffect, createSignal, type JSX } from "solid-js";
 import * as Dialog from "@kobalte/core/dialog";
 import { cn } from "./cn";
+import { DialogPortalContext } from "./dialogPortalContext";
 
 interface PromptModalBaseProps {
   open: boolean;
@@ -32,6 +33,9 @@ export type PromptModalProps =
 
 export function PromptModal(props: PromptModalProps) {
   const [val, setVal] = createSignal("");
+  const [portalContainer, setPortalContainer] = createSignal<Node | undefined>(
+    undefined,
+  );
   let contentRef: HTMLDivElement | undefined;
   let inputRef: HTMLInputElement | undefined;
   let cancelRef: HTMLButtonElement | undefined;
@@ -73,10 +77,13 @@ export function PromptModal(props: PromptModalProps) {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay class="ns-modal-backdrop ns-anim-scrim fixed inset-0 z-999 bg-ui-scrim backdrop-blur-[2px]" />
-        <div class="pointer-events-none fixed inset-0 z-1000 flex items-center justify-center p-[clamp(0.5rem,3vw,1rem)]">
+        <Dialog.Overlay class="ns-modal-backdrop ns-anim-scrim fixed inset-0 z-[var(--ui-z-modal-scrim,1000)] bg-ui-scrim backdrop-blur-[2px]" />
+        <div class="pointer-events-none fixed inset-0 z-[var(--ui-z-modal,1001)] flex items-center justify-center p-[clamp(0.5rem,3vw,1rem)]">
           <Dialog.Content
-            ref={contentRef}
+            ref={(el: HTMLDivElement) => {
+              contentRef = el;
+              setPortalContainer(el);
+            }}
             class="ns-modal ns-anim-dialog pointer-events-auto flex max-h-[calc(100dvh-1rem)] w-full max-w-[26rem] flex-col gap-4 overflow-y-auto rounded-ui-xl border border-ui-border bg-ui-surface-floating p-[clamp(1rem,4vw,1.5rem)] text-ui-ink shadow-[var(--ui-shadow-lg)] outline-none"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
@@ -107,6 +114,7 @@ export function PromptModal(props: PromptModalProps) {
               });
             }}
           >
+            <DialogPortalContext.Provider value={portalContainer}>
             <Dialog.Title class="ns-modal-title m-0 text-[1.125rem] font-semibold text-ui-ink">
               {props.title}
             </Dialog.Title>
@@ -164,6 +172,7 @@ export function PromptModal(props: PromptModalProps) {
                 {props.confirmLabel}
               </button>
             </div>
+            </DialogPortalContext.Provider>
           </Dialog.Content>
         </div>
       </Dialog.Portal>

@@ -18,7 +18,7 @@ import {
   stickerDisplayLabel,
   type BoardBackground,
   type BoardBrushKind,
-  type BoardCrdtDelta,
+  type BoardCrdtDeltaInput,
   type BoardCrdtState,
   type BoardObject,
   type BoardPoint,
@@ -119,7 +119,6 @@ export function BoardSurface(props: BoardSurfaceProps) {
   let rafId = 0;
   let pruneTimer: ReturnType<typeof setInterval> | null = null;
   let lastPresenceAt = 0;
-  let lastHlc = 0;
 
   // Mutable pointer interaction state for 60fps zero-reallocation drawing
   let activeStroke: BoardStrokeObject | null = null;
@@ -165,12 +164,6 @@ export function BoardSurface(props: BoardSurfaceProps) {
     return peers.size;
   };
 
-  function nextHlc(): number {
-    const now = Date.now();
-    lastHlc = now > lastHlc ? now : lastHlc + 1;
-    return lastHlc;
-  }
-
   function nextZIndex(): number {
     let maxZ = 0;
     for (const rec of Object.values(boardState().objects)) {
@@ -179,7 +172,7 @@ export function BoardSurface(props: BoardSurfaceProps) {
     return maxZ + 1;
   }
 
-  function commitDelta(delta: BoardCrdtDelta) {
+  function commitDelta(delta: BoardCrdtDeltaInput) {
     if (!canWrite()) return;
     props.adapter
       .applyDelta(delta)
@@ -294,18 +287,16 @@ export function BoardSurface(props: BoardSurfaceProps) {
     const entry = stack[stack.length - 1]!;
     setUndoStack(stack.slice(0, -1));
     setRedoStack((prev) => [...prev, entry]);
-    const hlc = nextHlc();
     if (entry.kind === "created") {
-      commitDelta({ kind: "delete", objectId: entry.objectId, hlc });
+      commitDelta({ kind: "delete", objectId: entry.objectId });
       if (selectedObjectId() === entry.objectId) setSelectedObjectId(null);
     } else if (entry.kind === "deleted") {
-      commitDelta({ kind: "restore", objectId: entry.objectId, hlc });
+      commitDelta({ kind: "restore", objectId: entry.objectId });
     } else {
       commitDelta({
         kind: "upsert",
         object: entry.before,
         zIndex: entry.zIndex,
-        hlc,
       });
     }
   }
@@ -317,18 +308,16 @@ export function BoardSurface(props: BoardSurfaceProps) {
     const entry = stack[stack.length - 1]!;
     setRedoStack(stack.slice(0, -1));
     setUndoStack((prev) => [...prev, entry]);
-    const hlc = nextHlc();
     if (entry.kind === "created") {
-      commitDelta({ kind: "restore", objectId: entry.objectId, hlc });
+      commitDelta({ kind: "restore", objectId: entry.objectId });
     } else if (entry.kind === "deleted") {
-      commitDelta({ kind: "delete", objectId: entry.objectId, hlc });
+      commitDelta({ kind: "delete", objectId: entry.objectId });
       if (selectedObjectId() === entry.objectId) setSelectedObjectId(null);
     } else {
       commitDelta({
         kind: "upsert",
         object: entry.after,
         zIndex: entry.zIndex,
-        hlc,
       });
     }
   }
@@ -336,7 +325,7 @@ export function BoardSurface(props: BoardSurfaceProps) {
   function deleteSelectedObject() {
     const id = selectedObjectId();
     if (!id || !canWrite()) return;
-    commitDelta({ kind: "delete", objectId: id, hlc: nextHlc() });
+    commitDelta({ kind: "delete", objectId: id });
     pushUndo({ kind: "deleted", objectId: id });
     setSelectedObjectId(null);
   }
@@ -360,7 +349,6 @@ export function BoardSurface(props: BoardSurfaceProps) {
       kind: "upsert",
       object: obj,
       zIndex: nextZIndex(),
-      hlc: nextHlc(),
     });
     pushUndo({ kind: "created", objectId: obj.id });
   }
@@ -398,7 +386,7 @@ export function BoardSurface(props: BoardSurfaceProps) {
     );
     if (!hit || erasedThisGesture.has(hit.id)) return;
     erasedThisGesture.add(hit.id);
-    commitDelta({ kind: "delete", objectId: hit.id, hlc: nextHlc() });
+    commitDelta({ kind: "delete", objectId: hit.id });
     pushUndo({ kind: "deleted", objectId: hit.id });
     if (selectedObjectId() === hit.id) setSelectedObjectId(null);
   }
@@ -497,7 +485,6 @@ export function BoardSurface(props: BoardSurfaceProps) {
         kind: "upsert",
         object: obj,
         zIndex: nextZIndex(),
-        hlc: nextHlc(),
       });
       pushUndo({ kind: "created", objectId: obj.id });
       return;
@@ -664,7 +651,6 @@ export function BoardSurface(props: BoardSurfaceProps) {
           kind: "upsert",
           object: finished.current,
           zIndex: finished.zIndex,
-          hlc: nextHlc(),
         });
         pushUndo({
           kind: "updated",
@@ -692,7 +678,6 @@ export function BoardSurface(props: BoardSurfaceProps) {
         kind: "upsert",
         object: finalStroke,
         zIndex: nextZIndex(),
-        hlc: nextHlc(),
       });
       pushUndo({ kind: "created", objectId: finalStroke.id });
       scheduleRender();

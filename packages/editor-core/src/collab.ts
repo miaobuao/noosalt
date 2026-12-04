@@ -1,6 +1,10 @@
 import { type Extension } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import type { PubsubServiceConnection, PubsubServiceEvent } from "@spacekernel/sdk";
+import {
+  compareCodeUnits,
+  type PubsubServiceConnection,
+  type PubsubServiceEvent,
+} from "@spacekernel/sdk";
 import { diffArrays } from "diff";
 import { yCollab, yUndoManagerKeymap } from "y-codemirror.next";
 import * as awarenessProtocol from "y-protocols/awareness";
@@ -25,6 +29,9 @@ const MSG_COMMITTED = 4;
 
 // Kernel ephemeral frame limit is 16 KiB; keep chunk payload <= 11 KiB for generous header headroom.
 const MAX_COLLAB_CHUNK_BYTES = 11 * 1024;
+export const MAX_REASSEMBLY_CHUNKS = 256;
+export const MAX_REASSEMBLY_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES = 8 * 1024 * 1024;
 const MAX_INFLIGHT_TRANSFERS = 16;
 const TRANSFER_TTL_MS = 10_000;
 
@@ -330,11 +337,14 @@ export function mergeTextCrdt(
   const baseUpdate = Y.encodeStateAsUpdate(seedDoc);
   seedDoc.destroy();
 
-  // Assign deterministic clientIDs ordered by canonical key so merge(base, A, B) === merge(base, B, A).
+  // Assign deterministic clientIDs ordered by canonical key (falling back to code-unit text
+  // order if keys are omitted or identical) so merge(base, A, B) === merge(base, B, A).
   const oursFirst =
-    opts?.oursKey !== undefined && opts?.theirsKey !== undefined
-      ? opts.oursKey <= opts.theirsKey
-      : true;
+    opts?.oursKey !== undefined &&
+    opts?.theirsKey !== undefined &&
+    opts.oursKey !== opts.theirsKey
+      ? compareCodeUnits(opts.oursKey, opts.theirsKey) <= 0
+      : compareCodeUnits(ours, theirs) <= 0;
   const oursClientId = oursFirst ? 2 : 3;
   const theirsClientId = oursFirst ? 3 : 2;
 
@@ -458,8 +468,9 @@ function encodeChunkedFrames(
   const persistedBytes = clampFieldBytes(persistedVersionHex);
   const headerLen = 2 + 4 + 2 + 2 + 1 + epochBytes.byteLength + 1 + persistedBytes.byteLength;
   const maxSlice = Math.max(256, MAX_COLLAB_CHUNK_BYTES - headerLen);
+  if (payload.byteLength > MAX_REASSEMBLY_BYTES) return [];
   const chunkCount = Math.max(1, Math.ceil(payload.byteLength / maxSlice));
-  if (chunkCount > 0xffff) return [];
+  if (chunkCount > MAX_REASSEMBLY_CHUNKS) return [];
 
   const frames: Uint8Array[] = [];
   for (let idx = 0; idx < chunkCount; idx++) {
@@ -502,7 +513,9 @@ function decodeFrame(bytes: Uint8Array): DecodedFrame | null {
   offset += 2;
   const chunkCount = view.getUint16(offset, false);
   offset += 2;
-  if (chunkCount === 0 || chunkIndex >= chunkCount) return null;
+  if (chunkCount === 0 || chunkCount > MAX_REASSEMBLY_CHUNKS || chunkIndex >= chunkCount) {
+    return null;
+  }
 
   if (offset >= bytes.byteLength) return null;
   const epochLen = bytes[offset++]!;
@@ -522,6 +535,7 @@ function decodeFrame(bytes: Uint8Array): DecodedFrame | null {
   offset += persistedLen;
 
   const payload = bytes.subarray(offset);
+  if (payload.byteLength > MAX_REASSEMBLY_BYTES) return null;
   return {
     kind,
     transferId,
@@ -536,8 +550,8 @@ function decodeFrame(bytes: Uint8Array): DecodedFrame | null {
 interface PendingTransfer {
   createdAt: number;
   chunkCount: number;
-  receivedCount: number;
-  chunks: Array<Uint8Array | null>;
+  totalBytes: number;
+  chunks: Map<number, Uint8Array>;
   epoch: string;
   persistedVersionHex: string;
   kind: number;
@@ -560,7 +574,7 @@ export function createEditorCollabSession(
   const path = options.path;
   let epoch = normalizeEpoch(options.baseVersionHex);
   let persistedVersionHex: string | null = options.baseVersionHex;
-  const seedBaseText = options.baseText;
+  let seedBaseText = options.baseText;
   const committedVersions = new Set<string>();
   if (persistedVersionHex && persistedVersionHex.trim()) {
     committedVersions.add(persistedVersionHex.trim());
@@ -584,6 +598,7 @@ export function createEditorCollabSession(
   let syncProbeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const inflightTransfers = new Map<string, PendingTransfer>();
+  let totalInflightBytes = 0;
   let crdtSubId: string | null = null;
   let awarenessSubId: string | null = null;
   let offPubsubEvent: (() => void) | null = null;
@@ -862,14 +877,15 @@ export function createEditorCollabSession(
     oldAwareness.destroy();
     oldDoc.destroy();
 
+    const remoteLiveText = nextYText.toString();
     if (hadEarlyLocalEdits && writable) {
-      const remoteLiveText = nextYText.toString();
       const mergedEarly = mergeTextCrdt(seedBaseText, localTextBeforeAdopt, remoteLiveText);
       if (mergedEarly !== remoteLiveText) {
         // Local origin (null) so the merged early keystrokes broadcast to the adopted room.
         applyStringDiffToYText(nextYText, remoteLiveText, mergedEarly, null);
       }
     }
+    seedBaseText = remoteLiveText;
 
     options.onEpochAdopted?.(binding);
     publishLocalAwarenessNow();
@@ -972,16 +988,27 @@ export function createEditorCollabSession(
     }
   }
 
-  function pruneExpiredTransfers(now: number) {
+  function deleteTransfer(key: string) {
+    const existing = inflightTransfers.get(key);
+    if (!existing) return;
+    totalInflightBytes = Math.max(0, totalInflightBytes - existing.totalBytes);
+    inflightTransfers.delete(key);
+  }
+
+  function pruneExpiredTransfers(now: number, incomingBytes = 0) {
     for (const [key, entry] of inflightTransfers.entries()) {
       if (now - entry.createdAt > TRANSFER_TTL_MS) {
-        inflightTransfers.delete(key);
+        deleteTransfer(key);
       }
     }
-    while (inflightTransfers.size >= MAX_INFLIGHT_TRANSFERS) {
+    while (
+      inflightTransfers.size >= MAX_INFLIGHT_TRANSFERS ||
+      (inflightTransfers.size > 0 &&
+        totalInflightBytes + incomingBytes > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES)
+    ) {
       const oldestKey = inflightTransfers.keys().next().value;
       if (oldestKey === undefined) break;
-      inflightTransfers.delete(oldestKey);
+      deleteTransfer(oldestKey);
     }
   }
 
@@ -1022,12 +1049,18 @@ export function createEditorCollabSession(
         existingEntry.chunkCount !== frame.chunkCount ||
         existingEntry.kind !== frame.kind
       ) {
-        pruneExpiredTransfers(now);
+        if (existingEntry) {
+          deleteTransfer(senderKey);
+        }
+        pruneExpiredTransfers(now, frame.payload.byteLength);
+        if (totalInflightBytes + frame.payload.byteLength > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES) {
+          return;
+        }
         entry = {
           createdAt: now,
           chunkCount: frame.chunkCount,
-          receivedCount: 0,
-          chunks: Array.from({ length: frame.chunkCount }, (): Uint8Array | null => null),
+          totalBytes: 0,
+          chunks: new Map(),
           epoch: frame.epoch,
           persistedVersionHex: frame.persistedVersionHex,
           kind: frame.kind,
@@ -1036,23 +1069,43 @@ export function createEditorCollabSession(
       } else {
         entry = existingEntry;
       }
-      if (entry.chunks[frame.chunkIndex] === null) {
-        entry.chunks[frame.chunkIndex] = frame.payload.slice();
-        entry.receivedCount++;
-      }
-      if (entry.receivedCount === entry.chunkCount) {
-        inflightTransfers.delete(senderKey);
-        let total = 0;
-        for (const chunk of entry.chunks) {
-          total += chunk?.byteLength ?? 0;
+      if (!entry.chunks.has(frame.chunkIndex)) {
+        const nextTransferBytes = entry.totalBytes + frame.payload.byteLength;
+        if (nextTransferBytes > MAX_REASSEMBLY_BYTES) {
+          deleteTransfer(senderKey);
+          return;
         }
-        const assembled = new Uint8Array(total);
-        let pos = 0;
-        for (const chunk of entry.chunks) {
-          if (chunk) {
-            assembled.set(chunk, pos);
-            pos += chunk.byteLength;
+        while (
+          inflightTransfers.size > 1 &&
+          totalInflightBytes + frame.payload.byteLength > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES
+        ) {
+          let evicted = false;
+          for (const key of inflightTransfers.keys()) {
+            if (key !== senderKey) {
+              deleteTransfer(key);
+              evicted = true;
+              break;
+            }
           }
+          if (!evicted) break;
+        }
+        if (totalInflightBytes + frame.payload.byteLength > MAX_TOTAL_INFLIGHT_REASSEMBLY_BYTES) {
+          deleteTransfer(senderKey);
+          return;
+        }
+        entry.chunks.set(frame.chunkIndex, frame.payload.slice());
+        entry.totalBytes = nextTransferBytes;
+        totalInflightBytes += frame.payload.byteLength;
+      }
+      if (entry.chunks.size === entry.chunkCount) {
+        deleteTransfer(senderKey);
+        const assembled = new Uint8Array(entry.totalBytes);
+        let pos = 0;
+        for (let i = 0; i < entry.chunkCount; i++) {
+          const chunk = entry.chunks.get(i);
+          if (!chunk) return;
+          assembled.set(chunk, pos);
+          pos += chunk.byteLength;
         }
         handleCompleteCrdtMessage(entry.kind, entry.epoch, entry.persistedVersionHex, assembled);
       }
@@ -1130,9 +1183,10 @@ export function createEditorCollabSession(
         scheduleAwarenessPublish();
       }
     },
-    notifyCommitted(nextVersionHex: string | null, _committedText: string) {
+    notifyCommitted(nextVersionHex: string | null, committedText: string) {
       if (disposed) return;
       flushPendingUpdates();
+      seedBaseText = committedText;
       if (nextVersionHex) {
         recordCommittedVersion(nextVersionHex);
         if (writable && pubsub) {
@@ -1149,6 +1203,7 @@ export function createEditorCollabSession(
       if (remoteVersionHex) {
         recordCommittedVersion(remoteVersionHex);
       }
+      seedBaseText = remoteText;
       if (currentText === remoteText) {
         return { mergedText: currentText, hadLocalChanges: false, changed: false };
       }
@@ -1176,8 +1231,8 @@ export function createEditorCollabSession(
     },
     dispose() {
       if (disposed) return;
-      disposed = true;
       flushPendingUpdates();
+      disposed = true;
       if (updateFlushTimer !== null) clearTimeout(updateFlushTimer);
       if (awarenessThrottleTimer !== null) clearTimeout(awarenessThrottleTimer);
       if (awarenessKeepaliveTimer !== null) clearInterval(awarenessKeepaliveTimer);
@@ -1189,6 +1244,7 @@ export function createEditorCollabSession(
       for (const t of syncReplyTimers) clearTimeout(t);
       syncReplyTimers.clear();
       inflightTransfers.clear();
+      totalInflightBytes = 0;
 
       if (pubsub) {
         try {

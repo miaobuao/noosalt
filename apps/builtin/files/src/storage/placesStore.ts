@@ -1,14 +1,12 @@
 import {
   compareCodeUnits,
-  isNotFoundFsError,
+  createSyncedJsonStore,
   isVersionTooNewError,
-  mergeUnknownJsonFields,
-  parseVersionedJson,
   parseVersionedJsonObject,
   personalConfigPath,
-  serializeVersionedJson,
   type CallOptions,
   type FsFileTip,
+  type SyncedJsonFsAdapter,
 } from "@spacekernel/sdk";
 
 export function placesStorePath(personalSpaceHex: string): string {
@@ -229,73 +227,8 @@ export function removePinnedPlace(
   return mergePlacesDocuments([doc, { schema_version: 1, pins: [tombstone] }]);
 }
 
-async function readAllTipsMerged(
-  fs: PlacesFsAdapter,
-  path: string,
-  opts?: CallOptions,
-): Promise<{
-  doc: PlacesDocument;
-  tipHexes: string[];
-  validTipCount: number;
-  unknownFields: Record<string, unknown>;
-}> {
-  let tips: FsFileTip[] = [];
-  try {
-    tips = await fs.versions.tips(path, opts);
-  } catch (err) {
-    if (isNotFoundFsError(err)) {
-      return {
-        doc: emptyPlacesDocument(),
-        tipHexes: [],
-        validTipCount: 0,
-        unknownFields: {},
-      };
-    }
-    throw err;
-  }
-  if (tips.length === 0) {
-    return {
-      doc: emptyPlacesDocument(),
-      tipHexes: [],
-      validTipCount: 0,
-      unknownFields: {},
-    };
-  }
-  const orderedTips = [...tips].sort((a, b) =>
-    compareCodeUnits(a.versionHex, b.versionHex),
-  );
-  const parsedDocs: PlacesDocument[] = [];
-  const unknownSources: Array<Record<string, unknown>> = [];
-  for (const tip of orderedTips) {
-    // Propagate I/O or transport errors so unread tips are NEVER silently clobbered.
-    const text = await fs.versions.readText(path, tip.versionHex, opts);
-    try {
-      const env = parseVersionedJson(text, {
-        documentName: "places store",
-        knownKeys: PLACES_DOC_KNOWN_KEYS,
-        validate: validatePlacesObject,
-      });
-      parsedDocs.push(env.data);
-      unknownSources.push(env.unknownFields);
-    } catch (err) {
-      if (isVersionTooNewError(err)) {
-        throw err;
-      }
-      // Skip malformed JSON tip while preserving valid concurrent tips.
-    }
-  }
-  const merged =
-    parsedDocs.length > 0 ? mergePlacesDocuments(parsedDocs) : emptyPlacesDocument();
-  return {
-    doc: merged,
-    tipHexes: tips.map((t) => t.versionHex),
-    validTipCount: parsedDocs.length,
-    unknownFields: mergeUnknownJsonFields(unknownSources),
-  };
-}
-
 async function ensureParentDirs(
-  fs: PlacesFsAdapter,
+  fs: SyncedJsonFsAdapter,
   filePath: string,
   opts?: CallOptions,
 ): Promise<void> {
@@ -318,31 +251,25 @@ async function ensureParentDirs(
   }
 }
 
+const placesSyncedStore = createSyncedJsonStore<PlacesDocument>({
+  documentName: "places store",
+  knownKeys: PLACES_DOC_KNOWN_KEYS,
+  empty: emptyPlacesDocument,
+  validate: validatePlacesObject,
+  merge: mergePlacesDocuments,
+  pretty: true,
+  skipCorruptTips: true,
+  reconcileBestEffort: true,
+  ensureParentDirs,
+});
+
 export async function loadAndReconcilePlaces(
   fs: PlacesFsAdapter,
   path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
-  const { doc, tipHexes, validTipCount, unknownFields } = await readAllTipsMerged(
-    fs,
-    path,
-    opts,
-  );
-  if (tipHexes.length > 1 && validTipCount > 0) {
-    await fs
-      .versions.merge(
-        path,
-        tipHexes,
-        serializeVersionedJson(
-          doc as unknown as Record<string, unknown>,
-          unknownFields,
-          true,
-        ),
-        opts,
-      )
-      .catch(() => {});
-  }
-  return doc;
+  const res = await placesSyncedStore.load(fs, path, opts);
+  return res.doc;
 }
 
 export async function mutatePlacesDocument(
@@ -351,22 +278,6 @@ export async function mutatePlacesDocument(
   path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
-  const { doc: current, tipHexes, unknownFields } = await readAllTipsMerged(
-    fs,
-    path,
-    opts,
-  );
-  const next = updater(current);
-  const serialized = serializeVersionedJson(
-    next as unknown as Record<string, unknown>,
-    unknownFields,
-    true,
-  );
-  if (tipHexes.length > 0) {
-    await fs.versions.merge(path, tipHexes, serialized, opts);
-  } else {
-    await ensureParentDirs(fs, path, opts);
-    await fs.writeText(path, serialized, opts);
-  }
-  return next;
+  const res = await placesSyncedStore.mutate(fs, path, updater, opts);
+  return res.doc;
 }

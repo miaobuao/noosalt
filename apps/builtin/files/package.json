@@ -61,8 +61,8 @@
           {
             "id": "fs:local",
             "reason": {
-              "en": "Inspect read-only device local configuration and package state under /local",
-              "zh": "只读浏览本机 /local 系统配置与应用包状态"
+              "en": "View read-only local device settings and installed app package state",
+              "zh": "只读浏览当前设备的本地系统配置与已安装应用包状态"
             }
           },
           {
@@ -89,8 +89,8 @@
               ]
             },
             "reason": {
-              "en": "Set a selected image or video file as the device workbench backdrop via /srv",
-              "zh": "通过 /srv 将选中的图片或视频设为当前设备的工作台背景"
+              "en": "Set a selected image or video file as the device workbench backdrop",
+              "zh": "将选中的图片或视频设为当前设备的工作台背景"
             }
           },
           {

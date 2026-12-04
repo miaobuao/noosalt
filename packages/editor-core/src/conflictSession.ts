@@ -1,4 +1,10 @@
-import type { CallOptions, FileVersion, FsFileTip, FsStat } from "@spacekernel/sdk";
+import {
+  compareCodeUnits,
+  type CallOptions,
+  type FileVersion,
+  type FsFileTip,
+  type FsStat,
+} from "@spacekernel/sdk";
 import { mergeTextCrdt } from "./collab.ts";
 import { findCommonAncestorVersionHex } from "./diff.ts";
 
@@ -32,21 +38,36 @@ export interface AutoMergeCommitResult {
   collapsedTipCount: number;
 }
 
-/**
- * Automatically converges a file's concurrent offline DAG tips (>= 2) against their exact
- * DAG common ancestor using deterministic character/token-level CRDT merge, and commits the
- * merged snapshot via `versions.merge` while preserving every original tip in version history.
- */
-export async function autoMergeMultiTipCrdt(
+interface FoldedTipsResult {
+  mergedText: string;
+  primaryLcaHex: string | null;
+  parentVersionHexes: string[];
+  canonicalKey: string;
+}
+
+function hashTextKey(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 ^= ch & 0xff;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= ch >>> 8;
+    h2 = Math.imul(h2, 16777619);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function sortTipsCanonical(tips: readonly FsFileTip[]): FsFileTip[] {
+  return [...tips].sort((a, b) => compareCodeUnits(a.versionHex, b.versionHex));
+}
+
+async function foldSortedTipsCrdt(
   fs: EditorMergeFsAdapter,
   path: string,
-  encodeBytes?: (text: string) => Uint8Array | string,
+  sortedTips: readonly FsFileTip[],
   opts?: CallOptions,
-): Promise<AutoMergeCommitResult | null> {
-  const tips = await fs.versions.tips(path, opts);
-  if (tips.length < 2) return null;
-
-  const sortedTips = [...tips].sort((a, b) => a.versionHex.localeCompare(b.versionHex));
+): Promise<FoldedTipsResult> {
   const history = await fs.versions.list(path, opts).catch(() => [] as FileVersion[]);
 
   let accText = await fs.versions.readText(path, sortedTips[0]!.versionHex, opts);
@@ -70,16 +91,40 @@ export async function autoMergeMultiTipCrdt(
     accKey = `${accKey}+${nextTip.versionHex}`;
   }
 
-  const parentVersionHexes = Array.from(new Set(sortedTips.map((t) => t.versionHex)));
-  const payload = encodeBytes ? encodeBytes(accText) : accText;
-  const versionHex = await fs.versions.merge(path, parentVersionHexes, payload, opts);
-
   return {
     mergedText: accText,
+    primaryLcaHex,
+    parentVersionHexes: Array.from(new Set(sortedTips.map((t) => t.versionHex))),
+    canonicalKey: accKey,
+  };
+}
+
+/**
+ * Automatically converges a file's concurrent offline DAG tips (>= 2) against their exact
+ * DAG common ancestor using deterministic character/token-level CRDT merge, and commits the
+ * merged snapshot via `versions.merge` while preserving every original tip in version history.
+ */
+export async function autoMergeMultiTipCrdt(
+  fs: EditorMergeFsAdapter,
+  path: string,
+  encodeBytes?: (text: string) => Uint8Array | string,
+  opts?: CallOptions,
+): Promise<AutoMergeCommitResult | null> {
+  const tips = await fs.versions.tips(path, opts);
+  if (tips.length < 2) return null;
+
+  const sortedTips = sortTipsCanonical(tips);
+  const folded = await foldSortedTipsCrdt(fs, path, sortedTips, opts);
+
+  const payload = encodeBytes ? encodeBytes(folded.mergedText) : folded.mergedText;
+  const versionHex = await fs.versions.merge(path, folded.parentVersionHexes, payload, opts);
+
+  return {
+    mergedText: folded.mergedText,
     versionHex,
-    baseVersionHex: primaryLcaHex,
-    parentVersionHexes,
-    collapsedTipCount: parentVersionHexes.length,
+    baseVersionHex: folded.primaryLcaHex,
+    parentVersionHexes: folded.parentVersionHexes,
+    collapsedTipCount: folded.parentVersionHexes.length,
   };
 }
 
@@ -95,12 +140,13 @@ export async function autoMergeLocalConflictCrdt(
     baseText: string;
     baseVersionHex: string | null;
     oursText: string;
+    oursKey?: string;
     encodeBytes?: (text: string) => Uint8Array | string;
   },
   opts?: CallOptions,
 ): Promise<AutoMergeCommitResult> {
   const tips = await fs.versions.tips(path, opts).catch(() => [] as FsFileTip[]);
-  const sortedTips = [...tips].sort((a, b) => a.versionHex.localeCompare(b.versionHex));
+  const sortedTips = sortTipsCanonical(tips);
 
   let remoteVersionHex: string | null = sortedTips[0]?.versionHex ?? null;
   if (!remoteVersionHex && fs.stat) {
@@ -112,36 +158,29 @@ export async function autoMergeLocalConflictCrdt(
 
   let theirsText: string;
   let parentVersionHexes: string[];
+  let theirsKey: string;
 
   if (sortedTips.length >= 2) {
-    const history = await fs.versions.list(path, opts).catch(() => [] as FileVersion[]);
-    let accText = await fs.versions.readText(path, sortedTips[0]!.versionHex, opts);
-    let accDagHex = sortedTips[0]!.versionHex;
-    let accKey = sortedTips[0]!.versionHex;
-    for (let i = 1; i < sortedTips.length; i++) {
-      const nextTip = sortedTips[i]!;
-      const lcaHex = findCommonAncestorVersionHex(history, accDagHex, nextTip.versionHex);
-      const [nextText, lcaText] = await Promise.all([
-        fs.versions.readText(path, nextTip.versionHex, opts),
-        lcaHex ? fs.versions.readText(path, lcaHex, opts).catch(() => "") : Promise.resolve(""),
-      ]);
-      accText = mergeTextCrdt(lcaText, accText, nextText, {
-        oursKey: accKey,
-        theirsKey: nextTip.versionHex,
-      });
-      if (lcaHex) accDagHex = lcaHex;
-      accKey = `${accKey}+${nextTip.versionHex}`;
-    }
-    theirsText = accText;
-    parentVersionHexes = Array.from(new Set(sortedTips.map((t) => t.versionHex)));
+    const folded = await foldSortedTipsCrdt(fs, path, sortedTips, opts);
+    theirsText = folded.mergedText;
+    parentVersionHexes = folded.parentVersionHexes;
+    theirsKey = folded.canonicalKey;
   } else {
     theirsText = remoteVersionHex
       ? await fs.versions.readText(path, remoteVersionHex, opts)
       : await fs.readText(path, opts);
     parentVersionHexes = remoteVersionHex ? [remoteVersionHex] : [];
+    theirsKey = remoteVersionHex ?? `remote:${hashTextKey(theirsText)}`;
   }
 
-  const mergedText = mergeTextCrdt(input.baseText, input.oursText, theirsText);
+  const oursKey =
+    input.oursKey ??
+    `local:${input.baseVersionHex ?? "genesis"}:${hashTextKey(input.oursText)}`;
+
+  const mergedText = mergeTextCrdt(input.baseText, input.oursText, theirsText, {
+    oursKey,
+    theirsKey,
+  });
   const payload = input.encodeBytes ? input.encodeBytes(mergedText) : mergedText;
   const versionHex =
     parentVersionHexes.length >= 2

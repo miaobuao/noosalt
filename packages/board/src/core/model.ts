@@ -103,6 +103,82 @@ export type BoardCrdtDelta =
       hlc: number;
     };
 
+export type BoardCrdtDeltaInput =
+  | {
+      kind: "upsert";
+      object: BoardObject;
+      zIndex: number;
+      hlc?: number;
+    }
+  | {
+      kind: "delete";
+      objectId: string;
+      hlc?: number;
+    }
+  | {
+      kind: "restore";
+      objectId: string;
+      hlc?: number;
+    };
+
+export interface BoardHlcClock {
+  /** Issues a strictly monotonic HLC timestamp >= max(lastHlc + 1, now()). */
+  tick(): number;
+  /** Advances the clock upon observing a remote or persisted HLC timestamp. */
+  observe(remoteHlc: number): void;
+  /** Advances the clock across all records in a board state snapshot. */
+  observeState(state: BoardCrdtState): void;
+  /** Returns the latest observed or issued HLC timestamp. */
+  current(): number;
+}
+
+export function createBoardHlcClock(now: () => number = () => Date.now()): BoardHlcClock {
+  let lastHlc = 0;
+
+  function observe(remoteHlc: number): void {
+    if (!Number.isFinite(remoteHlc) || remoteHlc < 0) return;
+    const physical = now();
+    const ceiling = Math.max(lastHlc, remoteHlc, physical);
+    if (ceiling > lastHlc) {
+      lastHlc = ceiling;
+    }
+  }
+
+  return {
+    tick(): number {
+      const physical = now();
+      lastHlc = physical > lastHlc ? physical : lastHlc + 1;
+      return lastHlc;
+    },
+    observe,
+    observeState(state: BoardCrdtState): void {
+      for (const rec of Object.values(state.objects)) {
+        if (Number.isFinite(rec.hlc)) observe(rec.hlc);
+        if (rec.payloadHlc !== undefined && Number.isFinite(rec.payloadHlc)) {
+          observe(rec.payloadHlc);
+        }
+      }
+    },
+    current(): number {
+      return lastHlc;
+    },
+  };
+}
+
+export function resolveBoardDeltaHlc(
+  input: BoardCrdtDeltaInput,
+  clock: BoardHlcClock,
+): BoardCrdtDelta {
+  const hlc =
+    input.hlc !== undefined && Number.isFinite(input.hlc) && input.hlc >= 0
+      ? (clock.observe(input.hlc), input.hlc)
+      : clock.tick();
+  if (input.kind === "upsert") {
+    return { kind: "upsert", object: input.object, zIndex: input.zIndex, hlc };
+  }
+  return { kind: input.kind, objectId: input.objectId, hlc };
+}
+
 export type BoardPresencePacket =
   | {
       kind: "cursor";

@@ -1,3 +1,13 @@
+import {
+  extractExifTiffRange,
+  readUint16,
+  readUint32,
+  walkJpegSegments,
+  walkPngChunks,
+  walkWebpChunks,
+  type ByteRange,
+} from "./imageHeaders.ts";
+
 export interface ExifMetadata {
   make?: string;
   model?: string;
@@ -29,19 +39,11 @@ export interface ExifMetadata {
 }
 
 function r16(bytes: Uint8Array, offset: number, little: boolean): number {
-  const b0 = bytes[offset] ?? 0;
-  const b1 = bytes[offset + 1] ?? 0;
-  return little ? b0 | (b1 << 8) : (b0 << 8) | b1;
+  return readUint16(bytes, offset, little);
 }
 
 function r32(bytes: Uint8Array, offset: number, little: boolean): number {
-  const b0 = bytes[offset] ?? 0;
-  const b1 = bytes[offset + 1] ?? 0;
-  const b2 = bytes[offset + 2] ?? 0;
-  const b3 = bytes[offset + 3] ?? 0;
-  return little
-    ? (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0
-    : ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
+  return readUint32(bytes, offset, little);
 }
 
 function r32s(bytes: Uint8Array, offset: number, little: boolean): number {
@@ -401,117 +403,43 @@ function parseTiffBlock(
   return Object.keys(out).length > 0 ? out : null;
 }
 
-function findJpegExifPayload(bytes: Uint8Array): { start: number; len: number } | null {
-  if (bytes.byteLength < 12 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
-  let offset = 2;
-  while (offset + 4 <= bytes.byteLength) {
-    if (bytes[offset] !== 0xff) {
-      offset += 1;
-      continue;
+function findJpegExifPayload(bytes: Uint8Array): ByteRange | null {
+  let found: ByteRange | null = null;
+  walkJpegSegments(bytes, (seg) => {
+    if (seg.marker !== 0xe1) return;
+    const tiff = extractExifTiffRange(bytes, seg.payloadStart, seg.payloadLen);
+    if (tiff) {
+      found = tiff;
+      return false;
     }
-    while (offset < bytes.byteLength && bytes[offset] === 0xff) offset += 1;
-    if (offset >= bytes.byteLength) break;
-    const marker = bytes[offset] ?? 0;
-    offset += 1;
-    if (marker === 0xd9 || marker === 0xda) break;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-    if (offset + 2 > bytes.byteLength) break;
-    const segLen = r16(bytes, offset, false);
-    if (segLen < 2 || offset + segLen > bytes.byteLength) break;
-    if (
-      marker === 0xe1 &&
-      segLen >= 16 &&
-      bytes[offset + 2] === 0x45 &&
-      bytes[offset + 3] === 0x78 &&
-      bytes[offset + 4] === 0x69 &&
-      bytes[offset + 5] === 0x66 &&
-      bytes[offset + 6] === 0x00 &&
-      bytes[offset + 7] === 0x00
-    ) {
-      return { start: offset + 8, len: segLen - 8 };
-    }
-    offset += segLen;
-  }
-  return null;
+  });
+  return found;
 }
 
-function findPngExifPayload(bytes: Uint8Array): { start: number; len: number } | null {
-  if (
-    bytes.byteLength < 24 ||
-    bytes[0] !== 0x89 ||
-    bytes[1] !== 0x50 ||
-    bytes[2] !== 0x4e ||
-    bytes[3] !== 0x47
-  ) {
-    return null;
-  }
-  let offset = 8;
-  while (offset + 12 <= bytes.byteLength) {
-    const chunkLen = r32(bytes, offset, false);
-    if (offset + 12 + chunkLen > bytes.byteLength) break;
-    if (
-      bytes[offset + 4] === 0x65 &&
-      bytes[offset + 5] === 0x58 &&
-      bytes[offset + 6] === 0x49 &&
-      bytes[offset + 7] === 0x66
-    ) {
-      return { start: offset + 8, len: chunkLen };
+function findPngExifPayload(bytes: Uint8Array): ByteRange | null {
+  let found: ByteRange | null = null;
+  walkPngChunks(bytes, (chunk) => {
+    if (chunk.type4 === 0x65584966) {
+      // "eXIf"
+      found = { start: chunk.dataStart, len: chunk.chunkLen };
+      return false;
     }
-    if (
-      bytes[offset + 4] === 0x49 &&
-      bytes[offset + 5] === 0x45 &&
-      bytes[offset + 6] === 0x4e &&
-      bytes[offset + 7] === 0x44
-    ) {
-      break;
-    }
-    offset += 12 + chunkLen;
-  }
-  return null;
+  });
+  return found;
 }
 
-function findWebpExifPayload(bytes: Uint8Array): { start: number; len: number } | null {
-  if (
-    bytes.byteLength < 20 ||
-    bytes[0] !== 0x52 ||
-    bytes[1] !== 0x49 ||
-    bytes[2] !== 0x46 ||
-    bytes[3] !== 0x46 ||
-    bytes[8] !== 0x57 ||
-    bytes[9] !== 0x45 ||
-    bytes[10] !== 0x42 ||
-    bytes[11] !== 0x50
-  ) {
-    return null;
-  }
-  let offset = 12;
-  while (offset + 8 <= bytes.byteLength) {
-    const chunkLen = r32(bytes, offset + 4, true);
-    const dataStart = offset + 8;
-    if (dataStart + chunkLen > bytes.byteLength) break;
-    if (
-      bytes[offset] === 0x45 &&
-      bytes[offset + 1] === 0x58 &&
-      bytes[offset + 2] === 0x49 &&
-      bytes[offset + 3] === 0x46
-    ) {
-      // Some encoders prepend "Exif\0\0" inside the WebP EXIF chunk, others start directly at TIFF header.
-      if (
-        chunkLen >= 14 &&
-        bytes[dataStart] === 0x45 &&
-        bytes[dataStart + 1] === 0x78 &&
-        bytes[dataStart + 2] === 0x69 &&
-        bytes[dataStart + 3] === 0x66 &&
-        bytes[dataStart + 4] === 0x00 &&
-        bytes[dataStart + 5] === 0x00
-      ) {
-        return { start: dataStart + 6, len: chunkLen - 6 };
-      }
-      return { start: dataStart, len: chunkLen };
-    }
-    offset = dataStart + chunkLen + (chunkLen % 2);
-  }
-  return null;
+function findWebpExifPayload(bytes: Uint8Array): ByteRange | null {
+  let found: ByteRange | null = null;
+  walkWebpChunks(bytes, (chunk) => {
+    if (chunk.type4 !== 0x45584946) return; // "EXIF"
+    // Some encoders prepend "Exif\0\0" inside the WebP EXIF chunk, others start directly at TIFF header.
+    found = extractExifTiffRange(bytes, chunk.dataStart, chunk.chunkLen) ?? {
+      start: chunk.dataStart,
+      len: chunk.chunkLen,
+    };
+    return false;
+  });
+  return found;
 }
 
 /**

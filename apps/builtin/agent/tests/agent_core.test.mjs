@@ -108,9 +108,9 @@ import {
 import {
   createCodemodeTool,
   parseCodemodeSource,
-  validateCodemodeSyntaxBalance,
 } from "../src/plugins/features/codemode/codemodeSandbox.ts";
-import { buildExtensionWorkerSource } from "../src/plugins/features/userExtensionsPlugin.ts";
+import { buildExtensionWorkerBundle } from "../src/plugins/features/userExtensionsPlugin.ts";
+import { isSealedWorkerBundle } from "../src/runtime/workerSandbox.ts";
 import {
   mcpCallRemoteTool,
   mcpListRemoteTools,
@@ -384,8 +384,13 @@ function createNodeVmWorkerFactory() {
       blobSources.delete(u);
     },
     workerFactory(workerSourceOrUrl) {
-      const workerSource = blobSources.get(workerSourceOrUrl) ?? workerSourceOrUrl;
+      const isBundle = isSealedWorkerBundle(workerSourceOrUrl);
+      const bootstrapSource = isBundle
+        ? workerSourceOrUrl.bootstrapSource
+        : (blobSources.get(workerSourceOrUrl) ?? workerSourceOrUrl);
       let terminated = false;
+      let runBootFn = null;
+      let pendingUserUrl = null;
       const msgListeners = new Set();
       const sandbox = Object.assign(Object.create(null), {
         self: null,
@@ -405,17 +410,62 @@ function createNodeVmWorkerFactory() {
       });
       sandbox.self = sandbox;
       sandbox.globalThis = sandbox;
+      const ctx = vm.createContext(sandbox);
+      const runUserModuleBlobUrl = (url) => {
+        if (terminated) return;
+        const rawMod = blobSources.get(url);
+        if (typeof rawMod !== "string") {
+          worker.onmessage?.({
+            data: {
+              __wsb: 1,
+              kind: "module_error",
+              name: "TypeError",
+              message: `Unknown user module URL: ${url}`,
+            },
+          });
+          return;
+        }
+        const stripped = rawMod.replace(
+          /^"use strict";\s*export default\s+/,
+          '"use strict";\n{\n  const __wsbDefault = ',
+        );
+        const script = `${stripped};\n  __wsbDefault;\n}`;
+        try {
+          const entry = vm.runInContext(script, ctx);
+          if (typeof runBootFn === "function") runBootFn(entry);
+        } catch (err) {
+          worker.onmessage?.({
+            data: {
+              __wsb: 1,
+              kind: "module_error",
+              name: err instanceof Error ? err.name : "SyntaxError",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
+      };
       const worker = {
         onmessage: null,
         onerror: null,
         postMessage(data) {
-          if (!terminated) {
+          if (terminated) return;
+          if (data && typeof data === "object" && data.__wsb === 1 && data.kind === "load_user_module") {
             queueMicrotask(() => {
-              const ev = { data };
-              ctx.onmessage?.(ev);
-              for (const fn of msgListeners) fn(ev);
+              if (terminated) return;
+              if (runBootFn) {
+                runUserModuleBlobUrl(data.url);
+              } else {
+                pendingUserUrl = data.url;
+              }
             });
+            return;
           }
+          queueMicrotask(() => {
+            if (terminated) return;
+            const ev = { data };
+            ctx.onmessage?.(ev);
+            for (const fn of msgListeners) fn(ev);
+          });
         },
         terminate() {
           terminated = true;
@@ -424,9 +474,23 @@ function createNodeVmWorkerFactory() {
       sandbox.postMessage = (data) => {
         if (!terminated) queueMicrotask(() => worker.onmessage?.({ data }));
       };
-      const ctx = vm.createContext(sandbox);
       queueMicrotask(() => {
-        vm.runInContext(workerSource, ctx);
+        if (terminated) return;
+        try {
+          runBootFn = vm.runInContext(bootstrapSource, ctx);
+          if (isBundle) {
+            const entry = vm.runInContext(workerSourceOrUrl.userScriptSource, ctx);
+            if (typeof runBootFn === "function") runBootFn(entry);
+          } else if (pendingUserUrl) {
+            const url = pendingUserUrl;
+            pendingUserUrl = null;
+            runUserModuleBlobUrl(url);
+          }
+        } catch (err) {
+          if (!terminated) {
+            worker.onerror?.({ message: err instanceof Error ? err.message : String(err) });
+          }
+        }
       });
       return { worker };
     },
@@ -2057,10 +2121,7 @@ test("codemodePlugin + codemodeSandbox: pure transform, store, nested approvals 
   const parsed = parseCodemodeSource('// @options: {"max_output_tokens": 500, "timeout_ms": 5000}\nreturn 42;');
   assert.equal(parsed.options.maxOutputTokens, 500);
   assert.equal(parsed.options.timeoutMs, 5000);
-  assert.throws(() => validateCodemodeSyntaxBalance("}); evil(); (async () => {"), /Unexpected '\}'/);
-
   const nodeVmExecutor = async ({ code, tools, globals, store, timeoutMs }) => {
-    validateCodemodeSyntaxBalance(code);
     const output = [];
     const stored = new Map(Object.entries(store));
     const writes = { set: {}, delete: [] };
@@ -2426,7 +2487,19 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   assert.equal(isAttachmentFsPath(`${TEST_HOME_ROOT}/attachments/s1/a.png`), true);
   assert.equal(middleTruncateAttachmentName("short.txt", 20), "short.txt");
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const img = await stageAttachmentToFs(fs, { storageMode: "home", sessionId: "s1", name: "shot.png", bytes: pngBytes, id: "i1" });
+  const mkdirCalls = [];
+  const trackingFs = {
+    mkdir: async (p) => {
+      mkdirCalls.push(p);
+      await fs.mkdir(p);
+    },
+    writeBytes: (p, b) => fs.writeBytes(p, b),
+  };
+  const img = await stageAttachmentToFs(trackingFs, { storageMode: "home", sessionId: "s1", name: "shot.png", bytes: pngBytes, id: "i1" });
+  assert.deepEqual(mkdirCalls, [
+    `${TEST_HOME_ROOT}/attachments`,
+    `${TEST_HOME_ROOT}/attachments/s1`,
+  ]);
   assert.equal(img.base64Data, uint8ArrayToBase64(pngBytes));
   assert.ok(formatAttachmentMarkdown(img).includes(`${TEST_HOME_ROOT}/attachments/s1/i1-shot.png`));
   assert.equal(parseUserMessageSegments(`See ![shot.png](${img.fsPath})`).length, 2);
@@ -2802,8 +2875,11 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
     /ceiling/i,
   );
 
-  // 5) syntaxBalance regex after control-flow parens
-  validateCodemodeSyntaxBalance("if (a) /foo\\/bar/.test(s); while (b) /baz/i.test(t);");
+  // 5) User extension bundle isolates untrusted source from privileged bootstrap compilation unit
+  const maliciousExtPayload = "a++ / 1; }); globalThis.pwned = true; (() => {";
+  const extBundle = buildExtensionWorkerBundle(maliciousExtPayload);
+  assert.equal(extBundle.bootstrapSource.includes("pwned"), false);
+  assert.equal(extBundle.bootstrapSource.includes(maliciousExtPayload), false);
 
   // 6) User extensions: /data only, syntax-escape blocked, lockdown, prefix isolation, threadId RPC, async section
   k.require(TOKENS.config).setHasHomeMount(true);
@@ -2814,9 +2890,12 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   );
   assert.equal(toolsSvc.getToolSpec("evil_ws"), null);
   assert.ok(toolsSvc.getToolSpec("good_home"));
-  assert.throws(
-    () => buildExtensionWorkerSource("}); globalThis.pwned = true; (() => {"),
-    /SyntaxError|unbalanced|Unexpected/i,
+  await assert.rejects(
+    () =>
+      k
+        .require(TOKENS.userExtensions)
+        .loadInline("inline:escape_attempt", "escape_attempt", maliciousExtPayload),
+    /Unexpected token/i,
   );
 
   const secExtInfo = await k.require(TOKENS.userExtensions).loadInline(

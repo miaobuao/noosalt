@@ -367,7 +367,7 @@ function normalizeDefaultChannelTitle(raw?: string): string {
   return trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
 }
 
-function parseChannelMetaJson(raw: string): Partial<ChannelMetaV1> {
+export function parseChannelMetaJson(raw: string): Partial<ChannelMetaV1> {
   return parseVersionedJson(raw, {
     documentName: "channel meta",
     knownKeys: CHANNEL_META_KNOWN_KEYS,
@@ -477,7 +477,7 @@ export async function listAllConversations(params: {
   domainsConn: DomainsServiceConnection;
   spaceHex: string;
   canWriteSpace: boolean;
-  members: MemberInfo[];
+  members?: MemberInfo[];
   channelsRoot?: string;
   defaultChannelTitle?: string;
   dmSpaces?: PrivateConversationSummary[];
@@ -487,14 +487,12 @@ export async function listAllConversations(params: {
     domainsConn,
     spaceHex,
     canWriteSpace,
-    members,
     defaultChannelTitle,
     dmSpaces = [],
   } = params;
   const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
   await ensureGeneralChannel(fs, canWriteSpace, channelsRoot, defaultChannelTitle);
 
-  const memberHexes = members.map((m) => m.userHex.trim().toLowerCase());
   const out: ConversationSummary[] = [];
 
   // 1. Space Channels under <channelsRoot>/<slug>/
@@ -537,7 +535,8 @@ export async function listAllConversations(params: {
         parentSpaceHex: spaceHex,
         rootPath,
         title,
-        participantUserHexes: memberHexes,
+        // Space channels span all Space members; avoid cloning N member hexes per channel.
+        participantUserHexes: [],
         createdAtMs,
       });
     }
@@ -650,10 +649,10 @@ export async function createSpaceChannel(params: {
   fs: ChatFs;
   spaceHex: string;
   rawTitle: string;
-  members: MemberInfo[];
+  members?: MemberInfo[];
   channelsRoot?: string;
 }): Promise<SpaceChannelSummary> {
-  const { fs, spaceHex, rawTitle, members } = params;
+  const { fs, spaceHex, rawTitle } = params;
   const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
   const slug = slugifyChannelName(rawTitle);
   const title = rawTitle.trim().startsWith("#") ? rawTitle.trim() : `#${rawTitle.trim() || slug}`;
@@ -702,7 +701,7 @@ export async function createSpaceChannel(params: {
     parentSpaceHex: spaceHex,
     rootPath,
     title: resolvedTitle,
-    participantUserHexes: members.map((m) => m.userHex.trim().toLowerCase()),
+    participantUserHexes: [],
     createdAtMs,
   };
 }

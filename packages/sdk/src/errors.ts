@@ -1,4 +1,79 @@
-import type { SpaceKernelErrorCode } from "./types.ts";
+export const SPACEKERNEL_ERROR_CODES = [
+  "InvalidInput",
+  "NotFound",
+  "AlreadyExists",
+  "DuplicateAccount",
+  "PermissionDenied",
+  "PermissionPromptRequired",
+  "ResourceExhausted",
+  "Timeout",
+  "Unavailable",
+  "WrongPassword",
+  "UnsupportedCardType",
+  "KeyHostUnavailable",
+  "StorageBusy",
+  "StorageCorrupt",
+  "StorageVersionTooNew",
+  "DiskFull",
+  "QuotaExceeded",
+  "IndeterminateCommit",
+  "StorageError",
+  "MissingObject",
+  "NetworkError",
+  "DeviceRetired",
+  "Conflict",
+  "ReadOnly",
+  "NotADirectory",
+  "IsADirectory",
+  "SessionInvalidated",
+  "StaleFocusGrant",
+  "Cancelled",
+  "Unsupported",
+  "Internal",
+] as const;
+
+export type SpaceKernelErrorCode = (typeof SPACEKERNEL_ERROR_CODES)[number];
+
+export const VALID_ERROR_CODES: ReadonlySet<SpaceKernelErrorCode> =
+  new Set<SpaceKernelErrorCode>(SPACEKERNEL_ERROR_CODES);
+
+export function normalizeErrorCode(
+  raw: unknown,
+  fallback: SpaceKernelErrorCode = "Internal",
+): SpaceKernelErrorCode {
+  if (typeof raw === "string" && VALID_ERROR_CODES.has(raw as SpaceKernelErrorCode)) {
+    return raw as SpaceKernelErrorCode;
+  }
+  return fallback;
+}
+
+export class SpaceKernelError extends Error {
+  readonly code: SpaceKernelErrorCode;
+
+  constructor(code: SpaceKernelErrorCode, message: string) {
+    super(message);
+    this.name = "SpaceKernelError";
+    this.code = code;
+  }
+
+  static override [Symbol.hasInstance](instance: unknown): boolean {
+    return (
+      typeof instance === "object" &&
+      instance !== null &&
+      instance instanceof Error &&
+      instance.name === "SpaceKernelError" &&
+      typeof (instance as { code?: unknown }).code === "string"
+    );
+  }
+}
+
+export function isSpaceKernelError(
+  err: unknown,
+  code?: SpaceKernelErrorCode,
+): err is SpaceKernelError {
+  if (!(err instanceof SpaceKernelError)) return false;
+  return code === undefined || err.code === code;
+}
 
 const ERROR_MESSAGES_EN: Record<SpaceKernelErrorCode, string> = {
   InvalidInput: "Invalid input.",
@@ -34,6 +109,7 @@ const ERROR_MESSAGES_EN: Record<SpaceKernelErrorCode, string> = {
   Cancelled: "Operation was cancelled.",
   ResourceExhausted: "Service capacity limit reached. Please try again later.",
   Timeout: "The operation timed out.",
+  Unavailable: "Service or resource is currently unavailable.",
   Unsupported: "This operation is not supported in this environment.",
   Internal: "Unexpected workspace error.",
 };
@@ -67,6 +143,7 @@ const ERROR_MESSAGES_ZH: Record<SpaceKernelErrorCode, string> = {
   Cancelled: "操作已取消。",
   ResourceExhausted: "后台服务容量已达上限，请稍后重试。",
   Timeout: "操作已超时。",
+  Unavailable: "服务或资源当前不可用。",
   Unsupported: "当前环境暂不支持此操作。",
   Internal: "工作区发生内部错误。",
 };
@@ -86,10 +163,7 @@ function readSpaceKernelErrorCode(err: unknown): SpaceKernelErrorCode | null {
     err.name === "SpaceKernelError"
   ) {
     const code = (err as { code?: unknown }).code;
-    if (
-      typeof code === "string" &&
-      Object.hasOwn(ERROR_MESSAGES_EN, code)
-    ) {
+    if (typeof code === "string" && VALID_ERROR_CODES.has(code as SpaceKernelErrorCode)) {
       return code as SpaceKernelErrorCode;
     }
   }

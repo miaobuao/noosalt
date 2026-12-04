@@ -32,7 +32,6 @@ import {
   createAvatarLoader,
   formatMemberDisplayParts,
   localizeError,
-  memberAvatarPath,
   spacekernel,
   type DomainsServiceConnection,
   type MemberInfo,
@@ -111,12 +110,15 @@ import {
   listDirectMessageSpaces,
   listReactionsForMessages,
   loadLocalReadWatermarks,
+  parseChannelMetaJson,
   readConversationReceipts,
   redactConversationMessage,
   saveLocalReadWatermark,
   upsertConversationReaction,
   writeConversationReadReceipt,
 } from "./chatStore";
+import { createOnDemandAvatarHydrator } from "./avatarHydrator";
+import { classifyChatFsWatchEvent } from "./chatWatch";
 import {
   MessageThread,
   type MessageThreadHandle,
@@ -124,7 +126,7 @@ import {
 import {
   streamReadAttachmentBytes,
   streamSaveAttachment,
-  streamUploadAttachment,
+  streamUploadDraftAttachment,
 } from "./chatTransfer";
 import { AudioCard, type AudioCardLabels } from "./AudioCard";
 import {
@@ -147,10 +149,13 @@ import {
   conversationDraftKey,
   deleteComposerDraft,
   deleteFailedDraft,
+  draftAttachmentName,
+  draftAttachmentSize,
   failedDraftMatchesConversation,
   hasDraftContent,
   loadAllPersistedDrafts,
   normalizeDraftAttachments,
+  readPersistedDraftAttachmentBytes,
   saveComposerDraft,
   saveFailedDraft,
   withDraftAttachments,
@@ -315,6 +320,12 @@ export function App() {
   let refreshInFlightPromise: Promise<void> | null = null;
   let refreshPending = false;
   let refreshPendingQuiet = true;
+  const watchMemberTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let watchConversationsTimer: ReturnType<typeof setTimeout> | null = null;
+  const watchConvMessageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const watchConvReactionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const watchConvReceiptTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const watchConvMetaTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const localMessageWriteSeq = new Map<string, number>();
   let typingCleanupTimer: ReturnType<typeof setInterval> | null = null;
   let threadApi: MessageThreadHandle | null = null;
@@ -362,60 +373,32 @@ export function App() {
 
   const avatarLoader = createAvatarLoader(spacekernel);
   const [avatarUrlMap, setAvatarUrlMap] = createSignal<Record<string, string>>({});
-
-  function hydrateSpaceMemberAvatars(spaceHex: string, memberList: MemberInfo[]) {
-    const spHex = spaceHex.trim().toLowerCase();
-    if (!spHex) return;
-    const immediateUpdates: Record<string, string> = {};
-    const clearedKeys: string[] = [];
-    for (const m of memberList) {
-      const uid = String(m.userHex || "").trim().toLowerCase();
-      if (!uid) continue;
-      const key = `${spHex}:${uid}`;
-      const avatar = m.avatar;
-      if (!avatar) {
-        clearedKeys.push(key);
-        continue;
-      }
-      const path = memberAvatarPath(spHex, avatar.fileName);
-      const cached = avatarLoader.peek(path, avatar.digest);
-      if (cached) {
-        immediateUpdates[key] = cached;
-        continue;
-      }
-      void avatarLoader
-        .load({
-          path,
-          avatar,
-          expectedUserHex: m.userHex,
-          signal: lifecycleAbort.signal,
-        })
-        .then((url) => {
-          if (disposed || !url) return;
-          setAvatarUrlMap((prev) =>
-            prev[key] === url ? prev : { ...prev, [key]: url },
-          );
-        });
-    }
-    if (Object.keys(immediateUpdates).length > 0 || clearedKeys.length > 0) {
+  const avatarHydrator = createOnDemandAvatarHydrator({
+    loader: avatarLoader,
+    signal: lifecycleAbort.signal,
+    onChange: (updates) => {
+      if (disposed) return;
       setAvatarUrlMap((prev) => {
         let changed = false;
         const next = { ...prev };
-        for (const k of clearedKeys) {
-          if (k in next) {
-            delete next[k];
-            changed = true;
-          }
-        }
-        for (const [k, v] of Object.entries(immediateUpdates)) {
-          if (next[k] !== v) {
-            next[k] = v;
+        for (const [key, url] of Object.entries(updates)) {
+          if (url === null) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          } else if (next[key] !== url) {
+            next[key] = url;
             changed = true;
           }
         }
         return changed ? next : prev;
       });
-    }
+    },
+  });
+
+  function indexSpaceMemberAvatars(spaceHex: string, memberList: MemberInfo[]) {
+    avatarHydrator.indexMembers(spaceHex, memberList);
   }
 
   function memberAvatarUrl(
@@ -428,10 +411,15 @@ export function App() {
     const explicitSpace = spaceHexOverride?.trim().toLowerCase();
     if (explicitSpace) {
       const direct = map[`${explicitSpace}:${uid}`];
+      const requested = avatarHydrator.request(explicitSpace, uid);
       if (direct) return direct;
+      if (requested) return requested;
     }
     const activeSp = activeSpaceHex().trim().toLowerCase();
-    return activeSp ? (map[`${activeSp}:${uid}`] ?? null) : null;
+    if (!activeSp) return null;
+    const activeDirect = map[`${activeSp}:${uid}`];
+    const requested = avatarHydrator.request(activeSp, uid);
+    return activeDirect ?? requested ?? null;
   }
 
   function dmPeerHex(conv: { participantUserHexes?: string[] }): string | null {
@@ -1234,8 +1222,8 @@ export function App() {
           try {
             const unwatch = await spacekernel.fs.watch(
               path,
-              () => {
-                scheduleRefresh();
+              (ev) => {
+                handleFsWatchEvent(ev);
               },
               { recursive: true, signal: lifecycleAbort.signal },
             );
@@ -1301,7 +1289,7 @@ export function App() {
           listSpaceMembers: async (hex) => {
             const list = await spacekernel.members.list({ spaceHex: hex });
             const safe = Array.isArray(list) ? list : [];
-            hydrateSpaceMemberAvatars(hex, safe);
+            indexSpaceMemberAvatars(hex, safe);
             return safe;
           },
           defaultChannelTitle: dict().defaultChannelTitle,
@@ -1310,14 +1298,13 @@ export function App() {
       if (disposed || activeSpaceHex().trim() !== spHex) return;
       const safeMembers = Array.isArray(memberList) ? memberList : [];
       setMembers(safeMembers);
-      hydrateSpaceMemberAvatars(spHex, safeMembers);
+      indexSpaceMemberAvatars(spHex, safeMembers);
 
       const items = await listAllConversations({
         fs: spacekernel.fs,
         domainsConn,
         spaceHex: spHex,
         canWriteSpace: canWriteActiveSpace(),
-        members: safeMembers,
         channelsRoot: activeChannelsRoot(),
         defaultChannelTitle: dict().defaultChannelTitle,
         dmSpaces,
@@ -1448,6 +1435,221 @@ export function App() {
     });
     refreshInFlightPromise = run;
     await run;
+  }
+
+  function clearIncrementalWatchTimers() {
+    for (const timer of watchMemberTimers.values()) clearTimeout(timer);
+    watchMemberTimers.clear();
+    if (watchConversationsTimer) {
+      clearTimeout(watchConversationsTimer);
+      watchConversationsTimer = null;
+    }
+    for (const timer of watchConvMessageTimers.values()) clearTimeout(timer);
+    watchConvMessageTimers.clear();
+    for (const timer of watchConvReactionTimers.values()) clearTimeout(timer);
+    watchConvReactionTimers.clear();
+    for (const timer of watchConvReceiptTimers.values()) clearTimeout(timer);
+    watchConvReceiptTimers.clear();
+    for (const timer of watchConvMetaTimers.values()) clearTimeout(timer);
+    watchConvMetaTimers.clear();
+  }
+
+  function scheduleMembersRefresh(spaceHex: string) {
+    const clean = spaceHex.trim().toLowerCase();
+    if (!clean || disposed || watchMemberTimers.has(clean)) return;
+    const timer = setTimeout(() => {
+      watchMemberTimers.delete(clean);
+      if (disposed) return;
+      void spacekernel.members
+        .list({ spaceHex: clean })
+        .then((list) => {
+          if (disposed) return;
+          const safe = Array.isArray(list) ? list : [];
+          indexSpaceMemberAvatars(clean, safe);
+          if (activeSpaceHex().trim().toLowerCase() === clean) {
+            setMembers(safe);
+          }
+        })
+        .catch(() => {});
+    }, REFRESH_COALESCE_COOLDOWN_MS);
+    watchMemberTimers.set(clean, timer);
+  }
+
+  function scheduleConversationsListRefresh() {
+    if (disposed || !domainsConn || watchConversationsTimer) return;
+    watchConversationsTimer = setTimeout(() => {
+      watchConversationsTimer = null;
+      if (disposed || !domainsConn) return;
+      const spHex = activeSpaceHex().trim();
+      if (!spHex) return;
+      const existingDmSpaces = conversations().filter(
+        (c): c is Extract<ConversationSummary, { kind: "Dm" }> =>
+          c.kind === "Dm" && c.conversationId.startsWith("dm-space:"),
+      );
+      void listAllConversations({
+        fs: spacekernel.fs,
+        domainsConn,
+        spaceHex: spHex,
+        canWriteSpace: canWriteActiveSpace(),
+        channelsRoot: activeChannelsRoot(),
+        defaultChannelTitle: dict().defaultChannelTitle,
+        dmSpaces: existingDmSpaces,
+      })
+        .then((items) => {
+          if (disposed || activeSpaceHex().trim() !== spHex) return;
+          const current = activeId();
+          const validCurrent =
+            current && items.some((c) => c.conversationId === current)
+              ? current
+              : null;
+          const nextId =
+            validCurrent ??
+            items.find((c) => c.conversationId === "channel:general")
+              ?.conversationId ??
+            items[0]?.conversationId ??
+            null;
+          batch(() => {
+            setConversations(items);
+            if (nextId !== current) {
+              setActiveId(nextId);
+            }
+          });
+          syncPubsubSubscriptions(items).catch(() => {});
+        })
+        .catch(() => {});
+    }, REFRESH_COALESCE_COOLDOWN_MS);
+  }
+
+  function scheduleConversationMessagesRefresh(conversationId: string) {
+    if (disposed || watchConvMessageTimers.has(conversationId)) return;
+    const timer = setTimeout(() => {
+      watchConvMessageTimers.delete(conversationId);
+      if (disposed) return;
+      refreshMessages(conversationId, {
+        scroll: conversationId === activeId() ? "follow" : "none",
+      }).catch(() => {});
+    }, REFRESH_COALESCE_COOLDOWN_MS);
+    watchConvMessageTimers.set(conversationId, timer);
+  }
+
+  function scheduleConversationReactionsRefresh(conversationId: string) {
+    if (disposed || watchConvReactionTimers.has(conversationId)) return;
+    const timer = setTimeout(() => {
+      watchConvReactionTimers.delete(conversationId);
+      if (disposed) return;
+      const expectedSpaceHex = activeSpaceHex().trim().toLowerCase();
+      const conv = conversations().find((c) => c.conversationId === conversationId);
+      if (!conv) return;
+      const msgs = messagesByConv()[conversationId] || [];
+      if (msgs.length === 0) return;
+      void listReactionsForMessages(spacekernel.fs, conv, msgs)
+        .then((reactionEvents) => {
+          if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpaceHex) {
+            return;
+          }
+          setReactionsByConv((prev) => ({
+            ...prev,
+            [conversationId]: reactionEvents,
+          }));
+        })
+        .catch(() => {});
+    }, REFRESH_COALESCE_COOLDOWN_MS);
+    watchConvReactionTimers.set(conversationId, timer);
+  }
+
+  function scheduleConversationReceiptsRefresh(conversationId: string) {
+    if (disposed || watchConvReceiptTimers.has(conversationId)) return;
+    const timer = setTimeout(() => {
+      watchConvReceiptTimers.delete(conversationId);
+      if (disposed) return;
+      const expectedSpaceHex = activeSpaceHex().trim().toLowerCase();
+      const conv = conversations().find((c) => c.conversationId === conversationId);
+      if (!conv || conv.kind === "SpaceChannel") return;
+      void readConversationReceipts(spacekernel.fs, conv)
+        .then((receiptRes) => {
+          if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpaceHex) {
+            return;
+          }
+          setReceiptsByConv((prev) => ({
+            ...prev,
+            [conversationId]: receiptRes,
+          }));
+        })
+        .catch(() => {});
+    }, REFRESH_COALESCE_COOLDOWN_MS);
+    watchConvReceiptTimers.set(conversationId, timer);
+  }
+
+  function scheduleConversationMetaRefresh(conversationId: string) {
+    if (disposed || watchConvMetaTimers.has(conversationId)) return;
+    const timer = setTimeout(() => {
+      watchConvMetaTimers.delete(conversationId);
+      if (disposed) return;
+      const expectedSpaceHex = activeSpaceHex().trim().toLowerCase();
+      const conv = conversations().find((c) => c.conversationId === conversationId);
+      if (!conv) return;
+      void spacekernel.fs
+        .readText(`${conv.rootPath}/meta.json`)
+        .then((raw) => {
+          if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpaceHex) {
+            return;
+          }
+          const meta = parseChannelMetaJson(raw);
+          const nextTitle =
+            typeof meta.title === "string" && meta.title.trim()
+              ? meta.title.trim()
+              : null;
+          if (!nextTitle || nextTitle === conv.title) return;
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.conversationId === conversationId ? { ...c, title: nextTitle } : c,
+            ),
+          );
+        })
+        .catch(() => {});
+    }, REFRESH_COALESCE_COOLDOWN_MS);
+    watchConvMetaTimers.set(conversationId, timer);
+  }
+
+  function handleFsWatchEvent(ev: { path: string; lagged: boolean }) {
+    if (disposed || !domainsConn) return;
+    const action = classifyChatFsWatchEvent(ev, {
+      activeSpaceHex: activeSpaceHex(),
+      channelsRoot: activeChannelsRoot(),
+      conversations: conversations(),
+    });
+    switch (action.kind) {
+      case "ignore":
+        return;
+      case "full_refresh":
+        scheduleRefresh();
+        return;
+      case "refresh_members":
+        scheduleMembersRefresh(action.spaceHex);
+        return;
+      case "refresh_conversations":
+        scheduleConversationsListRefresh();
+        return;
+      case "refresh_conversation_messages":
+        setSyncGeneration((n) => n + 1);
+        scheduleConversationMessagesRefresh(action.conversationId);
+        return;
+      case "refresh_conversation_reactions":
+        scheduleConversationReactionsRefresh(action.conversationId);
+        return;
+      case "refresh_conversation_receipts":
+        scheduleConversationReceiptsRefresh(action.conversationId);
+        return;
+      case "refresh_conversation_meta":
+        scheduleConversationMetaRefresh(action.conversationId);
+        return;
+      case "bump_attachments":
+        setSyncGeneration((n) => n + 1);
+        return;
+      case "bump_board":
+        bumpBoardRefresh(action.boardId);
+        return;
+    }
   }
 
   function scheduleRefresh() {
@@ -1966,18 +2168,34 @@ export function App() {
   }
 
   function openPendingDraftPreview(
-    att: { name: string; bytes: Uint8Array },
+    att: Extract<DraftAttachment, { kind: "ready" | "persisted" }>,
     loadedHint?: { originalUrl?: string; width?: number; height?: number },
   ) {
+    if (att.kind === "ready") {
+      setPreviewState({
+        target: {
+          id: `draft:${att.file.name}:${att.file.bytes.byteLength}`,
+          name: att.file.name,
+          sizeBytes: att.file.bytes.byteLength,
+          width: loadedHint?.width,
+          height: loadedHint?.height,
+          src: loadedHint?.originalUrl,
+          inlineBytes: att.file.bytes,
+        },
+        useConversationGallery: false,
+      });
+      return;
+    }
+    const ref = att.ref;
     setPreviewState({
       target: {
-        id: `draft:${att.name}:${att.bytes.byteLength}`,
-        name: att.name,
-        sizeBytes: att.bytes.byteLength,
+        id: `draft:${ref.blobId ?? ref.generation}:${ref.name}:${ref.size}`,
+        name: ref.name,
+        sizeBytes: ref.size,
         width: loadedHint?.width,
         height: loadedHint?.height,
         src: loadedHint?.originalUrl,
-        inlineBytes: att.bytes,
+        loadBytes: () => readPersistedDraftAttachmentBytes(spacekernel.fs, ref),
       },
       useConversationGallery: false,
     });
@@ -2291,7 +2509,7 @@ export function App() {
     conv: ConversationSummary,
     clientMessageId: string,
     body: string,
-    attachments: readonly ChatAttachmentFile[],
+    attachments: readonly Extract<DraftAttachment, { kind: "ready" | "persisted" }>[],
     opts?: {
       replyTo?: MessageReplyRef | null;
       mentions?: string[];
@@ -2311,9 +2529,9 @@ export function App() {
 
     if (attachments.length > 0) {
       const initialItems: UploadFileProgressItem[] = attachments.map((f) => ({
-        name: f.name,
+        name: draftAttachmentName(f),
         loadedBytes: 0,
-        totalBytes: f.bytes.byteLength,
+        totalBytes: draftAttachmentSize(f),
         percent: 0,
         status: "queued",
       }));
@@ -2343,12 +2561,13 @@ export function App() {
               overallPercent: computeOverallUploadPercent(nextFiles),
             };
           });
-          const imageMeta = isImageFileName(att.name)
-            ? await probeImageDimensions(att.bytes, att.name).catch(
-                () => undefined,
-              )
-            : undefined;
-          const uploaded = await streamUploadAttachment(
+          const imageMeta =
+            att.kind === "ready" && isImageFileName(att.file.name)
+              ? await probeImageDimensions(att.file.bytes, att.file.name).catch(
+                  () => undefined,
+                )
+              : undefined;
+          const uploaded = await streamUploadDraftAttachment(
             spacekernel.fs,
             conv.rootPath,
             clientMessageId,
@@ -2444,41 +2663,40 @@ export function App() {
         !lifecycleAbort.signal.aborted &&
         (err instanceof SpaceKernelError ? err.code === "Cancelled" : true);
       if (wasUserCancelled && opts?.restoreToComposerOnCancel) {
+        const draftKey = conversationDraftKey(conv);
+        const restoredDraft: ConversationDraft = {
+          text: body,
+          attachment: attachments[0] ?? NO_DRAFT_ATTACHMENT,
+          ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
+          ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
+        };
         setFailedDrafts((prev) =>
           prev.filter((d) => d.clientMessageId !== clientMessageId),
         );
-        await removePersistedFailedDraftNow(clientMessageId).catch(() => {});
-        const draftAtts: DraftAttachment[] = attachments.map((file) => ({
-          kind: "ready",
-          file,
-        }));
-        setConversationDraft(
-          conversationDraftKey(conv),
-          () => ({
-            text: body,
-            attachment: draftAtts[0] ?? NO_DRAFT_ATTACHMENT,
-            ...(draftAtts.length > 0 ? { attachments: draftAtts } : {}),
-            ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
+        locallyTouchedDrafts.add(draftKey);
+        locallyTouchedFailedIds.add(clientMessageId);
+        setDraftsByConv((prev) => ({ ...prev, [draftKey]: restoredDraft }));
+        // Save restored composer draft FIRST so shared attachment chunks remain
+        // referenced before removing the outgoing intent record.
+        await enqueueFsOp(`c:${draftKey}`, () =>
+          enqueueFsOp(`f:${clientMessageId}`, async () => {
+            await saveComposerDraft(spacekernel.fs, draftKey, restoredDraft);
+            await deleteFailedDraft(spacekernel.fs, clientMessageId);
           }),
-          true,
-        );
+        ).catch(() => {});
         setErrorMsg(dict().uploadCancelled);
         return;
       }
       const msg = wasUserCancelled
         ? dict().uploadCancelled
         : errText(err, dict().actionFailed);
-      const failedAtts: DraftAttachment[] = attachments.map((file) => ({
-        kind: "ready",
-        file,
-      }));
       const failedRecord: FailedOutgoingDraft = {
         domainHex: conversationDomainHex(conv),
         conversationId: conv.conversationId,
         clientMessageId,
         body,
-        attachment: failedAtts[0] ?? NO_DRAFT_ATTACHMENT,
-        ...(failedAtts.length > 0 ? { attachments: failedAtts } : {}),
+        attachment: attachments[0] ?? NO_DRAFT_ATTACHMENT,
+        ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
         ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
         errorMessage: msg,
       };
@@ -2521,13 +2739,11 @@ export function App() {
       return;
     }
     const body = draft.text.trim();
-    const readyFiles = allAtts
-      .filter(
-        (a): a is Extract<DraftAttachment, { kind: "ready" }> =>
-          a.kind === "ready",
-      )
-      .map((a) => a.file);
-    if (!body && readyFiles.length === 0) return;
+    const sendableAtts = allAtts.filter(
+      (a): a is Extract<DraftAttachment, { kind: "ready" | "persisted" }> =>
+        a.kind === "ready" || a.kind === "persisted",
+    );
+    if (!body && sendableAtts.length === 0) return;
 
     const clientMessageId = generateClientMessageId();
     const existingTimer = draftDebounceTimers.get(draftKey);
@@ -2582,7 +2798,7 @@ export function App() {
       delete copy[draftKey];
       return copy;
     });
-    await executeSend(conv, clientMessageId, body, readyFiles, {
+    await executeSend(conv, clientMessageId, body, sendableAtts, {
       replyTo,
       mentions,
       restoreToComposerOnCancel: true,
@@ -2603,14 +2819,12 @@ export function App() {
       failedDraftMatchesConversation(draft, c),
     );
     if (!conv || sending()) return;
-    const readyFiles = allAtts
-      .filter(
-        (a): a is Extract<DraftAttachment, { kind: "ready" }> =>
-          a.kind === "ready",
-      )
-      .map((a) => a.file);
+    const sendableAtts = allAtts.filter(
+      (a): a is Extract<DraftAttachment, { kind: "ready" | "persisted" }> =>
+        a.kind === "ready" || a.kind === "persisted",
+    );
     const mentions = extractMentionedUserHexes(draft.body, members());
-    await executeSend(conv, draft.clientMessageId, draft.body, readyFiles, {
+    await executeSend(conv, draft.clientMessageId, draft.body, sendableAtts, {
       replyTo: draft.replyTo ?? null,
       mentions,
       restoreToComposerOnCancel: false,
@@ -2913,11 +3127,13 @@ export function App() {
       liveBarsRo = null;
       disposed = true;
       lifecycleAbort.abort();
+      avatarHydrator.dispose();
       avatarLoader.dispose();
       window.removeEventListener("pagehide", handlePageHide);
       document.removeEventListener("click", handleDocumentClick);
       document.removeEventListener("keydown", handleDocumentKeyDown);
       if (refreshTimer) clearTimeout(refreshTimer);
+      clearIncrementalWatchTimers();
       if (typingCleanupTimer) clearInterval(typingCleanupTimer);
       for (const unwatch of activeFsWatches.values()) {
         void unwatch().catch(() => {});
@@ -2935,6 +3151,7 @@ export function App() {
 
   function switchChatSpace(spaceHex: string) {
     if (spaceHex.toLowerCase() === activeSpaceHex().toLowerCase()) return;
+    clearIncrementalWatchTimers();
     flushAllPendingComposerDrafts();
     cancelVoiceRecording();
     cancelActiveUpload();
@@ -3867,7 +4084,11 @@ export function App() {
                     <For each={pendingAttachments()}>
                       {(attItem, idx) => (
                         <Show
-                          when={attItem.kind === "ready" ? attItem.file : null}
+                          when={
+                            attItem.kind === "ready" || attItem.kind === "persisted"
+                              ? attItem
+                              : null
+                          }
                           fallback={
                             <div class="pending-att-bar">
                               <span class="ns-pill ns-pill-warn">
@@ -3885,81 +4106,107 @@ export function App() {
                             </div>
                           }
                         >
-                          {(att) => (
-                            <Show
-                              when={isAudioFileName(att().name)}
-                              fallback={
-                                <Show
-                                  when={isImageFileName(att().name)}
-                                  fallback={
+                          {(att) => {
+                            const attName = () => draftAttachmentName(att());
+                            const attSize = () => draftAttachmentSize(att());
+                            const attInlineBytes = () => {
+                              const cur = att();
+                              return cur.kind === "ready" ? cur.file.bytes : undefined;
+                            };
+                            const attLoadBytes = () => {
+                              const cur = att();
+                              return cur.kind === "persisted"
+                                ? () =>
+                                    readPersistedDraftAttachmentBytes(
+                                      spacekernel.fs,
+                                      cur.ref,
+                                    )
+                                : undefined;
+                            };
+                            const attCacheKey = () => {
+                              const cur = att();
+                              return cur.kind === "persisted"
+                                ? `draft:${cur.ref.blobId ?? cur.ref.generation}:${cur.ref.name}:${cur.ref.size}`
+                                : `draft:${idx()}:${cur.file.name}:${cur.file.bytes.byteLength}`;
+                            };
+                            return (
+                              <Show
+                                when={isAudioFileName(attName())}
+                                fallback={
+                                  <Show
+                                    when={isImageFileName(attName())}
+                                    fallback={
+                                      <div class="pending-att-bar">
+                                        <FileAttachmentCard
+                                          fileName={attName()}
+                                          sizeBytes={attSize()}
+                                          previewMode={true}
+                                          onPreview={() =>
+                                            openPendingDraftPreview(att())
+                                          }
+                                          onDiscard={() =>
+                                            removePendingAttachmentAt(idx())
+                                          }
+                                          labels={fileCardLabels()}
+                                        />
+                                      </div>
+                                    }
+                                  >
                                     <div class="pending-att-bar">
-                                      <FileAttachmentCard
-                                        fileName={att().name}
-                                        sizeBytes={att().bytes.byteLength}
+                                      <ImageCard
+                                        cacheKey={attCacheKey()}
+                                        fileName={attName()}
+                                        sizeBytes={attSize()}
+                                        inlineBytes={attInlineBytes()}
+                                        loadBytes={attLoadBytes()}
                                         previewMode={true}
-                                        onPreview={() =>
-                                          openPendingDraftPreview(att())
+                                        onOpen={(hint) =>
+                                          openPendingDraftPreview(att(), hint)
                                         }
                                         onDiscard={() =>
                                           removePendingAttachmentAt(idx())
                                         }
-                                        labels={fileCardLabels()}
+                                        labels={imageLabels()}
                                       />
                                     </div>
-                                  }
-                                >
-                                  <div class="pending-att-bar">
-                                    <ImageCard
-                                      cacheKey={`draft:${idx()}:${att().name}:${att().bytes.byteLength}`}
-                                      fileName={att().name}
-                                      sizeBytes={att().bytes.byteLength}
-                                      inlineBytes={att().bytes}
-                                      previewMode={true}
-                                      onOpen={(hint) =>
-                                        openPendingDraftPreview(att(), hint)
-                                      }
-                                      onDiscard={() =>
-                                        removePendingAttachmentAt(idx())
-                                      }
-                                      labels={imageLabels()}
-                                    />
-                                  </div>
-                                </Show>
-                              }
-                            >
-                              <div
-                                class="voice-preview-tray"
-                                data-testid="voice-preview-tray"
-                              >
-                                <div class="voice-preview-label">
-                                  <span>
-                                    {isVoiceMessageFileName(att().name)
-                                      ? dict().voicePreviewLabel
-                                      : dict().audioPreviewLabel}
-                                  </span>
-                                  <Show
-                                    when={att().name
-                                      .toLowerCase()
-                                      .endsWith(".wav")}
-                                  >
-                                    <span class="ns-mono">
-                                      {dict().voiceFormatTag}
-                                    </span>
                                   </Show>
+                                }
+                              >
+                                <div
+                                  class="voice-preview-tray"
+                                  data-testid="voice-preview-tray"
+                                >
+                                  <div class="voice-preview-label">
+                                    <span>
+                                      {isVoiceMessageFileName(attName())
+                                        ? dict().voicePreviewLabel
+                                        : dict().audioPreviewLabel}
+                                    </span>
+                                    <Show
+                                      when={attName()
+                                        .toLowerCase()
+                                        .endsWith(".wav")}
+                                    >
+                                      <span class="ns-mono">
+                                        {dict().voiceFormatTag}
+                                      </span>
+                                    </Show>
+                                  </div>
+                                  <AudioCard
+                                    fileName={attName()}
+                                    sizeBytes={attSize()}
+                                    inlineBytes={attInlineBytes()}
+                                    loadBytes={attLoadBytes()}
+                                    previewMode={true}
+                                    onDiscard={() =>
+                                      removePendingAttachmentAt(idx())
+                                    }
+                                    labels={audioLabels()}
+                                  />
                                 </div>
-                                <AudioCard
-                                  fileName={att().name}
-                                  sizeBytes={att().bytes.byteLength}
-                                  inlineBytes={att().bytes}
-                                  previewMode={true}
-                                  onDiscard={() =>
-                                    removePendingAttachmentAt(idx())
-                                  }
-                                  labels={audioLabels()}
-                                />
-                              </div>
-                            </Show>
-                          )}
+                              </Show>
+                            );
+                          }}
                         </Show>
                       )}
                     </For>

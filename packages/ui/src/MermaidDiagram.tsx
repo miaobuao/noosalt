@@ -1,4 +1,5 @@
-import { Show, createEffect, createSignal } from "solid-js";
+import { Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { copyTextToClipboard } from "@spacekernel/sdk";
 import { CheckIcon, CodeIcon, CopyIcon, EyeIcon } from "./icons";
 import { mountMermaidSvgInto, renderMermaidSvg } from "./mermaid";
 
@@ -18,6 +19,14 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
   const [copied, setCopied] = createSignal(false);
   let canvasRef: HTMLDivElement | undefined;
   let renderSeq = 0;
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  onCleanup(() => {
+    if (copyTimer !== undefined) {
+      clearTimeout(copyTimer);
+      copyTimer = undefined;
+    }
+  });
 
   createEffect(() => {
     const source = props.code;
@@ -45,17 +54,18 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
     let ok = false;
     if (props.onCopy) {
       ok = await props.onCopy(props.code);
-    } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(props.code);
-        ok = true;
-      } catch {
-        ok = false;
-      }
+    } else {
+      ok = await copyTextToClipboard(props.code);
     }
     if (!ok) return;
     setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
+    if (copyTimer !== undefined) {
+      clearTimeout(copyTimer);
+    }
+    copyTimer = setTimeout(() => {
+      copyTimer = undefined;
+      setCopied(false);
+    }, 1600);
   };
 
   const showingDiagram = () => viewMode() === "diagram" && svgMarkup() !== null;

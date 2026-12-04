@@ -1,10 +1,19 @@
 import {
+  copyFsStream,
+  readBytesBounded,
   SpaceKernelError,
   type CallOptions,
+  type FsCopyStreamOptions,
+  type FsCopyStreamResult,
   type PickedHandle,
   type SpaceKernelApi,
 } from "@spacekernel/sdk";
-import type { ChatAttachmentFile } from "./draftStore.ts";
+import {
+  streamPersistedDraftAttachmentChunks,
+  type ChatAttachmentFile,
+  type DraftAttachment,
+  type DraftFsAdapter,
+} from "./draftStore.ts";
 import {
   getImageMimeType,
   isImageFileName,
@@ -59,7 +68,13 @@ export type AttachmentSaveFs = AttachmentDownloadFs &
   Pick<
     SpaceKernelApi["fs"],
     "beginWrite" | "writeChunk" | "commitWrite" | "abortWrite"
-  >;
+  > & {
+    copyStream?: (
+      srcPath: string,
+      dstPath: string,
+      opts?: FsCopyStreamOptions,
+    ) => Promise<FsCopyStreamResult>;
+  };
 
 export interface AttachmentUploadProgress {
   loadedBytes: number;
@@ -175,6 +190,159 @@ export async function streamUploadAttachment(
   }
 }
 
+export type DraftAttachmentUploadFs = AttachmentUploadFs &
+  Pick<DraftFsAdapter, "readBytes">;
+
+/**
+ * Streams either an in-memory `ready` attachment or an on-disk `persisted` draft
+ * attachment directly into the conversation's FS `attachments/` directory without
+ * concatenating large persisted files into JS RAM.
+ */
+export async function streamUploadDraftAttachment(
+  fs: DraftAttachmentUploadFs,
+  conversationRootPath: string,
+  clientMessageId: string,
+  attachment: Extract<DraftAttachment, { kind: "ready" | "persisted" }>,
+  opts?: CallOptions & {
+    audioMeta?: ConversationAudioMeta;
+    imageMeta?: ImageMeta;
+    fileIndex?: number;
+    onProgress?: (progress: AttachmentUploadProgress) => void;
+  },
+): Promise<ConversationAttachmentRef> {
+  if (attachment.kind === "ready") {
+    return streamUploadAttachment(
+      fs,
+      conversationRootPath,
+      clientMessageId,
+      attachment.file,
+      opts,
+    );
+  }
+
+  throwIfAborted(opts?.signal);
+  const ref = attachment.ref;
+  const root = conversationRootPath.replace(/\/+$/, "");
+  const attachmentsDir = `${root}/attachments`;
+  try {
+    await fs.mkdir(attachmentsDir, opts);
+  } catch {
+    // Directory may already exist.
+  }
+  const safeName = sanitizeAttachmentFileName(ref.name);
+  const indexSuffix =
+    typeof opts?.fileIndex === "number" && opts.fileIndex > 0
+      ? `_${Math.floor(opts.fileIndex)}`
+      : "";
+  const destPath = `${attachmentsDir}/${clientMessageId}${indexSuffix}_${safeName}`;
+  const totalSize = ref.size;
+
+  const session = await fs.beginWrite(destPath, {
+    totalSize,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const chunkSize = resolveChunkSize(
+    session.chunkBytesHint,
+    session.maxChunkBytes,
+  );
+  opts?.onProgress?.({
+    loadedBytes: 0,
+    totalBytes: totalSize,
+    percent: totalSize === 0 ? 100 : 0,
+  });
+
+  let resolvedAudioMeta = sanitizeAudioMeta(opts?.audioMeta);
+  let resolvedImageMeta = sanitizeImageMeta(opts?.imageMeta);
+  const wantWavMeta =
+    !resolvedAudioMeta &&
+    ref.name.toLowerCase().endsWith(".wav") &&
+    totalSize > 0 &&
+    totalSize <= DEFAULT_MAX_PLAYBACK_BYTES;
+  const wantImageMeta = !resolvedImageMeta && isImageFileName(ref.name) && totalSize > 0;
+  const wavParts: Uint8Array[] = [];
+  let imageHeaderProbed = false;
+
+  let committed = false;
+  let writtenBytes = 0;
+  try {
+    await streamPersistedDraftAttachmentChunks(fs, ref, async (part, partOffset) => {
+      throwIfAborted(opts?.signal);
+      if (wantWavMeta) {
+        wavParts.push(part);
+      }
+      if (wantImageMeta && !imageHeaderProbed && partOffset === 0) {
+        imageHeaderProbed = true;
+        const parsed = parseImageDimensionsFromBytes(part);
+        if (parsed) {
+          const mime = getImageMimeType(ref.name) ?? undefined;
+          const motionPhoto =
+            part.byteLength === totalSize ? isMotionPhotoBytes(part) : false;
+          resolvedImageMeta = sanitizeImageMeta({
+            ...parsed,
+            mime,
+            ...(motionPhoto ? { motionPhoto: true } : {}),
+          });
+        }
+      }
+      let cursor = 0;
+      while (cursor < part.byteLength) {
+        throwIfAborted(opts?.signal);
+        const end = Math.min(part.byteLength, cursor + chunkSize);
+        const slice = part.slice(cursor, end);
+        await fs.writeChunk(session.sessionId, writtenBytes, slice, opts);
+        writtenBytes += slice.byteLength;
+        cursor = end;
+        opts?.onProgress?.({
+          loadedBytes: writtenBytes,
+          totalBytes: totalSize,
+          percent:
+            totalSize === 0
+              ? 100
+              : Math.min(100, Math.round((writtenBytes / totalSize) * 100)),
+        });
+      }
+    });
+    if (writtenBytes !== totalSize) {
+      throw new SpaceKernelError(
+        "Internal",
+        `Draft attachment "${ref.name}" uploaded ${writtenBytes} of ${totalSize} bytes`,
+      );
+    }
+    throwIfAborted(opts?.signal);
+    if (wantWavMeta && wavParts.length > 0) {
+      const combined = new Uint8Array(totalSize);
+      let pos = 0;
+      for (const p of wavParts) {
+        combined.set(p, pos);
+        pos += p.byteLength;
+      }
+      const parsed = parseWavMeta(combined);
+      if (parsed) {
+        resolvedAudioMeta = { durationMs: parsed.durationMs, peaks: parsed.peaks };
+      }
+    }
+    await fs.commitWrite(session.sessionId, opts);
+    committed = true;
+    opts?.onProgress?.({
+      loadedBytes: totalSize,
+      totalBytes: totalSize,
+      percent: 100,
+    });
+    return {
+      name: ref.name,
+      path: destPath,
+      size: totalSize,
+      ...(resolvedAudioMeta ? { audioMeta: resolvedAudioMeta } : {}),
+      ...(resolvedImageMeta ? { imageMeta: resolvedImageMeta } : {}),
+    };
+  } catch (err) {
+    if (!committed) {
+      await fs.abortWrite(session.sessionId).catch(() => {});
+    }
+    throw err;
+  }
+}
+
 export interface StreamSaveAttachmentParams {
   path: string;
   fileName: string;
@@ -226,53 +394,12 @@ export async function streamSaveAttachment(
   if (!dst || !dst.path) {
     return null;
   }
-  const session = await fs.beginWrite(dst.path, {
-    ...(params.expectedSize !== undefined
-      ? { totalSize: params.expectedSize }
-      : {}),
+  await copyFsStream(fs, params.path, dst.path, {
+    ...(params.expectedSize !== undefined ? { totalSize: params.expectedSize } : {}),
     ...(opts?.signal ? { signal: opts.signal } : {}),
+    rejectEmptyNonEof: true,
   });
-  const chunkSize = resolveChunkSize(
-    session.chunkBytesHint,
-    session.maxChunkBytes,
-  );
-  const handleId = await fs.open(params.path, {
-    writable: false,
-    ...(opts?.signal ? { signal: opts.signal } : {}),
-  });
-  let committed = false;
-  try {
-    let offset = 0;
-    while (true) {
-      throwIfAborted(opts?.signal);
-      const chunk = await fs.readRange(handleId, offset, chunkSize, opts);
-      if (chunk.data.byteLength > 0) {
-        throwIfAborted(opts?.signal);
-        await fs.writeChunk(session.sessionId, offset, chunk.data, opts);
-        offset += chunk.data.byteLength;
-      }
-      if (chunk.eof) {
-        break;
-      }
-      if (chunk.data.byteLength === 0) {
-        throw new SpaceKernelError(
-          "Internal",
-          "attachment range read returned empty non-EOF chunk",
-        );
-      }
-    }
-    throwIfAborted(opts?.signal);
-    await fs.commitWrite(session.sessionId, opts);
-    committed = true;
-    return dst;
-  } catch (err) {
-    if (!committed) {
-      await fs.abortWrite(session.sessionId).catch(() => {});
-    }
-    throw err;
-  } finally {
-    await fs.close(handleId).catch(() => {});
-  }
+  return dst;
 }
 
 /**
@@ -295,49 +422,8 @@ export async function streamReadAttachmentBytes(
     1,
     Math.floor(params.maxBytes ?? DEFAULT_MAX_PLAYBACK_BYTES),
   );
-  const handleId = await fs.open(params.path, {
-    writable: false,
+  return readBytesBounded(fs, params.path, maxBytes, {
+    chunkBytes: DEFAULT_CHUNK_BYTES,
     ...(opts?.signal ? { signal: opts.signal } : {}),
   });
-  try {
-    const chunks: Uint8Array[] = [];
-    let offset = 0;
-    while (true) {
-      throwIfAborted(opts?.signal);
-      const chunk = await fs.readRange(
-        handleId,
-        offset,
-        DEFAULT_CHUNK_BYTES,
-        opts,
-      );
-      if (chunk.data.byteLength > 0) {
-        if (offset + chunk.data.byteLength > maxBytes) {
-          throw new SpaceKernelError(
-            "InvalidInput",
-            "attachment exceeds inline preview size limit",
-          );
-        }
-        chunks.push(new Uint8Array(chunk.data));
-        offset += chunk.data.byteLength;
-      }
-      if (chunk.eof) {
-        break;
-      }
-      if (chunk.data.byteLength === 0) {
-        throw new SpaceKernelError(
-          "Internal",
-          "attachment range read returned empty non-EOF chunk",
-        );
-      }
-    }
-    const merged = new Uint8Array(offset);
-    let pos = 0;
-    for (const part of chunks) {
-      merged.set(part, pos);
-      pos += part.byteLength;
-    }
-    return merged;
-  } finally {
-    await fs.close(handleId).catch(() => {});
-  }
 }

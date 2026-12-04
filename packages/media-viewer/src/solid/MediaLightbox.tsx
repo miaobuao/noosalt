@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { Portal } from "solid-js/web";
 import type PhotoSwipe from "photoswipe";
 import type { SlideData } from "photoswipe";
@@ -17,6 +17,7 @@ import {
   formatMediaBytes,
   probeNaturalSize,
 } from "../mediaCore";
+import { createSlideUrlCache } from "../slideUrlCache";
 import { LivePhotoGlyph } from "./LivePhotoGlyph";
 import { LivePhotoOverlay } from "./LivePhotoOverlay";
 import { createLivePhotoController } from "./livePhotoController";
@@ -119,6 +120,7 @@ export function MediaLightbox(props: MediaLightboxProps) {
   }));
 
   const [mountEl, setMountEl] = createSignal<HTMLElement | null>(null);
+  const [sessionItems, setSessionItems] = createSignal<LightboxImageItem[]>([]);
   const [activeIndex, setActiveIndex] = createSignal(0);
   const [zoomPercent, setZoomPercent] = createSignal(100);
   const [rotationDeg, setRotationDeg] = createSignal(0);
@@ -130,9 +132,12 @@ export function MediaLightbox(props: MediaLightboxProps) {
 
   const liveCtrl = createLivePhotoController(activeMotionUrl);
   let activePswp: PhotoSwipe | null = null;
+  let syncOpenItems: ((nextItems: LightboxImageItem[]) => void) | null = null;
+
+  const isOpen = createMemo(() => props.open && props.items.length > 0);
 
   const activeItem = createMemo<LightboxImageItem | null>(() => {
-    const list = props.items;
+    const list = sessionItems();
     const idx = activeIndex();
     return list[idx] ?? list[0] ?? null;
   });
@@ -192,24 +197,32 @@ export function MediaLightbox(props: MediaLightboxProps) {
   }
 
   createEffect(() => {
-    if (!props.open || props.items.length === 0) {
+    if (!isOpen()) {
       setMountEl(null);
+      setSessionItems([]);
+      syncOpenItems = null;
       return;
     }
 
-    const itemsSnapshot = props.items.slice();
+    // Snapshot open parameters inside untrack so live props.items array updates (e.g. a new
+    // incoming chat message) never destroy or reset the active PhotoSwipe viewer session.
+    const itemsSnapshot = untrack(() => props.items.slice());
     const startIndex = Math.max(
       0,
-      Math.min(itemsSnapshot.length - 1, Math.floor(props.initialIndex || 0)),
+      Math.min(itemsSnapshot.length - 1, Math.floor(untrack(() => props.initialIndex) || 0)),
     );
-    const l = labels();
+    const l = untrack(() => labels());
+    setSessionItems(itemsSnapshot.slice());
 
     let cancelled = false;
     const abortController = new AbortController();
-    const ownedObjectUrls = new Set<string>();
     const loadingIndexes = new Set<number>();
     const resolvedDims = new Map<number, { width: number; height: number }>();
     const resolvedMotionUrls = new Map<number, string>();
+    const makeLoadingPlaceholder = (name: string): SlideData => ({
+      html: `<div class="ns-lightbox-placeholder" data-testid="lightbox-loading"><div class="ns-lightbox-spinner"></div><div>${escapeHtml(l.loading)}</div></div>`,
+      alt: name,
+    });
 
     const slides: SlideData[] = itemsSnapshot.map((item, idx) => {
       if (item.width && item.height) {
@@ -227,11 +240,76 @@ export function MediaLightbox(props: MediaLightboxProps) {
           type: "image",
         };
       }
-      return {
-        html: `<div class="ns-lightbox-placeholder" data-testid="lightbox-loading"><div class="ns-lightbox-spinner"></div><div>${escapeHtml(l.loading)}</div></div>`,
-        alt: item.name,
-      };
+      return makeLoadingPlaceholder(item.name);
     });
+
+    let pswpInstance: PhotoSwipe | null = null;
+    const ownedUrlCache = createSlideUrlCache({
+      maxEntries: 8,
+      protectedRadius: 1,
+      revokeUrl: (url) => URL.revokeObjectURL(url),
+      onEvict: (evictedIdx, evicted) => {
+        if (evicted.motionVideoUrl && resolvedMotionUrls.get(evictedIdx) === evicted.motionVideoUrl) {
+          resolvedMotionUrls.delete(evictedIdx);
+        }
+        const evictedItem = itemsSnapshot[evictedIdx];
+        if (!evictedItem) return;
+        if (evicted.src) {
+          slides[evictedIdx] = makeLoadingPlaceholder(evictedItem.name);
+          if (!cancelled && pswpInstance && !pswpInstance.isDestroying) {
+            pswpInstance.refreshSlideContent(evictedIdx);
+          }
+        }
+      },
+    });
+
+    // Non-destructively reflect newly appended items or updated metadata while open.
+    syncOpenItems = (nextItems: LightboxImageItem[]) => {
+      if (cancelled) return;
+      const byId = new Map<string, LightboxImageItem>();
+      for (const item of nextItems) {
+        byId.set(item.id, item);
+      }
+      let changed = false;
+      for (let i = 0; i < itemsSnapshot.length; i += 1) {
+        const updated = byId.get(itemsSnapshot[i]!.id);
+        if (updated && updated !== itemsSnapshot[i]) {
+          itemsSnapshot[i] = updated;
+          changed = true;
+        }
+      }
+      // Append strictly new trailing items when the existing prefix order matches.
+      if (
+        nextItems.length > itemsSnapshot.length &&
+        itemsSnapshot.every((it, idx) => nextItems[idx]?.id === it.id)
+      ) {
+        for (let idx = itemsSnapshot.length; idx < nextItems.length; idx += 1) {
+          const added = nextItems[idx]!;
+          itemsSnapshot.push(added);
+          if (added.width && added.height) {
+            resolvedDims.set(idx, { width: added.width, height: added.height });
+          }
+          if (added.motionVideoUrl) {
+            resolvedMotionUrls.set(idx, added.motionVideoUrl);
+          }
+          slides.push(
+            added.src && added.width && added.height
+              ? {
+                  src: added.src,
+                  width: added.width,
+                  height: added.height,
+                  alt: added.name,
+                  type: "image",
+                }
+              : makeLoadingPlaceholder(added.name),
+          );
+          changed = true;
+        }
+      }
+      if (changed) {
+        setSessionItems(itemsSnapshot.slice());
+      }
+    };
 
     setActiveIndex(startIndex);
     setRotationDeg(0);
@@ -239,7 +317,11 @@ export function MediaLightbox(props: MediaLightboxProps) {
     const ensureSlideLoaded = (index: number, pswp: PhotoSwipe) => {
       if (cancelled || index < 0 || index >= itemsSnapshot.length) return;
       const slideData = slides[index];
-      if (!slideData || slideData.src) return;
+      if (!slideData) return;
+      if (slideData.src) {
+        ownedUrlCache.touch(index, pswp.currIndex);
+        return;
+      }
       if (loadingIndexes.has(index)) return;
       const item = itemsSnapshot[index];
       if (!item) return;
@@ -250,6 +332,8 @@ export function MediaLightbox(props: MediaLightboxProps) {
           let src = item.src;
           let width = item.width;
           let height = item.height;
+          let ownedSrc: string | undefined;
+          let ownedMotionUrl: string | undefined;
 
           if (!src && item.load) {
             const loaded = await item.load(abortController.signal);
@@ -264,7 +348,7 @@ export function MediaLightbox(props: MediaLightboxProps) {
             }
             src = loaded.src;
             if (loaded.revokeOnDispose && loaded.src.startsWith("blob:")) {
-              ownedObjectUrls.add(loaded.src);
+              ownedSrc = loaded.src;
             }
             if (loaded.motionVideoUrl) {
               resolvedMotionUrls.set(index, loaded.motionVideoUrl);
@@ -272,7 +356,7 @@ export function MediaLightbox(props: MediaLightboxProps) {
                 loaded.revokeMotionOnDispose &&
                 loaded.motionVideoUrl.startsWith("blob:")
               ) {
-                ownedObjectUrls.add(loaded.motionVideoUrl);
+                ownedMotionUrl = loaded.motionVideoUrl;
               }
               if (pswp.currIndex === index) {
                 setActiveMotionUrl(loaded.motionVideoUrl);
@@ -290,7 +374,11 @@ export function MediaLightbox(props: MediaLightboxProps) {
 
           if (!width || !height) {
             const probed = await probeNaturalSize(src);
-            if (cancelled) return;
+            if (cancelled) {
+              if (ownedSrc) URL.revokeObjectURL(ownedSrc);
+              if (ownedMotionUrl) URL.revokeObjectURL(ownedMotionUrl);
+              return;
+            }
             width = probed?.width ?? 1200;
             height = probed?.height ?? 900;
           }
@@ -303,6 +391,13 @@ export function MediaLightbox(props: MediaLightboxProps) {
             alt: item.name,
             type: "image",
           };
+          if (ownedSrc || ownedMotionUrl) {
+            ownedUrlCache.set(
+              index,
+              { src: ownedSrc, motionVideoUrl: ownedMotionUrl },
+              pswp.currIndex,
+            );
+          }
           if (!cancelled && !pswp.isDestroying) {
             pswp.refreshSlideContent(index);
             if (pswp.currIndex === index) {
@@ -347,7 +442,6 @@ export function MediaLightbox(props: MediaLightboxProps) {
       }
     };
 
-    let pswpInstance: PhotoSwipe | null = null;
     let onWindowKeyDown: ((e: KeyboardEvent) => void) | null = null;
 
     loadPhotoSwipeRuntime()
@@ -449,6 +543,7 @@ export function MediaLightbox(props: MediaLightboxProps) {
           liveCtrl.stop();
           setRotationDeg(0);
           const idx = pswp.currIndex;
+          ownedUrlCache.touch(idx, idx);
           ensureSlideLoaded(idx, pswp);
           if (idx + 1 < itemsSnapshot.length) ensureSlideLoaded(idx + 1, pswp);
           if (idx - 1 >= 0) ensureSlideLoaded(idx - 1, pswp);
@@ -512,6 +607,7 @@ export function MediaLightbox(props: MediaLightboxProps) {
 
     onCleanup(() => {
       cancelled = true;
+      syncOpenItems = null;
       abortController.abort();
       liveCtrl.stop();
       setActiveMotionUrl(null);
@@ -526,11 +622,15 @@ export function MediaLightbox(props: MediaLightboxProps) {
         activePswp = null;
       }
       setMountEl(null);
-      for (const url of ownedObjectUrls) {
-        URL.revokeObjectURL(url);
-      }
-      ownedObjectUrls.clear();
+      ownedUrlCache.clear();
     });
+  });
+
+  createEffect(() => {
+    const nextItems = props.items;
+    if (isOpen()) {
+      syncOpenItems?.(nextItems);
+    }
   });
 
   const metaSummary = createMemo(() => {
@@ -557,9 +657,9 @@ export function MediaLightbox(props: MediaLightboxProps) {
             onClick={(e) => e.stopPropagation()}
           >
             <div class="ns-lightbox-bar-left">
-              <Show when={props.items.length > 1}>
+              <Show when={sessionItems().length > 1}>
                 <span class="ns-lightbox-counter" data-testid="lightbox-counter">
-                  {activeIndex() + 1} / {props.items.length}
+                  {activeIndex() + 1} / {sessionItems().length}
                 </span>
               </Show>
               <div class="ns-lightbox-title-wrap">

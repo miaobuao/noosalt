@@ -1,12 +1,9 @@
 import {
   compareCodeUnits,
-  isNotFoundFsError,
+  createSyncedJsonStore,
   isVersionTooNewError,
-  mergeUnknownJsonFields,
-  parseVersionedJson,
   parseVersionedJsonObject,
   personalConfigPath,
-  serializeVersionedJson,
   type CallOptions,
   type SpaceStatusSummary,
   type FsFileTip,
@@ -542,88 +539,25 @@ export interface LoadWorkbenchPrefsResult {
   reconciled: boolean;
 }
 
-async function readAndMergePrefsTips(
-  fs: WorkbenchPrefsFsAdapter,
-  personalSpaceHex: string,
-  opts?: CallOptions,
-): Promise<{
-  doc: WorkbenchPrefsDocument;
-  tips: FsFileTip[];
-  path: string;
-  unknownFields: Record<string, unknown>;
-}> {
-  const path = workbenchPrefsPath(personalSpaceHex);
-  let tips: FsFileTip[];
-  try {
-    tips = await fs.versions.tips(path, opts);
-  } catch (err) {
-    if (isNotFoundFsError(err)) {
-      return { doc: emptyWorkbenchPrefsDocument(), tips: [], path, unknownFields: {} };
-    }
-    throw err;
-  }
-  if (!tips || tips.length === 0) {
-    return { doc: emptyWorkbenchPrefsDocument(), tips: [], path, unknownFields: {} };
-  }
-
-  const orderedTips = [...tips].sort((a, b) =>
-    compareCodeUnits(a.versionHex, b.versionHex),
-  );
-  const docs: WorkbenchPrefsDocument[] = [];
-  const unknownSources: Array<Record<string, unknown>> = [];
-  for (const tip of orderedTips) {
-    const rawText = await fs.versions.readText(path, tip.versionHex, opts);
-    try {
-      const env = parseVersionedJson(rawText, {
-        documentName: "workbench prefs",
-        knownKeys: WORKBENCH_PREFS_KNOWN_KEYS,
-        validate: validateWorkbenchPrefsObject,
-      });
-      docs.push(env.data);
-      unknownSources.push(env.unknownFields);
-    } catch (err) {
-      if (isVersionTooNewError(err)) {
-        throw err;
-      }
-      // Ignore corrupt tip JSON while preserving valid sibling tips.
-    }
-  }
-
-  return {
-    doc: mergeWorkbenchPrefsDocuments(docs),
-    tips,
-    path,
-    unknownFields: mergeUnknownJsonFields(unknownSources),
-  };
-}
+const workbenchPrefsStore = createSyncedJsonStore<WorkbenchPrefsDocument>({
+  documentName: "workbench prefs",
+  knownKeys: WORKBENCH_PREFS_KNOWN_KEYS,
+  empty: emptyWorkbenchPrefsDocument,
+  validate: validateWorkbenchPrefsObject,
+  merge: mergeWorkbenchPrefsDocuments,
+  pretty: true,
+  skipCorruptTips: true,
+  reconcileBestEffort: false,
+});
 
 export async function loadAndReconcileWorkbenchPrefs(
   fs: WorkbenchPrefsFsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadWorkbenchPrefsResult> {
-  const { doc: merged, tips, path, unknownFields } = await readAndMergePrefsTips(
-    fs,
-    personalSpaceHex,
-    opts,
-  );
-  if (tips.length > 1) {
-    const mergedHex = await fs.versions.merge(
-      path,
-      tips.map((t) => t.versionHex),
-      serializeVersionedJson(
-        merged as unknown as Record<string, unknown>,
-        unknownFields,
-        true,
-      ),
-      opts,
-    );
-    const nextTips = mergedHex
-      ? [{ ...tips[0]!, versionHex: mergedHex }]
-      : tips;
-    return { doc: merged, tips: nextTips, reconciled: true };
-  }
-  return { doc: merged, tips, reconciled: false };
+  const path = workbenchPrefsPath(personalSpaceHex);
+  const res = await workbenchPrefsStore.load(fs, path, opts);
+  return { doc: res.doc, tips: res.tips, reconciled: res.reconciled };
 }
 
 export async function mutateWorkbenchPrefsDocument(
@@ -632,26 +566,7 @@ export async function mutateWorkbenchPrefsDocument(
   mutator: (current: WorkbenchPrefsDocument) => WorkbenchPrefsDocument,
   opts?: CallOptions,
 ): Promise<WorkbenchPrefsDocument> {
-  const { doc: current, tips, path, unknownFields } = await readAndMergePrefsTips(
-    fs,
-    personalSpaceHex,
-    opts,
-  );
-  const next = mutator(current);
-  const serialized = serializeVersionedJson(
-    next as unknown as Record<string, unknown>,
-    unknownFields,
-    true,
-  );
-  if (tips.length > 0) {
-    await fs.versions.merge(
-      path,
-      tips.map((t) => t.versionHex),
-      serialized,
-      opts,
-    );
-  } else {
-    await fs.writeText(path, serialized, opts);
-  }
-  return next;
+  const path = workbenchPrefsPath(personalSpaceHex);
+  const res = await workbenchPrefsStore.mutate(fs, path, mutator, opts);
+  return res.doc;
 }
