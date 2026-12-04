@@ -723,11 +723,7 @@ fn is_active_sync_phase(phase: DomainSyncPhaseKind) -> bool {
 }
 
 fn can_assist_offline_sync() -> bool {
-    cfg!(all(
-        not(target_arch = "wasm32"),
-        not(target_os = "android"),
-        not(target_os = "ios")
-    ))
+    crate::runtime_services::model::platform_can_assist_offline_sync()
 }
 
 /// Capability-gated read-only `/sys` filesystem unifying static distribution trees (`/sys/sdk`,

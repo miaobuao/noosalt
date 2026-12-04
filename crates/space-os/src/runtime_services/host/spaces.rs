@@ -7,6 +7,7 @@ use peer_fabric::{
 };
 use space_fs::{FsError, FsPath};
 
+use super::blind::flush_local_dedicated_nodes_to_personal_space_if_missing;
 use super::lifecycle::refresh_cross_space_mounts_and_prune;
 use super::mappers::{map_claimer_phase, map_grantable_role, map_role};
 use super::{
@@ -221,6 +222,9 @@ pub async fn commit_create_space(
             )]
             let _ = staged_spaces.insert(staging_id, entry);
             return Err(ClientError::from_fs("commit staged domain root", &err));
+        }
+        if entry.space == SpaceId::personal(owner) {
+            flush_local_dedicated_nodes_to_personal_space_if_missing(&fabric).await?;
         }
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         pm.notify_sys_topic(SysWatchTopic::Spaces);

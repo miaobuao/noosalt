@@ -34,6 +34,21 @@ use crate::projectors::{
     file_content_len, project_dir, project_file, project_file_history, record_content_len,
 };
 
+/// Top-level Space directory reserved exclusively for kernel-owned state (such as
+/// cross-device synced dedicated blind custodian configuration). Userland mounts, portals,
+/// host space-FS primitives, and Space exports fail closed on this namespace.
+pub const KERNEL_RESERVED_ROOT_DIR: &str = ".spacekernel";
+
+pub fn is_kernel_reserved_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case(KERNEL_RESERVED_ROOT_DIR)
+}
+
+pub fn is_kernel_reserved_path(path: &FsPath) -> bool {
+    path.segments()
+        .next()
+        .is_some_and(is_kernel_reserved_segment)
+}
+
 pub fn map_fabric_err(err: FabricError) -> FsError {
     match err {
         FabricError::Unauthorized => FsError::PermissionDenied,
@@ -363,6 +378,7 @@ struct TopologyGuards {
     domain_roots: BTreeSet<ObjectId>,
     top_level_children: BTreeSet<ObjectId>,
     managed_child_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
+    kernel_reserved_objects: BTreeSet<ObjectId>,
 }
 
 #[derive(Debug)]
@@ -407,6 +423,7 @@ pub struct SpaceFsBackend {
     cache: Arc<Mutex<ProjectionCache>>,
     watch_hub: Option<Arc<SpaceWatchHub>>,
     control_watch_policy: SpaceControlWatchPolicy,
+    allow_kernel_reserved: bool,
 }
 
 impl SpaceFsBackend {
@@ -423,6 +440,7 @@ impl SpaceFsBackend {
             cache: Arc::new(Mutex::new(ProjectionCache::default())),
             watch_hub: None,
             control_watch_policy: SpaceControlWatchPolicy::Deny,
+            allow_kernel_reserved: false,
         }
     }
 
@@ -435,11 +453,54 @@ impl SpaceFsBackend {
             cache: Arc::new(Mutex::new(ProjectionCache::default())),
             watch_hub: None,
             control_watch_policy: SpaceControlWatchPolicy::Deny,
+            allow_kernel_reserved: false,
         }
     }
 
     pub fn for_space(fabric: Arc<dyn FabricDataPlane>, space: SpaceId) -> Self {
         Self::for_domain(fabric, space.default_domain())
+    }
+
+    /// Kernel-only constructor granting access to the reserved `/.spacekernel` namespace.
+    /// MUST ONLY be used by trusted kernel storage modules (never userland mounts, portals,
+    /// host space-FS primitives, or Space export).
+    pub(crate) fn for_space_kernel_reserved(
+        fabric: Arc<dyn FabricDataPlane>,
+        space: SpaceId,
+    ) -> Self {
+        let mut backend = Self::for_space(fabric, space);
+        backend.allow_kernel_reserved = true;
+        backend
+    }
+
+    pub(crate) const fn allows_kernel_reserved(&self) -> bool {
+        self.allow_kernel_reserved
+    }
+
+    fn ensure_path_allowed(&self, path: &FsPath) -> Result<(), FsError> {
+        if !self.allow_kernel_reserved && is_kernel_reserved_path(path) {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn kernel_reserved_object_ids(&self) -> Result<BTreeSet<ObjectId>, FsError> {
+        Ok(self
+            .collect_topology_guards()
+            .await?
+            .kernel_reserved_objects
+            .clone())
+    }
+
+    pub(crate) async fn is_kernel_reserved_object(
+        &self,
+        object: ObjectId,
+    ) -> Result<bool, FsError> {
+        Ok(self
+            .collect_topology_guards()
+            .await?
+            .kernel_reserved_objects
+            .contains(&object))
     }
 
     pub fn with_watch_hub(
@@ -465,7 +526,12 @@ impl SpaceFsBackend {
             cache: Arc::clone(&self.cache),
             watch_hub: None,
             control_watch_policy: SpaceControlWatchPolicy::Deny,
+            allow_kernel_reserved: self.allow_kernel_reserved,
         }
+    }
+
+    pub(crate) fn explicit_root(&self) -> Option<ObjectId> {
+        self.explicit_root
     }
 
     pub fn domain(&self) -> AccessDomainId {
@@ -850,10 +916,15 @@ impl SpaceFsBackend {
         if let Some(explicit) = self.explicit_root {
             domain_roots.insert(explicit);
         }
-        let primary_domain_root = domain_info
+        let mut roots_to_scan: Vec<ObjectId> = domain_info
             .as_ref()
-            .and_then(|i| i.domain_roots.first().copied())
-            .or(self.explicit_root);
+            .map(|i| i.domain_roots.clone())
+            .unwrap_or_default();
+        if roots_to_scan.is_empty()
+            && let Some(explicit) = self.explicit_root
+        {
+            roots_to_scan.push(explicit);
+        }
 
         let cache_key = (self.domain, self.explicit_root);
         let candidate = self.cache.lock().ok().and_then(|guard| {
@@ -888,20 +959,66 @@ impl SpaceFsBackend {
 
         let mut top_level_children: BTreeSet<ObjectId> = BTreeSet::new();
         let mut managed_child_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
+        let mut kernel_reserved_objects: BTreeSet<ObjectId> = BTreeSet::new();
         let mut watched_dir_tips: Vec<(ObjectId, [u8; 32])> = Vec::new();
+        let mut watched_tip_dirs: BTreeSet<ObjectId> = BTreeSet::new();
         let mut cacheable = true;
+        let mut visited_reserved: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut visited_managed: BTreeSet<ObjectId> = BTreeSet::new();
 
-        if let Some(root_id) = primary_domain_root {
+        for root_id in roots_to_scan {
             if let Some(root_digest) = self.fetch_tips_digest(self.domain, root_id).await? {
-                watched_dir_tips.push((root_id, root_digest));
+                if watched_tip_dirs.insert(root_id) {
+                    watched_dir_tips.push((root_id, root_digest));
+                }
             } else {
                 cacheable = false;
             }
-            if let Ok((root_proj, root_policy, _, _)) =
+            let Ok((root_proj, root_policy, _, _)) =
                 self.load_dir_cached(self.domain, root_id).await
-                && root_policy == Some(FsWritePolicy::ManagersOnly)
-            {
-                let mut visited_managed: BTreeSet<ObjectId> = BTreeSet::new();
+            else {
+                cacheable = false;
+                continue;
+            };
+            // Always index the kernel-reserved `/.spacekernel` subtree regardless of write
+            // policy so non-kernel callers can never reach or observe its objects even via
+            // crafted cross-links or unindexed recursive watch fallbacks.
+            let mut reserved_queue: Vec<ObjectId> = Vec::new();
+            visited_reserved.insert(root_id);
+            for e in &root_proj.entries {
+                if e.target_domain != self.domain || !is_kernel_reserved_segment(e.name.as_str()) {
+                    continue;
+                }
+                kernel_reserved_objects.insert(e.target_object);
+                if e.kind == NodeKind::Dir && visited_reserved.insert(e.target_object) {
+                    reserved_queue.push(e.target_object);
+                }
+            }
+            while let Some(dir_id) = reserved_queue.pop() {
+                let Ok((dir_proj, _, _, _)) = self.load_dir_cached(self.domain, dir_id).await
+                else {
+                    cacheable = false;
+                    continue;
+                };
+                if watched_tip_dirs.insert(dir_id) {
+                    if let Some(dir_digest) = self.fetch_tips_digest(self.domain, dir_id).await? {
+                        watched_dir_tips.push((dir_id, dir_digest));
+                    } else {
+                        cacheable = false;
+                    }
+                }
+                for e in &dir_proj.entries {
+                    if e.target_domain != self.domain {
+                        continue;
+                    }
+                    kernel_reserved_objects.insert(e.target_object);
+                    if e.kind == NodeKind::Dir && visited_reserved.insert(e.target_object) {
+                        reserved_queue.push(e.target_object);
+                    }
+                }
+            }
+
+            if root_policy == Some(FsWritePolicy::ManagersOnly) {
                 let mut managed_queue: Vec<ObjectId> = Vec::new();
                 visited_managed.insert(root_id);
                 for e in &root_proj.entries {
@@ -923,10 +1040,14 @@ impl SpaceFsBackend {
                     if dir_policy != Some(FsWritePolicy::ManagersOnly) {
                         continue;
                     }
-                    if let Some(dir_digest) = self.fetch_tips_digest(self.domain, dir_id).await? {
-                        watched_dir_tips.push((dir_id, dir_digest));
-                    } else {
-                        cacheable = false;
+                    if watched_tip_dirs.insert(dir_id) {
+                        if let Some(dir_digest) =
+                            self.fetch_tips_digest(self.domain, dir_id).await?
+                        {
+                            watched_dir_tips.push((dir_id, dir_digest));
+                        } else {
+                            cacheable = false;
+                        }
                     }
                     for e in &dir_proj.entries {
                         if e.target_domain != self.domain {
@@ -947,6 +1068,7 @@ impl SpaceFsBackend {
             domain_roots: domain_roots.clone(),
             top_level_children,
             managed_child_parents,
+            kernel_reserved_objects,
         });
         if cacheable && let Ok(mut guard) = self.cache.lock() {
             let tick = guard.next_tick();
@@ -976,6 +1098,7 @@ impl SpaceFsBackend {
         FsError,
     > {
         const MAX_SIBLING_FRONTIER: usize = 32;
+        self.ensure_path_allowed(path)?;
         let root_obj = self.resolve_root_dir().await?;
         let mut frontier: Vec<ResolvedObjectRef> = vec![ResolvedObjectRef {
             domain: self.domain,
@@ -989,6 +1112,9 @@ impl SpaceFsBackend {
         visited.insert(root_obj);
 
         let guards = self.collect_topology_guards().await?;
+        if !self.allow_kernel_reserved && guards.kernel_reserved_objects.contains(&root_obj) {
+            return Err(FsError::PermissionDenied);
+        }
 
         for seg in path.segments() {
             let dir_frontier: Vec<ResolvedObjectRef> = frontier
@@ -1017,6 +1143,17 @@ impl SpaceFsBackend {
                     }
                     // Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
                     if entry.target_domain != self.domain {
+                        return Err(FsError::PermissionDenied);
+                    }
+                    // Fail closed on any access into the kernel-reserved `/.spacekernel` namespace
+                    // or crafted links targeting objects inside it.
+                    if !self.allow_kernel_reserved
+                        && (guards
+                            .kernel_reserved_objects
+                            .contains(&entry.target_object)
+                            || (guards.domain_roots.contains(&dir_node.object)
+                                && is_kernel_reserved_segment(entry.name.as_str())))
+                    {
                         return Err(FsError::PermissionDenied);
                     }
                     // Reject directory cycles and links targeting DomainRoot.
@@ -1148,10 +1285,20 @@ impl SpaceFsBackend {
             return Err(FsError::NotADirectory);
         }
         let (proj, dir_policy, _, _) = self.load_dir_cached(node.domain, node.object).await?;
+        let guards = self.collect_topology_guards().await?;
         let parent_base = dir_policy.map(fs_policy_to_base);
         let mut out = Vec::new();
         for entry in &proj.entries {
             if entry.target_domain != self.domain {
+                continue;
+            }
+            if !self.allow_kernel_reserved
+                && (guards
+                    .kernel_reserved_objects
+                    .contains(&entry.target_object)
+                    || (guards.domain_roots.contains(&node.object)
+                        && is_kernel_reserved_segment(entry.name.as_str())))
+            {
                 continue;
             }
             if let EntryVerdict::Quarantined(reason) =
@@ -1291,6 +1438,17 @@ impl SpaceFsBackend {
             .iter()
             .find(|e| e.subkey_id == target_sid)
             .ok_or(FsError::NotFound)?;
+        if !self.allow_kernel_reserved {
+            let guards = self.collect_topology_guards().await?;
+            if guards
+                .kernel_reserved_objects
+                .contains(&entry.target_object)
+                || (guards.domain_roots.contains(&node.object)
+                    && is_kernel_reserved_segment(entry.name.as_str()))
+            {
+                return Err(FsError::PermissionDenied);
+            }
+        }
         let dir_max_parents = genesis
             .as_ref()
             .map(|(g, _)| g.dag_policy.max_parents())
@@ -1353,11 +1511,23 @@ impl SpaceFsBackend {
             return Ok(None);
         }
         let guards = self.collect_topology_guards().await?;
+        if !self.allow_kernel_reserved && guards.kernel_reserved_objects.contains(&dir_obj) {
+            return Ok(Some(Vec::new()));
+        }
 
         let cur_base_policy = cur_policy.map(fs_policy_to_base);
         let mut out = Vec::with_capacity(proj.entries.len());
         for entry in &proj.entries {
             if entry.target_domain != self.domain {
+                continue;
+            }
+            if !self.allow_kernel_reserved
+                && (guards
+                    .kernel_reserved_objects
+                    .contains(&entry.target_object)
+                    || (guards.domain_roots.contains(&dir_obj)
+                        && is_kernel_reserved_segment(entry.name.as_str())))
+            {
                 continue;
             }
             if entry.target_object == dir_obj || guards.domain_roots.contains(&entry.target_object)
@@ -1388,12 +1558,22 @@ impl SpaceFsBackend {
         &self,
         path: &FsPath,
     ) -> Result<(ResolvedObjectRef, DirEntryName), FsError> {
+        self.ensure_path_allowed(path)?;
         let parent_path = path.parent().ok_or(FsError::InvalidPath)?;
         let raw_name = path.file_name().ok_or(FsError::InvalidPath)?;
         let name = DirEntryName::parse(raw_name).map_err(|_| FsError::InvalidPath)?;
         let (parent, _) = self.walk(&parent_path).await?;
         if parent.kind != NodeKind::Dir {
             return Err(FsError::NotADirectory);
+        }
+        if !self.allow_kernel_reserved {
+            let guards = self.collect_topology_guards().await?;
+            if guards.kernel_reserved_objects.contains(&parent.object)
+                || (guards.domain_roots.contains(&parent.object)
+                    && is_kernel_reserved_segment(name.as_str()))
+            {
+                return Err(FsError::PermissionDenied);
+            }
         }
         Ok((parent, name))
     }
@@ -1675,6 +1855,7 @@ impl SpaceFsBackend {
         requested_policy: Option<FsWritePolicy>,
         explicit_parents: Option<&[String]>,
     ) -> Result<String, FsError> {
+        self.ensure_path_allowed(path)?;
         match self.walk(path).await {
             Ok((existing, _)) => {
                 if existing.kind == NodeKind::Dir {
@@ -1951,6 +2132,7 @@ impl SpaceFsBackend {
         expected_version_hex: Option<&str>,
         compression: BlobCompressionPolicy,
     ) -> Result<SpaceStreamingWriteTarget, FsError> {
+        self.ensure_path_allowed(path)?;
         let expected_version = expected_version_hex.map(parse_record_id_hex).transpose()?;
         let (domain, destination, flags) = match self.walk(path).await {
             Ok((existing, _)) => {
@@ -2255,6 +2437,16 @@ impl FsBackend for SpaceFsBackend {
                     if multiple_siblings && seen_in_prior_siblings.contains(entry.name.as_str()) {
                         continue;
                     }
+                    if !self.allow_kernel_reserved
+                        && ((guards.domain_roots.contains(&node.object)
+                            && is_kernel_reserved_segment(entry.name.as_str()))
+                            || (entry.target_domain == self.domain
+                                && guards
+                                    .kernel_reserved_objects
+                                    .contains(&entry.target_object)))
+                    {
+                        continue;
+                    }
                     if entry.target_domain == self.domain {
                         if entry.target_object == node.object
                             || guards.domain_roots.contains(&entry.target_object)
@@ -2482,6 +2674,8 @@ impl FsBackend for SpaceFsBackend {
             if from.is_root() || to.is_root() {
                 return Err(FsError::InvalidPath);
             }
+            self.ensure_path_allowed(from)?;
+            self.ensure_path_allowed(to)?;
             if from == to {
                 return Ok(());
             }
@@ -3034,6 +3228,7 @@ impl FsBackend for SpaceFsBackend {
         on_event: FsWatchCallback,
     ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
         Box::pin(async move {
+            self.ensure_path_allowed(path)?;
             let Some(hub) = &self.watch_hub else {
                 return Err(FsError::Unsupported);
             };
@@ -3107,7 +3302,19 @@ impl SpaceResourceBackend {
             cache: Arc::clone(&self.cache),
             watch_hub: None,
             control_watch_policy: SpaceControlWatchPolicy::Deny,
+            allow_kernel_reserved: false,
         }
+    }
+
+    pub(crate) async fn ensure_not_kernel_reserved(&self) -> Result<(), FsError> {
+        if self
+            .helper_backend()
+            .is_kernel_reserved_object(self.object)
+            .await?
+        {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(())
     }
 
     pub async fn begin_streaming_write(
@@ -3115,6 +3322,7 @@ impl SpaceResourceBackend {
         expected_version_hex: Option<&str>,
         compression: BlobCompressionPolicy,
     ) -> Result<SpaceStreamingWriteTarget, FsError> {
+        self.ensure_not_kernel_reserved().await?;
         if !self.writable {
             return Err(FsError::ReadOnly);
         }
@@ -3154,6 +3362,7 @@ impl SpaceResourceBackend {
 impl FsBackend for SpaceResourceBackend {
     fn stat<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if path.is_root() {
                 return Ok(FsStat {
                     path: FsPath::root(),
@@ -3194,6 +3403,7 @@ impl FsBackend for SpaceResourceBackend {
         path: &'a FsPath,
     ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if self.matches_file(path) {
                 return Err(FsError::NotADirectory);
             }
@@ -3219,6 +3429,7 @@ impl FsBackend for SpaceResourceBackend {
 
     fn read<'a>(&'a self, path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if path.is_root() {
                 return Err(FsError::IsADirectory);
             }
@@ -3238,6 +3449,7 @@ impl FsBackend for SpaceResourceBackend {
         len: u64,
     ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if path.is_root() {
                 return Err(FsError::IsADirectory);
             }
@@ -3269,6 +3481,7 @@ impl FsBackend for SpaceResourceBackend {
         expected_version_hex: Option<&'a str>,
     ) -> ScopedFuture<'a, Result<Option<Box<dyn FsWriteStream>>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if !self.writable {
                 return Err(FsError::ReadOnly);
             }
@@ -3296,6 +3509,7 @@ impl FsBackend for SpaceResourceBackend {
         expected_version_hex: Option<&'a str>,
     ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if !self.writable {
                 return Err(FsError::ReadOnly);
             }
@@ -3372,6 +3586,7 @@ impl FsBackend for SpaceResourceBackend {
         path: &'a FsPath,
     ) -> ScopedFuture<'a, Result<Vec<FsFileVersion>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if !self.matches_file(path) {
                 return Err(FsError::NotFound);
             }
@@ -3403,6 +3618,7 @@ impl FsBackend for SpaceResourceBackend {
         path: &'a FsPath,
     ) -> ScopedFuture<'a, Result<Vec<FsFileTip>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if !self.matches_file(path) {
                 return Err(FsError::NotFound);
             }
@@ -3435,6 +3651,7 @@ impl FsBackend for SpaceResourceBackend {
         version_hex: &'a str,
     ) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if !self.matches_file(path) {
                 return Err(FsError::NotFound);
             }
@@ -3462,6 +3679,7 @@ impl FsBackend for SpaceResourceBackend {
         len: u64,
     ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if !self.matches_file(path) {
                 return Err(FsError::NotFound);
             }
@@ -3488,6 +3706,7 @@ impl FsBackend for SpaceResourceBackend {
         data: &'a [u8],
     ) -> ScopedFuture<'a, Result<Option<String>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             if !self.writable {
                 return Err(FsError::ReadOnly);
             }
@@ -3542,6 +3761,7 @@ impl FsBackend for SpaceResourceBackend {
         on_event: FsWatchCallback,
     ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
         Box::pin(async move {
+            self.ensure_not_kernel_reserved().await?;
             let Some(hub) = &self.watch_hub else {
                 return Err(FsError::Unsupported);
             };

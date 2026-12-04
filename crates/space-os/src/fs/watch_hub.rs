@@ -2,11 +2,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use peer_fabric::{AccessDomainId, FabricDataPlane, FabricEvent, ObjectId};
+use peer_fabric::{
+    AccessDomainId, FabricDataPlane, FabricEvent, ObjectId, ObjectRecordPageLimit,
+    ObjectRecordQuery, RecordBodyV1, RecordId, RecordPayloadV1, RefScope, ScanDirection, WireValue,
+};
 use space_fs::{FsBackendWatchEvent, FsError, FsPath, FsWatchCallback, FsWatchGuard};
 
-use crate::fs::SpaceFsBackend;
-use crate::projectors::NodeKind;
+use crate::fs::{SpaceFsBackend, is_kernel_reserved_path, is_kernel_reserved_segment};
+use crate::projectors::{DirOpV1, NodeKind};
 
 const MAX_INDEXED_OBJECTS_PER_DOMAIN: usize = 4_096;
 const MAX_SEED_DIRS: usize = 256;
@@ -161,6 +164,7 @@ struct SpaceWatchEntry {
     domain: AccessDomainId,
     report_rel_path: FsPath,
     recursive: bool,
+    allow_kernel_reserved: bool,
     control_policy: SpaceControlWatchPolicy,
     target: SpaceWatchTarget,
     on_event: FsWatchCallback,
@@ -268,6 +272,9 @@ impl SpaceWatchHub {
         control_policy: SpaceControlWatchPolicy,
         on_event: FsWatchCallback,
     ) -> Result<Box<dyn FsWatchGuard>, FsError> {
+        if !backend.allows_kernel_reserved() && is_kernel_reserved_path(rel_path) {
+            return Err(FsError::PermissionDenied);
+        }
         let plain_backend = backend.clone_without_watch_hub();
         let target = match plain_backend
             .resolve_object_refs_with_siblings(rel_path)
@@ -304,6 +311,7 @@ impl SpaceWatchHub {
             domain: backend.domain(),
             report_rel_path: rel_path.clone(),
             recursive,
+            allow_kernel_reserved: backend.allows_kernel_reserved(),
             control_policy,
             target,
             on_event,
@@ -333,6 +341,7 @@ impl SpaceWatchHub {
             domain,
             report_rel_path,
             recursive: false,
+            allow_kernel_reserved: false,
             control_policy: SpaceControlWatchPolicy::Deny,
             target: SpaceWatchTarget::FixedObject { object },
             on_event,
@@ -390,15 +399,47 @@ impl SpaceWatchHub {
         let mut deliveries: Vec<(FsWatchCallback, FsPath, bool)> = Vec::new();
 
         match event {
-            FabricEvent::RecordAccepted { domain, object, .. } => {
-                // 1. Refresh `dir -> children` links unless this object is already known non-Dir.
-                let skip_dir_probe = self.parent_index.lock().ok().is_some_and(|idx| {
-                    idx.get(domain)
-                        .is_some_and(|dom_idx| dom_idx.is_known_non_dir(*object))
-                });
+            FabricEvent::RecordAccepted {
+                domain,
+                object,
+                record_id,
+            } => {
+                let probe_backend = SpaceFsBackend::for_domain(Arc::clone(fabric), *domain);
+                let kernel_reserved_objects = probe_backend
+                    .kernel_reserved_object_ids()
+                    .await
+                    .unwrap_or_default();
+                let domain_roots: BTreeSet<ObjectId> = fabric
+                    .domain_info(*domain)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|i| i.domain_roots.into_iter().collect())
+                    .unwrap_or_default();
+                let is_kernel_reserved_event = kernel_reserved_objects.contains(object)
+                    || (domain_roots.contains(object)
+                        && is_root_kernel_reserved_record(
+                            fabric,
+                            *domain,
+                            *object,
+                            *record_id,
+                            &kernel_reserved_objects,
+                        )
+                        .await);
+
+                if is_kernel_reserved_event && candidates.iter().all(|w| !w.allow_kernel_reserved) {
+                    return;
+                }
+
+                // 1. Refresh `dir -> children` links unless this object is already known non-Dir
+                //    or belongs to the kernel-reserved `/.spacekernel` subtree.
+                let skip_dir_probe = kernel_reserved_objects.contains(object)
+                    || self.parent_index.lock().ok().is_some_and(|idx| {
+                        idx.get(domain)
+                            .is_some_and(|dom_idx| dom_idx.is_known_non_dir(*object))
+                    });
                 let mut index_overflowed = false;
                 if !skip_dir_probe {
-                    let probe_backend = SpaceFsBackend::for_domain(Arc::clone(fabric), *domain);
                     match probe_backend.dir_child_objects(*object).await {
                         Ok(Some(children)) => {
                             if let Ok(mut idx) = self.parent_index.lock()
@@ -426,14 +467,11 @@ impl SpaceWatchHub {
                     idx.get(domain)
                         .is_none_or(|dom_idx| !dom_idx.has_known_parent(*object))
                 });
-                let domain_roots: BTreeSet<ObjectId> = fabric
-                    .domain_info(*domain)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|i| i.domain_roots.into_iter().collect())
-                    .unwrap_or_default();
-                if has_recursive && object_unindexed && !domain_roots.is_empty() {
+                if has_recursive
+                    && !kernel_reserved_objects.contains(object)
+                    && object_unindexed
+                    && !domain_roots.is_empty()
+                {
                     let roots_vec: Vec<ObjectId> = domain_roots.iter().copied().collect();
                     if self
                         .seed_dir_subtree(fabric, *domain, &roots_vec, true)
@@ -445,6 +483,9 @@ impl SpaceWatchHub {
 
                 // 3. Evaluate each candidate watch.
                 for w in candidates {
+                    if is_kernel_reserved_event && !w.allow_kernel_reserved {
+                        continue;
+                    }
                     let mut did_match = false;
                     let mut lagged = false;
                     match w.target {
@@ -576,4 +617,101 @@ impl SpaceWatchHub {
             cb(FsBackendWatchEvent { rel_path, lagged });
         }
     }
+}
+
+fn extract_dir_op(rec: &peer_fabric::OpenedRecord) -> Option<DirOpV1> {
+    let payload = match rec.plaintext.body() {
+        RecordBodyV1::Genesis {
+            initial_payload: Some(RecordPayloadV1::Inline(bytes)),
+            ..
+        }
+        | RecordBodyV1::Append {
+            payload: RecordPayloadV1::Inline(bytes),
+        } => bytes.as_slice(),
+        _ => return None,
+    };
+    DirOpV1::from_canonical_bytes(payload).ok()
+}
+
+async fn is_root_kernel_reserved_record(
+    fabric: &Arc<dyn FabricDataPlane>,
+    domain: AccessDomainId,
+    root_obj: ObjectId,
+    record_id: RecordId,
+    kernel_reserved_objects: &BTreeSet<ObjectId>,
+) -> bool {
+    let Ok(Some(rec)) = fabric.get_record(domain, record_id).await else {
+        return false;
+    };
+    let Some(op) = extract_dir_op(&rec) else {
+        return false;
+    };
+    match op {
+        DirOpV1::CreateEntry {
+            name,
+            target_object,
+            ..
+        } => {
+            is_kernel_reserved_segment(name.as_str())
+                || kernel_reserved_objects.contains(&target_object)
+        }
+        DirOpV1::RenameEntry { entry_subkey, name } => {
+            is_kernel_reserved_segment(name.as_str())
+                || subkey_touched_kernel_reserved(
+                    fabric,
+                    domain,
+                    root_obj,
+                    entry_subkey,
+                    kernel_reserved_objects,
+                )
+                .await
+        }
+        DirOpV1::RemoveEntry { entry_subkey } => {
+            subkey_touched_kernel_reserved(
+                fabric,
+                domain,
+                root_obj,
+                entry_subkey,
+                kernel_reserved_objects,
+            )
+            .await
+        }
+    }
+}
+
+async fn subkey_touched_kernel_reserved(
+    fabric: &Arc<dyn FabricDataPlane>,
+    domain: AccessDomainId,
+    root_obj: ObjectId,
+    entry_subkey: peer_fabric::SubkeyClaimV1,
+    kernel_reserved_objects: &BTreeSet<ObjectId>,
+) -> bool {
+    let sid = entry_subkey.subkey_id(domain, root_obj);
+    let Ok(page) = fabric
+        .query_object_records(ObjectRecordQuery {
+            domain,
+            object: root_obj,
+            scope: RefScope::Subkey(sid),
+            direction: ScanDirection::Forward,
+            cursor: None,
+            limit: ObjectRecordPageLimit::clamped(16),
+        })
+        .await
+    else {
+        return false;
+    };
+    page.items()
+        .iter()
+        .any(|prior| match extract_dir_op(prior) {
+            Some(DirOpV1::CreateEntry {
+                name,
+                target_object,
+                ..
+            }) => {
+                is_kernel_reserved_segment(name.as_str())
+                    || kernel_reserved_objects.contains(&target_object)
+            }
+            Some(DirOpV1::RenameEntry { name, .. }) => is_kernel_reserved_segment(name.as_str()),
+            _ => false,
+        })
 }

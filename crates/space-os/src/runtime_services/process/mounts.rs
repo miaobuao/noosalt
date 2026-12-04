@@ -11,7 +11,10 @@ use super::app_process::{slice_backend_subtree, space_mount_point};
 use super::{
     AppProcess, BoundOpenFile, BoundOpenSource, BoundSpaceMount, OpenTargetInfo, ProcessManager,
 };
-use crate::fs::{SpaceControlWatchPolicy, SpaceFsBackend, SpaceResourceBackend, map_fabric_err};
+use crate::fs::{
+    SpaceControlWatchPolicy, SpaceFsBackend, SpaceResourceBackend, is_kernel_reserved_path,
+    map_fabric_err,
+};
 use crate::runtime_services::grants::{
     HandleGrant, HandleResourceKind, SpaceBinding, validate_handle_id,
 };
@@ -88,6 +91,9 @@ impl ProcessManager {
         subpath: &FsPath,
         writable: bool,
     ) -> Result<(FsPath, Arc<dyn FsBackend>, bool, String, BoundSpaceMount), FsError> {
+        if is_kernel_reserved_path(subpath) {
+            return Err(FsError::PermissionDenied);
+        }
         let mp_str = space_mount_point(sp, subpath);
         let mp = FsPath::parse(&mp_str)?;
         let sp_hex = hex::encode(sp.as_bytes());
@@ -422,6 +428,13 @@ impl ProcessManager {
                 changed = true;
                 continue;
             }
+            if let Some(root_obj) = dir_backend.explicit_root()
+                && dir_backend.is_kernel_reserved_object(root_obj).await?
+            {
+                let _ = Self::unmount_handle_on_process(proc_ref, &handle_id)?;
+                changed = true;
+                continue;
+            }
             let can_write = info.local_role.is_some_and(|r| r.can_edit());
             if cur_writable && !can_write {
                 let mp = FsPath::parse(&mp_str)?;
@@ -510,6 +523,19 @@ impl ProcessManager {
                 || info.local_role.is_none()
                 || info.parent_access_blocked
             {
+                let _ = Self::unmount_handle_on_process(proc_ref, &handle_id)?;
+                changed = true;
+                continue;
+            }
+            let reserved_target = match &resource {
+                Some(res) => match res.ensure_not_kernel_reserved().await {
+                    Ok(()) => false,
+                    Err(FsError::PermissionDenied) => true,
+                    Err(e) => return Err(e),
+                },
+                None => is_kernel_reserved_path(&space_path),
+            };
+            if reserved_target {
                 let _ = Self::unmount_handle_on_process(proc_ref, &handle_id)?;
                 changed = true;
                 continue;
@@ -652,6 +678,14 @@ impl ProcessManager {
         let mount_root_str = mount_root.as_str().to_owned();
         let mut sm_entry = None;
         let mut oh_entry = None;
+
+        let probe = SpaceFsBackend::for_domain(Arc::clone(&self.fabric), grant.resource.domain);
+        if probe
+            .is_kernel_reserved_object(grant.resource.object)
+            .await?
+        {
+            return Ok(None);
+        }
 
         match grant.resource.kind {
             HandleResourceKind::Directory => {

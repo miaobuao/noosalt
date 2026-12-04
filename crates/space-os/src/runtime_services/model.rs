@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroU64};
 
+use peer_fabric::{
+    BlindChunkQuotaPolicy, BlindCustodianAccessPolicy, BlindCustodianPolicy, DropQuotaPolicy,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::error::ClientError;
@@ -1153,9 +1156,27 @@ pub struct HostAssetInfo {
 
 pub const MAX_CUSTOM_RELAY_URLS: usize = 16;
 pub const MAX_NETWORK_URL_BYTES: usize = 512;
-pub const MIN_OFFLINE_SYNC_CACHE_MB: u32 = 64;
-pub const MAX_OFFLINE_SYNC_CACHE_MB: u32 = 8192;
-pub const DEFAULT_OFFLINE_SYNC_CACHE_MB: u32 = 512;
+/// Maximum blind custodian cache capacity in MiB (`8_589_934_591` MiB ≈ 8 PiB), bounded so
+/// `MAX_BLIND_CACHE_MB * 1024 * 1024 <= (1u64 << 53) - 1` (`Number.MAX_SAFE_INTEGER`) and both
+/// MiB and byte-denominated JSON status fields remain lossless in JavaScript runtimes.
+pub const MAX_BLIND_CACHE_MB: u64 = ((1_u64 << 53) - 1) / (1024 * 1024);
+pub const MIN_OFFLINE_SYNC_CACHE_MB: u64 = 64;
+pub const DEFAULT_OFFLINE_SYNC_CACHE_MB: u64 = 512;
+pub const MIN_OFFLINE_SYNC_PER_MAILBOX_MB: u32 = 1;
+pub const DEFAULT_OFFLINE_SYNC_PER_MAILBOX_MB: u32 = 16;
+pub const DEFAULT_BLIND_FILE_CACHE_MB: u64 = 2048;
+pub const MIN_PER_SOURCE_FILE_CACHE_MB: u32 = 8;
+pub const DEFAULT_PER_SOURCE_FILE_CACHE_MB: u32 = 64;
+pub const DEFAULT_AUTO_BLIND_FILE_MAX_MB: u32 = 64;
+
+/// Returns `true` on platforms permitted to volunteer as blind custodians (desktop & CLI).
+pub const fn platform_can_assist_offline_sync() -> bool {
+    cfg!(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1164,7 +1185,13 @@ pub struct NetworkPreferences {
     pub custom_relay_urls: Vec<String>,
     pub enable_lan_discovery: bool,
     pub assist_offline_sync: bool,
-    pub offline_sync_cache_mb: u32,
+    pub offline_sync_cache_mb: u64,
+    pub offline_sync_per_mailbox_mb: u32,
+    pub blind_file_cache_mb: u64,
+    pub per_source_file_cache_mb: u32,
+    pub blind_custodian_whitelist_only: bool,
+    pub auto_blind_file_max_mb: u32,
+    pub blind_dedicated_only: bool,
 }
 
 impl Default for NetworkPreferences {
@@ -1175,8 +1202,206 @@ impl Default for NetworkPreferences {
             enable_lan_discovery: true,
             assist_offline_sync: false,
             offline_sync_cache_mb: DEFAULT_OFFLINE_SYNC_CACHE_MB,
+            offline_sync_per_mailbox_mb: DEFAULT_OFFLINE_SYNC_PER_MAILBOX_MB,
+            blind_file_cache_mb: DEFAULT_BLIND_FILE_CACHE_MB,
+            per_source_file_cache_mb: DEFAULT_PER_SOURCE_FILE_CACHE_MB,
+            blind_custodian_whitelist_only: false,
+            auto_blind_file_max_mb: DEFAULT_AUTO_BLIND_FILE_MAX_MB,
+            blind_dedicated_only: false,
         }
     }
+}
+
+impl NetworkPreferences {
+    /// Returns a copy normalized for the current platform, coercing custodian volunteering flags
+    /// off on client-only runtimes (`wasm32`, `android`, `ios`).
+    pub fn normalized_for_current_platform(mut self) -> Self {
+        if !platform_can_assist_offline_sync() {
+            self.assist_offline_sync = false;
+            self.blind_custodian_whitelist_only = false;
+        }
+        self
+    }
+}
+
+/// Optional per-field overrides for [`NetworkPreferences`], applied before opening nodes
+/// (e.g. CLI startup flags) or when merging partial preference updates.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NetworkPreferencesPatch {
+    pub use_official_relays: Option<bool>,
+    pub custom_relay_urls: Option<Vec<String>>,
+    pub enable_lan_discovery: Option<bool>,
+    pub assist_offline_sync: Option<bool>,
+    pub offline_sync_cache_mb: Option<u64>,
+    pub offline_sync_per_mailbox_mb: Option<u32>,
+    pub blind_file_cache_mb: Option<u64>,
+    pub per_source_file_cache_mb: Option<u32>,
+    pub blind_custodian_whitelist_only: Option<bool>,
+    pub auto_blind_file_max_mb: Option<u32>,
+    pub blind_dedicated_only: Option<bool>,
+}
+
+impl NetworkPreferencesPatch {
+    pub const fn is_empty(&self) -> bool {
+        self.use_official_relays.is_none()
+            && self.custom_relay_urls.is_none()
+            && self.enable_lan_discovery.is_none()
+            && self.assist_offline_sync.is_none()
+            && self.offline_sync_cache_mb.is_none()
+            && self.offline_sync_per_mailbox_mb.is_none()
+            && self.blind_file_cache_mb.is_none()
+            && self.per_source_file_cache_mb.is_none()
+            && self.blind_custodian_whitelist_only.is_none()
+            && self.auto_blind_file_max_mb.is_none()
+            && self.blind_dedicated_only.is_none()
+    }
+
+    pub fn apply_to(self, mut base: NetworkPreferences) -> NetworkPreferences {
+        if let Some(v) = self.use_official_relays {
+            base.use_official_relays = v;
+        }
+        if let Some(v) = self.custom_relay_urls {
+            base.custom_relay_urls = v;
+        }
+        if let Some(v) = self.enable_lan_discovery {
+            base.enable_lan_discovery = v;
+        }
+        if let Some(v) = self.assist_offline_sync {
+            base.assist_offline_sync = v;
+        }
+        if let Some(v) = self.offline_sync_cache_mb {
+            base.offline_sync_cache_mb = v;
+        }
+        if let Some(v) = self.offline_sync_per_mailbox_mb {
+            base.offline_sync_per_mailbox_mb = v;
+        }
+        if let Some(v) = self.blind_file_cache_mb {
+            base.blind_file_cache_mb = v;
+        }
+        if let Some(v) = self.per_source_file_cache_mb {
+            base.per_source_file_cache_mb = v;
+        }
+        if let Some(v) = self.blind_custodian_whitelist_only {
+            base.blind_custodian_whitelist_only = v;
+        }
+        if let Some(v) = self.auto_blind_file_max_mb {
+            base.auto_blind_file_max_mb = v;
+        }
+        if let Some(v) = self.blind_dedicated_only {
+            base.blind_dedicated_only = v;
+        }
+        base
+    }
+}
+
+/// Translates [`NetworkPreferences`] into the authoritative dual-pool [`BlindCustodianPolicy`]
+/// enforced by `peer-fabric`, coercing custodian hosting off on client-only platforms
+/// (`wasm32`, `android`, `ios`) and preventing MiB-to-byte arithmetic overflow.
+pub fn build_blind_custodian_policy(prefs: &NetworkPreferences) -> BlindCustodianPolicy {
+    const BYTES_PER_MIB: u64 = 1024 * 1024;
+    let can_assist = platform_can_assist_offline_sync();
+    let enabled = can_assist && prefs.assist_offline_sync;
+    let msg_total_bytes = prefs
+        .offline_sync_cache_mb
+        .clamp(MIN_OFFLINE_SYNC_CACHE_MB, MAX_BLIND_CACHE_MB)
+        .saturating_mul(BYTES_PER_MIB);
+    let msg_per_mailbox_bytes = u64::from(
+        prefs
+            .offline_sync_per_mailbox_mb
+            .max(MIN_OFFLINE_SYNC_PER_MAILBOX_MB),
+    )
+    .saturating_mul(BYTES_PER_MIB);
+    let message_quota =
+        DropQuotaPolicy::blind_lru_with_bytes(msg_total_bytes, msg_per_mailbox_bytes);
+    let per_source_bytes = u64::from(
+        prefs
+            .per_source_file_cache_mb
+            .max(MIN_PER_SOURCE_FILE_CACHE_MB),
+    )
+    .saturating_mul(BYTES_PER_MIB);
+    let file_chunk_quota = if prefs.blind_file_cache_mb == 0 {
+        BlindChunkQuotaPolicy::with_bytes(0, per_source_bytes)
+    } else {
+        let file_total_bytes = prefs
+            .blind_file_cache_mb
+            .min(MAX_BLIND_CACHE_MB)
+            .saturating_mul(BYTES_PER_MIB);
+        BlindChunkQuotaPolicy::with_bytes(file_total_bytes, per_source_bytes)
+    };
+    let access_policy = if can_assist && prefs.blind_custodian_whitelist_only {
+        BlindCustodianAccessPolicy::WhitelistOnly
+    } else {
+        BlindCustodianAccessPolicy::Public
+    };
+    BlindCustodianPolicy {
+        enabled,
+        message_quota,
+        file_chunk_quota,
+        access_policy,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlindCustodianModeKind {
+    Off,
+    Active,
+    Draining,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindCustodianStatusInfo {
+    pub mode: BlindCustodianModeKind,
+    pub whitelist_only: bool,
+    pub public_dht_active: bool,
+    pub message_pool_used_bytes: u64,
+    pub message_pool_cap_bytes: u64,
+    pub message_pool_item_count: usize,
+    pub file_pool_used_bytes: u64,
+    pub file_pool_cap_bytes: u64,
+    pub file_pool_chunk_count: usize,
+    pub active_access_token_count: usize,
+    pub self_connection_uri: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedBlindAccessTokenInfo {
+    pub token_id_hex: String,
+    pub label: String,
+    pub quota_mb: Option<u64>,
+    pub connection_uri: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindAccessTokenSummary {
+    pub token_id_hex: String,
+    pub label: String,
+    pub quota_mb: Option<u64>,
+    pub used_bytes: u64,
+    pub revoked: bool,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedicatedBlindNodeSummary {
+    pub endpoint_hex: String,
+    pub addrs: Vec<String>,
+    pub label: Option<String>,
+    pub has_token: bool,
+    pub token_id_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedicatedBlindNodesView {
+    pub nodes: Vec<DedicatedBlindNodeSummary>,
+    pub dedicated_only: bool,
+    pub auto_blind_file_max_mb: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

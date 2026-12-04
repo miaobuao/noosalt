@@ -23,14 +23,16 @@ mod kani_proofs;
 
 pub use fs::SchemaVersionV1;
 pub use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
-    BlobCompressionV1, BlobRef, BoundedCanonicalSet, CanonicalSet, DagPolicy, DeviceRef,
-    DomainControlId, DomainControlOp, DomainGenesisSpec, EphemeralChannel, EphemeralClass,
-    EphemeralMessage, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies,
-    FabricDataPlane, FabricError, FabricEvent, FabricFacade, FabricStorageAdmin, GrantableRole,
-    GroupId, InlinePayload, LocalWorkReason, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectScope,
-    RecordId, RecordSummaryPage, RetentionRef, Role, SubkeyClaimV1, SubkeyId, TipsPageLimit,
-    TipsQuery, TypeId, UserId, WritePolicy,
+    AccessDomainId, BaseWritePolicy, BlindAccessTokenPair, BlindClientRoutingPolicy,
+    BlindCustodianAccessPolicy, BlindCustodianPolicy, BlindCustodianStats, BlobCompressionPolicy,
+    BlobCompressionPreset, BlobCompressionV1, BlobRef, BoundedCanonicalSet, CanonicalSet,
+    DagPolicy, DedicatedBlindNodeConfig, DeviceRef, DomainControlId, DomainControlOp,
+    DomainGenesisSpec, EndpointId, EphemeralChannel, EphemeralClass, EphemeralMessage,
+    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies, FabricDataPlane,
+    FabricError, FabricEvent, FabricFacade, FabricStorageAdmin, GrantableRole, GroupId,
+    InlinePayload, LocalWorkReason, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectScope, RecordId,
+    RecordSummaryPage, RetentionRef, Role, SubkeyClaimV1, SubkeyId, TipsPageLimit, TipsQuery,
+    TypeId, UserId, WritePolicy,
 };
 pub use projectors::{
     DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,

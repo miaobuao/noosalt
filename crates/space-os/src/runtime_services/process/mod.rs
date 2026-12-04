@@ -676,13 +676,16 @@ async fn bind_source_to_process(
             ..
         } => {
             let mut res_backend = match source_resource {
-                Some(existing) => SpaceResourceBackend::new(
-                    Arc::clone(space_backend.fabric()),
-                    existing.domain(),
-                    existing.object(),
-                    file_name.clone(),
-                    writable,
-                ),
+                Some(existing) => {
+                    existing.ensure_not_kernel_reserved().await?;
+                    SpaceResourceBackend::new(
+                        Arc::clone(space_backend.fabric()),
+                        existing.domain(),
+                        existing.object(),
+                        file_name.clone(),
+                        writable,
+                    )
+                }
                 None => {
                     let resolved = space_backend.resolve_object_ref(&space_path).await?;
                     SpaceResourceBackend::new(

@@ -303,6 +303,7 @@ impl AppProcess {
         if let Some(res) = matched_open_source {
             let (space_path, space_backend, resource) = res?;
             let anchor = if let Some(resource) = resource {
+                resource.ensure_not_kernel_reserved().await?;
                 let obj = resource.object();
                 FsPathAnchor {
                     fs_path: fs_path.clone(),

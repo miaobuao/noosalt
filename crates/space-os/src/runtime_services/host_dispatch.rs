@@ -21,9 +21,9 @@ use super::bundle;
 use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
-    BindingScopeKind, ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode,
-    FsLogMutationOpInfo, FsLogReadDirectionKind, FsWritePolicy, HandleResourceKindInfo,
-    HostSpaceFsTarget, HttpSchemeKind, LaunchOriginKind, NetworkPreferences, OpenActionKind,
+    BindingScopeKind, ClientLocale, ClientThemeMode, ClientUiScaleMode, FsLogMutationOpInfo,
+    FsLogReadDirectionKind, FsWritePolicy, HandleResourceKindInfo, HostSpaceFsTarget,
+    HttpSchemeKind, LaunchOriginKind, NetworkPreferencesPatch, OpenActionKind,
     PermissionDecisionKind, PermissionTargetInput, SaveBindingSpec, ServiceFrameInput,
     ServiceHandleAttachmentInput, ServiceTargetInput, SpaceBindingInfo, TargetKindInfo, UiScalePct,
 };
@@ -152,6 +152,14 @@ pub enum HostAdminOp {
     HostSpaceFsAppendLog,
     HostSpaceFsMutateLog,
     HostSpaceFsReadLog,
+    BlindCustodianStatus,
+    BlindCreateAccessToken,
+    BlindListAccessTokens,
+    BlindRevokeAccessToken,
+    BlindUpdateAccessTokenQuota,
+    BlindListDedicatedNodes,
+    BlindAddDedicatedNode,
+    BlindRemoveDedicatedNode,
 }
 
 impl HostAdminOp {
@@ -236,7 +244,15 @@ impl HostAdminOp {
             | Self::HostSpaceFsCreateLog
             | Self::HostSpaceFsAppendLog
             | Self::HostSpaceFsMutateLog
-            | Self::HostSpaceFsReadLog => RemoteCommandPolicy::Allowed,
+            | Self::HostSpaceFsReadLog
+            | Self::BlindCustodianStatus
+            | Self::BlindCreateAccessToken
+            | Self::BlindListAccessTokens
+            | Self::BlindRevokeAccessToken
+            | Self::BlindUpdateAccessTokenQuota
+            | Self::BlindListDedicatedNodes
+            | Self::BlindAddDedicatedNode
+            | Self::BlindRemoveDedicatedNode => RemoteCommandPolicy::Allowed,
         }
     }
 }
@@ -410,6 +426,18 @@ impl HostCommand {
             "host_space_fs_append_log" => Some(Self::Admin(HostAdminOp::HostSpaceFsAppendLog)),
             "host_space_fs_mutate_log" => Some(Self::Admin(HostAdminOp::HostSpaceFsMutateLog)),
             "host_space_fs_read_log" => Some(Self::Admin(HostAdminOp::HostSpaceFsReadLog)),
+            "blind_custodian_status" => Some(Self::Admin(HostAdminOp::BlindCustodianStatus)),
+            "blind_create_access_token" => Some(Self::Admin(HostAdminOp::BlindCreateAccessToken)),
+            "blind_list_access_tokens" => Some(Self::Admin(HostAdminOp::BlindListAccessTokens)),
+            "blind_revoke_access_token" => Some(Self::Admin(HostAdminOp::BlindRevokeAccessToken)),
+            "blind_update_access_token_quota" => {
+                Some(Self::Admin(HostAdminOp::BlindUpdateAccessTokenQuota))
+            }
+            "blind_list_dedicated_nodes" => Some(Self::Admin(HostAdminOp::BlindListDedicatedNodes)),
+            "blind_add_dedicated_node" => Some(Self::Admin(HostAdminOp::BlindAddDedicatedNode)),
+            "blind_remove_dedicated_node" => {
+                Some(Self::Admin(HostAdminOp::BlindRemoveDedicatedNode))
+            }
 
             // ProcessSyscall: Mandatory `pid` / `callerPid` kernel-authorized calls
             "set_storage_quota" => Some(Self::Syscall(ProcessSyscall::SetStorageQuota)),
@@ -584,36 +612,67 @@ struct RenameAccountParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NetworkPreferencesInput {
-    #[serde(default = "default_true")]
-    use_official_relays: bool,
     #[serde(default)]
-    custom_relay_urls: Vec<String>,
-    #[serde(default = "default_true")]
-    enable_lan_discovery: bool,
+    use_official_relays: Option<bool>,
     #[serde(default)]
-    assist_offline_sync: bool,
-    #[serde(default = "default_offline_sync_cache_mb")]
-    offline_sync_cache_mb: u32,
+    custom_relay_urls: Option<Vec<String>>,
+    #[serde(default)]
+    enable_lan_discovery: Option<bool>,
+    #[serde(default)]
+    assist_offline_sync: Option<bool>,
+    #[serde(default)]
+    offline_sync_cache_mb: Option<u64>,
+    #[serde(default)]
+    offline_sync_per_mailbox_mb: Option<u32>,
+    #[serde(default)]
+    blind_file_cache_mb: Option<u64>,
+    #[serde(default)]
+    per_source_file_cache_mb: Option<u32>,
+    #[serde(default)]
+    blind_custodian_whitelist_only: Option<bool>,
+    #[serde(default)]
+    auto_blind_file_max_mb: Option<u32>,
+    #[serde(default)]
+    blind_dedicated_only: Option<bool>,
 }
 
-impl Default for NetworkPreferencesInput {
-    fn default() -> Self {
-        Self {
-            use_official_relays: true,
-            custom_relay_urls: Vec::new(),
-            enable_lan_discovery: true,
-            assist_offline_sync: false,
-            offline_sync_cache_mb: super::model::DEFAULT_OFFLINE_SYNC_CACHE_MB,
-        }
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BlindCreateAccessTokenParams {
+    node_id: u64,
+    label: String,
+    #[serde(default)]
+    quota_mb: Option<u64>,
 }
 
-const fn default_true() -> bool {
-    true
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BlindRevokeAccessTokenParams {
+    node_id: u64,
+    token_id_hex: String,
 }
 
-const fn default_offline_sync_cache_mb() -> u32 {
-    super::model::DEFAULT_OFFLINE_SYNC_CACHE_MB
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BlindUpdateAccessTokenQuotaParams {
+    node_id: u64,
+    token_id_hex: String,
+    #[serde(default)]
+    quota_mb: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BlindAddDedicatedNodeParams {
+    node_id: u64,
+    connection_uri: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BlindRemoveDedicatedNodeParams {
+    node_id: u64,
+    endpoint_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -630,7 +689,7 @@ struct ClientPreferencesInput {
     #[serde(default)]
     surface_prefs: BTreeMap<String, String>,
     #[serde(default)]
-    network: NetworkPreferencesInput,
+    network: Option<NetworkPreferencesInput>,
 }
 
 const fn default_ui_scale_pct() -> u16 {
@@ -1496,21 +1555,33 @@ async fn dispatch_admin_accounts_node_and_spaces(
         }
         HostAdminOp::UpdateClientPreferences => {
             let p: UpdateClientPreferencesParams = parse_params(params)?;
-            let prefs = ClientPreferences {
-                theme_mode: p.preferences.theme_mode,
-                locale: p.preferences.locale,
-                ui_scale_mode: p.preferences.ui_scale_mode,
-                ui_scale_pct: UiScalePct::try_new(p.preferences.ui_scale_pct, "ui_scale_pct")?,
-                surface_prefs: p.preferences.surface_prefs,
-                network: NetworkPreferences {
-                    use_official_relays: p.preferences.network.use_official_relays,
-                    custom_relay_urls: p.preferences.network.custom_relay_urls,
-                    enable_lan_discovery: p.preferences.network.enable_lan_discovery,
-                    assist_offline_sync: p.preferences.network.assist_offline_sync,
-                    offline_sync_cache_mb: p.preferences.network.offline_sync_cache_mb,
+            let ui_scale_pct = UiScalePct::try_new(p.preferences.ui_scale_pct, "ui_scale_pct")?;
+            let network_patch = match p.preferences.network {
+                Some(net) => NetworkPreferencesPatch {
+                    use_official_relays: net.use_official_relays,
+                    custom_relay_urls: net.custom_relay_urls,
+                    enable_lan_discovery: net.enable_lan_discovery,
+                    assist_offline_sync: net.assist_offline_sync,
+                    offline_sync_cache_mb: net.offline_sync_cache_mb,
+                    offline_sync_per_mailbox_mb: net.offline_sync_per_mailbox_mb,
+                    blind_file_cache_mb: net.blind_file_cache_mb,
+                    per_source_file_cache_mb: net.per_source_file_cache_mb,
+                    blind_custodian_whitelist_only: net.blind_custodian_whitelist_only,
+                    auto_blind_file_max_mb: net.auto_blind_file_max_mb,
+                    blind_dedicated_only: net.blind_dedicated_only,
                 },
+                None => NetworkPreferencesPatch::default(),
             };
-            let out = accounts::update_client_preferences(p.root_dir, prefs).await?;
+            let out = accounts::update_client_preferences_with_network_patch(
+                p.root_dir,
+                p.preferences.theme_mode,
+                p.preferences.locale,
+                p.preferences.ui_scale_mode,
+                ui_scale_pct,
+                p.preferences.surface_prefs,
+                network_patch,
+            )
+            .await?;
             HostDispatchResponse::json(out)
         }
         HostAdminOp::CloseAccountsWorkspace => {
@@ -1925,6 +1996,56 @@ async fn dispatch_admin_host_runtime(
                 p.direction,
             )
             .await?;
+            HostDispatchResponse::json(out)
+        }
+        other => Box::pin(dispatch_admin_blind(other, params)).await,
+    }
+}
+
+async fn dispatch_admin_blind(
+    op: HostAdminOp,
+    params: Value,
+) -> Result<HostDispatchResponse, ClientError> {
+    match op {
+        HostAdminOp::BlindCustodianStatus => {
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::blind_custodian_status(p.node_id).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::BlindCreateAccessToken => {
+            let p: BlindCreateAccessTokenParams = parse_params(params)?;
+            let out = host::blind_create_access_token(p.node_id, p.label, p.quota_mb).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::BlindListAccessTokens => {
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::blind_list_access_tokens(p.node_id).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::BlindRevokeAccessToken => {
+            let p: BlindRevokeAccessTokenParams = parse_params(params)?;
+            let out = host::blind_revoke_access_token(p.node_id, p.token_id_hex).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::BlindUpdateAccessTokenQuota => {
+            let p: BlindUpdateAccessTokenQuotaParams = parse_params(params)?;
+            let out = host::blind_update_access_token_quota(p.node_id, p.token_id_hex, p.quota_mb)
+                .await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::BlindListDedicatedNodes => {
+            let p: NodeIdParams = parse_params(params)?;
+            let out = host::blind_list_dedicated_nodes(p.node_id).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::BlindAddDedicatedNode => {
+            let p: BlindAddDedicatedNodeParams = parse_params(params)?;
+            let out = host::blind_add_dedicated_node(p.node_id, p.connection_uri).await?;
+            HostDispatchResponse::json(out)
+        }
+        HostAdminOp::BlindRemoveDedicatedNode => {
+            let p: BlindRemoveDedicatedNodeParams = parse_params(params)?;
+            let out = host::blind_remove_dedicated_node(p.node_id, p.endpoint_hex).await?;
             HostDispatchResponse::json(out)
         }
         _ => Err(ClientError::internal("unhandled host admin op")),

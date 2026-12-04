@@ -36,7 +36,7 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host::get_node;
 use super::host::run_on_runtime;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::fs::SpaceFsBackend;
+use crate::fs::{KERNEL_RESERVED_ROOT_DIR, SpaceFsBackend};
 
 pub const SPACE_EXPORT_SCHEMA_VERSION: u32 = 1;
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +45,9 @@ const EXPORT_READ_CHUNK_BYTES: u64 = 256 * 1024;
 const EXPORT_LOG_PAGE_LIMIT: u32 = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPORT_DEPTH: usize = 64;
+
+#[cfg(not(target_arch = "wasm32"))]
+const ALWAYS_EXCLUDED_KERNEL_DIRS: &[&str] = &[KERNEL_RESERVED_ROOT_DIR];
 
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_EXCLUDED_DIR_NAMES: &[&str] = &[".config", ".local", ".meta"];
@@ -193,7 +196,10 @@ impl SpaceExportManifest {
 #[cfg(not(target_arch = "wasm32"))]
 fn is_excluded_secret_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".recovery.json") || lower.ends_with(".recovery") || lower == "identity.key"
+    lower.ends_with(".recovery.json")
+        || lower.ends_with(".recovery")
+        || lower == "identity.key"
+        || lower == "dedicated_blind_nodes.json"
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -412,17 +418,6 @@ pub async fn export_space_to_directory(
     dest_dir: &Path,
     options: &SpaceExportOptions,
 ) -> Result<SpaceExportManifest, ClientError> {
-    let dest_dir_owned = dest_dir.to_path_buf();
-    run_blocking_io("create export dir", move || {
-        fs::create_dir_all(&dest_dir_owned).map_err(|e| {
-            ClientError::new(
-                ClientErrorCode::StorageError,
-                format!("create export dir: {e}"),
-            )
-        })
-    })
-    .await?;
-    let backend = SpaceFsBackend::for_space(Arc::clone(fabric), space);
     let source_root = match options
         .source_path
         .as_deref()
@@ -440,11 +435,50 @@ pub async fn export_space_to_directory(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    for &kernel_dir in ALWAYS_EXCLUDED_KERNEL_DIRS {
+        excluded_names.insert(kernel_dir.to_ascii_lowercase());
+    }
     if !options.include_private_dirs {
         for &default_dir in DEFAULT_EXCLUDED_DIR_NAMES {
             excluded_names.insert(default_dir.to_owned());
         }
     }
+    for seg in source_root.segments() {
+        let lower = seg.to_ascii_lowercase();
+        if ALWAYS_EXCLUDED_KERNEL_DIRS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&lower))
+        {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                format!(
+                    "exporting kernel-reserved directory '{}' is not permitted",
+                    source_root.as_str()
+                ),
+            ));
+        }
+        if excluded_names.contains(&lower) {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                format!(
+                    "exporting excluded directory '{}' is not permitted",
+                    source_root.as_str()
+                ),
+            ));
+        }
+    }
+
+    let dest_dir_owned = dest_dir.to_path_buf();
+    run_blocking_io("create export dir", move || {
+        fs::create_dir_all(&dest_dir_owned).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("create export dir: {e}"),
+            )
+        })
+    })
+    .await?;
+    let backend = SpaceFsBackend::for_space(Arc::clone(fabric), space);
 
     let mut entries = Vec::new();
     let mut stack: Vec<(FsPath, String, usize)> = vec![(source_root.clone(), String::new(), 0)];

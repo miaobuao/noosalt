@@ -10,8 +10,9 @@ pub mod local_fs;
 pub mod watch_hub;
 
 pub use backends::{
-    QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef, SpaceFsBackend, SpaceResourceBackend,
-    SpaceStreamingWriteTarget, base_policy_to_fs, fs_policy_to_base, map_fabric_err,
+    KERNEL_RESERVED_ROOT_DIR, QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef,
+    SpaceFsBackend, SpaceResourceBackend, SpaceStreamingWriteTarget, base_policy_to_fs,
+    fs_policy_to_base, is_kernel_reserved_path, is_kernel_reserved_segment, map_fabric_err,
     node_kind_to_fs,
 };
 pub use domain_root::{

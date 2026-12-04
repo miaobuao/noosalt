@@ -17,6 +17,7 @@ use peer_fabric::{
 };
 use zeroize::Zeroizing;
 
+use super::blind::hydrate_dedicated_blind_nodes_on_ready;
 use super::mappers::{map_approver_pairing, map_device_status, map_enrollee_phase};
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
@@ -377,6 +378,7 @@ pub async fn create_node_identity(node_id: u64) -> Result<NodeInit, ClientError>
             .initialize_identity_with_root_entropy(*root_entropy, *device_seed)
             .await
             .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
+        hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
         let personal = SpaceId::personal(subject.user);
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
@@ -462,6 +464,7 @@ pub async fn recover_node_identity(
             ),
         };
         let personal = SpaceId::personal(subject.user);
+        hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
         let status = fabric
@@ -635,6 +638,11 @@ fn spawn_enrollee_pairing_poller(node_id: u64) -> Result<(), ClientError> {
                             reason = "best-effort subject marker after background enrollment"
                         )]
                         let _ = mark_recorded_subject(node_id, subj);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort dedicated blind nodes hydration after background enrollment"
+                        )]
+                        let _ = hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await;
                         break;
                     }
                     EnrolleePairingPhase::Rejected => break,
@@ -680,6 +688,7 @@ pub async fn enrollee_pairing_status(
             if !has_recorded_subject(node_id, subj)? {
                 record_bound_identity(node_id, subj).await?;
                 mark_recorded_subject(node_id, subj)?;
+                hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
             }
         }
         Ok(status.map(|s| EnrolleePairingInfo {
@@ -726,6 +735,7 @@ pub async fn join_pairing(
                 };
                 record_bound_identity(node_id, subj).await?;
                 mark_recorded_subject(node_id, subj)?;
+                hydrate_dedicated_blind_nodes_on_ready(&fabric, None).await?;
             }
             EnrolleePairingPhase::ApproverVerified => {
                 spawn_enrollee_pairing_poller(node_id)?;
