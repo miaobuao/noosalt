@@ -3004,12 +3004,17 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-host',
     invariant: 'Native HTTP proxy MUST pin validated DNS SocketAddrs onto the per-hop reqwest client to prevent TOCTOU DNS rebinding',
     file: 'apps/host/src-tauri/src/http_proxy.rs',
-    before: `        if let Some(pinned) = pinned_dns {
-            builder = builder.dns_resolver(Arc::new(pinned));
-        }`,
-    after: `        if let Some(pinned) = pinned_dns {
-            let _ = pinned;
-        }`,
+    before: `        let client = match pinned_dns {
+            Some(pinned) => client_for_pinned_dns(pinned)?,
+            None => shared_literal_client()?,
+        };`,
+    after: `        let client = match pinned_dns {
+            Some(pinned) => {
+                let _ = pinned;
+                shared_literal_client()?
+            }
+            None => shared_literal_client()?,
+        };`,
     cargoArgs: [
       'test',
       '-p',
@@ -3017,6 +3022,51 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--lib',
       'http_proxy::tests::dns_pinning_blocks_rebinding_and_non_public_ip_resolution',
+    ],
+  },
+  {
+    id: 'host-http-proxy-internal-loopback-port-bypass',
+    layer: 'space-host',
+    invariant: 'Native HTTP proxy MUST unconditionally reject active and retired internal loopback ports before target authorization',
+    file: 'apps/host/src-tauri/src/http_proxy.rs',
+    before: `fn is_blocked_internal_loopback_port(blocked_ports: &AllowedLoopbackPorts, port: u16) -> bool {
+    blocked_ports.is_known_or_retired(port) || (cfg!(debug_assertions) && port == 1420)
+}`,
+    after: `fn is_blocked_internal_loopback_port(blocked_ports: &AllowedLoopbackPorts, port: u16) -> bool {
+    let _ = (blocked_ports, port);
+    false
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'http_proxy::tests::blocks_active_and_retired_host_loopback_ports_before_authorization',
+    ],
+  },
+  {
+    id: 'host-http-proxy-explicit-loopback-private-ip-bypass',
+    layer: 'space-host',
+    invariant: 'Explicit loopback authorization MUST still reject link-local and RFC1918 non-loopback IP addresses',
+    file: 'apps/host/src-tauri/src/http_proxy.rs',
+    before: `    if allow_explicit_loopback {
+        if !c.is_loopback() && is_non_public_ip(c) {
+            return Err(ProxyError::Forbidden(format!(
+                "blocked non-public IP address {ip}"
+            )));
+        }
+    } else if is_non_public_ip(c) {`,
+    after: `    if allow_explicit_loopback {
+        let _ = c;
+    } else if is_non_public_ip(c) {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'http_proxy::tests::explicit_loopback_authorization_still_rejects_link_local_and_private_ips',
     ],
   },
   {
@@ -3087,11 +3137,11 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-host',
     invariant: 'LocalOriginServer SDK head injection MUST enforce a tag-name boundary after <head so <header> tags are never corrupted',
     file: 'apps/host/src-tauri/src/local_origin.rs',
-    before: `        let is_tag_boundary = bytes
-            .get(after_idx)
-            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\\t' | b'\\n' | b'\\r' | b'\\x0c'));`,
-    after: `        let _ = bytes;
-        let is_tag_boundary = true;`,
+    before: `            let is_tag_boundary = bytes
+                .get(after_idx)
+                .is_some_and(|b| matches!(b, b'>' | b' ' | b'\\t' | b'\\n' | b'\\r' | b'\\x0c'));`,
+    after: `            let _ = bytes;
+            let is_tag_boundary = true;`,
     cargoArgs: [
       'test',
       '-p',
