@@ -25,6 +25,8 @@ const PURPOSE_DURABLE_ACK: &[u8] = b"spacekernel/durable-ack/v1";
 pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Hard UTF-8 byte cap for ephemeral and direct-stream channel names.
 pub const MAX_EPHEMERAL_CHANNEL_BYTES: usize = 128;
+/// Hard ASCII byte cap for single-ALPN pluggable service channel names.
+pub const MAX_SERVICE_CHANNEL_NAME_BYTES: usize = 64;
 /// Hard target count cap for `GossipFrameV1::PeerQuery` / `PeerOffer`.
 pub const MAX_GOSSIP_PEER_QUERY_TARGETS: usize = 16;
 /// Hard frame payload cap for generic non-persisted `Direct` streams (1 MiB).
@@ -303,14 +305,63 @@ impl WireValue for CeremonyKindV1 {
     }
 }
 
+/// Validated single-ALPN pluggable service channel name (`1..=64` ASCII bytes in `[a-z0-9._/-]`).
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ServiceChannelName(String);
+
+impl ServiceChannelName {
+    pub fn new(raw: impl Into<String>) -> Result<Self, DecodeError> {
+        let s = raw.into();
+        if s.is_empty() {
+            return Err(DecodeError::InvalidValue);
+        }
+        if s.len() > MAX_SERVICE_CHANNEL_NAME_BYTES {
+            return Err(DecodeError::LimitExceeded);
+        }
+        if !s
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'/' | b'-'))
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ServiceChannelName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl WireValue for ServiceChannelName {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.text(&self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let raw = decoder.text(MAX_SERVICE_CHANNEL_NAME_BYTES)?;
+        Self::new(raw)
+    }
+}
+
 /// First frame sent by the initiator on Stream #0 of every `SPACEKERNEL_ALPN` connection,
 /// separating unauthenticated bootstrap ceremonies, connection-level mutual Ed25519 sessions,
-/// and Space-agnostic self-certifying `BlindDrop` streams.
+/// Space-agnostic self-certifying `BlindDrop` streams, and pluggable node service channels.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConnectionPreambleV1 {
     Ceremony(CeremonyKindV1),
     Session(Box<HandshakeAuth>),
     BlindDrop(BlindDropStreamKind),
+    Service(ServiceChannelName),
 }
 
 impl WireValue for ConnectionPreambleV1 {
@@ -330,6 +381,10 @@ impl WireValue for ConnectionPreambleV1 {
                 encoder.unsigned(2);
                 kind.encode(encoder);
             }
+            Self::Service(name) => {
+                encoder.unsigned(3);
+                name.encode(encoder);
+            }
         }
     }
 
@@ -340,6 +395,7 @@ impl WireValue for ConnectionPreambleV1 {
             0 => Ok(Self::Ceremony(CeremonyKindV1::decode(decoder)?)),
             1 => Ok(Self::Session(Box::new(HandshakeAuth::decode(decoder)?))),
             2 => Ok(Self::BlindDrop(BlindDropStreamKind::decode(decoder)?)),
+            3 => Ok(Self::Service(ServiceChannelName::decode(decoder)?)),
             _ => Err(DecodeError::InvalidValue),
         }
     }

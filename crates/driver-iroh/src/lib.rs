@@ -1556,6 +1556,73 @@ impl IrohByteStream {
             _permit: Some(permit),
         }
     }
+    fn recv_frame_with_cap(
+        &self,
+        cap_bytes: usize,
+        corrupt_on_cap: bool,
+    ) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        Box::pin(async move {
+            let mut guard = self.recv.lock().await;
+            let RecvHalfState::Open(stream) = &mut *guard else {
+                return Ok(None);
+            };
+            let mut header = [0u8; 8];
+            match stream.read_exact(&mut header).await {
+                Ok(()) => {}
+                Err(ReadExactError::FinishedEarly(0)) => {
+                    *guard = RecvHalfState::Closed;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    *guard = RecvHalfState::Closed;
+                    return Err(HalError::Net(format!("quic read header: {e}")));
+                }
+            }
+            let declared = u64::from_be_bytes(header);
+            let effective_cap = cap_bytes.min(MAX_STREAM_FRAME_BYTES);
+            let Some(length) = usize::try_from(declared)
+                .ok()
+                .filter(|n| *n <= effective_cap)
+            else {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "stopping QUIC recv stream on oversize frame cap violation"
+                )]
+                let _ = stream.stop(VarInt::from_u32(0));
+                *guard = RecvHalfState::Closed;
+                return Err(if corrupt_on_cap {
+                    HalError::Corrupt(format!(
+                        "incoming frame length {declared} exceeds limit {effective_cap}"
+                    ))
+                } else {
+                    HalError::Net(format!(
+                        "incoming frame length {declared} exceeds cap {effective_cap}"
+                    ))
+                });
+            };
+            let mut buf = Vec::new();
+            while buf.len() < length {
+                let remaining = length.saturating_sub(buf.len());
+                let chunk = match stream.read_chunk(remaining).await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        *guard = RecvHalfState::Closed;
+                        return Err(HalError::Net("unexpected EOF mid-frame".into()));
+                    }
+                    Err(e) => {
+                        *guard = RecvHalfState::Closed;
+                        return Err(HalError::Net(format!("quic read chunk: {e}")));
+                    }
+                };
+                if let Err(e) = buf.try_reserve(chunk.len()) {
+                    *guard = RecvHalfState::Closed;
+                    return Err(HalError::Net(format!("frame alloc: {e}")));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Some(Bytes::from(buf)))
+        })
+    }
 }
 
 impl ByteStream for IrohByteStream {
@@ -1602,55 +1669,14 @@ impl ByteStream for IrohByteStream {
     }
 
     fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
-        Box::pin(async move {
-            let mut guard = self.recv.lock().await;
-            let RecvHalfState::Open(stream) = &mut *guard else {
-                return Ok(None);
-            };
-            let mut header = [0u8; 8];
-            match stream.read_exact(&mut header).await {
-                Ok(()) => {}
-                Err(ReadExactError::FinishedEarly(0)) => {
-                    *guard = RecvHalfState::Closed;
-                    return Ok(None);
-                }
-                Err(e) => {
-                    *guard = RecvHalfState::Closed;
-                    return Err(HalError::Net(format!("quic read header: {e}")));
-                }
-            }
-            let declared = u64::from_be_bytes(header);
-            let Some(length) = usize::try_from(declared)
-                .ok()
-                .filter(|n| *n <= MAX_STREAM_FRAME_BYTES)
-            else {
-                *guard = RecvHalfState::Closed;
-                return Err(HalError::Net(format!(
-                    "incoming frame length {declared} exceeds cap {MAX_STREAM_FRAME_BYTES}"
-                )));
-            };
-            let mut buf = Vec::new();
-            while buf.len() < length {
-                let remaining = length.saturating_sub(buf.len());
-                let chunk = match stream.read_chunk(remaining).await {
-                    Ok(Some(c)) => c,
-                    Ok(None) => {
-                        *guard = RecvHalfState::Closed;
-                        return Err(HalError::Net("unexpected EOF mid-frame".into()));
-                    }
-                    Err(e) => {
-                        *guard = RecvHalfState::Closed;
-                        return Err(HalError::Net(format!("quic read chunk: {e}")));
-                    }
-                };
-                if let Err(e) = buf.try_reserve(chunk.len()) {
-                    *guard = RecvHalfState::Closed;
-                    return Err(HalError::Net(format!("frame alloc: {e}")));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok(Some(Bytes::from(buf)))
-        })
+        self.recv_frame_with_cap(MAX_STREAM_FRAME_BYTES, false)
+    }
+
+    fn recv_frame_bounded(
+        &self,
+        max_bytes: usize,
+    ) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        self.recv_frame_with_cap(max_bytes, true)
     }
 
     fn close(&self) -> HalFuture<'_, ()> {
@@ -2029,5 +2055,72 @@ mod tests {
         assert!(lookup.inner_lookup().get_endpoint_info(k1).is_some());
         assert!(lookup.inner_lookup().get_endpoint_info(k2).is_none());
         assert!(lookup.inner_lookup().get_endpoint_info(k3).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn driver_iroh_recv_frame_bounded_rejects_oversize_over_quic() {
+        let test_alpn = AlpnId::try_from_bytes(b"test/driver-iroh-bounded/1").expect("alpn");
+        let cfg = IrohDriverConfig {
+            alpns: BTreeSet::from([test_alpn.clone()]),
+            secret_key_bytes: None,
+            transport_mode: IrohTransportMode::DirectOnly { bind_addr: None },
+            enable_lan_discovery: false,
+        };
+        let a = IrohNetDriver::bind(cfg.clone()).await.expect("bind a");
+        let b = IrohNetDriver::bind(cfg).await.expect("bind b");
+        a.add_peer_addr(b.local_addr());
+        b.add_peer_addr(a.local_addr());
+
+        let client_conn = a
+            .connect(b.local_endpoint_id(), test_alpn)
+            .await
+            .expect("connect");
+        let server_conn = tokio::time::timeout(Duration::from_secs(3), b.accept_connection())
+            .await
+            .expect("accept_connection timeout")
+            .expect("server_conn");
+
+        let client_stream = client_conn.open_bi().await.expect("open_bi");
+        client_stream
+            .send_frame(Bytes::from(vec![0xAA; 32]))
+            .await
+            .expect("send small frame");
+        client_stream
+            .send_frame(Bytes::from(vec![0xBB; 1024]))
+            .await
+            .expect("send large frame");
+
+        let server_stream = tokio::time::timeout(Duration::from_secs(3), server_conn.accept_bi())
+            .await
+            .expect("accept_bi timeout")
+            .expect("server_stream");
+
+        let small =
+            tokio::time::timeout(Duration::from_secs(3), server_stream.recv_frame_bounded(64))
+                .await
+                .expect("recv small timeout")
+                .expect("small frame within limit");
+        assert_eq!(small, Some(Bytes::from(vec![0xAA; 32])));
+
+        let oversize =
+            tokio::time::timeout(Duration::from_secs(3), server_stream.recv_frame_bounded(64))
+                .await
+                .expect("recv oversize timeout");
+        assert!(
+            matches!(oversize, Err(HalError::Corrupt(_))),
+            "recv_frame_bounded must reject oversize QUIC frame with HalError::Corrupt, got {oversize:?}"
+        );
+        assert_eq!(
+            server_stream.recv_frame().await.expect("recv after close"),
+            None,
+            "recv half must transition to Closed after oversize violation"
+        );
+
+        client_stream.close().await;
+        server_stream.close().await;
+        client_conn.close().await;
+        server_conn.close().await;
+        a.close().await;
+        b.close().await;
     }
 }

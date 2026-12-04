@@ -11,9 +11,10 @@ use tokio::sync::mpsc;
 
 use super::{
     AdaptivePowController, BlindAccessTokenRecord, BlindChunkKey, BlindChunkStore,
-    BlindClientRoutingPolicy, BlindCustodianAccessPolicy, BlindDropCustodianMode, DropBucketId,
-    DropBucketRange, DropBucketWatermark, DropCursorState, DropPendingEntry, DropQuotaPolicy,
-    DropStoredMeta, DropStreamFrame, OfflineDeliveryObligation,
+    BlindCipherEnvelopeV1, BlindClientRoutingPolicy, BlindCustodianAccessPolicy,
+    BlindDropCustodianMode, DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState,
+    DropPendingEntry, DropQuotaPolicy, DropStoredMeta, DropStreamFrame, DropSubDeliveryMode,
+    OfflineDeliveryObligation,
 };
 use crate::engine::FabricBucket;
 use crate::wire::{AckScope, DurableAckV1, StorageClass, VerifiedDurableAck};
@@ -75,10 +76,12 @@ pub enum DropPutDecision {
     Rejected,
 }
 
-/// Live push subscriber entry registered by `BlindDrop::Subscribe` (bounded channel, zero polling).
+/// Live push subscriber entry registered by `BlindDrop::Subscribe` or local observer hook
+/// (bounded channel, zero polling, per-bucket delivery mode).
 pub(crate) struct DropSubscriber {
     pub id: u64,
     pub tx: mpsc::Sender<DropStreamFrame>,
+    pub mode: DropSubDeliveryMode,
 }
 
 /// RAII guard guaranteeing subscriber cleanup even on `?` errors or task abort.
@@ -123,9 +126,15 @@ pub(crate) struct CustodianState {
     pub lru_clock: u64,
     /// Live push subscribers per `mailbox_id` (bounded channels, event-driven, zero polling).
     pub subscribers: BTreeMap<DropBucketId, Vec<DropSubscriber>>,
-    /// Per-subscriber channel handle and active bucket set enabling O(|delta|) incremental updates
-    /// without replacing `sub_id` or dropping the live mpsc channel.
-    pub subscriber_buckets: BTreeMap<u64, (mpsc::Sender<DropStreamFrame>, BTreeSet<DropBucketId>)>,
+    /// Per-subscriber channel handle and active per-bucket delivery modes enabling O(|delta|)
+    /// incremental updates and in-place delivery mode transitions without dropping the mpsc channel.
+    pub subscriber_buckets: BTreeMap<
+        u64,
+        (
+            mpsc::Sender<DropStreamFrame>,
+            BTreeMap<DropBucketId, DropSubDeliveryMode>,
+        ),
+    >,
     pub next_subscriber_id: u64,
     /// Sliding-window adaptive PoW controller for Pool 1 public mailbox writes.
     pub message_pow: AdaptivePowController,
@@ -449,35 +458,48 @@ impl CustodianState {
 
     pub fn register_subscriber(
         &mut self,
-        subscriptions: &BTreeSet<DropBucketId>,
+        subscriptions: &BTreeMap<DropBucketId, DropSubDeliveryMode>,
         tx: mpsc::Sender<DropStreamFrame>,
     ) -> u64 {
         let id = self.next_subscriber_id;
         self.next_subscriber_id = self.next_subscriber_id.saturating_add(1);
-        for &b in subscriptions {
-            self.subscribers
-                .entry(b)
-                .or_default()
-                .push(DropSubscriber { id, tx: tx.clone() });
+        for (&b, &mode) in subscriptions {
+            self.subscribers.entry(b).or_default().push(DropSubscriber {
+                id,
+                tx: tx.clone(),
+                mode,
+            });
         }
         self.subscriber_buckets
             .insert(id, (tx, subscriptions.clone()));
         id
     }
 
-    /// Incrementally adds `buckets` to an existing live subscriber `sub_id` without replacing
-    /// its ID or dropping its mpsc channel. Returns `false` if `sub_id` is no longer registered.
-    pub fn add_subscriber_buckets(&mut self, sub_id: u64, buckets: &[DropBucketId]) -> bool {
+    /// Incrementally adds new `buckets` or updates existing buckets' [`DropSubDeliveryMode`]
+    /// in-place for an existing live subscriber `sub_id` without replacing its ID or dropping its
+    /// mpsc channel. Returns `false` if `sub_id` is no longer registered.
+    pub fn add_or_update_subscriber_buckets(
+        &mut self,
+        sub_id: u64,
+        buckets: &[(DropBucketId, DropSubDeliveryMode)],
+    ) -> bool {
         let Some((tx, tracked)) = self.subscriber_buckets.get_mut(&sub_id) else {
             return false;
         };
         let tx = tx.clone();
-        for &b in buckets {
-            if tracked.insert(b) {
+        for &(b, mode) in buckets {
+            if tracked.insert(b, mode).is_none() {
                 self.subscribers.entry(b).or_default().push(DropSubscriber {
                     id: sub_id,
                     tx: tx.clone(),
+                    mode,
                 });
+            } else if let Some(subs) = self.subscribers.get_mut(&b) {
+                for sub in subs.iter_mut() {
+                    if sub.id == sub_id {
+                        sub.mode = mode;
+                    }
+                }
             }
         }
         true
@@ -490,7 +512,7 @@ impl CustodianState {
             return 0;
         };
         for &b in buckets {
-            if tracked.remove(&b)
+            if tracked.remove(&b).is_some()
                 && let Some(subs) = self.subscribers.get_mut(&b)
             {
                 subs.retain(|s| s.id != sub_id);
@@ -504,7 +526,7 @@ impl CustodianState {
 
     pub fn unregister_subscriber(&mut self, id: u64) {
         if let Some((_, tracked)) = self.subscriber_buckets.remove(&id) {
-            for b in tracked {
+            for b in tracked.into_keys() {
                 if let Some(subs) = self.subscribers.get_mut(&b) {
                     subs.retain(|s| s.id != id);
                     if subs.is_empty() {
@@ -520,16 +542,46 @@ impl CustodianState {
         }
     }
 
-    pub fn push_to_subscribers(&mut self, bucket: DropBucketId, frame: DropStreamFrame) {
+    pub fn push_to_subscribers(
+        &mut self,
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+        pin_id: RecordId,
+        byte_len: u32,
+        envelope: &BlindCipherEnvelopeV1,
+    ) {
         let mut lagged_ids: Vec<u64> = Vec::new();
         if let Some(subs) = self.subscribers.get_mut(&bucket) {
-            subs.retain(|s| match s.tx.try_send(frame.clone()) {
-                Ok(()) => true,
-                // Bounded backpressure: slow or closed subscribers are evicted cleanly across
-                // ALL their subscribed buckets (never OOM, never partially-pruned stream!).
-                Err(mpsc::error::TrySendError::Closed(_) | mpsc::error::TrySendError::Full(_)) => {
-                    lagged_ids.push(s.id);
-                    false
+            let notify_frame = DropStreamFrame::Notify {
+                bucket,
+                seq,
+                pin_id,
+                byte_len,
+            };
+            subs.retain(|s| {
+                let frame = match s.mode {
+                    DropSubDeliveryMode::NotifyOnly => notify_frame.clone(),
+                    DropSubDeliveryMode::InlineUpTo(limit) if byte_len > limit => {
+                        notify_frame.clone()
+                    }
+                    DropSubDeliveryMode::Full | DropSubDeliveryMode::InlineUpTo(_) => {
+                        DropStreamFrame::Item {
+                            bucket,
+                            seq,
+                            envelope: Box::new(envelope.clone()),
+                        }
+                    }
+                };
+                match s.tx.try_send(frame) {
+                    Ok(()) => true,
+                    // Bounded backpressure: slow or closed subscribers are evicted cleanly across
+                    // ALL their subscribed buckets (never OOM, never partially-pruned stream!).
+                    Err(
+                        mpsc::error::TrySendError::Closed(_) | mpsc::error::TrySendError::Full(_),
+                    ) => {
+                        lagged_ids.push(s.id);
+                        false
+                    }
                 }
             });
             if subs.is_empty() {

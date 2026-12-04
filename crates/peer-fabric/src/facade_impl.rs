@@ -86,6 +86,16 @@ impl FabricCeremonies for FabricNode {
             self.node.lock().await?;
             self.session_shutdown_tx
                 .send_modify(|gen_id| *gen_id = gen_id.wrapping_add(1));
+            if let Ok(mut drop_st) = self.drop.lock() {
+                drop_st.dht.local_seed = Zeroizing::new([0u8; 32]);
+                drop_st.dht.local_seed_initialized = false;
+                drop_st.access_tokens.clear();
+                drop_st.access_tokens_hydrated = false;
+                drop_st.client_routing.dedicated_nodes.clear();
+                drop_st.blind_pushed_chunks.clear();
+            }
+            self.abort_service_stream_tasks();
+            self.notify_service_handlers_lock();
             let (stale_leases, stale_topics) = if let Ok(mut st) = self.state.lock() {
                 let mut leases: Vec<LeaseId> = st
                     .pending_blob_leases
@@ -117,14 +127,6 @@ impl FabricCeremonies for FabricNode {
                 guard.recovery_assist_secrets.clear();
                 guard.approver_pairings.clear();
                 guard.enrollee_pairing = None;
-            }
-            if let Ok(mut drop_st) = self.drop.lock() {
-                drop_st.dht.local_seed = Zeroizing::new([0u8; 32]);
-                drop_st.dht.local_seed_initialized = false;
-                drop_st.access_tokens.clear();
-                drop_st.access_tokens_hydrated = false;
-                drop_st.client_routing.dedicated_nodes.clear();
-                drop_st.blind_pushed_chunks.clear();
             }
             self.notify_blind_access_policy_changed();
             for topic in stale_topics {
@@ -159,6 +161,7 @@ impl FabricCeremonies for FabricNode {
             let _ = self.hydrate_pending_invitations().await;
             self.ensure_dht_signer_hydrated().await?;
             self.hydrate_blind_access_tokens().await?;
+            self.notify_service_handlers_unlock();
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort hot-domain gossip reconciliation on unlock"

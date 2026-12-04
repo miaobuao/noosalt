@@ -19,19 +19,21 @@ use node_substrate::{
 };
 use peer_fabric::{
     AckCoverageKind, AckScope, BlindAccessTokenPair, BlindAccessTokenProofV1,
-    BlindAccountDeviceProofV1, BlindAdmissionCredentialV1, BlindChunkEnvelopeV1, BlindChunkGetReq,
-    BlindChunkGetResp, BlindChunkKey, BlindChunkOwner, BlindChunkPutReq, BlindChunkPutResp,
-    BlindChunkStoredMeta, BlindCipherEnvelopeV1, BlindCustodianAccessPolicy, BlindDhtNodeCardV1,
-    BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind, BlindDropSubControlFrame,
-    BlindDropSubReq, BlindMailboxSubAuth, BlindPayloadV1, CanonicalSubnetPrefix, CustodianCoverage,
-    DedicatedBlindNodeConfig, DeviceIdentity, DhtFindNodeReq, DhtFindNodeResp, DhtNodeId,
-    DhtPingReq, DhtPingResp, DomainActivityEntryV1, DomainControlRecordV1, DomainInvitationV1,
-    DropBucketWatermark, DropCursorState, DropEnvelopeV1, DropPendingEntry, DropStoredMeta,
-    DropStreamFrame, DropSubscribeCursor, DropTtlMs, DropUserEnvelopeV1, DurableAckV1,
-    EphemeralClass, GossipFrameV1, ObjectScope, OfflineDeliveryObligation, OfflineDeliveryState,
-    PeerCaps, PeerLinkReq, PeerLinkResp, PersistedDhtContactV1, SignedRecordV1, StorageClass,
-    SyncObligationEntry, UserControlRecordV1, UserDropPayloadV1, VerifiedDurableAck, WireValue,
-    derive_blind_chunk_keys, derive_domain_blind_mailbox,
+    BlindAccessTokenScope, BlindAccountDeviceProofV1, BlindAdmissionCredentialV1,
+    BlindChunkEnvelopeV1, BlindChunkGetReq, BlindChunkGetResp, BlindChunkKey, BlindChunkOwner,
+    BlindChunkPutReq, BlindChunkPutResp, BlindChunkStoredMeta, BlindCipherEnvelopeV1,
+    BlindCustodianAccessPolicy, BlindDhtNodeCardV1, BlindDropPutReq, BlindDropPutResp,
+    BlindDropStreamKind, BlindDropSubControlFrame, BlindDropSubReq, BlindMailboxSubAuth,
+    BlindPayloadV1, CanonicalSubnetPrefix, ConnectionPreambleV1, CustodianCoverage,
+    DedicatedBlindNodeConfig, DelegatedMailboxWatch, DeviceIdentity, DhtFindNodeReq,
+    DhtFindNodeResp, DhtNodeId, DhtPingReq, DhtPingResp, DomainActivityEntryV1,
+    DomainControlRecordV1, DomainInvitationV1, DropBucketWatermark, DropCursorState,
+    DropEnvelopeV1, DropPendingEntry, DropStoredMeta, DropStreamFrame, DropSubDeliveryMode,
+    DropSubscribeCursor, DropTtlMs, DropUserEnvelopeV1, DurableAckV1, EphemeralClass,
+    GossipFrameV1, ObjectScope, OfflineDeliveryObligation, OfflineDeliveryState, PeerCaps,
+    PeerLinkReq, PeerLinkResp, PersistedDhtContactV1, ServiceChannelName, SignedRecordV1,
+    StorageClass, SyncObligationEntry, UserControlRecordV1, UserDropPayloadV1, VerifiedDurableAck,
+    WireValue, derive_blind_chunk_keys, derive_domain_blind_mailbox, derive_domain_notify_watch,
 };
 
 struct SplitMix64(u64);
@@ -595,10 +597,24 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
     };
     mutate_and_check_canonical(&drop_put_req, &mut rng);
     mutate_and_check_canonical(&BlindDropPutResp::Unauthorized, &mut rng);
-    let sub_auth = BlindMailboxSubAuth::sign(&mailbox_keys, [0x77; 32], DropCursorState::Fresh)
-        .expect("sign sub auth");
+    let sub_auth = BlindMailboxSubAuth::sign(
+        &mailbox_keys,
+        custodian_ep,
+        [0x77; 32],
+        DropCursorState::Fresh,
+    )
+    .expect("sign sub auth");
+    let sub_auth_inline = BlindMailboxSubAuth::sign_with_mode(
+        &mailbox_keys,
+        custodian_ep,
+        [0x77; 32],
+        DropCursorState::Fresh,
+        DropSubDeliveryMode::InlineUpTo(4096),
+        true,
+    )
+    .expect("sign inline sub auth");
     let drop_sub_req = BlindDropSubReq {
-        subscriptions: vec![sub_auth],
+        subscriptions: vec![sub_auth, sub_auth_inline],
         credential: token_cred,
     };
     mutate_and_check_canonical(&drop_sub_req, &mut rng);
@@ -607,6 +623,8 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         subscriptions: vec![DropSubscribeCursor {
             bucket: mailbox_keys.mailbox_id,
             cursor: DropCursorState::Fresh,
+            delivery_mode: DropSubDeliveryMode::NotifyOnly,
+            start_at_tail: true,
         }],
         auths: vec![sub_auth],
     };
@@ -615,6 +633,25 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         buckets: vec![mailbox_keys.mailbox_id],
     };
     mutate_and_check_canonical(&remove_ctrl, &mut rng);
+    mutate_and_check_canonical(
+        &DropStreamFrame::Notify {
+            bucket: mailbox_keys.mailbox_id,
+            seq: std::num::NonZeroU64::new(9).expect("nz"),
+            pin_id: id_1,
+            byte_len: 512,
+        },
+        &mut rng,
+    );
+    let svc_chan = ServiceChannelName::new("push-agent/v1").expect("service channel");
+    mutate_and_check_canonical(&svc_chan, &mut rng);
+    mutate_and_check_canonical(&ConnectionPreambleV1::Service(svc_chan), &mut rng);
+    let (notify_watch, _notify_aead_key): (DelegatedMailboxWatch, _) =
+        derive_domain_notify_watch(dom, &secret, issuer_dev.user_id());
+    mutate_and_check_canonical(&notify_watch, &mut rng);
+    mutate_and_check_canonical(&BlindPayloadV1::NotifyHint(vec![0x5A; 48]), &mut rng);
+    mutate_and_check_canonical(&BlindAccessTokenScope::FullCustodian, &mut rng);
+    mutate_and_check_canonical(&BlindAccessTokenScope::SubscribeOnly, &mut rng);
+    mutate_and_check_canonical(&BlindAccessTokenScope::PushAgent, &mut rng);
     mutate_and_check_canonical(
         &DomainActivityEntryV1 {
             last_active_tick: 42,

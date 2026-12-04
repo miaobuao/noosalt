@@ -51,7 +51,7 @@ const STORE_REGISTRY: &str = "registry";
 const REGISTRY_KEY: &str = "accounts";
 /// Reserved `STORE_KV` metadata key recording the committed blob backend (`b"opfs"` vs `b"idb"`)
 /// so a namespace never silently flips between OPFS and IndexedDB across sessions.
-/// Prefixed with `"m:"` so it is strictly disjoint from `"k:"`, `"f:"`, and `"t:"` KV ranges.
+/// Prefixed with `"m:"` so it is strictly disjoint from `"k:"`, `"f:"`, `"t:"`, and `"s:"` KV ranges.
 const META_BLOB_BACKEND_KEY: &str = "m:blob_backend_v1";
 const BLOB_BACKEND_OPFS: &[u8] = b"opfs";
 const BLOB_BACKEND_IDB: &[u8] = b"idb";
@@ -754,6 +754,7 @@ fn encode_kv_idb_key(ns: KvNamespace, key: &[u8]) -> String {
         KvNamespace::Kernel(b) => format!("k:{b:02x}:{}", hex::encode(key)),
         KvNamespace::Fabric(b) => format!("f:{b:02x}:{}", hex::encode(key)),
         KvNamespace::TransportSecret => format!("t:00:{}", hex::encode(key)),
+        KvNamespace::Service(b) => format!("s:{b:02x}:{}", hex::encode(key)),
     }
 }
 
@@ -781,6 +782,7 @@ fn decode_kv_idb_key(raw: &str) -> Result<(KvNamespace, Vec<u8>), HalError> {
         "k" => KvNamespace::Kernel(bucket),
         "f" => KvNamespace::Fabric(bucket),
         "t" if bucket == 0 => KvNamespace::TransportSecret,
+        "s" => KvNamespace::Service(bucket),
         _ => return Err(HalError::Corrupt("unknown kv namespace prefix".into())),
     };
     let key = hex::decode(key_hex).map_err(|_| HalError::Corrupt("invalid kv key hex".into()))?;
