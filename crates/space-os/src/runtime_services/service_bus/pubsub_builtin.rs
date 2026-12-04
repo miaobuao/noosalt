@@ -88,14 +88,11 @@ pub(super) async fn handle_pubsub_call(
             let fs_path = FsPath::parse(p.path.as_str())
                 .map_err(|e| ClientError::from_fs("pubsub.subscribe path", &e))?;
             let anchor = proc_ref
-                .resolve_path_anchor(&fs_path, false, false)
+                .resolve_path_anchor(&fs_path, false)
                 .await
                 .map_err(|e| ClientError::from_fs("pubsub.subscribe anchor", &e))?;
             let domain = anchor.domain();
             let object_ids: Vec<ObjectId> = anchor.object_ids().to_vec();
-            if object_ids.is_empty() {
-                return Err(ClientError::not_found("pubsub path target does not exist"));
-            }
 
             // Pre-check connection existence and capacity BEFORE subscribing on fabric.
             {
@@ -253,13 +250,11 @@ pub(super) async fn handle_pubsub_call(
                 .map_err(|e| ClientError::from_fs("pubsub.publish path", &e))?;
             let require_write = matches!(p.mode, WirePubsubMode::Write);
             let anchor = proc_ref
-                .resolve_path_anchor(&fs_path, require_write, false)
+                .resolve_path_anchor(&fs_path, require_write)
                 .await
                 .map_err(|e| ClientError::from_fs("pubsub.publish anchor", &e))?;
             let domain = anchor.domain();
-            let object = anchor
-                .primary_object()
-                .ok_or_else(|| ClientError::not_found("pubsub path target does not exist"))?;
+            let object = anchor.primary_object();
 
             if require_write {
                 let local_user = fabric

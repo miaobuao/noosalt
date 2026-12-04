@@ -38,6 +38,7 @@ pub struct MountInfo {
 
 #[derive(Clone)]
 struct MountEntry {
+    raw_backend: Arc<dyn FsBackend>,
     backend: Arc<dyn FsBackend>,
     writable: bool,
     label: String,
@@ -314,15 +315,16 @@ impl Namespace {
                 }
                 if let Some((_, entry, rel)) = best {
                     let sliced: Arc<dyn FsBackend> =
-                        Arc::new(SubtreeBackend::new(Arc::clone(&entry.backend), rel));
+                        Arc::new(SubtreeBackend::new(Arc::clone(&entry.raw_backend), rel));
                     let stored: Arc<dyn FsBackend> = if entry.writable {
-                        sliced
+                        Arc::clone(&sliced)
                     } else {
-                        Arc::new(ReadOnlyBackend::new(sliced))
+                        Arc::new(ReadOnlyBackend::new(Arc::clone(&sliced)))
                     };
                     scoped.insert(
                         root.clone(),
                         MountEntry {
+                            raw_backend: sliced,
                             backend: stored,
                             writable: entry.writable,
                             label: entry.label.clone(),
@@ -396,9 +398,9 @@ impl Namespace {
     ) -> Result<(), FsError> {
         self.ensure_valid()?;
         let stored_backend: Arc<dyn FsBackend> = if writable {
-            backend
+            Arc::clone(&backend)
         } else {
-            Arc::new(ReadOnlyBackend::new(backend))
+            Arc::new(ReadOnlyBackend::new(Arc::clone(&backend)))
         };
         let mut mounts = self
             .mounts
@@ -409,6 +411,7 @@ impl Namespace {
             .insert(
                 mount_point.clone(),
                 MountEntry {
+                    raw_backend: backend,
                     backend: stored_backend,
                     writable,
                     label: label.into(),
@@ -450,6 +453,51 @@ impl Namespace {
             self.notify_mount_watchers();
         }
         Ok(removed)
+    }
+
+    /// Toggles the writability of an existing mount in place without replacing its underlying
+    /// backend or changing its `(mount_point, generation)` identity.
+    ///
+    /// Preserves read-only watches anchored to the mount while immediately bumping
+    /// `mount_revocation_epoch`, evicting any open file handles on `mount_point`, and notifying
+    /// `/dev/mounts` observers.
+    pub fn set_mount_writable(
+        &self,
+        mount_point: &FsPath,
+        writable: bool,
+    ) -> Result<bool, FsError> {
+        self.ensure_valid()?;
+        let changed = {
+            let mut mounts = self
+                .mounts
+                .write()
+                .map_err(|_| FsError::Backend("namespace lock poisoned".into()))?;
+            let Some(entry) = mounts.get_mut(mount_point) else {
+                return Ok(false);
+            };
+            if entry.writable == writable {
+                return Ok(false);
+            }
+            entry.writable = writable;
+            entry.backend = if writable {
+                Arc::clone(&entry.raw_backend)
+            } else {
+                Arc::new(ReadOnlyBackend::new(Arc::clone(&entry.raw_backend)))
+            };
+            true
+        };
+        if changed {
+            self.mount_revocation_epoch.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut handles = self
+                    .handles
+                    .lock()
+                    .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+                handles.retain(|_, h| &h.mount_point != mount_point);
+            }
+            self.notify_mount_watchers();
+        }
+        Ok(changed)
     }
 
     pub fn active_handle_mounts(&self) -> Result<BTreeSet<FsPath>, FsError> {
@@ -1654,6 +1702,112 @@ mod tests {
             ns.unbind(&FsPath::parse("/open/h1").unwrap()).unwrap();
             assert!(dev_events.lock().unwrap().is_empty());
             assert!(!file_watch.is_valid_in(&ns));
+        });
+    }
+
+    #[test]
+    fn set_mount_writable_preserves_watches_while_revoking_handles_and_notifying_dev_mounts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ns = Arc::new(Namespace::new());
+            let dev = Arc::new(crate::DevBackend::with_namespace(
+                7,
+                "personal",
+                "sys.test",
+                Arc::downgrade(&ns),
+            ));
+            ns.bind(FsPath::parse("/dev").unwrap(), dev, false, "dev")
+                .unwrap();
+
+            let mem = Arc::new(MemoryBackend::new());
+            mem.write(&FsPath::parse("/note.txt").unwrap(), b"v1")
+                .await
+                .unwrap();
+            let mp = FsPath::parse("/work").unwrap();
+            ns.bind(
+                mp.clone(),
+                Arc::clone(&mem) as Arc<dyn FsBackend>,
+                true,
+                "work",
+            )
+            .unwrap();
+
+            let work_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let work_sink = Arc::clone(&work_events);
+            let work_watch = ns
+                .watch(
+                    &FsPath::parse("/work/note.txt").unwrap(),
+                    false,
+                    Arc::new(move |ev| {
+                        work_sink
+                            .lock()
+                            .unwrap()
+                            .push(ev.rel_path.as_str().to_owned());
+                    }),
+                )
+                .await
+                .unwrap();
+
+            let dev_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let dev_sink = Arc::clone(&dev_events);
+            let _dev_watch = ns
+                .watch(
+                    &FsPath::parse("/dev/mounts").unwrap(),
+                    false,
+                    Arc::new(move |ev| {
+                        dev_sink
+                            .lock()
+                            .unwrap()
+                            .push(ev.rel_path.as_str().to_owned());
+                    }),
+                )
+                .await
+                .unwrap();
+
+            let open_handle = ns
+                .open(&FsPath::parse("/work/note.txt").unwrap(), true)
+                .await
+                .unwrap();
+            let epoch_before = ns.mount_revocation_epoch();
+
+            assert!(ns.set_mount_writable(&mp, false).unwrap());
+            assert!(ns.mount_revocation_epoch() > epoch_before);
+            assert_eq!(
+                ns.write(&FsPath::parse("/work/note.txt").unwrap(), b"blocked")
+                    .await,
+                Err(FsError::ReadOnly)
+            );
+            assert_eq!(
+                ns.write_handle(open_handle, b"stale").await,
+                Err(FsError::NotFound)
+            );
+            assert_eq!(*dev_events.lock().unwrap(), vec!["/dev/mounts".to_owned()]);
+            assert!(
+                work_watch.is_valid_in(&ns),
+                "read-only watch must stay valid across benign writability downgrade"
+            );
+
+            mem.write(&FsPath::parse("/note.txt").unwrap(), b"v2")
+                .await
+                .unwrap();
+            assert_eq!(
+                *work_events.lock().unwrap(),
+                vec!["/work/note.txt".to_owned()]
+            );
+
+            // Re-upgrading RO -> RW restores writes and keeps the watch alive.
+            assert!(ns.set_mount_writable(&mp, true).unwrap());
+            ns.write(&FsPath::parse("/work/note.txt").unwrap(), b"v3")
+                .await
+                .unwrap();
+            assert_eq!(
+                work_events.lock().unwrap().len(),
+                2,
+                "watch continues delivering after RO -> RW upgrade"
+            );
         });
     }
 }

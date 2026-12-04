@@ -17,7 +17,7 @@ use crate::runtime_services::accounts::AccountBinding;
 use crate::runtime_services::driver::{NetworkReconcileHook, ShutdownHook};
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::fs_watch::FsWatchRegistry;
-use crate::runtime_services::model::NetworkPreferences;
+use crate::runtime_services::model::{NetworkPreferences, WatchBatch};
 use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,6 +162,7 @@ struct NodeEntry {
     account_binding: Option<AccountBinding>,
     recorded_subject: Mutex<Option<DeviceRef>>,
     event_cursor: Arc<AtomicU64>,
+    watch_batches_tx: tokio::sync::broadcast::Sender<WatchBatch>,
     pairing_poll_gen: Arc<AtomicU64>,
     pairing_poll_cancel: Arc<tokio::sync::Notify>,
     close_tx: tokio::sync::watch::Sender<bool>,
@@ -459,11 +460,10 @@ pub(crate) fn get_node_fs_watches(node_id: u64) -> Result<Arc<FsWatchRegistry>, 
 }
 
 type NodeEventParts = (
-    Arc<dyn FabricFacade>,
     Arc<ProcessManager>,
-    Arc<ServiceBusState>,
     Arc<FsWatchRegistry>,
     Arc<AtomicU64>,
+    tokio::sync::broadcast::Receiver<WatchBatch>,
     tokio::sync::watch::Receiver<bool>,
 );
 
@@ -475,11 +475,10 @@ fn get_node_event_parts(node_id: u64) -> Result<NodeEventParts, ClientError> {
         .get(&node_id)
         .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
     Ok((
-        Arc::clone(&entry.fabric),
         Arc::clone(&entry.fs_apps),
-        Arc::clone(&entry.service_bus),
         Arc::clone(&entry.fs_watches),
         Arc::clone(&entry.event_cursor),
+        entry.watch_batches_tx.subscribe(),
         entry.close_tx.subscribe(),
     ))
 }

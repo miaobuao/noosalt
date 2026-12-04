@@ -2,9 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use peer_fabric::{
-    DeviceRef, FabricDataPlane, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId,
-};
+use peer_fabric::{DeviceRef, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId};
 
 use super::mappers::{map_key_security_tier, map_sync_phase};
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,35 +102,57 @@ pub(crate) async fn open_node_with_binding(
         let staged_spaces = Arc::new(StagedSpaceRegistry::default());
         sweep_unmaterialized_spaces(&fabric, &staged_spaces).await;
         let id = NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed);
-        let mut guard = nodes_map()
-            .lock()
-            .map_err(|_| ClientError::internal("node registry poisoned"))?;
-        guard.insert(
-            id,
-            NodeEntry {
-                fs_apps: Arc::new(ProcessManager::with_runtime(
-                    Arc::clone(&fabric),
-                    sys,
-                    Arc::clone(&staged_spaces),
-                    account_binding.clone(),
-                    data_dir_for_sys,
-                )),
-                service_bus: Arc::new(ServiceBusState::new()),
-                streaming: Arc::new(StreamingSessionRegistry::new()),
-                fs_watches: Arc::new(FsWatchRegistry::new()),
-                #[cfg(not(target_arch = "wasm32"))]
-                shell_state: Arc::new(ShellRuntimeState::new()),
-                staged_spaces,
-                account_binding,
-                recorded_subject: Mutex::new(None),
-                event_cursor: Arc::new(AtomicU64::new(0)),
-                pairing_poll_gen: Arc::new(AtomicU64::new(0)),
-                pairing_poll_cancel: Arc::new(tokio::sync::Notify::new()),
-                close_tx: tokio::sync::watch::channel(false).0,
-                fabric,
-                shutdown: Mutex::new(Some(opened.shutdown)),
-                reconcile_network: opened.reconcile_network,
-            },
+        let pm = Arc::new(ProcessManager::with_runtime(
+            Arc::clone(&fabric),
+            sys,
+            Arc::clone(&staged_spaces),
+            account_binding.clone(),
+            data_dir_for_sys,
+        ));
+        let service_bus = Arc::new(ServiceBusState::new());
+        let streaming = Arc::new(StreamingSessionRegistry::new());
+        let fs_watches = Arc::new(FsWatchRegistry::new());
+        let event_cursor = Arc::new(AtomicU64::new(0));
+        let (watch_batches_tx, _) = tokio::sync::broadcast::channel(256);
+        let (close_tx, close_rx) = tokio::sync::watch::channel(false);
+
+        {
+            let mut guard = nodes_map()
+                .lock()
+                .map_err(|_| ClientError::internal("node registry poisoned"))?;
+            guard.insert(
+                id,
+                NodeEntry {
+                    fs_apps: Arc::clone(&pm),
+                    service_bus: Arc::clone(&service_bus),
+                    streaming: Arc::clone(&streaming),
+                    fs_watches: Arc::clone(&fs_watches),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    shell_state: Arc::new(ShellRuntimeState::new()),
+                    staged_spaces,
+                    account_binding,
+                    recorded_subject: Mutex::new(None),
+                    event_cursor: Arc::clone(&event_cursor),
+                    watch_batches_tx: watch_batches_tx.clone(),
+                    pairing_poll_gen: Arc::new(AtomicU64::new(0)),
+                    pairing_poll_cancel: Arc::new(tokio::sync::Notify::new()),
+                    close_tx,
+                    fabric: Arc::clone(&fabric),
+                    shutdown: Mutex::new(Some(opened.shutdown)),
+                    reconcile_network: opened.reconcile_network,
+                },
+            );
+        }
+
+        spawn_node_event_pump(
+            fabric,
+            pm,
+            service_bus,
+            fs_watches,
+            streaming,
+            event_cursor,
+            watch_batches_tx,
+            close_rx,
         );
         Ok(id)
     })
@@ -284,7 +304,7 @@ pub async fn trigger_sync(node_id: u64) -> Result<(), ClientError> {
 
 pub async fn latest_cursor(node_id: u64) -> Result<u64, ClientError> {
     run_on_runtime(async move {
-        let (_, _, _, _, cursor, _) = get_node_event_parts(node_id)?;
+        let (_, _, cursor, _, _) = get_node_event_parts(node_id)?;
         Ok(cursor.load(Ordering::Relaxed))
     })
     .await
@@ -374,10 +394,12 @@ fn map_fabric_event_to_watch(cursor: u64, ev: &FabricEvent) -> Option<WatchEvent
     })
 }
 
-pub(super) async fn refresh_cross_space_mounts_and_prune(
-    node_id: u64,
+async fn refresh_cross_space_mounts_and_prune_parts(
     fabric: &Arc<dyn FabricFacade>,
     pm: &Arc<ProcessManager>,
+    service_bus: Option<&ServiceBusState>,
+    fs_watches: Option<&FsWatchRegistry>,
+    streaming: Option<&StreamingSessionRegistry>,
 ) {
     let Ok(updated_pids) = pm.refresh_cross_space_mounts().await else {
         return;
@@ -385,19 +407,16 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
     if updated_pids.is_empty() {
         return;
     }
-    let service_bus = get_node_service_bus(node_id).ok();
-    let fs_watches = get_node_fs_watches(node_id).ok();
-    let streaming = get_node_streaming(node_id).ok().map(|(_, _, s)| s);
     for pid in updated_pids {
-        if let Some(ref sb) = service_bus {
+        if let Some(sb) = service_bus {
             let dropped = sb.prune_for_pid(pid, pm);
             crate::runtime_services::service_bus::release_bus_resources(fabric.as_ref(), dropped)
                 .await;
         }
-        if let Some(ref watches) = fs_watches {
+        if let Some(watches) = fs_watches {
             watches.prune_for_pid(pid, pm);
         }
-        if let Some(ref st) = streaming
+        if let Some(st) = streaming
             && let Ok(proc_ref) = pm.process(pid)
         {
             st.abort_stale_fs_writes_for_pid(
@@ -408,6 +427,24 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
             .await;
         }
     }
+}
+
+pub(super) async fn refresh_cross_space_mounts_and_prune(
+    node_id: u64,
+    fabric: &Arc<dyn FabricFacade>,
+    pm: &Arc<ProcessManager>,
+) {
+    let service_bus = get_node_service_bus(node_id).ok();
+    let fs_watches = get_node_fs_watches(node_id).ok();
+    let streaming = get_node_streaming(node_id).ok().map(|(_, _, s)| s);
+    refresh_cross_space_mounts_and_prune_parts(
+        fabric,
+        pm,
+        service_bus.as_deref(),
+        fs_watches.as_deref(),
+        streaming.as_deref(),
+    )
+    .await;
 }
 
 fn drain_broadcast_batch<T: Clone>(
@@ -433,15 +470,21 @@ fn drain_broadcast_batch<T: Clone>(
     (batch, lagged)
 }
 
-pub fn subscribe_events(
-    node_id: u64,
-    _cursor: u64,
-    mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
-) -> Result<(), ClientError> {
-    let (fabric, pm, service_bus, fs_watches, cursor_counter, mut close_rx) =
-        get_node_event_parts(node_id)?;
-    let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-    let task_fut = async move {
+#[allow(
+    clippy::too_many_arguments,
+    reason = "node-owned event pump receives all node subsystem Arcs explicitly to avoid registry lock lookups"
+)]
+fn spawn_node_event_pump(
+    fabric: Arc<dyn FabricFacade>,
+    pm: Arc<ProcessManager>,
+    service_bus: Arc<ServiceBusState>,
+    fs_watches: Arc<FsWatchRegistry>,
+    streaming: Arc<StreamingSessionRegistry>,
+    cursor_counter: Arc<AtomicU64>,
+    watch_batches_tx: tokio::sync::broadcast::Sender<WatchBatch>,
+    mut close_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let pump_fut = async move {
         if *close_rx.borrow() {
             return;
         }
@@ -449,6 +492,15 @@ pub fn subscribe_events(
         let mut local_rx = service_bus.subscribe_local_events();
         let mut directive_rx = service_bus.subscribe_directives();
         let mut backend_watch_rx = fs_watches.subscribe_backend_events();
+
+        let publish_batch = |batch: WatchBatch| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "having zero active external watch subscribers is normal (e.g. CLI or background services)"
+            )]
+            let _ = watch_batches_tx.send(batch);
+        };
+
         loop {
             enum NextPoll {
                 Closed,
@@ -485,7 +537,7 @@ pub fn subscribe_events(
                     if !lagged && fs_watch_events.is_empty() {
                         continue;
                     }
-                    let batch = WatchBatch {
+                    publish_batch(WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
@@ -493,16 +545,13 @@ pub fn subscribe_events(
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged,
                         fault: None,
-                    };
-                    if !on_batch(batch) {
-                        break;
-                    }
+                    });
                 }
                 NextPoll::BackendWatch(Err(tokio::sync::broadcast::error::RecvError::Lagged(
                     _,
                 ))) => {
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
-                    let batch = WatchBatch {
+                    publish_batch(WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
@@ -510,10 +559,7 @@ pub fn subscribe_events(
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,
-                    };
-                    if !on_batch(batch) {
-                        break;
-                    }
+                    });
                 }
                 NextPoll::BackendWatch(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     break;
@@ -521,7 +567,7 @@ pub fn subscribe_events(
                 NextPoll::Directive(Ok(first)) => {
                     let (service_directives, lagged) =
                         drain_broadcast_batch(&mut directive_rx, first, 64);
-                    let batch = WatchBatch {
+                    publish_batch(WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives,
@@ -529,13 +575,10 @@ pub fn subscribe_events(
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged,
                         fault: None,
-                    };
-                    if !on_batch(batch) {
-                        break;
-                    }
+                    });
                 }
                 NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    let batch = WatchBatch {
+                    publish_batch(WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
@@ -543,17 +586,14 @@ pub fn subscribe_events(
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,
-                    };
-                    if !on_batch(batch) {
-                        break;
-                    }
+                    });
                 }
                 NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     break;
                 }
                 NextPoll::Local(Ok(first)) => {
                     let (service_events, lagged) = drain_broadcast_batch(&mut local_rx, first, 128);
-                    let batch = WatchBatch {
+                    publish_batch(WatchBatch {
                         events: Vec::new(),
                         service_events,
                         service_directives: Vec::new(),
@@ -561,13 +601,10 @@ pub fn subscribe_events(
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged,
                         fault: None,
-                    };
-                    if !on_batch(batch) {
-                        break;
-                    }
+                    });
                 }
                 NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    let batch = WatchBatch {
+                    publish_batch(WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
@@ -575,10 +612,7 @@ pub fn subscribe_events(
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,
-                    };
-                    if !on_batch(batch) {
-                        break;
-                    }
+                    });
                 }
                 NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                 NextPoll::Fabric(Ok(first)) => {
@@ -605,9 +639,16 @@ pub fn subscribe_events(
                                 | FabricEvent::InvitationUpdated
                                 | FabricEvent::LocalRetired
                         ) {
-                            refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+                            refresh_cross_space_mounts_and_prune_parts(
+                                &fabric,
+                                &pm,
+                                Some(service_bus.as_ref()),
+                                Some(fs_watches.as_ref()),
+                                Some(streaming.as_ref()),
+                            )
+                            .await;
                         }
-                        pm.notify_sys_fabric_event(fev);
+                        pm.dispatch_fabric_event(fev).await;
                         let dead_resources = service_bus.reap_dead_pids(&pm);
                         crate::runtime_services::service_bus::release_bus_resources(
                             fabric.as_ref(),
@@ -620,18 +661,9 @@ pub fn subscribe_events(
                             fs_trigger_domains.insert(*domain);
                         }
                         service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
-                        for vwe in fs_watches.match_fabric_event(&data_plane, &pm, fev).await {
-                            if fs_watch_seen.insert((
-                                vwe.pid,
-                                vwe.watch_id.clone(),
-                                vwe.path.clone(),
-                            )) {
-                                fs_watch_events.push(vwe);
-                            }
-                        }
                     }
-                    // Coalesce any backend-native watch events (e.g. /sys/*, /dev/mounts) emitted
-                    // synchronously while processing this fabric batch.
+                    // Coalesce all backend-native watch events (Space/domain, /sys/*, /dev/mounts,
+                    // /var) emitted synchronously while processing this fabric batch.
                     loop {
                         match backend_watch_rx.try_recv() {
                             Ok(vwe) => {
@@ -678,7 +710,15 @@ pub fn subscribe_events(
                         }
                     }
                     if fabric_lagged {
-                        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+                        refresh_cross_space_mounts_and_prune_parts(
+                            &fabric,
+                            &pm,
+                            Some(service_bus.as_ref()),
+                            Some(fs_watches.as_ref()),
+                            Some(streaming.as_ref()),
+                        )
+                        .await;
+                        pm.notify_space_watches_lagged();
                         fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
                     }
                     if !fabric_lagged
@@ -688,7 +728,7 @@ pub fn subscribe_events(
                     {
                         continue;
                     }
-                    let batch = WatchBatch {
+                    publish_batch(WatchBatch {
                         events: watch_events,
                         service_events,
                         service_directives: Vec::new(),
@@ -696,13 +736,72 @@ pub fn subscribe_events(
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: fabric_lagged,
                         fault: None,
-                    };
+                    });
+                }
+                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    refresh_cross_space_mounts_and_prune_parts(
+                        &fabric,
+                        &pm,
+                        Some(service_bus.as_ref()),
+                        Some(fs_watches.as_ref()),
+                        Some(streaming.as_ref()),
+                    )
+                    .await;
+                    pm.notify_space_watches_lagged();
+                    let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
+                    publish_batch(WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives: Vec::new(),
+                        fs_watch_events,
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: true,
+                        fault: None,
+                    });
+                }
+                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::spawn(pump_fut);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        n0_future::task::spawn(pump_fut);
+    }
+}
+
+pub fn subscribe_events(
+    node_id: u64,
+    _cursor: u64,
+    mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
+) -> Result<(), ClientError> {
+    let (pm, fs_watches, cursor_counter, mut watch_batches_rx, mut close_rx) =
+        get_node_event_parts(node_id)?;
+    let task_fut = async move {
+        if *close_rx.borrow() {
+            return;
+        }
+        loop {
+            enum NextBatch {
+                Closed,
+                Batch(Result<WatchBatch, tokio::sync::broadcast::error::RecvError>),
+            }
+            let next = tokio::select! {
+                biased;
+                _ = close_rx.changed() => NextBatch::Closed,
+                res = watch_batches_rx.recv() => NextBatch::Batch(res),
+            };
+            match next {
+                NextBatch::Closed => break,
+                NextBatch::Batch(Ok(batch)) => {
                     if !on_batch(batch) {
                         break;
                     }
                 }
-                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+                NextBatch::Batch(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     let batch = WatchBatch {
                         events: Vec::new(),
@@ -717,7 +816,7 @@ pub fn subscribe_events(
                         break;
                     }
                 }
-                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                NextBatch::Batch(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
             }
         }
     };

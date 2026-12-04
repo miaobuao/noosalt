@@ -6,14 +6,14 @@ use peer_fabric::{AccessDomainId, SpaceId};
 use space_fs::{
     FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogFlags,
     FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsStat,
-    FsWritePolicy, HandleId, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
-    SubtreeBackend,
+    FsWatchCallback, FsWatchGuard, FsWritePolicy, HandleId, Namespace, ReadOnlyBackend,
+    ScopedFuture, SingleFileBackend, SubtreeBackend,
 };
 
 use super::{
     BindFileSource, BindSingleFileParams, BoundOpenFile, BoundOpenSource, BoundSpaceMount,
-    FsAnchorTarget, FsPathAnchor, NamespaceReadBridge, OpenTargetInfo, ProcessKind,
-    ProcessStreamingWriteTarget, ResolvedCallerSource, ResolvedSpaceMountWithEpoch,
+    FsPathAnchor, NamespaceReadBridge, OpenTargetInfo, ProcessKind, ProcessStreamingWriteTarget,
+    ResolvedCallerSource, ResolvedSpaceMountWithEpoch,
 };
 use crate::fs::SpaceFsBackend;
 use crate::projectors::NodeKind;
@@ -265,15 +265,10 @@ impl AppProcess {
     /// Resolves any authorized Space FS path — mounted Space files/dirs/logs, mounted child
     /// domains, `/open/<fileHandle>`, or `/open/<dirHandle>[/subpath]` — into a unified
     /// [`FsPathAnchor`] bound to its exact per-mount `(mount_point, mount_generation)`.
-    ///
-    /// When `allow_missing_subtree` is `true` (used by `fs.watch`), paths inside a valid Space
-    /// mount that do not yet exist locally or await lazy subtree sync resolve to
-    /// `FsAnchorTarget::SpaceSubtree`.
     pub async fn resolve_path_anchor(
         &self,
         fs_path: &FsPath,
         require_writable: bool,
-        allow_missing_subtree: bool,
     ) -> Result<FsPathAnchor, FsError> {
         if self.namespace.is_invalidated() {
             return Err(FsError::SessionInvalidated);
@@ -286,7 +281,7 @@ impl AppProcess {
             return Err(FsError::ReadOnly);
         }
 
-        // 1. Check single-file open handles (`/open/<handle_id>/<name>`, or `/open/<handle_id>` for RO watches).
+        // 1. Check single-file open handles (`/open/<handle_id>/<name>`).
         let matched_open_source = {
             let handles = self
                 .open_handles
@@ -294,11 +289,7 @@ impl AppProcess {
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
             let mut found = None;
             for h in handles.iter() {
-                let exact_file = &h.file_fs_path == fs_path;
-                let handle_root_watch = !require_writable
-                    && allow_missing_subtree
-                    && h.file_fs_path.parent().as_ref() == Some(fs_path);
-                if exact_file || handle_root_watch {
+                if &h.file_fs_path == fs_path {
                     if require_writable && !h.target_info.writable {
                         return Err(FsError::ReadOnly);
                     }
@@ -328,43 +319,24 @@ impl AppProcess {
                     mount_point,
                     mount_generation,
                     require_writable,
-                    target: FsAnchorTarget::SpaceObject {
-                        domain: resource.domain(),
-                        object: obj,
-                        siblings: vec![obj],
-                        kind: NodeKind::File,
-                    },
+                    domain: resource.domain(),
+                    object: obj,
+                    siblings: vec![obj],
+                    kind: NodeKind::File,
                 }
             } else {
-                match space_backend
+                let (primary, siblings) = space_backend
                     .resolve_object_refs_with_siblings(&space_path)
-                    .await
-                {
-                    Ok((primary, siblings)) => FsPathAnchor {
-                        fs_path: fs_path.clone(),
-                        mount_point,
-                        mount_generation,
-                        require_writable,
-                        target: FsAnchorTarget::SpaceObject {
-                            domain: primary.domain,
-                            object: primary.object,
-                            siblings,
-                            kind: primary.kind,
-                        },
-                    },
-                    Err(FsError::NotFound | FsError::MissingObject) if allow_missing_subtree => {
-                        FsPathAnchor {
-                            fs_path: fs_path.clone(),
-                            mount_point,
-                            mount_generation,
-                            require_writable,
-                            target: FsAnchorTarget::SpaceSubtree {
-                                domain: space_backend.domain(),
-                                space_path,
-                            },
-                        }
-                    }
-                    Err(err) => return Err(err),
+                    .await?;
+                FsPathAnchor {
+                    fs_path: fs_path.clone(),
+                    mount_point,
+                    mount_generation,
+                    require_writable,
+                    domain: primary.domain,
+                    object: primary.object,
+                    siblings,
+                    kind: primary.kind,
                 }
             };
             if !self.is_anchor_valid(&anchor) {
@@ -375,35 +347,18 @@ impl AppProcess {
 
         // 2. Resolve any mounted Space path (`/spaces/*`, `/domains/*`, `/open/<dirHandle>/*`).
         let (space_backend, space_path) = self.resolve_space_mount(fs_path, require_writable)?;
-        let anchor = match space_backend
+        let (primary, siblings) = space_backend
             .resolve_object_refs_with_siblings(&space_path)
-            .await
-        {
-            Ok((primary, siblings)) => FsPathAnchor {
-                fs_path: fs_path.clone(),
-                mount_point,
-                mount_generation,
-                require_writable,
-                target: FsAnchorTarget::SpaceObject {
-                    domain: primary.domain,
-                    object: primary.object,
-                    siblings,
-                    kind: primary.kind,
-                },
-            },
-            Err(FsError::NotFound | FsError::MissingObject) if allow_missing_subtree => {
-                FsPathAnchor {
-                    fs_path: fs_path.clone(),
-                    mount_point,
-                    mount_generation,
-                    require_writable,
-                    target: FsAnchorTarget::SpaceSubtree {
-                        domain: space_backend.domain(),
-                        space_path,
-                    },
-                }
-            }
-            Err(err) => return Err(err),
+            .await?;
+        let anchor = FsPathAnchor {
+            fs_path: fs_path.clone(),
+            mount_point,
+            mount_generation,
+            require_writable,
+            domain: primary.domain,
+            object: primary.object,
+            siblings,
+            kind: primary.kind,
         };
         if !self.is_anchor_valid(&anchor) {
             return Err(FsError::NotFound);
@@ -1081,19 +1036,29 @@ impl FsBackend for LazySubtreeBackend {
     ) -> ScopedFuture<'a, Result<FsLogReadPage, FsError>> {
         self.subtree.read_log(path, cursor, limit, direction)
     }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        self.subtree.watch(path, recursive, on_event)
+    }
 }
 
-/// Unified root-slicing helper: all Space volume mounts derive from the same
-/// domain-root backend (`SpaceFsBackend::for_space`) by slicing an optional
-/// path subtree and optionally sealing it read-only.
+/// Unified root-slicing helper: slices an optional subtree from a root backend (using
+/// [`LazySubtreeBackend`] for nested Space subpaths >= 2 segments so lazy creation works even
+/// after an in-place RO -> RW upgrade). When `seal_read_only` is `false`, `Namespace::bind` /
+/// `Namespace::set_mount_writable` owns the read-only wrapper directly.
 pub(super) fn slice_backend_subtree(
     root_backend: Arc<dyn FsBackend>,
     subpath: Option<FsPath>,
-    writable: bool,
+    seal_read_only: bool,
 ) -> Arc<dyn FsBackend> {
     let sliced: Arc<dyn FsBackend> = match subpath {
         Some(sub) if !sub.is_root() => {
-            if writable && sub.segments().count() >= 2 {
+            if sub.segments().count() >= 2 {
                 Arc::new(LazySubtreeBackend::new(root_backend, sub))
             } else {
                 Arc::new(SubtreeBackend::new(root_backend, sub))
@@ -1101,9 +1066,9 @@ pub(super) fn slice_backend_subtree(
         }
         _ => root_backend,
     };
-    if writable {
-        sliced
-    } else {
+    if seal_read_only {
         Arc::new(ReadOnlyBackend::new(sliced))
+    } else {
+        sliced
     }
 }

@@ -712,6 +712,16 @@ async fn fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .expect("launched");
 
     let watches = FsWatchRegistry::new();
+    let mut watch_rx = watches.subscribe_backend_events();
+    let drain_events = |rx: &mut tokio::sync::broadcast::Receiver<
+        crate::runtime_services::model::FsWatchEvent,
+    >| {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    };
     let watcher_ref = pm.process(watcher_proc.pid).expect("watcher proc");
 
     // 1. Watching an unmounted path is denied.
@@ -778,31 +788,22 @@ async fn fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .expect("secret ref");
 
     // Secret object triggers ZERO watches.
-    let secret_hits = watches
-        .match_fabric_event(
-            &facade,
-            &pm,
-            &FabricEvent::RecordAccepted {
-                domain: space.default_domain(),
-                object: secret_ref.object,
-                record_id: peer_fabric::RecordId::from_bytes([0x11; 32]),
-            },
-        )
-        .await;
-    assert!(secret_hits.is_empty());
+    pm.dispatch_fabric_event(&FabricEvent::RecordAccepted {
+        domain: space.default_domain(),
+        object: secret_ref.object,
+        record_id: peer_fabric::RecordId::from_bytes([0x11; 32]),
+    })
+    .await;
+    assert!(drain_events(&mut watch_rx).is_empty());
 
     // Direct child file triggers file + shallow + recursive watches, NOT lazy watch.
-    let note_hits = watches
-        .match_fabric_event(
-            &facade,
-            &pm,
-            &FabricEvent::RecordAccepted {
-                domain: space.default_domain(),
-                object: note_ref.object,
-                record_id: peer_fabric::RecordId::from_bytes([0x12; 32]),
-            },
-        )
-        .await;
+    pm.dispatch_fabric_event(&FabricEvent::RecordAccepted {
+        domain: space.default_domain(),
+        object: note_ref.object,
+        record_id: peer_fabric::RecordId::from_bytes([0x12; 32]),
+    })
+    .await;
+    let note_hits = drain_events(&mut watch_rx);
     let note_ids: BTreeSet<String> = note_hits.iter().map(|e| e.watch_id.clone()).collect();
     assert!(note_ids.contains(&file_watch.watch_id));
     assert!(note_ids.contains(&shallow_watch.watch_id));
@@ -810,17 +811,13 @@ async fn fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
     assert!(!note_ids.contains(&lazy_watch.watch_id));
 
     // Nested grandchild triggers ONLY recursive watch (NOT file or shallow dir watch!).
-    let deep_hits = watches
-        .match_fabric_event(
-            &facade,
-            &pm,
-            &FabricEvent::RecordAccepted {
-                domain: space.default_domain(),
-                object: deep_ref.object,
-                record_id: peer_fabric::RecordId::from_bytes([0x13; 32]),
-            },
-        )
-        .await;
+    pm.dispatch_fabric_event(&FabricEvent::RecordAccepted {
+        domain: space.default_domain(),
+        object: deep_ref.object,
+        record_id: peer_fabric::RecordId::from_bytes([0x13; 32]),
+    })
+    .await;
+    let deep_hits = drain_events(&mut watch_rx);
     let deep_ids: BTreeSet<String> = deep_hits.iter().map(|e| e.watch_id.clone()).collect();
     assert_eq!(deep_ids.len(), 1);
     assert!(deep_ids.contains(&recursive_watch.watch_id));
@@ -841,21 +838,70 @@ async fn fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
         .resolve_object_ref(&FsPath::parse("/data/docs/future/new.txt").expect("p"))
         .await
         .expect("future ref");
-    let future_hits = watches
-        .match_fabric_event(
-            &facade,
-            &pm,
-            &FabricEvent::RecordAccepted {
-                domain: space.default_domain(),
-                object: future_file_ref.object,
-                record_id: peer_fabric::RecordId::from_bytes([0x14; 32]),
-            },
-        )
-        .await;
+    pm.dispatch_fabric_event(&FabricEvent::RecordAccepted {
+        domain: space.default_domain(),
+        object: future_file_ref.object,
+        record_id: peer_fabric::RecordId::from_bytes([0x14; 32]),
+    })
+    .await;
+    let future_hits = drain_events(&mut watch_rx);
     let future_ids: BTreeSet<String> = future_hits.iter().map(|e| e.watch_id.clone()).collect();
     assert!(
         future_ids.contains(&lazy_watch.watch_id),
         "lazy subtree watch must upgrade once target directory appears"
+    );
+
+    // Unprivileged `/data/docs` watch must NEVER wake on DomainControlUpdated.
+    pm.dispatch_fabric_event(&FabricEvent::DomainControlUpdated {
+        domain: space.default_domain(),
+        head: peer_fabric::DomainControlId::from_bytes([0x21; 32]),
+    })
+    .await;
+    assert!(
+        drain_events(&mut watch_rx).is_empty(),
+        "unprivileged subpath watch must not receive DomainControlUpdated"
+    );
+
+    // Deleting `/data/docs/note.md` fires file_watch AND downgrades it so re-creation fires again!
+    space_backend
+        .remove(&FsPath::parse("/data/docs/note.md").expect("p"))
+        .await
+        .expect("remove note.md");
+    pm.dispatch_fabric_event(&FabricEvent::RecordAccepted {
+        domain: space.default_domain(),
+        object: peer_fabric::ObjectId::from_bytes([0xee; 32]),
+        record_id: peer_fabric::RecordId::from_bytes([0x16; 32]),
+    })
+    .await;
+    let del_ids: BTreeSet<String> = drain_events(&mut watch_rx)
+        .into_iter()
+        .map(|e| e.watch_id)
+        .collect();
+    assert!(
+        del_ids.contains(&file_watch.watch_id),
+        "deleting watched file must fire and downgrade to pending watch"
+    );
+    space_backend
+        .write(&FsPath::parse("/data/docs/note.md").expect("p"), b"reborn")
+        .await
+        .expect("recreate note.md");
+    let reborn_ref = space_backend
+        .resolve_object_ref(&FsPath::parse("/data/docs/note.md").expect("p"))
+        .await
+        .expect("reborn ref");
+    pm.dispatch_fabric_event(&FabricEvent::RecordAccepted {
+        domain: space.default_domain(),
+        object: reborn_ref.object,
+        record_id: peer_fabric::RecordId::from_bytes([0x17; 32]),
+    })
+    .await;
+    let reborn_ids: BTreeSet<String> = drain_events(&mut watch_rx)
+        .into_iter()
+        .map(|e| e.watch_id)
+        .collect();
+    assert!(
+        reborn_ids.contains(&file_watch.watch_id),
+        "recreating watched file must upgrade pending watch and fire"
     );
 
     // Honest lagged signal emits `lagged: true` for all valid watches.
@@ -880,20 +926,13 @@ async fn fs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
     )
     .await
     .expect("revoke mount");
-    assert!(
-        watches
-            .match_fabric_event(
-                &facade,
-                &pm,
-                &FabricEvent::RecordAccepted {
-                    domain: space.default_domain(),
-                    object: note_ref.object,
-                    record_id: peer_fabric::RecordId::from_bytes([0x15; 32]),
-                },
-            )
-            .await
-            .is_empty()
-    );
+    pm.dispatch_fabric_event(&FabricEvent::RecordAccepted {
+        domain: space.default_domain(),
+        object: reborn_ref.object,
+        record_id: peer_fabric::RecordId::from_bytes([0x15; 32]),
+    })
+    .await;
+    assert!(drain_events(&mut watch_rx).is_empty());
     assert!(watches.emit_lagged_for_all_valid(&pm).is_empty());
 }
 

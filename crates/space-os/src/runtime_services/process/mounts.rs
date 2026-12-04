@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use peer_fabric::{AccessDomainId, SpaceId};
 use space_fs::{
@@ -11,12 +11,12 @@ use super::app_process::{slice_backend_subtree, space_mount_point};
 use super::{
     AppProcess, BoundOpenFile, BoundOpenSource, BoundSpaceMount, OpenTargetInfo, ProcessManager,
 };
-use crate::fs::{SpaceFsBackend, SpaceResourceBackend, map_fabric_err};
+use crate::fs::{SpaceControlWatchPolicy, SpaceFsBackend, SpaceResourceBackend, map_fabric_err};
 use crate::runtime_services::grants::{
     HandleGrant, HandleResourceKind, SpaceBinding, validate_handle_id,
 };
 use crate::runtime_services::manifest::{
-    FsMountMode, KernelContract, SpaceMountGrant, UnitKind, UnitSpec,
+    FsMountMode, GrantedCapability, KernelContract, SpaceMountGrant, UnitKind, UnitSpec,
 };
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::ResolvedRunnablePackage;
@@ -87,6 +87,7 @@ pub(super) fn compute_desired_space_mounts(
 impl ProcessManager {
     pub(super) async fn prepare_space_path_mount(
         &self,
+        caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
         sp: SpaceId,
         subpath: &FsPath,
         writable: bool,
@@ -96,11 +97,19 @@ impl ProcessManager {
         let sp_hex = hex::encode(sp.as_bytes());
         let label = format!("space:{sp_hex}:{}", subpath.as_str());
 
-        let space_backend = Arc::new(SpaceFsBackend::for_space(Arc::clone(&self.fabric), sp));
+        let space_backend = Arc::new(
+            SpaceFsBackend::for_space(Arc::clone(&self.fabric), sp).with_watch_hub(
+                Arc::clone(&self.space_watch_hub),
+                Self::build_space_control_watch_policy(caps),
+            ),
+        );
+        // Leave read-only sealing to `Namespace::bind` / `Namespace::set_mount_writable` so
+        // benign `Viewer <-> Editor` role toggles can flip writability in place without breaking
+        // read-only watches.
         let mount_backend = slice_backend_subtree(
             Arc::clone(&space_backend) as Arc<dyn FsBackend>,
             (!subpath.is_root()).then(|| subpath.clone()),
-            writable,
+            false,
         );
         Ok((
             mp,
@@ -120,12 +129,14 @@ impl ProcessManager {
         &self,
         ns: &Namespace,
         sm: &mut Vec<BoundSpaceMount>,
+        caps: Arc<RwLock<BTreeSet<GrantedCapability>>>,
         sp: SpaceId,
         subpath: &FsPath,
         writable: bool,
     ) -> Result<(), FsError> {
-        let (mp, mount_backend, eff_writable, label, bound) =
-            self.prepare_space_path_mount(sp, subpath, writable).await?;
+        let (mp, mount_backend, eff_writable, label, bound) = self
+            .prepare_space_path_mount(caps, sp, subpath, writable)
+            .await?;
         ns.bind(mp, mount_backend, eff_writable, label)?;
         sm.push(bound);
         Ok(())
@@ -152,16 +163,51 @@ impl ProcessManager {
                 .write()
                 .map_err(|_| FsError::Backend("process lock poisoned".into()))?;
 
-            let existing_spaces: Vec<(String, bool)> = sm
+            let existing_spaces: Vec<(String, AccessDomainId, String, bool)> = sm
                 .iter()
                 .filter(|m| m.mount_point.starts_with("/spaces/"))
-                .map(|m| (m.mount_point.clone(), m.writable))
+                .map(|m| {
+                    (
+                        m.mount_point.clone(),
+                        m.backend.domain(),
+                        m.space_subpath.clone(),
+                        m.writable,
+                    )
+                })
                 .collect();
 
-            for (mp_str, cur_writable) in existing_spaces {
+            for (mp_str, cur_domain, cur_subpath, cur_writable) in existing_spaces {
                 match desired.get(&mp_str) {
-                    Some(&(_, _, want_writable)) if want_writable == cur_writable => {
+                    Some((sp, subpath, want_writable))
+                        if *want_writable == cur_writable
+                            && sp.default_domain() == cur_domain
+                            && subpath.as_str() == cur_subpath =>
+                    {
                         unchanged.insert(mp_str);
+                    }
+                    Some((sp, subpath, want_writable))
+                        if sp.default_domain() == cur_domain && subpath.as_str() == cur_subpath =>
+                    {
+                        // Benign `Viewer <-> Editor` writability toggle on the exact same Space
+                        // subtree: toggle in place so read-only watches survive while open handles
+                        // and streaming writes are revoked immediately.
+                        let mp = FsPath::parse(&mp_str)?;
+                        match proc_ref.namespace.set_mount_writable(&mp, *want_writable) {
+                            Ok(true) => {
+                                for m in sm.iter_mut() {
+                                    if m.mount_point == mp_str {
+                                        m.writable = *want_writable;
+                                    }
+                                }
+                                unchanged.insert(mp_str);
+                                changed = true;
+                            }
+                            Ok(false) => {
+                                unchanged.insert(mp_str);
+                            }
+                            Err(FsError::SessionInvalidated) => return Ok(false),
+                            Err(e) => return Err(e),
+                        }
                     }
                     _ => {
                         let mp = FsPath::parse(&mp_str)?;
@@ -184,8 +230,13 @@ impl ProcessManager {
                 continue;
             }
             to_bind.push(
-                self.prepare_space_path_mount(sp, &subpath, writable)
-                    .await?,
+                self.prepare_space_path_mount(
+                    Arc::clone(&proc_ref.capabilities),
+                    sp,
+                    &subpath,
+                    writable,
+                )
+                .await?,
             );
         }
 
@@ -473,13 +524,16 @@ impl ProcessManager {
                     Option<Arc<SpaceResourceBackend>>,
                 ) = match resource {
                     Some(res) => {
-                        let ro_res = Arc::new(SpaceResourceBackend::new(
-                            Arc::clone(&self.fabric),
-                            domain,
-                            res.object(),
-                            seg,
-                            false,
-                        ));
+                        let ro_res = Arc::new(
+                            SpaceResourceBackend::new(
+                                Arc::clone(&self.fabric),
+                                domain,
+                                res.object(),
+                                seg,
+                                false,
+                            )
+                            .with_watch_hub(Arc::clone(&self.space_watch_hub)),
+                        );
                         (Arc::clone(&ro_res) as Arc<dyn FsBackend>, Some(ro_res))
                     }
                     None => (
@@ -604,11 +658,17 @@ impl ProcessManager {
 
         match grant.resource.kind {
             HandleResourceKind::Directory => {
-                let dir_backend = Arc::new(SpaceFsBackend::new(
-                    Arc::clone(&self.fabric),
-                    grant.resource.domain,
-                    grant.resource.object,
-                ));
+                let dir_backend = Arc::new(
+                    SpaceFsBackend::new(
+                        Arc::clone(&self.fabric),
+                        grant.resource.domain,
+                        grant.resource.object,
+                    )
+                    .with_watch_hub(
+                        Arc::clone(&self.space_watch_hub),
+                        SpaceControlWatchPolicy::Deny,
+                    ),
+                );
                 let Ok(st) = dir_backend.stat(&FsPath::root()).await else {
                     return Ok(None);
                 };
@@ -642,22 +702,28 @@ impl ProcessManager {
             }
             HandleResourceKind::File => {
                 let seg = FsSegment::parse(&grant.display_name)?;
-                let res_backend = Arc::new(SpaceResourceBackend::new(
-                    Arc::clone(&self.fabric),
-                    grant.resource.domain,
-                    grant.resource.object,
-                    seg,
-                    effective_writable,
-                ));
+                let res_backend = Arc::new(
+                    SpaceResourceBackend::new(
+                        Arc::clone(&self.fabric),
+                        grant.resource.domain,
+                        grant.resource.object,
+                        seg,
+                        effective_writable,
+                    )
+                    .with_watch_hub(Arc::clone(&self.space_watch_hub)),
+                );
                 let rel_file = FsPath::parse(&format!("/{}", grant.display_name))?;
                 if res_backend.stat(&rel_file).await.is_err() {
                     return Ok(None);
                 }
                 let full_fs_path = FsPath::parse(&grant.accessible_path())?;
-                let space_backend = Arc::new(SpaceFsBackend::for_space(
-                    Arc::clone(&self.fabric),
-                    grant.resource.space,
-                ));
+                let space_backend = Arc::new(
+                    SpaceFsBackend::for_space(Arc::clone(&self.fabric), grant.resource.space)
+                        .with_watch_hub(
+                            Arc::clone(&self.space_watch_hub),
+                            SpaceControlWatchPolicy::Deny,
+                        ),
+                );
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "unbind prior mount at same handle root if upgrading mode"
@@ -814,10 +880,12 @@ impl ProcessManager {
                 return Ok((norm_mp, effective_writable));
             }
         }
-        let child_backend = Arc::new(SpaceFsBackend::for_domain(
-            Arc::clone(&self.fabric),
-            child_domain,
-        ));
+        let child_backend = Arc::new(
+            SpaceFsBackend::for_domain(Arc::clone(&self.fabric), child_domain).with_watch_hub(
+                Arc::clone(&self.space_watch_hub),
+                Self::build_space_control_watch_policy(Arc::clone(&proc_ref.capabilities)),
+            ),
+        );
         let backend: Arc<dyn FsBackend> = if effective_writable {
             Arc::clone(&child_backend) as Arc<dyn FsBackend>
         } else {

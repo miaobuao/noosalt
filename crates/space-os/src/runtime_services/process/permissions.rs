@@ -433,7 +433,7 @@ impl ProcessManager {
                                 let local_ro = slice_backend_subtree(
                                     Arc::clone(&self.local_fs) as Arc<dyn FsBackend>,
                                     None,
-                                    false,
+                                    true,
                                 );
                                 let local_path = FsPath::parse("/local")?;
                                 let _ = proc_ref.namespace.unbind(&local_path)?;

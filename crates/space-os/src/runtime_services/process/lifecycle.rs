@@ -157,11 +157,8 @@ impl ProcessManager {
 
         // Device-local read-only `/local` mount (`FsGrant::LocalRead`):
         if has_local_read {
-            let local_ro = slice_backend_subtree(
-                Arc::clone(&self.local_fs) as Arc<dyn FsBackend>,
-                None,
-                false,
-            );
+            let local_ro =
+                slice_backend_subtree(Arc::clone(&self.local_fs) as Arc<dyn FsBackend>, None, true);
             ns.bind(FsPath::parse("/local")?, local_ro, false, "local-root")?;
         }
 
@@ -171,8 +168,15 @@ impl ProcessManager {
             let ready_spaces = self.list_ready_root_spaces_with_access().await?;
             let desired = compute_desired_space_mounts(&space_grants, &ready_spaces);
             for (_, (sp, subpath, writable)) in desired {
-                self.bind_space_path_mount(&ns, &mut effective_mounts, sp, &subpath, writable)
-                    .await?;
+                self.bind_space_path_mount(
+                    &ns,
+                    &mut effective_mounts,
+                    Arc::clone(&caps_arc),
+                    sp,
+                    &subpath,
+                    writable,
+                )
+                .await?;
             }
         }
 

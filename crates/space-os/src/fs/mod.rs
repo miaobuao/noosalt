@@ -7,6 +7,7 @@ pub mod domain_root;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_fs;
 pub mod local_fs;
+pub mod watch_hub;
 
 pub use backends::{
     QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef, SpaceFsBackend, SpaceResourceBackend,
@@ -20,6 +21,7 @@ pub use domain_root::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_fs::HostFileBackend;
 pub use local_fs::LocalFsBackend;
+pub use watch_hub::{SpaceControlWatchPolicy, SpaceWatchHub};
 
 use peer_fabric::{
     STORAGE_VERSION_V1, StorageGateAction, StorageGateError, evaluate_numeric_storage_gate,
