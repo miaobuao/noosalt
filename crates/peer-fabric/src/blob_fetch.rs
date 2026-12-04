@@ -133,7 +133,9 @@ impl FabricNode {
             return Err(NodeError::Kernel(KernelError::MissingBlobChunk).into());
         }
 
-        let max_rounds = usize::from(node_substrate::MAX_MANIFEST_DEPTH).saturating_add(2);
+        let max_rounds = usize::from(node_substrate::MAX_MANIFEST_DEPTH)
+            .saturating_add(2)
+            .saturating_mul(2);
         let mut want_broadcasted = false;
         for _ in 0..max_rounds {
             let mut missing = self
@@ -179,6 +181,19 @@ impl FabricNode {
                     let _ = self
                         .query_sparse_peers(domain, query_targets, PEER_QUERY_WAIT_MS)
                         .await;
+                    let refreshed_peers = self.rank_blob_peers(domain, &missing);
+                    if refreshed_peers.iter().any(|p| !peers.contains(p)) {
+                        continue;
+                    }
+                }
+            }
+            if !missing.is_empty() && self.has_blind_drop_targets() {
+                let blind_fetched = self
+                    .fetch_missing_chunks_from_blind_custodians(domain, &missing)
+                    .await
+                    .unwrap_or(0);
+                if blind_fetched > 0 {
+                    want_broadcasted = false;
                     continue;
                 }
             }

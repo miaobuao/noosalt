@@ -18,14 +18,20 @@ use node_substrate::{
     seal_sharded_key_distribution,
 };
 use peer_fabric::{
-    AckCoverageKind, AckScope, BlindDhtNodeCardV1, BlindDropStreamKind, CustodianCoverage,
+    AckCoverageKind, AckScope, BlindAccessTokenPair, BlindAccessTokenProofV1,
+    BlindAccountDeviceProofV1, BlindAdmissionCredentialV1, BlindChunkEnvelopeV1, BlindChunkGetReq,
+    BlindChunkGetResp, BlindChunkKey, BlindChunkOwner, BlindChunkPutReq, BlindChunkPutResp,
+    BlindChunkStoredMeta, BlindCipherEnvelopeV1, BlindCustodianAccessPolicy, BlindDhtNodeCardV1,
+    BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind, BlindDropSubReq, BlindMailboxSubAuth,
+    BlindPayloadV1, CanonicalSubnetPrefix, CustodianCoverage, DedicatedBlindNodeConfig,
     DeviceIdentity, DhtFindNodeReq, DhtFindNodeResp, DhtNodeId, DhtPingReq, DhtPingResp,
     DomainControlRecordV1, DomainInvitationV1, DropBucketWatermark, DropCursorState,
     DropEnvelopeV1, DropPendingEntry, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
     DropTtlMs, DropUserEnvelopeV1, DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope,
     OfflineDeliveryObligation, OfflineDeliveryState, PeerCaps, PeerLinkReq, PeerLinkResp,
     PersistedDhtContactV1, SignedRecordV1, StorageClass, SyncObligationEntry, UserControlRecordV1,
-    UserDropPayloadV1, VerifiedDurableAck, WireValue,
+    UserDropPayloadV1, VerifiedDurableAck, WireValue, derive_blind_chunk_keys,
+    derive_domain_blind_mailbox,
 };
 
 struct SplitMix64(u64);
@@ -84,6 +90,20 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<DropSubscribeCursor>(data);
     assert_canonical_bijection::<DropBucketWatermark>(data);
     assert_canonical_bijection::<BlindDropStreamKind>(data);
+    assert_canonical_bijection::<BlindAdmissionCredentialV1>(data);
+    assert_canonical_bijection::<BlindDropPutReq>(data);
+    assert_canonical_bijection::<BlindDropPutResp>(data);
+    assert_canonical_bijection::<BlindDropSubReq>(data);
+    assert_canonical_bijection::<BlindChunkKey>(data);
+    assert_canonical_bijection::<BlindChunkEnvelopeV1>(data);
+    assert_canonical_bijection::<BlindChunkPutReq>(data);
+    assert_canonical_bijection::<BlindChunkPutResp>(data);
+    assert_canonical_bijection::<BlindChunkGetReq>(data);
+    assert_canonical_bijection::<BlindChunkGetResp>(data);
+    assert_canonical_bijection::<BlindChunkOwner>(data);
+    assert_canonical_bijection::<BlindChunkStoredMeta>(data);
+    assert_canonical_bijection::<BlindCustodianAccessPolicy>(data);
+    assert_canonical_bijection::<DedicatedBlindNodeConfig>(data);
     assert_canonical_bijection::<DhtNodeId>(data);
     assert_canonical_bijection::<BlindDhtNodeCardV1>(data);
     assert_canonical_bijection::<DhtPingReq>(data);
@@ -480,4 +500,136 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         payload: b"governance-proposal-body".to_vec(),
     };
     mutate_and_check_canonical(&drop_payload, &mut rng);
+
+    // 5. BlindChunk wire envelopes, admission credentials, and dedicated node connection configs.
+    let chunk_id = BlobChunkId::from_bytes([0x5A; 32]);
+    let chunk_keys = derive_blind_chunk_keys(&secret, chunk_id);
+    let chunk_env = BlindChunkEnvelopeV1::seal(&chunk_keys, b"opaque-cipher-object-bytes", 42)
+        .expect("seal blind chunk envelope");
+    mutate_and_check_canonical(&chunk_env, &mut rng);
+
+    let custodian_ep = EndpointId::from_bytes([0x61; 32]);
+    let caller_ep = EndpointId::from_bytes([0x62; 32]);
+    let account_cred =
+        BlindAdmissionCredentialV1::AccountDevice(Box::new(BlindAccountDeviceProofV1::sign(
+            &issuer_dev,
+            custodian_ep,
+            caller_ep,
+            [0x63; 32],
+            [0x64; 32],
+        )));
+    let token_cred =
+        BlindAdmissionCredentialV1::AccessToken(Box::new(BlindAccessTokenProofV1::compute(
+            [0x65; 16],
+            &[0x66; 32],
+            custodian_ep,
+            caller_ep,
+            [0x63; 32],
+            [0x64; 32],
+        )));
+    mutate_and_check_canonical(&BlindAdmissionCredentialV1::Public, &mut rng);
+    mutate_and_check_canonical(&account_cred, &mut rng);
+    mutate_and_check_canonical(&token_cred, &mut rng);
+
+    let chunk_put_req = BlindChunkPutReq {
+        envelope: Box::new(chunk_env.clone()),
+        ttl_ms: DropTtlMs::default_ttl(),
+        credential: token_cred.clone(),
+    };
+    mutate_and_check_canonical(&chunk_put_req, &mut rng);
+    for resp in [
+        BlindChunkPutResp::Ok {
+            ttl_ms: std::num::NonZeroU64::new(60_000).expect("nz"),
+        },
+        BlindChunkPutResp::Draining,
+        BlindChunkPutResp::QuotaExceeded,
+        BlindChunkPutResp::PowRequired {
+            min_difficulty_bits: 16,
+        },
+        BlindChunkPutResp::AlreadyExists,
+        BlindChunkPutResp::Unauthorized,
+        BlindChunkPutResp::Rejected,
+    ] {
+        mutate_and_check_canonical(&resp, &mut rng);
+    }
+
+    let chunk_get_req = BlindChunkGetReq {
+        blind_chunk_key: chunk_keys.blind_chunk_key,
+        credential: account_cred.clone(),
+    };
+    mutate_and_check_canonical(&chunk_get_req, &mut rng);
+    for resp in [
+        BlindChunkGetResp::Found(Box::new(chunk_env)),
+        BlindChunkGetResp::NotFound,
+        BlindChunkGetResp::Unauthorized,
+        BlindChunkGetResp::Rejected,
+    ] {
+        mutate_and_check_canonical(&resp, &mut rng);
+    }
+
+    let mailbox_keys = derive_domain_blind_mailbox(dom, &secret);
+    let drop_env = BlindCipherEnvelopeV1::seal(
+        &mailbox_keys,
+        &BlindPayloadV1::DropEnvelope(Box::new(DropEnvelopeV1::DomainControl(
+            DomainControlRecordV1::sign_genesis(
+                DomainGenesisV1 {
+                    domain: dom,
+                    topology: DomainTopology::Root,
+                    founder: issuer_dev.user_id(),
+                },
+                std::collections::BTreeMap::new(),
+                commit,
+                None,
+                &issuer_dev,
+            ),
+        ))),
+        7,
+    )
+    .expect("seal blind drop envelope");
+    let drop_put_req = BlindDropPutReq {
+        envelope: Box::new(drop_env),
+        ttl_ms: DropTtlMs::default_ttl(),
+        credential: account_cred.clone(),
+    };
+    mutate_and_check_canonical(&drop_put_req, &mut rng);
+    mutate_and_check_canonical(&BlindDropPutResp::Unauthorized, &mut rng);
+    let sub_auth = BlindMailboxSubAuth::sign(&mailbox_keys, [0x77; 32], DropCursorState::Fresh)
+        .expect("sign sub auth");
+    let drop_sub_req = BlindDropSubReq {
+        subscriptions: vec![sub_auth],
+        credential: token_cred,
+    };
+    mutate_and_check_canonical(&drop_sub_req, &mut rng);
+
+    let chunk_meta = BlindChunkStoredMeta {
+        blind_chunk_key: chunk_keys.blind_chunk_key,
+        pin_id: id_1,
+        storage_chunk_id: chunk_id,
+        worm_digest: ContentHash::from_bytes([0x68; 32]),
+        byte_len: 1024,
+        owner: BlindChunkOwner::Public {
+            source_endpoint: caller_ep,
+            source_subnet: CanonicalSubnetPrefix::from_ip(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::new(198, 51, 100, 9),
+            )),
+        },
+    };
+    mutate_and_check_canonical(&chunk_meta, &mut rng);
+    mutate_and_check_canonical(&BlindCustodianAccessPolicy::Public, &mut rng);
+    mutate_and_check_canonical(&BlindCustodianAccessPolicy::WhitelistOnly, &mut rng);
+
+    let dedicated = DedicatedBlindNodeConfig {
+        endpoint: custodian_ep,
+        addrs: vec!["198.51.100.7:4433".to_owned()],
+        token: Some(BlindAccessTokenPair {
+            token_id: [0x6A; 16],
+            token_secret: zeroize::Zeroizing::new([0x6B; 32]),
+        }),
+        label: Some("Home Server".to_owned()),
+    };
+    mutate_and_check_canonical(&dedicated, &mut rng);
+    let uri = dedicated.to_connection_uri();
+    assert!(uri.starts_with(peer_fabric::BLIND_CONNECTION_URI_PREFIX));
+    let parsed = DedicatedBlindNodeConfig::from_connection_uri(&uri).expect("parse blind uri");
+    assert_eq!(parsed, dedicated);
 }

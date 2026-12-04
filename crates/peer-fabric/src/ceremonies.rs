@@ -783,13 +783,19 @@ impl FabricNode {
                 &offline.bundle.invitation.secret,
                 claim_read_vk,
             );
-            let mut targets = offline.anchor_endpoints.clone();
-            for ep in self.blind_anchors_snapshot() {
-                if !targets.contains(&ep) {
-                    targets.push(ep);
+            let dedicated_only = self.is_dedicated_only();
+            let mut targets = if dedicated_only {
+                self.dedicated_blind_endpoints_snapshot()
+            } else {
+                let mut list = offline.anchor_endpoints.clone();
+                for ep in self.blind_anchors_snapshot() {
+                    if !list.contains(&ep) {
+                        list.push(ep);
+                    }
                 }
-            }
-            if targets.is_empty() {
+                list
+            };
+            if targets.is_empty() && !dedicated_only {
                 targets = self
                     .discover_blind_drop_custodians_async(
                         claim_keys.mailbox_id,
@@ -2221,7 +2227,19 @@ impl FabricNode {
             offline_claim.reply_read_vk,
             *offline_claim.reply_secret.expose_secret(),
         );
-        let reply_anchors: Vec<EndpointId> = {
+        let reply_anchors: Vec<EndpointId> = if self.is_dedicated_only() {
+            let dedicated = self.dedicated_blind_endpoints_snapshot();
+            let mut list = Vec::with_capacity(dedicated.len());
+            if dedicated.contains(&custodian) {
+                list.push(custodian);
+            }
+            for ep in dedicated {
+                if !list.contains(&ep) {
+                    list.push(ep);
+                }
+            }
+            list
+        } else {
             let mut list = vec![custodian];
             if let Ok(guard) = self.ceremonies.lock()
                 && let Some(entry) = guard.issued_invitation_secrets.get(&grant_id)
@@ -2651,18 +2669,27 @@ impl FabricNode {
         if phase == InvitationClaimPhase::PendingHost
             && let Some(claim_read_vk) = bundle.invitation.claim_read_vk
         {
+            let dedicated_only = self.is_dedicated_only();
             let mut anchor_endpoints = Vec::new();
-            for ep in &bundle.blind_anchors {
-                if !ep.addrs.is_empty() {
-                    net.add_peer_addrs(ep.endpoint, ep.addrs.clone());
+            if dedicated_only {
+                for ep in self.dedicated_blind_endpoints_snapshot() {
+                    if ep != local_ep && !anchor_endpoints.contains(&ep) {
+                        anchor_endpoints.push(ep);
+                    }
                 }
-                if ep.endpoint != local_ep && !anchor_endpoints.contains(&ep.endpoint) {
-                    anchor_endpoints.push(ep.endpoint);
+            } else {
+                for ep in &bundle.blind_anchors {
+                    if !ep.addrs.is_empty() {
+                        net.add_peer_addrs(ep.endpoint, ep.addrs.clone());
+                    }
+                    if ep.endpoint != local_ep && !anchor_endpoints.contains(&ep.endpoint) {
+                        anchor_endpoints.push(ep.endpoint);
+                    }
                 }
-            }
-            for ep in self.blind_anchors_snapshot() {
-                if ep != local_ep && !anchor_endpoints.contains(&ep) {
-                    anchor_endpoints.push(ep);
+                for ep in self.blind_anchors_snapshot() {
+                    if ep != local_ep && !anchor_endpoints.contains(&ep) {
+                        anchor_endpoints.push(ep);
+                    }
                 }
             }
 
@@ -2683,7 +2710,7 @@ impl FabricNode {
                 &bundle.invitation.secret,
                 claim_read_vk,
             );
-            if anchor_endpoints.len() < crate::drop::DHT_DEFAULT_REPLICATION_K {
+            if !dedicated_only && anchor_endpoints.len() < crate::drop::DHT_DEFAULT_REPLICATION_K {
                 for ep in self
                     .discover_blind_drop_custodians_async(
                         claim_keys.mailbox_id,

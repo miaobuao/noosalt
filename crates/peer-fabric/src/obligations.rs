@@ -329,6 +329,32 @@ impl FabricNode {
                     .fold(0u64, u64::saturating_add),
             }
         };
+        let auto_max_mb = self.blind_client_routing_policy().auto_blind_file_max_mb;
+        let auto_max_bytes = u64::from(auto_max_mb).saturating_mul(1024 * 1024);
+        let mut auto_blobs = Vec::new();
+        if auto_max_bytes > 0 {
+            let mut seen_blob_keys = BTreeSet::new();
+            for r in retained_refs.iter() {
+                if let RetentionRef::Blob(b) = r
+                    && b.total_logical_length() <= auto_max_bytes
+                    && seen_blob_keys.insert(b.chunk_ids())
+                {
+                    auto_blobs.push(b.clone());
+                }
+            }
+            let body_payload = match plaintext.body() {
+                RecordBodyV1::Genesis {
+                    initial_payload, ..
+                } => initial_payload.as_ref(),
+                RecordBodyV1::Append { payload } => Some(payload),
+            };
+            if let Some(RecordPayloadV1::External(b)) = body_payload
+                && b.total_logical_length() <= auto_max_bytes
+                && seen_blob_keys.insert(b.chunk_ids())
+            {
+                auto_blobs.push(b.clone());
+            }
+        }
         let obl = SyncObligationEntry {
             record_id,
             domain,
@@ -408,6 +434,11 @@ impl FabricNode {
                 {
                     drop(n0_future::task::spawn(async move {
                         fabric.replicate_record_to_blind_drop(domain, signed).await;
+                        if !auto_blobs.is_empty() {
+                            fabric
+                                .auto_push_blobs_to_blind_custodians(domain, phase, auto_blobs)
+                                .await;
+                        }
                     }));
                 }
                 #[expect(
