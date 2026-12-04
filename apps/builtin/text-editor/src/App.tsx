@@ -85,6 +85,7 @@ export function App() {
   );
   const [banner, setBanner] = createSignal<EditorBanner | null>(null);
   const [confirmReloadOpen, setConfirmReloadOpen] = createSignal(false);
+  const [pendingOpenTarget, setPendingOpenTarget] = createSignal<OpenTarget | null>(null);
   const [saving, setSaving] = createSignal(false);
   const [versions, setVersions] = createSignal<FileVersion[]>([]);
   const [mergeSession, setMergeSession] = createSignal<EditorMergeSession | null>(null);
@@ -791,6 +792,10 @@ export function App() {
 
     const offTarget = spacekernel.onOpenTarget((nextTarget) => {
       if (nextTarget && nextTarget.path) {
+        if (isDirty() && nextTarget.path !== target()?.path) {
+          setPendingOpenTarget(nextTarget);
+          return;
+        }
         setActiveTab("content");
         setOverlay("none");
         void loadTargetFile(nextTarget);
@@ -1340,6 +1345,51 @@ export function App() {
           onToggleWrap={() => updatePrefs({ wordWrap: !prefs().wordWrap })}
         />
       </Show>
+
+      <NsDialog
+        open={pendingOpenTarget() !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingOpenTarget(null);
+        }}
+        title={dict().switchConfirmTitle}
+        size="sm"
+        closeLabel={dict().cancel}
+        footer={
+          <>
+            <NsButton
+              variant="outlined"
+              size="sm"
+              onClick={() => setPendingOpenTarget(null)}
+            >
+              {dict().cancel}
+            </NsButton>
+            <NsButton
+              variant="danger"
+              size="sm"
+              id="confirmSwitchFileBtn"
+              onClick={() => {
+                const next = pendingOpenTarget();
+                setPendingOpenTarget(null);
+                if (next) {
+                  setActiveTab("content");
+                  setOverlay("none");
+                  void loadTargetFile(next);
+                }
+              }}
+            >
+              {dict().switchConfirmAction}
+            </NsButton>
+          </>
+        }
+      >
+        <p class="m-0 text-[0.8438rem] leading-relaxed text-ui-muted">
+          {pendingOpenTarget()
+            ? dict().switchConfirmBody(
+                pendingOpenTarget()!.name || pendingOpenTarget()!.path,
+              )
+            : ""}
+        </p>
+      </NsDialog>
 
       <NsDialog
         open={confirmReloadOpen()}
