@@ -185,6 +185,14 @@ export const zhMessages: HostMessageDict = {
   joinSpaceTitle: "加入空间",
   joinSpacePlaceholder: "粘贴邀请码",
   joinSpaceAction: "加入空间",
+  joinSpacePreviewLabel: "受邀空间",
+  joinSpacePreviewRoleLabel: "角色",
+  joinSpaceDisplayNameLabel: "你在此空间的显示名称",
+  joinSpaceDisplayNamePlaceholder: "可选 — 仅向该空间成员展示",
+  joinSpaceDisplayNameHint:
+    "已默认填入个人空间的显示名称，可按需修改为当前空间专属名称，不影响其他空间。",
+  joinSpaceViewerReadonlyHint:
+    "查看者（Viewer）为只读角色，无法向该空间发布个人资料。",
   joinPendingHost: "已收到邀请记录，正在等待邀请方设备上线以完成准入。",
   joinRejected: "该邀请已被拒绝、撤销或已过期。",
   pendingInvitationsTitle: "待加入邀请",

@@ -14,8 +14,9 @@
 
 use std::fmt;
 
+use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use space_fs::{FsNodeKind, FsPath};
+use space_fs::{FsError, FsNodeKind, FsPath};
 
 use super::error::{ClientError, ClientErrorCode};
 use super::process::ProcessManager;
@@ -1388,6 +1389,543 @@ pub async fn read_safe_image(
     })
 }
 
+fn skip_svg_prolog(mut s: &str) -> &str {
+    s = s.strip_prefix('\u{feff}').unwrap_or(s);
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("<?") {
+            let Some(end) = rest.find("?>") else {
+                return s;
+            };
+            s = &rest[end + 2..];
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return s;
+            };
+            s = &rest[end + 3..];
+            continue;
+        }
+        let lower_head: String = s.chars().take(9).collect::<String>().to_ascii_lowercase();
+        if lower_head.starts_with("<!doctype") {
+            let Some(end) = s.find('>') else {
+                return s;
+            };
+            s = &s[end + 1..];
+            continue;
+        }
+        return s;
+    }
+}
+
+const FORBIDDEN_SVG_ELEMENTS: &[&str] = &[
+    "script",
+    "foreignobject",
+    "animate",
+    "animatemotion",
+    "animatetransform",
+    "animatecolor",
+    "set",
+    "iframe",
+    "object",
+    "embed",
+    "applet",
+    "frame",
+    "frameset",
+    "meta",
+    "link",
+    "base",
+    "audio",
+    "video",
+    "handler",
+    "listener",
+];
+
+fn validate_xml_entities(text: &str) -> Result<(), FsError> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let start = i + 1;
+            if start >= bytes.len() || bytes[start] == b'#' {
+                return Err(FsError::InvalidInput(
+                    "SVG icon cannot contain numeric XML character references".into(),
+                ));
+            }
+            let Some(semi_rel) = bytes[start..].iter().position(|&b| b == b';') else {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains malformed XML entity reference".into(),
+                ));
+            };
+            let entity = &text[start..start + semi_rel];
+            if !matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") {
+                return Err(FsError::InvalidInput(format!(
+                    "SVG icon contains unsupported XML entity '&{entity};'"
+                )));
+            }
+            i = start + semi_rel + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_url(raw: &str, fragment_only: bool) -> Result<(), FsError> {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let trimmed = compact.trim_matches(['"', '\'']);
+    if trimmed.is_empty() {
+        return Err(FsError::InvalidInput("SVG icon contains empty URL".into()));
+    }
+    if trimmed.starts_with('#') {
+        return Ok(());
+    }
+    if fragment_only {
+        return Err(FsError::InvalidInput(
+            "SVG <use> element may only reference local #fragment identifiers".into(),
+        ));
+    }
+    if trimmed.starts_with("data:image/png;")
+        || trimmed.starts_with("data:image/jpeg;")
+        || trimmed.starts_with("data:image/webp;")
+        || trimmed.starts_with("data:image/gif;")
+    {
+        return Ok(());
+    }
+    Err(FsError::InvalidInput(
+        "SVG icon contains unsupported external, script, or data:image/svg URL".into(),
+    ))
+}
+
+fn strip_css_comments(raw: &str) -> Result<String, FsError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("*/") else {
+            return Err(FsError::InvalidInput(
+                "SVG icon contains unclosed CSS comment".into(),
+            ));
+        };
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn validate_url_functions(lower: &str) -> Result<(), FsError> {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"url")
+            && (i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'_'))
+        {
+            let after_url = &lower[i + 3..];
+            let trimmed_ws = after_url.trim_start();
+            if let Some(inside) = trimmed_ws.strip_prefix('(') {
+                let Some(close) = inside.find(')') else {
+                    return Err(FsError::InvalidInput(
+                        "SVG icon contains unclosed url() reference".into(),
+                    ));
+                };
+                validate_safe_url(&inside[..close], false)?;
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn validate_safe_css(raw: &str) -> Result<(), FsError> {
+    if raw.contains('\\') {
+        return Err(FsError::InvalidInput(
+            "SVG icon CSS cannot contain backslash escapes".into(),
+        ));
+    }
+    let no_comments = strip_css_comments(raw)?;
+    let lower = no_comments.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if lower.contains("@import")
+        || compact.contains("@import")
+        || compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("data:image/svg")
+        || compact.contains("data:text/")
+        || compact.contains("data:application/")
+        || compact.contains("expression(")
+        || compact.contains("-moz-binding")
+    {
+        return Err(FsError::InvalidInput(
+            "SVG icon CSS contains disallowed @import or script directive".into(),
+        ));
+    }
+    validate_url_functions(&lower)
+}
+
+fn validate_attr_value_refs(raw: &str) -> Result<(), FsError> {
+    let lower = raw.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    if compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("data:image/svg")
+        || compact.contains("data:text/")
+        || compact.contains("data:application/")
+    {
+        return Err(FsError::InvalidInput(
+            "SVG icon attribute contains unsafe script or data:image/svg URL".into(),
+        ));
+    }
+    validate_url_functions(&lower)
+}
+
+fn local_xml_name(name: &str) -> &str {
+    name.rsplit_once(':')
+        .map(|(_, local)| local)
+        .unwrap_or(name)
+}
+
+/// Strictly validates an SVG document as a static, self-contained icon:
+/// - rejects oversized payloads, NUL bytes, non-UTF-8, XML entities outside the 5 predefined XML
+///   entities, and CDATA
+/// - parses XML tags and attribute boundaries properly so quoted attribute adjacency (`"onload=`)
+///   or slash separators (`<svg/onload=`) cannot bypass event-handler blocking
+/// - blocks `<script>`, `<foreignObject>`, `<animate*>`, `<set>`, external/data `<use>`,
+///   `<style>@import`, CSS escapes, and unsafe URL schemes including `data:image/svg`.
+pub fn validate_safe_svg(bytes: &[u8]) -> Result<(), FsError> {
+    if bytes.is_empty() || (bytes.len() as u64) > SafeImageBounds::ICON_DEFAULT.max_bytes {
+        return Err(FsError::InvalidInput(
+            "SVG icon must be non-empty and within icon byte budget".into(),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(FsError::InvalidInput(
+            "SVG icon cannot contain NUL bytes".into(),
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| FsError::InvalidInput("SVG icon must be valid UTF-8".into()))?;
+    validate_xml_entities(text)?;
+    let lower_full = text.to_ascii_lowercase();
+    if lower_full.contains("<script")
+        || lower_full.contains("<foreignobject")
+        || lower_full.contains("javascript:")
+    {
+        return Err(FsError::InvalidInput(
+            "SVG icon contains disallowed script or javascript: sequence".into(),
+        ));
+    }
+
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut saw_root_svg = false;
+    let mut root_closed = false;
+    let mut in_style = false;
+    let mut style_buf = String::new();
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next_lt = bytes[i..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map(|off| i + off)
+                .unwrap_or(bytes.len());
+            if in_style {
+                style_buf.push_str(&text[i..next_lt]);
+            }
+            i = next_lt;
+            continue;
+        }
+
+        if text[i..].starts_with("<!--") {
+            let Some(end_rel) = text[i + 4..].find("-->") else {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains unclosed XML comment".into(),
+                ));
+            };
+            i = i + 4 + end_rel + 3;
+            continue;
+        }
+
+        if text[i..].starts_with("<?") {
+            let Some(end_rel) = text[i + 2..].find("?>") else {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains unclosed processing instruction".into(),
+                ));
+            };
+            let pi_body = text[i + 2..i + 2 + end_rel].trim();
+            let pi_target = pi_body
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if pi_target != "xml" {
+                return Err(FsError::InvalidInput(format!(
+                    "SVG icon contains unsupported processing instruction '<?{pi_target}'"
+                )));
+            }
+            i = i + 2 + end_rel + 2;
+            continue;
+        }
+
+        if text[i..].starts_with("<!") {
+            let Some(end_rel) = text[i + 2..].find('>') else {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains unclosed declaration".into(),
+                ));
+            };
+            let decl = &text[i + 2..i + 2 + end_rel];
+            let decl_lower = decl.to_ascii_lowercase();
+            if decl_lower.starts_with("[cdata[")
+                || decl_lower.contains("entity")
+                || decl.contains('[')
+                || !decl_lower.trim_start().starts_with("doctype")
+                || decl_lower.contains("system")
+                || decl_lower.contains("public")
+            {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains disallowed DTD, entity, or CDATA declaration".into(),
+                ));
+            }
+            i = i + 2 + end_rel + 1;
+            continue;
+        }
+
+        if text[i..].starts_with("</") {
+            let Some(end_rel) = text[i + 2..].find('>') else {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains unclosed closing tag".into(),
+                ));
+            };
+            let close_name = text[i + 2..i + 2 + end_rel].trim().to_ascii_lowercase();
+            let local = local_xml_name(&close_name);
+            if local == "style" && in_style {
+                validate_safe_css(&style_buf)?;
+                style_buf.clear();
+                in_style = false;
+            }
+            if local == "svg" {
+                root_closed = true;
+            }
+            i = i + 2 + end_rel + 1;
+            continue;
+        }
+
+        i += 1;
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'>' | b'/' | b'<' | b'"' | b'\'' | b'=')
+        {
+            i += 1;
+        }
+        if i == name_start {
+            return Err(FsError::InvalidInput(
+                "SVG icon contains malformed element tag".into(),
+            ));
+        }
+        let tag_lower = text[name_start..i].to_ascii_lowercase();
+        let tag_local = local_xml_name(&tag_lower);
+
+        if !saw_root_svg {
+            if tag_local != "svg" {
+                return Err(FsError::InvalidInput(
+                    "SVG icon root element must be <svg>".into(),
+                ));
+            }
+            saw_root_svg = true;
+        }
+        if FORBIDDEN_SVG_ELEMENTS.contains(&tag_local) {
+            return Err(FsError::InvalidInput(format!(
+                "SVG icon contains disallowed element <{tag_local}>"
+            )));
+        }
+
+        let mut self_closing = false;
+        loop {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains unclosed start tag".into(),
+                ));
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' {
+                if bytes.get(i + 1) == Some(&b'>') {
+                    self_closing = true;
+                    i += 2;
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+
+            let attr_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'/' | b'>' | b'<' | b'"' | b'\'')
+            {
+                i += 1;
+            }
+            if i == attr_start {
+                return Err(FsError::InvalidInput(
+                    "SVG icon contains malformed attribute".into(),
+                ));
+            }
+            let attr_lower = text[attr_start..i].to_ascii_lowercase();
+            let attr_local = local_xml_name(&attr_lower);
+
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let attr_val = if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(FsError::InvalidInput(
+                        "SVG icon attribute missing value".into(),
+                    ));
+                }
+                if matches!(bytes[i], b'"' | b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    let val_start = i;
+                    while i < bytes.len() && bytes[i] != quote {
+                        if bytes[i] == b'<' {
+                            return Err(FsError::InvalidInput(
+                                "SVG icon attribute value cannot contain '<'".into(),
+                            ));
+                        }
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return Err(FsError::InvalidInput(
+                            "SVG icon contains unclosed attribute quote".into(),
+                        ));
+                    }
+                    let v = &text[val_start..i];
+                    i += 1;
+                    v
+                } else {
+                    let val_start = i;
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b'>' | b'/' | b'<')
+                    {
+                        i += 1;
+                    }
+                    &text[val_start..i]
+                }
+            } else {
+                ""
+            };
+
+            if attr_lower.starts_with("on") || attr_local.starts_with("on") {
+                return Err(FsError::InvalidInput(format!(
+                    "SVG icon cannot contain inline event handler '{attr_lower}'"
+                )));
+            }
+            if attr_local == "style" {
+                validate_safe_css(attr_val)?;
+            } else if matches!(attr_local, "href" | "src" | "action" | "formaction") {
+                validate_safe_url(attr_val, tag_local == "use")?;
+            } else {
+                validate_attr_value_refs(attr_val)?;
+            }
+        }
+
+        if tag_local == "svg" && self_closing {
+            root_closed = true;
+        }
+        if tag_local == "style" && !self_closing {
+            in_style = true;
+            style_buf.clear();
+        }
+    }
+
+    if in_style {
+        return Err(FsError::InvalidInput(
+            "SVG icon contains unclosed <style> tag".into(),
+        ));
+    }
+    if !saw_root_svg {
+        return Err(FsError::InvalidInput(
+            "SVG icon root element must be <svg>".into(),
+        ));
+    }
+    if !root_closed {
+        return Err(FsError::InvalidInput(
+            "SVG icon is missing closing <svg> tag".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Authoritatively detects, sanitizes, and returns `(canonical_extension, mime, sanitized_bytes)`
+/// for an icon (`svg`, `png`, `jpg`, `webp`, or `gif`).
+pub fn validate_and_sanitize_icon(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(&'static str, &'static str, Vec<u8>), FsError> {
+    if bytes.is_empty() {
+        return Err(FsError::InvalidInput("icon cannot be empty".into()));
+    }
+    if let Ok(sanitized) = sanitize_raster(bytes, SafeImageBounds::ICON_DEFAULT) {
+        return Ok((
+            sanitized.mime.extension(),
+            sanitized.mime.as_str(),
+            sanitized.bytes,
+        ));
+    }
+    let ext = super::content_type::normalize_extension(file_name);
+    let looks_like_svg = ext == ".svg"
+        || std::str::from_utf8(bytes)
+            .ok()
+            .is_some_and(|s| skip_svg_prolog(s).to_ascii_lowercase().starts_with("<svg"));
+    if !looks_like_svg {
+        return Err(FsError::InvalidInput(
+            "icon must be a valid SVG, PNG, JPEG, WebP, or GIF image".into(),
+        ));
+    }
+    validate_safe_svg(bytes)?;
+    Ok(("svg", "image/svg+xml", bytes.to_vec()))
+}
+
+/// Authoritatively detects, sanitizes, and encodes an icon (`svg`, `png`, `jpg`, `webp`, or `gif`)
+/// into `(canonical_extension, isolated_data_url)`.
+pub fn validate_and_encode_icon(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(&'static str, String), FsError> {
+    let (ext, mime, sanitized) = validate_and_sanitize_icon(file_name, bytes)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&sanitized);
+    Ok((ext, format!("data:{mime};base64,{b64}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1668,5 +2206,86 @@ mod tests {
         assert_eq!(clean_webp.bytes[20] & (0x08 | 0x04), 0);
         let riff_len = u32::from_le_bytes(clean_webp.bytes[4..8].try_into().unwrap()) as usize;
         assert_eq!(riff_len + 8, clean_webp.bytes.len());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn validates_magic_bytes_and_sanitizes_svg_strictly() {
+        const MINIMAL_PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 2, 0, 0, 0, 253, 212, 154, 115, 0, 0, 0, 22, 73, 68, 65, 84, 120, 156, 99, 52, 116,
+            189, 196, 192, 192, 192, 196, 192, 192, 192, 192, 192, 0, 0, 14, 233, 1, 76, 112, 3,
+            202, 214, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        const MINIMAL_WEBP: &[u8] = &[
+            82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0,
+            0, 7, 208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
+        ];
+        const MINIMAL_GIF: &[u8] = &[
+            71, 73, 70, 56, 55, 97, 2, 0, 2, 0, 129, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            44, 0, 0, 0, 0, 2, 0, 2, 0, 0, 8, 6, 0, 1, 8, 4, 16, 16, 0, 59,
+        ];
+
+        let safe_svg = br##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 24 24">
+  <defs><linearGradient id="g"><stop offset="0" stop-color="#3145D2"/></linearGradient></defs>
+  <rect width="24" height="24" fill="url(#g)" />
+</svg>"##;
+        let (ext, svg_url) = validate_and_encode_icon("distro.svg", safe_svg).unwrap();
+        assert_eq!(ext, "svg");
+        assert!(svg_url.starts_with("data:image/svg+xml;base64,"));
+
+        let (png_ext, png_url) = validate_and_encode_icon("logo.jpg", MINIMAL_PNG).unwrap();
+        assert_eq!(png_ext, "png");
+        assert!(png_url.starts_with("data:image/png;base64,"));
+
+        let (webp_ext, webp_url) = validate_and_encode_icon("badge.webp", MINIMAL_WEBP).unwrap();
+        assert_eq!(webp_ext, "webp");
+        assert!(webp_url.starts_with("data:image/webp;base64,"));
+
+        let (gif_ext, gif_url) = validate_and_encode_icon("anim.gif", MINIMAL_GIF).unwrap();
+        assert_eq!(gif_ext, "gif");
+        assert!(gif_url.starts_with("data:image/gif;base64,"));
+
+        assert!(validate_and_encode_icon("empty.png", &[]).is_err());
+        assert!(validate_and_encode_icon("junk.bin", b"not an image").is_err());
+
+        let adversarial_svgs: &[&[u8]] = &[
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+            br#"<svg onload="alert(1)" viewBox="0 0 1 1"/>"#,
+            br#"<svg><a href="https://evil.example/x"><rect/></a></svg>"#,
+            br#"<svg><foreignObject><body/></foreignObject></svg>"#,
+            br#"<svg id="x"onload="alert(1)"/>"#,
+            br#"<svg id='x'onload='alert(1)'/>"#,
+            br#"<svg/onload="alert(1)"/>"#,
+            br#"<svg xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>"#,
+            br#"<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>"#,
+            br#"<svg><set attributeName="onbegin" to="alert(1)"/></svg>"#,
+            br#"<svg><a href="&#106;avascript:alert(1)"><rect/></a></svg>"#,
+            br#"<svg><title>&custom;</title></svg>"#,
+            br#"<svg><image href="data:image/svg+xml;base64,PHN2Zy8+"/></svg>"#,
+            br#"<svg><use href="https://evil.example/sprite.svg#x"/></svg>"#,
+            br#"<svg><use xlink:href="data:image/svg+xml,<svg id='x'/>"/></svg>"#,
+            br#"<svg><use href="local.svg#x"/></svg>"#,
+            br#"<svg><style>@import url("https://evil.example/a.css");</style></svg>"#,
+            br#"<svg><style>/*c*/@import "x.css";</style></svg>"#,
+            br#"<svg><style>@\69mport "x.css";</style></svg>"#,
+            br#"<svg style="background:url(data:image/svg+xml;base64,PHN2Zy8+)"/>"#,
+            br#"<svg><style><![CDATA[@import url(https://evil.example);]]></style></svg>"#,
+        ];
+        for payload in adversarial_svgs {
+            assert!(
+                validate_and_encode_icon("evil.svg", payload).is_err(),
+                "adversarial SVG must be rejected: {}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+
+        let safe_with_use = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;</title>
+  <defs><circle id="dot" cx="8" cy="8" r="4"/></defs>
+  <use href="#dot"/>
+</svg>"##;
+        assert!(validate_and_encode_icon("safe.svg", safe_with_use).is_ok());
     }
 }

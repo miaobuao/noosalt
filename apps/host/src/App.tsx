@@ -51,6 +51,16 @@ import {
   checkDesktopSelftestEnabled,
   runDesktopIsolationSelftest,
 } from "./selftest/desktopSelftest.ts";
+import {
+  clearTrackedSpaceMetaCache,
+  createAndInitializeSpace,
+  enqueuePendingJoinProfile,
+  enrichSpacesWithMeta,
+  ensurePersonalSpaceInitialized,
+  flushPendingJoinProfiles,
+  readPersonalSelfProfile,
+  removePendingJoinProfile,
+} from "./spaceVolume.ts";
 import { HostStage } from "./stage/HostStage.tsx";
 import { clearCachedInviteBundlesForNode } from "./stage/rpcDispatcher.ts";
 import {
@@ -68,7 +78,9 @@ import {
   type ClientPreferences,
   type HostAssetInfo,
   HostClientError,
+  type InvitationBundlePreview,
   type InvitationClaimedInfo,
+  type KernelSpaceInfo,
   type NodeStatus,
   type OpenResolutionInfo,
   type PendingInvitationInfo,
@@ -204,6 +216,7 @@ export function App() {
   // Security action dialogs
   const [createSpaceOpen, setCreateSpaceOpen] = createSignal(false);
   const [joinSpaceOpen, setJoinSpaceOpen] = createSignal(false);
+  const [joinDefaultDisplayName, setJoinDefaultDisplayName] = createSignal<string | null>(null);
   const [removeSpaceTarget, setRemoveSpaceTarget] = createSignal<SpaceInfo | null>(null);
   const [accountSwitcherOpen, setAccountSwitcherOpen] = createSignal(false);
   const [directRenameOpen, setDirectRenameOpen] = createSignal(false);
@@ -324,15 +337,51 @@ export function App() {
     }
   };
 
+  const refreshJoinDefaultDisplayName = async (activeNodeId: number): Promise<void> => {
+    const status = nodeStatus();
+    if (!status || status.identity.kind !== "unlocked") {
+      setJoinDefaultDisplayName(null);
+      return;
+    }
+    try {
+      const profile = await readPersonalSelfProfile(
+        bridge,
+        activeNodeId,
+        status.identity.userHex,
+        status.identity.personalSpaceHex,
+      );
+      setJoinDefaultDisplayName(profile.displayName);
+    } catch {
+      setJoinDefaultDisplayName(null);
+    }
+  };
+
+  const runFlushPendingJoinProfiles = async (
+    activeNodeId: number,
+    currentSpaces?: SpaceInfo[],
+  ): Promise<void> => {
+    const status = nodeStatus();
+    const accountId = workspace()?.activeAccountId;
+    if (!status || status.identity.kind !== "unlocked" || !accountId) return;
+    await flushPendingJoinProfiles(
+      bridge,
+      activeNodeId,
+      accountId,
+      status.identity.userHex,
+      currentSpaces ?? spaces(),
+    );
+  };
+
   const refreshNodeState = async (activeNodeId: number): Promise<SpaceInfo[]> => {
     const status = (await bridge.invoke<NodeStatus>("node_status", { nodeId: activeNodeId })).result;
     setNodeStatus(status);
     if (status.identity.kind === "unlocked") {
-      const spaceList = (await bridge.invoke<SpaceInfo[]>("list_spaces", { nodeId: activeNodeId }))
-        .result;
-      setSpaces(spaceList);
+      let rawSpaces = (
+        await bridge.invoke<KernelSpaceInfo[]>("list_spaces", { nodeId: activeNodeId })
+      ).result;
+      let devices: Array<{ isLocal: boolean; status: string }> = [];
       try {
-        const devices = (
+        devices = (
           await bridge.invoke<Array<{ isLocal: boolean; status: string }>>("list_devices", {
             nodeId: activeNodeId,
           })
@@ -342,6 +391,39 @@ export function App() {
         );
       } catch {
         setActiveIsManagementHost(false);
+      }
+      // Resume interrupted Personal Space initialization on single-device boot if
+      // power loss or crash occurred between `create_node_identity` and `commit_create_space`.
+      const hasMaterializedPersonal = rawSpaces.some(
+        (s) => s.isPersonal && s.rootResourceHex.length > 0,
+      );
+      if (!hasMaterializedPersonal && devices.length <= 1 && status.hasSealedRoot) {
+        try {
+          await ensurePersonalSpaceInitialized(
+            bridge,
+            activeNodeId,
+            status.identity.userHex,
+            status.identity.personalSpaceHex,
+            activeAccount()?.label ?? null,
+          );
+          rawSpaces = (
+            await bridge.invoke<KernelSpaceInfo[]>("list_spaces", { nodeId: activeNodeId })
+          ).result;
+        } catch {
+          // Best-effort boot recovery; leave rawSpaces as-is if already synced or locked.
+        }
+      }
+      const spaceList = await enrichSpacesWithMeta(bridge, activeNodeId, rawSpaces);
+      setSpaces(spaceList);
+      const accountId = workspace()?.activeAccountId;
+      if (accountId) {
+        void flushPendingJoinProfiles(
+          bridge,
+          activeNodeId,
+          accountId,
+          status.identity.userHex,
+          spaceList,
+        ).catch(() => {});
       }
       return spaceList;
     }
@@ -530,6 +612,7 @@ export function App() {
 
   const handleSwitchAccount = async (accountId: string) => {
     clearCachedInviteBundlesForNode();
+    clearTrackedSpaceMetaCache();
     await bridge.teardownForAccountSwitch?.().catch(() => {});
     setNodeId(null);
     await bridge.invoke<string>("set_active_account", {
@@ -546,6 +629,7 @@ export function App() {
 
   const handleAddAccount = async () => {
     clearCachedInviteBundlesForNode();
+    clearTrackedSpaceMetaCache();
     await bridge.teardownForAccountSwitch?.().catch(() => {});
     setNodeId(null);
     const created = (
@@ -583,6 +667,7 @@ export function App() {
     const wasActive = workspace()?.activeAccountId === accountId;
     if (wasActive) {
       clearCachedInviteBundlesForNode();
+      clearTrackedSpaceMetaCache();
       await bridge.teardownForAccountSwitch?.().catch(() => {});
       setNodeId(null);
     }
@@ -646,6 +731,10 @@ export function App() {
         return;
       }
       if (action === "join_space") {
+        const nid = nodeId();
+        if (nid !== null) {
+          void refreshJoinDefaultDisplayName(nid);
+        }
         setJoinSpaceOpen(true);
         return;
       }
@@ -1132,6 +1221,7 @@ export function App() {
                 nodeStatus={nodeStatus()}
                 onUpdatePreferences={handleUpdatePreferences}
                 onSpacesDirty={async () => refreshNodeState(activeNodeId)}
+                onFlushPendingJoinProfiles={async () => runFlushPendingJoinProfiles(activeNodeId)}
                 onHostAssetUpdated={(slot, asset) => {
                   setHostAssets((prev) => {
                     const cur = prev[slot] ?? null;
@@ -1264,8 +1354,13 @@ export function App() {
         onClose={() => setCreateSpaceOpen(false)}
         onSubmit={async (name) => {
           const nid = nodeId();
-          if (nid === null) return;
-          await bridge.invoke("create_space", { nodeId: nid, name });
+          const status = nodeStatus();
+          if (nid === null || !status || status.identity.kind !== "unlocked") return;
+          await createAndInitializeSpace(bridge, nid, {
+            spaceName: name,
+            userHex: status.identity.userHex,
+            personalSpaceHex: status.identity.personalSpaceHex,
+          });
           await refreshNodeState(nid);
         }}
       />
@@ -1273,18 +1368,37 @@ export function App() {
       <JoinSpaceDialog
         open={joinSpaceOpen()}
         messages={messages()}
+        defaultDisplayName={joinDefaultDisplayName()}
         pendingInvitations={pendingInvitations()}
         onClose={() => setJoinSpaceOpen(false)}
+        onInspectInvitation={async (bundleHex) => {
+          try {
+            return (
+              await bridge.invoke<InvitationBundlePreview>("inspect_invitation_bundle", {
+                bundleHex,
+              })
+            ).result;
+          } catch {
+            return null;
+          }
+        }}
         onRefreshPending={async () => {
           const nid = nodeId();
-          if (nid !== null) await refreshPendingInvitations(nid);
+          if (nid !== null) {
+            await refreshPendingInvitations(nid);
+            await refreshJoinDefaultDisplayName(nid);
+          }
         }}
-        onDismissPending={async (invitationHex) => {
+        onDismissPending={async (invitationHex, domainHex) => {
           const nid = nodeId();
           if (nid === null) return;
           await bridge.invoke("cancel_pending_invitation", { nodeId: nid, invitationHex });
+          const accountId = workspace()?.activeAccountId;
+          if (accountId) {
+            removePendingJoinProfile(accountId, domainHex);
+          }
         }}
-        onSubmit={async (bundleHex) => {
+        onSubmit={async ({ bundleHex, displayName, preview }) => {
           const nid = nodeId();
           if (nid === null) return null;
           const claimed = (
@@ -1293,6 +1407,18 @@ export function App() {
               bundleHex,
             })
           ).result;
+          const accountId = workspace()?.activeAccountId;
+          const domainHex = claimed.domainHex || preview?.domainHex || "";
+          if (
+            accountId &&
+            domainHex &&
+            claimed.phase !== "rejected" &&
+            preview?.role !== "Viewer"
+          ) {
+            enqueuePendingJoinProfile(accountId, domainHex, displayName, true);
+          } else if (accountId && domainHex && claimed.phase === "rejected") {
+            removePendingJoinProfile(accountId, domainHex);
+          }
           await refreshNodeState(nid);
           await refreshPendingInvitations(nid);
           return claimed;
@@ -1363,6 +1489,20 @@ export function App() {
         nodeId={nodeId()}
         hasSealedRoot={Boolean(nodeStatus()?.hasSealedRoot)}
         messages={messages()}
+        resolveExportLabel={async () => {
+          const nid = nodeId();
+          const status = nodeStatus();
+          if (nid !== null && status && status.identity.kind === "unlocked") {
+            const profile = await readPersonalSelfProfile(
+              bridge,
+              nid,
+              status.identity.userHex,
+              status.identity.personalSpaceHex,
+            );
+            if (profile.displayName) return profile.displayName;
+          }
+          return activeAccount()?.label ?? null;
+        }}
         onClose={() => {
           setExportRecoveryOpen(false);
           const done = exportRecoveryWaiter;

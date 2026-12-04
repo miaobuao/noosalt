@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
-use peer_fabric::FabricDataPlane;
-use space_fs::{FsHandleMeta, FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsPath, HandleId};
+use peer_fabric::{FabricDataPlane, SpaceId};
+use space_fs::{
+    FsBackend, FsHandleMeta, FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsPath, HandleId,
+};
 
 use super::mappers::{
     from_model_write_policy, map_fs_kind, map_fs_write_policy, map_log_event, map_mounts,
 };
-use super::{get_node_fs, get_node_fs_watches, get_node_streaming, run_on_runtime};
+use super::{
+    get_node_fs, get_node_fs_watches, get_node_staged_spaces, get_node_streaming, parse_id_hex,
+    run_on_runtime,
+};
+use crate::fs::SpaceFsBackend;
 use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::host_assets::{get_host_asset_meta, read_host_asset_range_pinned};
@@ -607,6 +613,7 @@ pub async fn fs_create_log(
     pid: u64,
     path: String,
     flags: u8,
+    write_policy: Option<FsWritePolicy>,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_fs(node_id)?;
@@ -617,10 +624,16 @@ pub async fn fs_create_log(
             FsPath::parse(&path).map_err(|e| ClientError::from_fs("fs create_log path", &e))?;
         let log_flags = FsLogFlags::from_bits(flags)
             .map_err(|e| ClientError::from_fs("fs create_log flags", &e))?;
-        proc_ref
-            .fs_create_log(&fs_path, log_flags)
-            .await
-            .map_err(|e| ClientError::from_fs("fs create_log", &e))
+        match write_policy {
+            Some(policy) => proc_ref
+                .fs_create_log_with_policy(&fs_path, log_flags, from_model_write_policy(policy))
+                .await
+                .map_err(|e| ClientError::from_fs("fs create_log", &e)),
+            None => proc_ref
+                .fs_create_log(&fs_path, log_flags)
+                .await
+                .map_err(|e| ClientError::from_fs("fs create_log", &e)),
+        }
     })
     .await
 }
@@ -787,6 +800,285 @@ pub async fn host_asset_read_range(
             len,
         )
         .await
+    })
+    .await
+}
+
+// =============================================================================
+// Schema-Blind Trusted Host Space FS Primitives (Staging & Materialized Spaces)
+// =============================================================================
+
+fn resolve_host_space_backend(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+) -> Result<Arc<SpaceFsBackend>, ClientError> {
+    let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
+    match target {
+        HostSpaceFsTarget::Staging { staging_id } => {
+            let entry = staged_spaces.get(&staging_id)?.ok_or_else(|| {
+                ClientError::not_found(format!("unknown staged space '{staging_id}'"))
+            })?;
+            Ok(entry.backend)
+        }
+        HostSpaceFsTarget::Space { space_hex } => {
+            let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
+            if staged_spaces.contains_domain(space.default_domain()) {
+                return Err(ClientError::invalid_input(
+                    "space is currently staged; address it via its stagingId",
+                ));
+            }
+            let data_plane: Arc<dyn FabricDataPlane> =
+                Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+            Ok(Arc::new(SpaceFsBackend::for_space(data_plane, space)))
+        }
+    }
+}
+
+pub async fn host_space_fs_stat(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+) -> Result<FsStatInfo, ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs stat path", &e))?;
+        let st = backend
+            .stat(&fs_path)
+            .await
+            .map_err(|e| ClientError::from_fs("host_space_fs stat", &e))?;
+        Ok(FsStatInfo {
+            path: st.path.as_str().to_owned(),
+            kind: map_fs_kind(st.kind),
+            size: st.size,
+            readonly: st.readonly,
+            version_hex: st.version_hex,
+            resource_hex: st.resource_hex,
+            entry_hex: st.entry_hex,
+            write_policy: st.write_policy.map(map_fs_write_policy),
+            creator_user_hex: st.creator_user_hex,
+        })
+    })
+    .await
+}
+
+pub async fn host_space_fs_readdir(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+) -> Result<Vec<FsDirEntryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs readdir path", &e))?;
+        let items = backend
+            .readdir(&fs_path)
+            .await
+            .map_err(|e| ClientError::from_fs("host_space_fs readdir", &e))?;
+        Ok(items
+            .into_iter()
+            .map(|e| FsDirEntryInfo {
+                name: e.name.into_string(),
+                kind: map_fs_kind(e.kind),
+                size: e.size,
+                readonly: e.readonly,
+                resource_hex: e.resource_hex,
+                entry_hex: e.entry_hex,
+                write_policy: e.write_policy.map(map_fs_write_policy),
+                creator_user_hex: e.creator_user_hex,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn host_space_fs_read(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+) -> Result<Vec<u8>, ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs read path", &e))?;
+        backend
+            .read(&fs_path)
+            .await
+            .map_err(|e| ClientError::from_fs("host_space_fs read", &e))
+    })
+    .await
+}
+
+pub async fn host_space_fs_write(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    data: Vec<u8>,
+    write_policy: Option<FsWritePolicy>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs write path", &e))?;
+        match write_policy {
+            Some(policy) => {
+                let _ = backend
+                    .write_with_policy(&fs_path, &data, from_model_write_policy(policy))
+                    .await
+                    .map_err(|e| ClientError::from_fs("host_space_fs write", &e))?;
+                Ok(())
+            }
+            None => backend
+                .write(&fs_path, &data)
+                .await
+                .map_err(|e| ClientError::from_fs("host_space_fs write", &e)),
+        }
+    })
+    .await
+}
+
+pub async fn host_space_fs_mkdir(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    write_policy: Option<FsWritePolicy>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs mkdir path", &e))?;
+        match write_policy {
+            Some(policy) => backend
+                .mkdir_with_policy(&fs_path, from_model_write_policy(policy))
+                .await
+                .map_err(|e| ClientError::from_fs("host_space_fs mkdir", &e)),
+            None => backend
+                .mkdir(&fs_path)
+                .await
+                .map_err(|e| ClientError::from_fs("host_space_fs mkdir", &e)),
+        }
+    })
+    .await
+}
+
+pub async fn host_space_fs_remove(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs remove path", &e))?;
+        backend
+            .remove(&fs_path)
+            .await
+            .map_err(|e| ClientError::from_fs("host_space_fs remove", &e))
+    })
+    .await
+}
+
+pub async fn host_space_fs_create_log(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    flags: u8,
+    write_policy: Option<FsWritePolicy>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs create_log path", &e))?;
+        let log_flags = FsLogFlags::from_bits(flags)
+            .map_err(|e| ClientError::from_fs("host_space_fs create_log flags", &e))?;
+        match write_policy {
+            Some(policy) => backend
+                .create_log_with_policy(&fs_path, log_flags, from_model_write_policy(policy))
+                .await
+                .map_err(|e| ClientError::from_fs("host_space_fs create_log", &e)),
+            None => backend
+                .create_log(&fs_path, log_flags)
+                .await
+                .map_err(|e| ClientError::from_fs("host_space_fs create_log", &e)),
+        }
+    })
+    .await
+}
+
+pub async fn host_space_fs_append_log(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    body: Vec<u8>,
+) -> Result<FsLogEventInfo, ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs append_log path", &e))?;
+        let ev = backend
+            .append_log(&fs_path, &body)
+            .await
+            .map_err(|e| ClientError::from_fs("host_space_fs append_log", &e))?;
+        Ok(map_log_event(ev))
+    })
+    .await
+}
+
+pub async fn host_space_fs_mutate_log(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    owner_hex: String,
+    nonce_hex: String,
+    parent_record_hexes: Vec<String>,
+    op: FsLogMutationOpInfo,
+) -> Result<String, ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs mutate_log path", &e))?;
+        let core_op = match op {
+            FsLogMutationOpInfo::Edit(bytes) => FsLogMutationOp::Edit(bytes),
+            FsLogMutationOpInfo::Redact => FsLogMutationOp::Redact,
+        };
+        backend
+            .mutate_log(
+                &fs_path,
+                &owner_hex,
+                &nonce_hex,
+                &parent_record_hexes,
+                core_op,
+            )
+            .await
+            .map_err(|e| ClientError::from_fs("host_space_fs mutate_log", &e))
+    })
+    .await
+}
+
+pub async fn host_space_fs_read_log(
+    node_id: u64,
+    target: HostSpaceFsTarget,
+    path: String,
+    cursor: Option<String>,
+    limit: u32,
+    direction: FsLogReadDirectionKind,
+) -> Result<FsLogReadPageInfo, ClientError> {
+    run_on_runtime(async move {
+        let backend = resolve_host_space_backend(node_id, target)?;
+        let fs_path = FsPath::parse(&path)
+            .map_err(|e| ClientError::from_fs("host_space_fs read_log path", &e))?;
+        let core_dir = match direction {
+            FsLogReadDirectionKind::Forward => FsLogReadDirection::Forward,
+            FsLogReadDirectionKind::Backward => FsLogReadDirection::Backward,
+        };
+        let page = backend
+            .read_log(&fs_path, cursor.as_deref(), limit, core_dir)
+            .await
+            .map_err(|e| ClientError::from_fs("host_space_fs read_log", &e))?;
+        Ok(FsLogReadPageInfo {
+            events: page.events.into_iter().map(map_log_event).collect(),
+            next_cursor: page.next_cursor,
+        })
     })
     .await
 }

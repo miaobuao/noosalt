@@ -66,8 +66,8 @@
               "mode": "rw"
             },
             "reason": {
-              "en": "Read and update Space metadata, icons, and your default personal profile across Spaces",
-              "zh": "跨空间读取并更新空间元信息、图标以及你的默认个人资料与头像"
+              "en": "Read Space metadata and update your default profile in your Personal Space",
+              "zh": "读取空间元信息，并在个人空间中更新你的默认个人资料与头像"
             }
           },
           {

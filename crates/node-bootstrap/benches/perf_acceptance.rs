@@ -1022,7 +1022,13 @@ mod native {
         init_members.insert(bob_u.user_id(), GrantableRole::Editor);
         let space = alice
             .os
-            .create_space(domain, "BenchSpace", "/", init_members, [0x62; 32])
+            .create_space_with_policy(
+                domain,
+                "/",
+                node_substrate::BaseWritePolicy::DomainEditors,
+                init_members,
+                [0x62; 32],
+            )
             .await
             .expect("create space");
 
@@ -1050,7 +1056,7 @@ mod native {
         let fs_a = SpaceFsBackend::new(
             Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
             domain,
-            space.data_dir,
+            space.root_dir,
         );
         let log_path = FsPath::parse("/bench.log").expect("p");
         fs_a.create_log(&log_path, FsLogFlags::EMPTY)
@@ -1413,13 +1419,19 @@ mod native {
         let os = space_os::SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
         let domain = AccessDomainId::from_bytes([0x71; 32]);
         let space = os
-            .create_space(domain, "FsBench", "/", BTreeMap::new(), [0x72; 32])
+            .create_space_with_policy(
+                domain,
+                "/",
+                node_substrate::BaseWritePolicy::DomainEditors,
+                BTreeMap::new(),
+                [0x72; 32],
+            )
             .await
             .expect("space");
         let fs = SpaceFsBackend::new(
             Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
             domain,
-            space.data_dir,
+            space.root_dir,
         );
 
         // 1. AppendLog 200 messages + read_log page(50) x 20

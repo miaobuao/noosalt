@@ -5,7 +5,7 @@ use peer_fabric::{AccessDomainId, DomainStorageAccounting, FabricFacade, SpaceId
 use space_fs::{FsBackend, FsNodeKind, FsPath};
 
 use super::error::ClientError;
-use super::host::{build_space_info, get_node, get_node_with_icon_cache, run_on_runtime};
+use super::host::{get_node, run_on_runtime};
 use super::model::{
     LargeFileInfo, SpaceStorageInfo, StorageItemCategory, StorageOverview, StorageReclaimResult,
 };
@@ -27,9 +27,7 @@ struct FsWalkSummary {
 async fn walk_fs_files_metadata(
     backend: &SpaceFsBackend,
     root_path: &FsPath,
-    strip_prefix: &str,
     space_hex: &str,
-    space_name: &str,
     category: StorageItemCategory,
 ) -> FsWalkSummary {
     let mut stack: Vec<(FsPath, usize)> = vec![(root_path.clone(), 0)];
@@ -68,20 +66,9 @@ async fn walk_fs_files_metadata(
                 FsNodeKind::File => {
                     total_file_bytes = total_file_bytes.saturating_add(entry.size);
                     if entry.size > 0 {
-                        let raw = child_path.as_str();
-                        let display_path = if !strip_prefix.is_empty() {
-                            match raw.strip_prefix(strip_prefix) {
-                                Some(rest) if rest.starts_with('/') => rest.to_owned(),
-                                Some(rest) if !rest.is_empty() => format!("/{rest}"),
-                                _ => raw.to_owned(),
-                            }
-                        } else {
-                            raw.to_owned()
-                        };
                         files.push(LargeFileInfo {
                             space_hex: space_hex.to_owned(),
-                            space_name: space_name.to_owned(),
-                            path: display_path,
+                            path: child_path.as_str().to_owned(),
                             file_name: entry.name.as_str().to_owned(),
                             size_bytes: entry.size,
                             category,
@@ -123,14 +110,13 @@ fn sort_large_files_desc(items: &mut [LargeFileInfo]) {
     items.sort_by(|a, b| {
         b.size_bytes
             .cmp(&a.size_bytes)
-            .then_with(|| a.space_name.cmp(&b.space_name))
+            .then_with(|| a.space_hex.cmp(&b.space_hex))
             .then_with(|| a.path.cmp(&b.path))
     });
 }
 
 async fn compute_storage_overview(
     fabric: &Arc<dyn FabricFacade>,
-    icon_cache: &Arc<super::space_meta::SpaceIconCache>,
 ) -> Result<StorageOverview, ClientError> {
     let acct = fabric
         .storage_accounting()
@@ -171,46 +157,31 @@ async fn compute_storage_overview(
         let Ok(Some(info)) = fabric.domain_info(domain).await else {
             continue;
         };
-        if info.parent_domain.is_some() {
+        if info.parent_domain.is_some() || info.domain_roots.is_empty() {
             continue;
         }
         let data_plane: Arc<dyn peer_fabric::FabricDataPlane> =
             Arc::clone(fabric) as Arc<dyn peer_fabric::FabricDataPlane>;
-        let sp_info = build_space_info(&data_plane, icon_cache, local_user, info.clone()).await;
         let space_id = SpaceId::from_domain(domain);
+        let space_hex = hex::encode(space_id.as_bytes());
+        let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == space_id);
         let backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), space_id);
 
         let mut space_files_bytes: u64 = 0;
         let mut space_app_data_bytes: u64 = 0;
-        let mut space_root_app_data_bytes: u64 = 0;
         let mut space_largest_files: Vec<LargeFileInfo> = Vec::new();
 
-        if info.crypto_ready
-            && !info.domain_roots.is_empty()
-            && let Ok(data_root) = FsPath::parse("/data")
-        {
+        if info.crypto_ready {
             let walk = walk_fs_files_metadata(
                 &backend,
-                &data_root,
-                "/data",
-                &sp_info.space_hex,
-                &sp_info.name,
+                &FsPath::root(),
+                &space_hex,
                 StorageItemCategory::File,
             )
             .await;
             for file in walk.files {
-                if file.path.starts_with("/.config/") || file.path.starts_with("/apps/") {
-                    space_root_app_data_bytes =
-                        space_root_app_data_bytes.saturating_add(file.size_bytes);
-                    space_app_data_bytes = space_app_data_bytes.saturating_add(file.size_bytes);
-                    space_largest_files.push(LargeFileInfo {
-                        category: StorageItemCategory::AppData,
-                        ..file
-                    });
-                } else {
-                    space_files_bytes = space_files_bytes.saturating_add(file.size_bytes);
-                    space_largest_files.push(file);
-                }
+                space_files_bytes = space_files_bytes.saturating_add(file.size_bytes);
+                space_largest_files.push(file);
             }
             any_truncated |= walk.truncated;
         }
@@ -225,21 +196,17 @@ async fn compute_storage_overview(
                         child_domain_blob_bytes.saturating_add(dom.live_blob_bytes);
                     let child_backend =
                         SpaceFsBackend::for_domain(Arc::clone(&data_plane), dom.domain);
-                    if let Ok(root) = FsPath::parse("/") {
-                        let walk = walk_fs_files_metadata(
-                            &child_backend,
-                            &root,
-                            "",
-                            &sp_info.space_hex,
-                            &sp_info.name,
-                            StorageItemCategory::AppData,
-                        )
-                        .await;
-                        child_domain_walk_bytes =
-                            child_domain_walk_bytes.saturating_add(walk.total_file_bytes);
-                        any_truncated |= walk.truncated;
-                        space_largest_files.extend(walk.files);
-                    }
+                    let walk = walk_fs_files_metadata(
+                        &child_backend,
+                        &FsPath::root(),
+                        &space_hex,
+                        StorageItemCategory::AppData,
+                    )
+                    .await;
+                    child_domain_walk_bytes =
+                        child_domain_walk_bytes.saturating_add(walk.total_file_bytes);
+                    any_truncated |= walk.truncated;
+                    space_largest_files.extend(walk.files);
                 } else {
                     root_domain_blob_bytes =
                         root_domain_blob_bytes.saturating_add(dom.live_blob_bytes);
@@ -249,8 +216,7 @@ async fn compute_storage_overview(
         space_app_data_bytes = space_app_data_bytes
             .saturating_add(child_domain_walk_bytes.max(child_domain_blob_bytes));
 
-        let accounted_root_bytes = space_files_bytes.saturating_add(space_root_app_data_bytes);
-        let space_other_bytes = root_domain_blob_bytes.saturating_sub(accounted_root_bytes);
+        let space_other_bytes = root_domain_blob_bytes.saturating_sub(space_files_bytes);
         let space_total_bytes = space_files_bytes
             .saturating_add(space_app_data_bytes)
             .saturating_add(space_other_bytes);
@@ -264,11 +230,9 @@ async fn compute_storage_overview(
         total_other_bytes = total_other_bytes.saturating_add(space_other_bytes);
 
         spaces_out.push(SpaceStorageInfo {
-            space_hex: sp_info.space_hex,
-            name: sp_info.name,
-            is_personal: sp_info.is_personal,
-            can_remove: !sp_info.is_personal,
-            icon_data_url: sp_info.icon_data_url,
+            space_hex,
+            is_personal,
+            can_remove: !is_personal,
             total_bytes: space_total_bytes,
             files_bytes: space_files_bytes,
             app_data_bytes: space_app_data_bytes,
@@ -281,7 +245,7 @@ async fn compute_storage_overview(
         b.total_bytes
             .cmp(&a.total_bytes)
             .then_with(|| b.is_personal.cmp(&a.is_personal))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.space_hex.cmp(&b.space_hex))
     });
 
     sort_large_files_desc(&mut global_files);
@@ -315,8 +279,8 @@ async fn compute_storage_overview(
 
 pub async fn storage_overview(node_id: u64) -> Result<StorageOverview, ClientError> {
     run_on_runtime(async move {
-        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        compute_storage_overview(&fabric, &icon_cache).await
+        let fabric = get_node(node_id)?;
+        compute_storage_overview(&fabric).await
     })
     .await
 }
@@ -331,12 +295,12 @@ pub async fn set_storage_quota(
                 "storage quota must be greater than zero",
             ));
         }
-        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let fabric = get_node(node_id)?;
         fabric
             .set_physical_quota_bytes(quota_bytes)
             .await
             .map_err(|e| ClientError::from_fabric("set storage quota", &e))?;
-        compute_storage_overview(&fabric, &icon_cache).await
+        compute_storage_overview(&fabric).await
     })
     .await
 }
@@ -383,10 +347,10 @@ mod tests {
     use peer_fabric::{FabricNode, PeerCaps, ProtocolFlags, StorageClass};
 
     use crate::SpaceOs;
-    use crate::runtime_services::space_meta::SpaceIconCache;
+    use space_fs::FsWritePolicy;
 
     #[tokio::test]
-    async fn storage_overview_aggregates_files_chat_and_reclaims_cache() {
+    async fn storage_overview_aggregates_files_and_reclaims_cache() {
         let hub = InMemoryNetHub::new();
         let store = Arc::new(InMemoryRawStore::new());
         let key_port = Arc::new(InMemoryKey::from_seed([0x51; 32]));
@@ -420,12 +384,10 @@ mod tests {
             Arc::clone(&fabric) as Arc<dyn peer_fabric::FabricDataPlane>;
         let os = SpaceOs::new(Arc::clone(&data_plane));
 
-        // Create Personal Space and a collaborative Design Studio Space.
         let personal_space = SpaceId::personal(user.user_id());
         let _ = os
             .create_space(
                 personal_space.default_domain(),
-                "Personal",
                 "/personal",
                 BTreeMap::new(),
                 [0x01; 32],
@@ -437,7 +399,6 @@ mod tests {
         let _ = os
             .create_space(
                 studio_space.default_domain(),
-                "Design Studio",
                 "/studio",
                 BTreeMap::new(),
                 [0x02; 32],
@@ -445,9 +406,14 @@ mod tests {
             .await
             .expect("create studio");
 
-        // Write an external blob-backed file (> 64 KiB) in Design Studio, then overwrite it
-        // so the previous version leaves reclaimable cache chunks!
         let studio_backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), studio_space);
+        studio_backend
+            .mkdir_with_policy(
+                &FsPath::parse("/data").expect("p"),
+                FsWritePolicy::DomainEditors,
+            )
+            .await
+            .expect("mkdir data");
         let v1_bytes = vec![0x42u8; 80_000];
         studio_backend
             .write(&FsPath::parse("/data/deck.pdf").expect("p"), &v1_bytes)
@@ -459,8 +425,14 @@ mod tests {
             .await
             .expect("write v2");
 
-        // Write a small inline note in Personal Space.
         let personal_backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), personal_space);
+        personal_backend
+            .mkdir_with_policy(
+                &FsPath::parse("/data").expect("p"),
+                FsWritePolicy::DomainEditors,
+            )
+            .await
+            .expect("mkdir personal data");
         personal_backend
             .write(
                 &FsPath::parse("/data/notes.md").expect("p"),
@@ -469,36 +441,32 @@ mod tests {
             .await
             .expect("write note");
 
-        // Write application config/data under Design Studio's /data/.config directory.
-        studio_backend
-            .mkdir(&FsPath::parse("/data/.config").expect("p"))
+        let child_domain = AccessDomainId::from_bytes([0xBB; 32]);
+        let _ = os
+            .create_child_domain(
+                studio_space.default_domain(),
+                child_domain,
+                "private-room",
+                "/child",
+                BTreeMap::new(),
+                [0x03; 32],
+            )
             .await
-            .expect("mkdir .config");
-        studio_backend
-            .mkdir(&FsPath::parse("/data/.config/messenger").expect("p"))
-            .await
-            .expect("mkdir messenger");
-        studio_backend
-            .mkdir(&FsPath::parse("/data/.config/messenger/attachments").expect("p"))
-            .await
-            .expect("mkdir attachments");
-        studio_backend
+            .expect("create child");
+        let child_backend = SpaceFsBackend::for_domain(Arc::clone(&data_plane), child_domain);
+        child_backend
             .write(
-                &FsPath::parse("/data/.config/messenger/attachments/voice.wav").expect("p"),
+                &FsPath::parse("/voice.wav").expect("p"),
                 &vec![0x77u8; 12_345],
             )
             .await
             .expect("write voice");
 
-        // Set quota and inspect overview.
         fabric
             .set_physical_quota_bytes(Some(10 * 1024 * 1024 * 1024))
             .await
             .expect("set quota");
-        let icon_cache = Arc::new(SpaceIconCache::default());
-        let overview = compute_storage_overview(&fabric, &icon_cache)
-            .await
-            .expect("overview");
+        let overview = compute_storage_overview(&fabric).await.expect("overview");
 
         assert_eq!(overview.quota_bytes, Some(10 * 1024 * 1024 * 1024));
         assert_eq!(overview.files_bytes, 96_000 + 13);
@@ -513,19 +481,23 @@ mod tests {
                 + overview.other_bytes
         );
 
-        // Spaces sorted descending by size: Design Studio first, Personal second.
         assert_eq!(overview.spaces.len(), 2);
-        assert_eq!(overview.spaces[0].name, "Design Studio");
+        assert_eq!(
+            overview.spaces[0].space_hex,
+            hex::encode(studio_space.as_bytes())
+        );
         assert!(overview.spaces[0].can_remove);
         assert_eq!(overview.spaces[0].files_bytes, 96_000);
         assert_eq!(overview.spaces[0].app_data_bytes, 12_345);
-        assert_eq!(overview.spaces[1].name, "Personal");
+        assert_eq!(
+            overview.spaces[1].space_hex,
+            hex::encode(personal_space.as_bytes())
+        );
         assert!(!overview.spaces[1].can_remove);
         assert_eq!(overview.spaces[1].files_bytes, 13);
 
-        // Largest files sorted descending globally.
         assert_eq!(overview.largest_files[0].file_name, "deck.pdf");
-        assert_eq!(overview.largest_files[0].path, "/deck.pdf");
+        assert_eq!(overview.largest_files[0].path, "/data/deck.pdf");
         assert_eq!(overview.largest_files[0].size_bytes, 96_000);
         assert_eq!(overview.largest_files[1].file_name, "voice.wav");
         assert_eq!(
@@ -533,10 +505,9 @@ mod tests {
             StorageItemCategory::AppData
         );
 
-        // Reclaim cache frees the exact reclaimable bytes while preserving live files.
         let report = fabric.reclaim_storage().await.expect("reclaim");
         assert_eq!(report.freed_bytes, overview.reclaimable_bytes);
-        let after = compute_storage_overview(&fabric, &icon_cache)
+        let after = compute_storage_overview(&fabric)
             .await
             .expect("overview after reclaim");
         assert_eq!(after.reclaimable_bytes, 0);

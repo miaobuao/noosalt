@@ -2314,6 +2314,34 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
+    id: 'fs-name-agnostic-managed-subtree-hardlink-guard-bypass',
+    layer: 'space-os',
+    invariant: 'walk_with_siblings MUST reject hardlinks targeting entries inside a ManagersOnly administrative subtree from any unauthorized parent directory regardless of directory name',
+    file: 'crates/space-os/src/fs/backends.rs',
+    before: `                if let Some(allowed_parents) =
+                    guards.managed_child_parents.get(&entry.target_object)
+                    && !allowed_parents.contains(&cur_obj)
+                {
+                    return Err(FsError::PermissionDenied);
+                }`,
+    after: `                if false
+                    && let Some(allowed_parents) =
+                        guards.managed_child_parents.get(&entry.target_object)
+                    && !allowed_parents.contains(&cur_obj)
+                {
+                    return Err(FsError::PermissionDenied);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'member_profiles',
+      'name_agnostic_topology_guard_blocks_hardlinking_managed_entries_across_any_directory_name',
+    ],
+  },
+  {
     id: 'media-apng-actl-rejection-bypass',
     layer: 'space-os',
     invariant: 'parse_png_header MUST unconditionally reject PNG containers carrying an acTL (APNG) chunk',
@@ -2339,9 +2367,9 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'cap-raw-root-data-path-classification-bypass',
     layer: 'space-os',
-    invariant: 'GrantedCapability::security_flags MUST classify /data mounts as RAW_ROOT_STORAGE to prevent privilege isolation bypass',
+    invariant: 'GrantedCapability::security_flags MUST classify top-level Space mounts (depth <= 1, including /data and /.meta) as RAW_ROOT_STORAGE to prevent privilege isolation bypass',
     file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
-    before: `            Self::Fs(FsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
+    before: `            Self::Fs(FsGrant::Space(m)) if m.path.segments().count() <= 1 => {
                 CapabilitySecurityFlags::RAW_ROOT_STORAGE
             }`,
     after: `            Self::Fs(FsGrant::Space(m)) if m.path.is_root() => {
@@ -2422,21 +2450,14 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'open-root-space-partition-guard-bypass',
     layer: 'space-os',
-    invariant: 'resolve_open_inner MUST reject /.meta files from delegated intent:open handles',
+    invariant: 'resolve_open_inner MUST reject files under ManagersOnly top-level directories from delegated intent:open handles',
     file: 'crates/space-os/src/runtime_services/process/portals.rs',
-    before: `                if source_resource.is_none()
-                    && parent_dom.is_none()
-                    && space_path.strip_prefix(&data_root).is_none()
-                {
-                    return Err(FsError::PermissionDenied);
-                }`,
-    after: `                if false
-                    && source_resource.is_none()
-                    && parent_dom.is_none()
-                    && space_path.strip_prefix(&data_root).is_none()
-                {
-                    return Err(FsError::PermissionDenied);
-                }`,
+    before: `                    if top_stat.write_policy != Some(FsWritePolicy::DomainEditors) {
+                        return Err(FsError::PermissionDenied);
+                    }`,
+    after: `                    if false && top_stat.write_policy != Some(FsWritePolicy::DomainEditors) {
+                        return Err(FsError::PermissionDenied);
+                    }`,
     cargoArgs: [
       'test',
       '-p',

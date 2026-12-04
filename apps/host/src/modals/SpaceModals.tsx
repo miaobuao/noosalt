@@ -1,7 +1,9 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { Camera } from "lucide-solid";
 import type { HostMessageDict } from "../i18n/en.ts";
 import type {
+  GrantableRoleKind,
+  InvitationBundlePreview,
   InvitationClaimedInfo,
   PendingInvitationInfo,
 } from "../transport/types.ts";
@@ -109,16 +111,31 @@ export function CreateSpaceDialog(props: CreateSpaceDialogProps) {
 export interface JoinSpaceDialogProps {
   open: boolean;
   messages: HostMessageDict;
+  defaultDisplayName?: string | null;
   pendingInvitations?: PendingInvitationInfo[];
-  onSubmit: (bundleHex: string) => Promise<InvitationClaimedInfo | null>;
-  onDismissPending?: (invitationHex: string) => Promise<void>;
+  onInspectInvitation?: (bundleHex: string) => Promise<InvitationBundlePreview | null>;
+  onSubmit: (args: {
+    bundleHex: string;
+    displayName: string | null;
+    preview: InvitationBundlePreview | null;
+  }) => Promise<InvitationClaimedInfo | null>;
+  onDismissPending?: (invitationHex: string, domainHex: string) => Promise<void>;
   onRefreshPending?: () => Promise<void>;
   onClose: () => void;
+}
+
+function roleLabel(role: GrantableRoleKind, messages: HostMessageDict): string {
+  if (role === "Manager") return messages.roleManager;
+  if (role === "Viewer") return messages.roleViewer;
+  return messages.roleEditor;
 }
 
 export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
   const [bundle, setBundle] = createSignal("");
   const [qrScanOpen, setQrScanOpen] = createSignal(false);
+  const [preview, setPreview] = createSignal<InvitationBundlePreview | null>(null);
+  const [displayName, setDisplayName] = createSignal("");
+  const [nameTouched, setNameTouched] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
@@ -127,12 +144,43 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
     if (props.open) {
       setBundle("");
       setQrScanOpen(false);
+      setPreview(null);
+      setDisplayName(props.defaultDisplayName ?? "");
+      setNameTouched(false);
       setBusy(false);
       setError(null);
       setNotice(null);
       void props.onRefreshPending?.();
     }
   });
+
+  createEffect(() => {
+    if (props.open && !nameTouched()) {
+      setDisplayName(props.defaultDisplayName ?? "");
+    }
+  });
+
+  createEffect(() => {
+    const raw = bundle().trim();
+    const inspect = props.onInspectInvitation;
+    if (!props.open || !inspect || raw.length < 16) {
+      setPreview(null);
+      return;
+    }
+    let cancelled = false;
+    void inspect(raw)
+      .then((res) => {
+        if (!cancelled) setPreview(res);
+      })
+      .catch(() => {
+        if (!cancelled) setPreview(null);
+      });
+    onCleanup(() => {
+      cancelled = true;
+    });
+  });
+
+  const isViewerInvite = () => preview()?.role === "Viewer";
 
   const handleSubmit = async (ev: Event) => {
     ev.preventDefault();
@@ -142,13 +190,25 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
     setError(null);
     setNotice(null);
     try {
-      const res = await props.onSubmit(clean);
+      const currentPreview = preview();
+      const trimmedName = displayName().trim();
+      const res = await props.onSubmit({
+        bundleHex: clean,
+        displayName:
+          currentPreview?.role === "Viewer"
+            ? null
+            : trimmedName.length > 0
+              ? trimmedName
+              : null,
+        preview: currentPreview,
+      });
       if (!res || res.phase === "admitted") {
         props.onClose();
         return;
       }
       if (res.phase === "pendingHost") {
         setBundle("");
+        setPreview(null);
         const spaceHint = res.hintSpaceName ? ` (${res.hintSpaceName})` : "";
         setNotice(`${props.messages.joinPendingHost}${spaceHint}`);
         await props.onRefreshPending?.();
@@ -201,7 +261,7 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
       }
     >
       <div class="space-y-4">
-        <form id="join-space-form" class="space-y-3" onSubmit={handleSubmit}>
+        <form id="join-space-form" class="space-y-3.5" onSubmit={handleSubmit}>
           <Show when={isCameraQrScanSupported()}>
             <div class="flex justify-end">
               <button
@@ -234,6 +294,89 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
               color: "var(--ui-ink)",
             }}
           />
+
+          <Show when={preview()}>
+            {(info) => (
+              <div
+                data-testid="join-space-preview"
+                class="rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                style={{
+                  background: "var(--ui-surface-low)",
+                  "border-color": "var(--ui-border)",
+                }}
+              >
+                <div class="min-w-0 space-y-0.5">
+                  <div class="text-[11px]" style={{ color: "var(--ui-muted)" }}>
+                    {props.messages.joinSpacePreviewLabel}
+                  </div>
+                  <div class="font-semibold text-sm truncate" style={{ color: "var(--ui-ink)" }}>
+                    {info().hintSpaceName || `${info().domainHex.slice(0, 12)}…`}
+                  </div>
+                </div>
+                <span
+                  data-testid="join-space-preview-role"
+                  class="px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0"
+                  style={{
+                    background:
+                      info().role === "Viewer"
+                        ? "var(--ui-surface-high)"
+                        : "var(--ui-primary-container)",
+                    color:
+                      info().role === "Viewer"
+                        ? "var(--ui-muted)"
+                        : "var(--ui-on-primary-container)",
+                  }}
+                >
+                  {roleLabel(info().role, props.messages)}
+                </span>
+              </div>
+            )}
+          </Show>
+
+          <Show
+            when={!isViewerInvite()}
+            fallback={
+              <div
+                data-testid="join-space-viewer-notice"
+                class="rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed"
+                style={{
+                  background: "var(--ui-surface-low)",
+                  "border-color": "var(--ui-border)",
+                  color: "var(--ui-muted)",
+                }}
+              >
+                {props.messages.joinSpaceViewerReadonlyHint}
+              </div>
+            }
+          >
+            <label class="block space-y-1.5">
+              <span class="text-xs font-medium" style={{ color: "var(--ui-ink)" }}>
+                {props.messages.joinSpaceDisplayNameLabel}
+              </span>
+              <input
+                type="text"
+                maxLength={64}
+                data-testid="join-space-display-name"
+                aria-label={props.messages.joinSpaceDisplayNameLabel}
+                placeholder={props.messages.joinSpaceDisplayNamePlaceholder}
+                value={displayName()}
+                onInput={(e) => {
+                  setNameTouched(true);
+                  setDisplayName(e.currentTarget.value);
+                }}
+                class="w-full h-10 px-3.5 rounded-xl border text-sm"
+                style={{
+                  background: "var(--ui-surface-low)",
+                  "border-color": "var(--ui-border)",
+                  color: "var(--ui-ink)",
+                }}
+              />
+              <span class="block text-[11px] leading-relaxed" style={{ color: "var(--ui-muted)" }}>
+                {props.messages.joinSpaceDisplayNameHint}
+              </span>
+            </label>
+          </Show>
+
           <Show when={notice()}>
             <div
               role="status"
@@ -318,7 +461,7 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
                         onClick={async () => {
                           setBusy(true);
                           try {
-                            await props.onDismissPending?.(item.invitationHex);
+                            await props.onDismissPending?.(item.invitationHex, item.domainHex);
                             await props.onRefreshPending?.();
                           } finally {
                             setBusy(false);

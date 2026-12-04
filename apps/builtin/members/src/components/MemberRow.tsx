@@ -106,12 +106,6 @@ export function MemberRow(props: MemberRowProps) {
     if (props.member.localAlias && props.member.profileName) {
       return props.dict.aliasFromProfile(props.member.profileName);
     }
-    if (
-      props.isSelf &&
-      (props.member.hasSpaceNameOverride || props.member.hasSpaceAvatarOverride)
-    ) {
-      return props.dict.spaceNicknameTag;
-    }
     return null;
   };
 

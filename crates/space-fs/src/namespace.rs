@@ -730,6 +730,30 @@ impl Namespace {
         }
     }
 
+    pub async fn create_log_with_policy(
+        &self,
+        path: &FsPath,
+        flags: FsLogFlags,
+        policy: FsWritePolicy,
+    ) -> Result<(), FsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(FsError::ReadOnly);
+                }
+                backend
+                    .create_log_with_policy(&rel_path, flags, policy)
+                    .await
+            }
+        }
+    }
+
     pub async fn append_log(&self, path: &FsPath, body: &[u8]) -> Result<FsLogEvent, FsError> {
         match self.resolve(path)? {
             ResolvedTarget::SynthesizedAncestor => Err(FsError::ReadOnly),

@@ -179,14 +179,29 @@ async fn boot_harness(
 async fn init_space(
     h: &Harness,
     space: SpaceId,
-    name: &str,
+    _name: &str,
     members: Vec<(peer_fabric::UserId, GrantableRole)>,
     nonce: [u8; 32],
 ) -> Result<ObjectId, SpaceOsError> {
     let domain = space.default_domain();
     let handle =
-        h.os.create_space(domain, name, "/space", members.into_iter().collect(), nonce)
+        h.os.create_space(domain, "/space", members.into_iter().collect(), nonce)
             .await?;
+    let backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), space);
+    backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir /data");
+    backend
+        .mkdir_with_policy(
+            &FsPath::parse("/.meta").expect("p"),
+            FsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("mkdir /.meta");
     Ok(handle.root_dir)
 }
 
@@ -364,7 +379,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
     // while `manager` service unit holds `kernel.domains.children.read@1 + kernel.domains.children.manage@1`.
     h.pm.install_from_source(
         Some(space),
-        app_id,
+        &format!("/data/apps/{app_id}"),
         vec![
             "fs:mount:ro:/data".to_owned(),
             GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
@@ -395,7 +410,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
 
     h.pm.install_from_source(
         Some(space),
-        other_app_id,
+        &format!("/data/apps/{other_app_id}"),
         vec![
             "fs:mount:ro:/data".to_owned(),
             GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
@@ -530,7 +545,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
     let installed =
         h.pm.install_from_source(
             Some(team),
-            app_existing,
+            &format!("/data/apps/{app_existing}"),
             vec![narrow_cap.clone()],
             vec![],
             1_000,
@@ -548,14 +563,14 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
     )
     .await;
     let v2_meta =
-        h.pm.inspect_source_package(Some(&team_hex), app_existing)
+        h.pm.inspect_source_package(Some(&team_hex), &format!("/data/apps/{app_existing}"))
             .await
             .expect("inspect v2");
     let v2_hash = v2_meta.source_hash_hex.expect("v2 hash");
     assert_ne!(v2_hash, v1_hash);
 
     let v2_out =
-        h.pm.update_if_not_expanded(Some(team), app_existing, 2_000)
+        h.pm.update_if_not_expanded(Some(team), &format!("/data/apps/{app_existing}"), 2_000)
             .await
             .expect("non-expanding update");
     let UpdateIfNotExpandedOutcome::Updated(p_v2) = v2_out.outcome else {
@@ -570,7 +585,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
 
     // Repeating update on unchanged hash MUST return Unchanged without killing processes.
     let noop_out =
-        h.pm.update_if_not_expanded(Some(team), app_existing, 2_500)
+        h.pm.update_if_not_expanded(Some(team), &format!("/data/apps/{app_existing}"), 2_500)
             .await
             .expect("unchanged update");
     assert!(
@@ -610,7 +625,7 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
     )
     .await;
     let v3_out =
-        h.pm.update_if_not_expanded(Some(team), app_existing, 3_000)
+        h.pm.update_if_not_expanded(Some(team), &format!("/data/apps/{app_existing}"), 3_000)
             .await
             .expect("expanding update returns outcome");
     assert!(
@@ -724,7 +739,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     // Approve ALL package-level capabilities (both Surface and Service).
     h.pm.install_from_source(
         Some(space),
-        app_id,
+        &format!("/data/apps/{app_id}"),
         vec![
             domain_read_key.clone(),
             files_ro_key.clone(),
@@ -1050,7 +1065,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
 
     // 1. Inspect source hash H1, then mutate source BEFORE install -> checked install MUST reject!
     let inspected_v1 =
-        h.pm.inspect_source_package(Some(&space_hex), app_id)
+        h.pm.inspect_source_package(Some(&space_hex), &format!("/data/apps/{app_id}"))
             .await
             .expect("inspect v1");
     let h1 = inspected_v1.source_hash_hex.expect("h1");
@@ -1063,9 +1078,16 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     )
     .await;
     let toctou_err =
-        h.pm.install_from_source_checked(Some(space), app_id, vec![], vec![], 1_000, Some(&h1))
-            .await
-            .expect_err("TOCTOU hash mismatch must be rejected with Conflict");
+        h.pm.install_from_source_checked(
+            Some(space),
+            &format!("/data/apps/{app_id}"),
+            vec![],
+            vec![],
+            1_000,
+            Some(&h1),
+        )
+        .await
+        .expect_err("TOCTOU hash mismatch must be rejected with Conflict");
     assert_eq!(toctou_err, FsError::Conflict);
 
     // 2. Restore v1 and install with matching expected hash H1 -> succeeds.
@@ -1076,9 +1098,16 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         &[("index.html", b"<html>v1-good</html>")],
     )
     .await;
-    h.pm.install_from_source_checked(Some(space), app_id, vec![], vec![], 1_000, Some(&h1))
-        .await
-        .expect("checked install v1");
+    h.pm.install_from_source_checked(
+        Some(space),
+        &format!("/data/apps/{app_id}"),
+        vec![],
+        vec![],
+        1_000,
+        Some(&h1),
+    )
+    .await
+    .expect("checked install v1");
 
     // Verify v1 launches with v1 HTML.
     let workbench =
@@ -1113,9 +1142,15 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     });
     write_space_app(&backend, app_id, &broken_manifest, &[]).await;
     let update_err =
-        h.pm.install_from_source(Some(space), app_id, vec![], vec![], 2_000)
-            .await
-            .expect_err("broken v2 update must fail");
+        h.pm.install_from_source(
+            Some(space),
+            &format!("/data/apps/{app_id}"),
+            vec![],
+            vec![],
+            2_000,
+        )
+        .await
+        .expect_err("broken v2 update must fail");
     assert!(
         matches!(update_err, FsError::NotFound | FsError::InvalidInput(_)),
         "unexpected error: {update_err:?}"
@@ -1157,9 +1192,15 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
     )
     .await;
     let outcome_v2 =
-        h.pm.install_from_source(Some(space), app_id, vec![], vec![], 3_000)
-            .await
-            .expect("valid v2 update succeeds");
+        h.pm.install_from_source(
+            Some(space),
+            &format!("/data/apps/{app_id}"),
+            vec![],
+            vec![],
+            3_000,
+        )
+        .await
+        .expect("valid v2 update succeeds");
     let h2 = outcome_v2.summary.installed_hash_hex.expect("h2");
     assert_ne!(h1, h2);
 
@@ -1388,7 +1429,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     let outcome =
         h.pm.install_from_source(
             Some(space_a),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             vec![pubsub_key, pkg_manage_key.clone()],
             vec![],
             1_000,
@@ -1420,7 +1461,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     .await;
     h.pm.install_from_source(
         Some(space_a),
-        caller_app_id,
+        &format!("/data/apps/{caller_app_id}"),
         vec![pkg_manage_key],
         vec![],
         1_100,
@@ -1524,7 +1565,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         h.pm.install_from_source_for_pid(
             workbench2.pid,
             Some(&hex::encode(space_a.as_bytes())),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             vec![],
             vec![],
             2_000,
@@ -1538,7 +1579,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         h.pm.install_from_source_for_pid(
             workbench2.pid,
             Some(&hex::encode(space_a.as_bytes())),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             vec![],
             vec![],
             3_000,
@@ -1647,9 +1688,15 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         ],
     )
     .await;
-    h.pm.install_from_source(Some(space), "org.example.multi", vec![], vec![], 1_000)
-        .await
-        .expect("install multi");
+    h.pm.install_from_source(
+        Some(space),
+        "/data/apps/org.example.multi",
+        vec![],
+        vec![],
+        1_000,
+    )
+    .await
+    .expect("install multi");
 
     let (pid1, spawned1) =
         h.pm.ensure_service_unit_running(Some(&space_hex), "org.example.multi", "worker")
@@ -2229,7 +2276,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     ] {
         alice
             .pm
-            .install_from_source(Some(team_rw), app_id, caps, vec![], 1_000)
+            .install_from_source(
+                Some(team_rw),
+                &format!("/data/apps/{app_id}"),
+                caps,
+                vec![],
+                1_000,
+            )
             .await
             .expect("install test app");
     }
@@ -2735,7 +2788,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .pm
         .install_from_source(
             Some(space),
-            "org.test.untrusted",
+            "/data/apps/org.test.untrusted",
             vec![mount_data_ro.clone()],
             vec![],
             1_740_000_000_000,
@@ -2746,7 +2799,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .pm
         .install_from_source(
             Some(space),
-            "org.test.gallery",
+            "/data/apps/org.test.gallery",
             vec![mount_data_ro],
             vec![],
             1_740_000_000_000,
@@ -2757,7 +2810,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .pm
         .install_from_source(
             Some(space),
-            "org.test.nodeonly",
+            "/data/apps/org.test.nodeonly",
             vec![
                 GrantedCapability::kernel_srv(KernelContract::HostNode).to_key(),
                 GrantedCapability::Io(IoGrant::Http(
@@ -2774,7 +2827,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .pm
         .install_from_source(
             Some(space),
-            "org.test.settings",
+            "/data/apps/org.test.settings",
             vec![
                 GrantedCapability::kernel_srv(KernelContract::HostPrefsRead).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::HostPrefsWrite).to_key(),
@@ -3128,7 +3181,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     .await;
     h.pm.install_from_source(
         Some(space_a),
-        custom_wb_id,
+        &format!("/data/apps/{custom_wb_id}"),
         vec![GrantedCapability::kernel_srv(KernelContract::Wm).to_key()],
         vec![],
         1_000,
@@ -3154,9 +3207,15 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
         &[("index.html", b"<html>ordinary</html>")],
     )
     .await;
-    h.pm.install_from_source(Some(space_a), ordinary_id, vec![], vec![], 1_100)
-        .await
-        .expect("install ordinary app");
+    h.pm.install_from_source(
+        Some(space_a),
+        &format!("/data/apps/{ordinary_id}"),
+        vec![],
+        vec![],
+        1_100,
+    )
+    .await
+    .expect("install ordinary app");
 
     let space_a_hex = hex::encode(space_a.as_bytes());
     h.pm.set_privileged_contract_binding(
@@ -3323,6 +3382,13 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
             ],
         ),
         (
+            "fs:mount(\"/.meta\", rw) + kernel.domains.governance@1",
+            vec![
+                mount("/.meta", FsMountMode::Rw),
+                GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
+            ],
+        ),
+        (
             "fs:local + kernel.wm@1",
             vec![
                 GrantedCapability::Fs(FsGrant::LocalRead),
@@ -3431,10 +3497,18 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
             ],
         ),
         (
-            "settings /.meta rw + governance",
+            "members narrow /.meta/members rw + /.meta/space ro + governance",
+            vec![
+                mount("/.meta/members", FsMountMode::Rw),
+                mount("/.meta/space", FsMountMode::Ro),
+                GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
+            ],
+        ),
+        (
+            "settings /.meta rw + host prefs",
             vec![
                 mount("/.meta", FsMountMode::Rw),
-                GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
+                GrantedCapability::kernel_srv(KernelContract::HostPrefsWrite),
             ],
         ),
         (
@@ -3599,7 +3673,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     let child_install =
         h.pm.install_from_source(
             Some(team),
-            child_mgr_id,
+            &format!("/data/apps/{child_mgr_id}"),
             vec![
                 GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
@@ -3614,7 +3688,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     let gov_install =
         h.pm.install_from_source(
             Some(team),
-            gov_only_id,
+            &format!("/data/apps/{gov_only_id}"),
             vec![
                 GrantedCapability::kernel_srv(KernelContract::SpacesRead).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key(),
@@ -3628,7 +3702,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
 
     h.pm.install_from_source(
         Some(team),
-        gov_with_read_id,
+        &format!("/data/apps/{gov_with_read_id}"),
         vec![
             GrantedCapability::kernel_srv(KernelContract::DomainsAllRead).to_key(),
             GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key(),
@@ -3781,7 +3855,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     )
     .await;
     let escalate_out =
-        h.pm.update_if_not_expanded(Some(team), child_mgr_id, 2_000)
+        h.pm.update_if_not_expanded(Some(team), &format!("/data/apps/{child_mgr_id}"), 2_000)
             .await
             .expect("update_if_not_expanded outcome");
     assert!(
@@ -3840,7 +3914,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     )
     .await;
     let lateral_out =
-        h.pm.update_if_not_expanded(Some(team), gov_only_id, 2_100)
+        h.pm.update_if_not_expanded(Some(team), &format!("/data/apps/{gov_only_id}"), 2_100)
             .await
             .expect("update_if_not_expanded lateral outcome");
     assert!(
@@ -3995,7 +4069,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
     let spaces_sec_install =
         h.pm.install_from_source(
             Some(team),
-            spaces_sec_id,
+            &format!("/data/apps/{spaces_sec_id}"),
             vec![GrantedCapability::kernel_srv(KernelContract::PortalSecuritySpace).to_key()],
             vec![],
             1_000,
@@ -4009,16 +4083,22 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
 
     h.pm.install_from_source(
         Some(team),
-        account_sec_id,
+        &format!("/data/apps/{account_sec_id}"),
         vec![GrantedCapability::kernel_srv(KernelContract::PortalSecurityAccount).to_key()],
         vec![],
         1_100,
     )
     .await
     .expect("install secaccount");
-    h.pm.install_from_source(Some(team), no_sec_id, vec![], vec![], 1_200)
-        .await
-        .expect("install secnone");
+    h.pm.install_from_source(
+        Some(team),
+        &format!("/data/apps/{no_sec_id}"),
+        vec![],
+        vec![],
+        1_200,
+    )
+    .await
+    .expect("install secnone");
 
     let workbench =
         h.pm.spawn_workbench(TargetKind::SessionGraphical)
@@ -4132,7 +4212,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
     )
     .await;
     let widened_out =
-        h.pm.update_if_not_expanded(Some(team), spaces_sec_id, 2_000)
+        h.pm.update_if_not_expanded(Some(team), &format!("/data/apps/{spaces_sec_id}"), 2_000)
             .await
             .expect("update_if_not_expanded");
     assert!(
@@ -4236,7 +4316,7 @@ async fn host_assets_fs_commit_via_srv_handle_enforces_write_cap_and_readonly_at
         .pm
         .install_from_source(
             Some(space),
-            "org.test.roreader",
+            "/data/apps/org.test.roreader",
             vec![mount_data_ro],
             vec![],
             1_000,
@@ -4247,7 +4327,7 @@ async fn host_assets_fs_commit_via_srv_handle_enforces_write_cap_and_readonly_at
         .pm
         .install_from_source(
             Some(space),
-            "org.test.assetwriter",
+            "/data/apps/org.test.assetwriter",
             vec![
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),
@@ -4389,11 +4469,7 @@ async fn host_assets_fs_commit_via_srv_handle_enforces_write_cap_and_readonly_at
 #[tokio::test]
 async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
     use space_fs::FsWritePolicy;
-    use space_os::fs::ensure_meta_members_layout;
     use space_os::runtime_services::media::{SafeImageBounds, read_safe_image, sanitize_raster};
-    use space_os::runtime_services::member_profiles::{
-        member_avatar_file_name, member_avatar_fs_path,
-    };
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(42, 1_700_000_000_000));
@@ -4404,7 +4480,6 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
         .os
         .create_space(
             personal.default_domain(),
-            "Personal",
             "/home",
             BTreeMap::new(),
             [0xC6; 32],
@@ -4417,7 +4492,6 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
         .os
         .create_space(
             shared.default_domain(),
-            "Studio",
             "/studio",
             BTreeMap::new(),
             [0xC8; 32],
@@ -4435,18 +4509,46 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
     ];
     let safe_img = sanitize_raster(&tiny_png, SafeImageBounds::AVATAR_DEFAULT).expect("sanitize");
     let alice_hex = hex::encode(alice.user.user_id().as_bytes());
-    let avatar_file_name = member_avatar_file_name(&alice_hex, safe_img.digest);
-    let avatar_fs = member_avatar_fs_path(&alice_hex, safe_img.digest).expect("avatar path");
     let avatar_digest_str = safe_img.digest.to_canonical_string();
+    let digest_hex = avatar_digest_str
+        .strip_prefix("blake3:")
+        .unwrap_or(&avatar_digest_str);
+    let avatar_file_name = format!("{}-{}.webp", &alice_hex[..16], &digest_hex[..16]);
+    let avatar_fs =
+        FsPath::parse(&format!("/.meta/members/avatars/{avatar_file_name}")).expect("avatar path");
 
     let personal_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), personal);
     let shared_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), shared);
-    let _ = ensure_meta_members_layout(&alice.facade, personal.default_domain())
-        .await
-        .expect("personal members layout");
-    let _ = ensure_meta_members_layout(&alice.facade, shared.default_domain())
-        .await
-        .expect("shared members layout");
+    for backend in [&personal_backend, &shared_backend] {
+        backend
+            .mkdir_with_policy(
+                &FsPath::parse("/data").expect("p"),
+                FsWritePolicy::DomainEditors,
+            )
+            .await
+            .expect("mkdir /data");
+        backend
+            .mkdir_with_policy(
+                &FsPath::parse("/.meta").expect("p"),
+                FsWritePolicy::ManagersOnly,
+            )
+            .await
+            .expect("mkdir /.meta");
+        backend
+            .mkdir_with_policy(
+                &FsPath::parse("/.meta/members").expect("p"),
+                FsWritePolicy::ManagersOnly,
+            )
+            .await
+            .expect("mkdir /.meta/members");
+        backend
+            .mkdir_with_policy(
+                &FsPath::parse("/.meta/members/avatars").expect("p"),
+                FsWritePolicy::DomainEditors,
+            )
+            .await
+            .expect("mkdir /.meta/members/avatars");
+    }
     personal_backend
         .write_with_policy(&avatar_fs, &safe_img.bytes, FsWritePolicy::AuthorOnly)
         .await
@@ -4491,7 +4593,7 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
         .pm
         .install_from_source(
             Some(personal),
-            "org.test.homeprofile",
+            "/data/apps/org.test.homeprofile",
             vec![members_rw],
             vec![],
             1_200,
@@ -4579,7 +4681,6 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
         .os
         .create_space(
             personal.default_domain(),
-            "Personal",
             "/home",
             BTreeMap::new(),
             [0xD6; 32],
@@ -4588,6 +4689,13 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
         .expect("create personal space");
 
     let personal_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), personal);
+    personal_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir /data");
     write_space_app(
         &personal_backend,
         "org.test.scratchagent",
@@ -4635,7 +4743,7 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
         .pm
         .install_from_source(
             Some(personal),
-            "org.test.scratchagent",
+            "/data/apps/org.test.scratchagent",
             vec![
                 agent_config_rw,
                 GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any)).to_key(),
@@ -4731,7 +4839,6 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
         .os
         .create_space(
             personal.default_domain(),
-            "Personal",
             "/home",
             BTreeMap::new(),
             [0xE6; 32],
@@ -4743,7 +4850,6 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
         .os
         .create_space(
             team.default_domain(),
-            "SharedTeam",
             "/shared",
             BTreeMap::new(),
             [0xE5; 32],
@@ -4751,6 +4857,28 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
         .await
         .expect("create team space");
     let team_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), team);
+    team_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir /data");
+    team_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/.meta").expect("p"),
+            FsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("mkdir /.meta");
+    team_backend
+        .write_with_policy(
+            &FsPath::parse("/.meta/info.json").expect("p"),
+            b"{\"schema_version\":1,\"name\":\"SharedTeam\"}",
+            FsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("write /.meta/info.json");
     team_backend
         .write(&FsPath::parse("/data/readme.txt").unwrap(), b"team readme")
         .await
@@ -4840,7 +4968,7 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
         .pm
         .install_from_source(
             Some(team),
-            "org.test.rootexplorer",
+            "/data/apps/org.test.rootexplorer",
             vec![
                 volume_root_rw,
                 local_root_ro,
@@ -4854,7 +4982,13 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
 
     alice
         .pm
-        .install_from_source(Some(team), "org.test.viewerapp", vec![], vec![], 1_600)
+        .install_from_source(
+            Some(team),
+            "/data/apps/org.test.viewerapp",
+            vec![],
+            vec![],
+            1_600,
+        )
         .await
         .expect("install viewer app");
 
@@ -4973,7 +5107,6 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .os
         .create_space(
             personal.default_domain(),
-            "Personal",
             "/home",
             BTreeMap::new(),
             [0xF6; 32],
@@ -4985,7 +5118,6 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .os
         .create_space(
             project_space.default_domain(),
-            "ProjectSpace",
             "/project",
             BTreeMap::new(),
             [0xF5; 32],
@@ -4994,6 +5126,13 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .expect("create project space");
 
     let proj_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), project_space);
+    proj_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir proj /data");
     proj_backend
         .mkdir(&FsPath::parse("/data/repo").unwrap())
         .await
@@ -5009,6 +5148,13 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     // Agent-like app: holds narrow config mount, `io:http:*`, `kernel.portal.pick@1`, `srv:connect:*`
     // (NOTE: ZERO `kernel.spaces.read@1`, ZERO broad `/data` mount!).
     let personal_backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), personal);
+    personal_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir personal /data");
     write_space_app(
         &personal_backend,
         "org.test.durableagent",
@@ -5035,7 +5181,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .pm
         .install_from_source(
             Some(personal),
-            "org.test.durableagent",
+            "/data/apps/org.test.durableagent",
             vec![
                 "fs:mount:rw:/data/.config/durableagent".to_owned(),
                 "io:http:*".to_owned(),
@@ -5161,7 +5307,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .grant_picked_space_handle(
             pid1,
             project_space,
-            "/repo",
+            "/data/repo",
             HandleResourceKind::Directory,
             true,
             true,
@@ -5363,7 +5509,7 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     // atomic streaming write to a brand-new Space file.
     let space_save = alice
         .pm
-        .grant_picked_space_save_file(pid2, p2_ref.personal_space, "/", "saved_note.txt")
+        .grant_picked_space_save_file(pid2, p2_ref.personal_space, "/data", "saved_note.txt")
         .await
         .expect("grant space save file");
     assert!(space_save.handle.writable);
@@ -5546,7 +5692,13 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
     ];
     alice
         .pm
-        .install_from_source(Some(personal_space), app_id, grant_caps, vec![], 1_000)
+        .install_from_source(
+            Some(personal_space),
+            &format!("/data/apps/{app_id}"),
+            grant_caps,
+            vec![],
+            1_000,
+        )
         .await
         .expect("install scoped agent");
 
@@ -5605,7 +5757,7 @@ async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_comma
         .grant_picked_space_handle(
             pid,
             personal_space,
-            "/workspace",
+            "/data/workspace",
             HandleResourceKind::Directory,
             true,
             false,
@@ -5910,7 +6062,13 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         "io:http:api.example.com".to_owned(),
     ];
     bob.pm
-        .install_from_source(Some(shared_space), app_id, grant_caps, vec![], 1_000)
+        .install_from_source(
+            Some(shared_space),
+            &format!("/data/apps/{app_id}"),
+            grant_caps,
+            vec![],
+            1_000,
+        )
         .await
         .expect("bob install app");
 
@@ -5960,7 +6118,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .grant_picked_space_handle(
             pid,
             shared_space,
-            "/docs",
+            "/data/docs",
             HandleResourceKind::Directory,
             true,
             false,
@@ -5985,7 +6143,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .grant_picked_space_handle(
             pid,
             shared_space,
-            "/docs/plan.txt",
+            "/data/docs/plan.txt",
             HandleResourceKind::File,
             true,
             false,
@@ -6270,7 +6428,7 @@ async fn host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_error
         .pm
         .install_from_source(
             Some(space),
-            "org.test.assetwriter",
+            "/data/apps/org.test.assetwriter",
             vec![
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),
@@ -6416,7 +6574,7 @@ async fn host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_error
         .pm
         .install_from_source(
             Some(space),
-            "org.test.assetwriter",
+            "/data/apps/org.test.assetwriter",
             vec![
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),

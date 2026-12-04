@@ -14,6 +14,7 @@ pub enum NodeIdentityState {
     Unlocked {
         user_hex: String,
         device_hex: String,
+        personal_space_hex: String,
     },
 }
 
@@ -144,7 +145,9 @@ pub struct NodeInit {
     pub user_hex: String,
     pub device_hex: String,
     pub endpoint_hex: String,
-    pub display_name: Option<String>,
+    pub personal_space_hex: String,
+    pub recovery_label: Option<String>,
+    pub standalone: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -157,7 +160,6 @@ pub struct NodeStatus {
     pub addrs: Vec<String>,
     pub relay_urls: Vec<String>,
     pub relay_connected: bool,
-    pub default_display_name: Option<String>,
     pub connected_peers: usize,
     pub known_peers: usize,
     pub key_security_tier: KeySecurityTierKind,
@@ -179,7 +181,6 @@ pub enum StorageItemCategory {
 #[serde(rename_all = "camelCase")]
 pub struct LargeFileInfo {
     pub space_hex: String,
-    pub space_name: String,
     pub path: String,
     pub file_name: String,
     pub size_bytes: u64,
@@ -191,10 +192,8 @@ pub struct LargeFileInfo {
 #[serde(rename_all = "camelCase")]
 pub struct SpaceStorageInfo {
     pub space_hex: String,
-    pub name: String,
     pub is_personal: bool,
     pub can_remove: bool,
-    pub icon_data_url: Option<String>,
     pub total_bytes: u64,
     pub files_bytes: u64,
     pub app_data_bytes: u64,
@@ -239,13 +238,29 @@ pub struct SpaceInfo {
     pub space_hex: String,
     pub domain_hex: String,
     pub root_resource_hex: String,
-    pub name: String,
     pub owner_hex: String,
     pub role: Option<MemberRole>,
     pub member_count: u64,
     pub crypto_ready: bool,
     pub is_personal: bool,
-    pub icon_data_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedSpaceInfo {
+    pub staging_id: String,
+    pub space_hex: String,
+    pub domain_hex: String,
+    pub root_object_hex: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HostSpaceFsTarget {
+    #[serde(rename_all = "camelCase")]
+    Staging { staging_id: String },
+    #[serde(rename_all = "camelCase")]
+    Space { space_hex: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -570,6 +585,18 @@ pub struct BundlePreview {
     pub id_hex: String,
     pub user_hex: Option<String>,
     pub addrs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationBundlePreview {
+    pub invitation_hex: String,
+    pub domain_hex: String,
+    pub space_hex: Option<String>,
+    pub role: GrantableRoleKind,
+    pub inviter_hex: String,
+    pub expires_at_unix_secs: Option<NonZeroU64>,
+    pub hint_space_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1211,20 +1238,6 @@ pub struct AccountsWorkspace {
     pub active_account_id: String,
     pub accounts: Vec<AccountSessionInfo>,
     pub preferences: ClientPreferences,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SafeRasterImageInfo {
-    pub bytes: Vec<u8>,
-    pub mime: String,
-    pub digest: String,
-    pub width: u32,
-    pub height: u32,
-    pub size_bytes: u64,
-    pub frames: u32,
-    pub animated: bool,
-    pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

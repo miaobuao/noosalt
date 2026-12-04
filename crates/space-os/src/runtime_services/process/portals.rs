@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 
 use peer_fabric::SpaceId;
 use space_fs::{
-    FsBackend, FsError, FsNodeKind, FsPath, FsSegment, MemoryBackend, ReadOnlyBackend,
-    SingleFileBackend,
+    FsBackend, FsError, FsNodeKind, FsPath, FsSegment, FsWritePolicy, MemoryBackend,
+    ReadOnlyBackend, SingleFileBackend,
 };
 
 use super::lifecycle::SpawnProcessOptions;
@@ -14,7 +14,7 @@ use super::{
     OpenTargetInfo, ProcessKind, ProcessManager, ResolvedCallerSource, ResolvedTransferTarget,
     TransferredHandleMount, bind_source_to_process, fs_mount_info_from, picked_handle_info_from,
 };
-use crate::fs::{SpaceFsBackend, anchor_data_subpath, map_fabric_err};
+use crate::fs::{SpaceFsBackend, map_fabric_err};
 use crate::runtime_services::bindings::{
     BindingMatchKind, BindingScope, list_bindings, set_binding,
 };
@@ -302,8 +302,8 @@ impl ProcessManager {
             .collect()
     }
 
-    /// Trusted L5 directory listing for the Space File/Folder Picker (`kernel.portal.pick@1`),
-    /// strictly anchored inside the target Space's `/data` directory.
+    /// Trusted host directory listing for the Space File/Folder Picker (`kernel.portal.pick@1`),
+    /// listing the requested Space volume path directly.
     pub async fn list_space_picker_entries(
         &self,
         target_space: SpaceId,
@@ -328,9 +328,8 @@ impl ProcessManager {
         } else {
             FsPath::parse(subpath)?
         };
-        let anchored = anchor_data_subpath(&clean_sub)?;
         let backend = SpaceFsBackend::for_space(Arc::clone(&self.fabric), target_space);
-        let mut entries = backend.readdir(&anchored).await?;
+        let mut entries = backend.readdir(&clean_sub).await?;
         entries.sort_by(|a, b| {
             (b.kind == FsNodeKind::Directory)
                 .cmp(&(a.kind == FsNodeKind::Directory))
@@ -390,9 +389,11 @@ impl ProcessManager {
         } else {
             FsPath::parse(space_files_subpath)?
         };
-        let anchored = anchor_data_subpath(&clean_sub)?;
+        if clean_sub.is_root() {
+            return Err(FsError::PermissionDenied);
+        }
         let backend = SpaceFsBackend::for_space(Arc::clone(&self.fabric), target_space);
-        let st = backend.stat(&anchored).await?;
+        let st = backend.stat(&clean_sub).await?;
         let expected_kind = match kind {
             HandleResourceKind::Directory => FsNodeKind::Directory,
             HandleResourceKind::File => FsNodeKind::File,
@@ -404,7 +405,7 @@ impl ProcessManager {
                 kind.as_str()
             )));
         }
-        let obj_ref = backend.resolve_object_ref(&anchored).await?;
+        let obj_ref = backend.resolve_object_ref(&clean_sub).await?;
         let resource = ResourceRef {
             space: target_space,
             domain: obj_ref.domain,
@@ -418,7 +419,7 @@ impl ProcessManager {
             .filter(|s| !s.is_empty())
             .or_else(|| clean_sub.segments().last())
             .unwrap_or(match kind {
-                HandleResourceKind::Directory => "data",
+                HandleResourceKind::Directory => "space",
                 HandleResourceKind::File => "file",
             });
         let display_name = sanitize_handle_display_name(raw_name, kind);
@@ -494,12 +495,14 @@ impl ProcessManager {
             Arc::clone(&self.fabric),
             target_space,
         ));
-        let requested_dir = if dir_subpath.trim().is_empty() {
+        let dir_path = if dir_subpath.trim().is_empty() {
             FsPath::root()
         } else {
             FsPath::parse(dir_subpath)?
         };
-        let dir_path = anchor_data_subpath(&requested_dir)?;
+        if dir_path.is_root() {
+            return Err(FsError::PermissionDenied);
+        }
         let dir_stat = space_backend.stat(&dir_path).await?;
         if dir_stat.kind != FsNodeKind::Directory {
             return Err(FsError::NotADirectory);
@@ -535,9 +538,8 @@ impl ProcessManager {
             format!("handle-save:{handle_id}"),
         )?;
 
-        let display_rel = requested_dir.join_validated_segment(&file_seg);
         let space_hex = hex::encode(target_space.as_bytes());
-        let display_path = format!("/spaces/{space_hex}/data{}", display_rel.as_str());
+        let display_path = format!("/spaces/{space_hex}{}", target_space_path.as_str());
         let content = sniff_content_type(file_seg.as_str(), &[]);
         if let Ok(mut oh) = proc_ref.open_handles.write() {
             oh.push(BoundOpenFile {
@@ -729,7 +731,6 @@ impl ProcessManager {
         }
         let file_name = fs_path.file_name().ok_or(FsError::InvalidPath)?;
         let source = caller.resolve_caller_source(&fs_path)?;
-        let data_root = FsPath::parse("/data")?;
         let local_root = FsPath::parse("/local")?;
         let target_space = match &source {
             ResolvedCallerSource::Space {
@@ -746,14 +747,22 @@ impl ProcessManager {
                     .ok()
                     .flatten()
                     .and_then(|info| info.parent_domain);
-                // Metadata boundary guard: on root Spaces, delegated `intent:open` handles may
-                // only be issued for files inside `/data` (or already-bound child domains).
-                // Never hand out `/.meta/*` system files via `intent:open`.
-                if source_resource.is_none()
-                    && parent_dom.is_none()
-                    && space_path.strip_prefix(&data_root).is_none()
-                {
-                    return Err(FsError::PermissionDenied);
+                // Cryptographic policy boundary guard: on root Spaces, delegated open handles
+                // may only be issued for files beneath a collaborative (`DomainEditors`) top-level
+                // directory — never directly inside `DomainRoot` or a `ManagersOnly` admin subtree.
+                if source_resource.is_none() && parent_dom.is_none() {
+                    let mut segs = space_path.segments();
+                    let Some(top_seg) = segs.next() else {
+                        return Err(FsError::PermissionDenied);
+                    };
+                    if segs.next().is_none() {
+                        return Err(FsError::PermissionDenied);
+                    }
+                    let top_dir = FsPath::root().join_segment(top_seg)?;
+                    let top_stat = space_backend.stat(&top_dir).await?;
+                    if top_stat.write_policy != Some(FsWritePolicy::DomainEditors) {
+                        return Err(FsError::PermissionDenied);
+                    }
                 }
                 match parent_dom {
                     Some(parent) => SpaceId::from_domain(parent),

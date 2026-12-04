@@ -131,11 +131,7 @@ impl SpaceMountGrant {
     }
 
     pub fn tier(&self) -> CapabilityTier {
-        if self.mode == FsMountMode::Ro && self.path.as_str() == "/.meta/members" {
-            CapabilityTier::Tier1
-        } else {
-            CapabilityTier::Tier2
-        }
+        CapabilityTier::Tier2
     }
 
     pub fn to_key(&self) -> String {
@@ -725,7 +721,7 @@ impl GrantedCapability {
     pub fn security_flags(&self) -> CapabilitySecurityFlags {
         match self {
             Self::Fs(FsGrant::LocalRead) => CapabilitySecurityFlags::RAW_ROOT_STORAGE,
-            Self::Fs(FsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
+            Self::Fs(FsGrant::Space(m)) if m.path.segments().count() <= 1 => {
                 CapabilitySecurityFlags::RAW_ROOT_STORAGE
             }
             Self::Fs(FsGrant::Space(_)) => CapabilitySecurityFlags::NONE,

@@ -165,14 +165,29 @@ async fn boot_harness(
 async fn init_space(
     h: &Harness,
     space: SpaceId,
-    name: &str,
+    _name: &str,
     members: Vec<(peer_fabric::UserId, GrantableRole)>,
     nonce: [u8; 32],
 ) -> Result<(), SpaceOsError> {
     let domain = space.default_domain();
     let _ =
-        h.os.create_space(domain, name, "/space", members.into_iter().collect(), nonce)
+        h.os.create_space(domain, "/space", members.into_iter().collect(), nonce)
             .await?;
+    let backend = SpaceFsBackend::for_space(Arc::clone(&h.facade), space);
+    backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir /data");
+    backend
+        .mkdir_with_policy(
+            &FsPath::parse("/.meta").expect("p"),
+            FsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("mkdir /.meta");
     Ok(())
 }
 
@@ -380,7 +395,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         .pm
         .install_from_source(
             Some(space_a),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             caps.clone(),
             vec![SpaceMountBindingInput {
                 capability_key: cfg_cap.clone(),
@@ -396,7 +411,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         .pm
         .install_from_source(
             Some(space_b),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             caps.clone(),
             vec![SpaceMountBindingInput {
                 capability_key: cfg_cap.clone(),
@@ -411,7 +426,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     bob.pm
         .install_from_source(
             Some(space_a),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             caps.clone(),
             vec![SpaceMountBindingInput {
                 capability_key: cfg_cap.clone(),
@@ -711,7 +726,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         .pm
         .install_from_source(
             Some(space_a),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             vec![
                 cfg_cap.clone(),
                 GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any)).to_key(),
@@ -936,7 +951,7 @@ async fn two_root_cryptographic_isolation_offline_mkdir_convergence_and_space_bi
         .pm
         .install_from_source(
             Some(space),
-            files_app_id,
+            &format!("/data/apps/{files_app_id}"),
             vec!["fs:mount:rw:/data".to_owned()],
             vec![SpaceMountBindingInput {
                 capability_key: "fs:mount:rw:/data".to_owned(),
@@ -1086,7 +1101,7 @@ async fn two_root_cryptographic_isolation_offline_mkdir_convergence_and_space_bi
         .pm
         .install_from_source(
             Some(space),
-            prefs_app_id,
+            &format!("/data/apps/{prefs_app_id}"),
             vec!["fs:mount:rw:/data/.config/workbench".to_owned()],
             vec![SpaceMountBindingInput {
                 capability_key: "fs:mount:rw:/data/.config/workbench".to_owned(),
@@ -1722,7 +1737,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let v1_out =
         h.pm.install_from_source(
             Some(team),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             vec![
                 GrantedCapability::Io(IoGrant::Http(
                     HttpHostPattern::parse("api.example.com").expect("host"),
@@ -1759,13 +1774,13 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     .await;
     let team_hex = hex::encode(team.as_bytes());
     let v2_meta =
-        h.pm.inspect_source_package(Some(&team_hex), app_id)
+        h.pm.inspect_source_package(Some(&team_hex), &format!("/data/apps/{app_id}"))
             .await
             .expect("inspect v2");
     assert_ne!(v2_meta.source_hash_hex.as_deref(), Some(v1_hash.as_str()));
 
     let update_out =
-        h.pm.update_if_not_expanded(Some(team), app_id, 2_000)
+        h.pm.update_if_not_expanded(Some(team), &format!("/data/apps/{app_id}"), 2_000)
             .await
             .expect("update_if_not_expanded");
     assert!(
@@ -2069,7 +2084,7 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
         .pm
         .install_from_source(
             Some(personal),
-            custom_wm_id,
+            &format!("/data/apps/{custom_wm_id}"),
             vec![GrantedCapability::kernel_srv(KernelContract::Wm).to_key()],
             vec![],
             1_000,
@@ -2161,7 +2176,13 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
     let data_ro_cap = "fs:mount:ro:/data".to_owned();
     alice
         .pm
-        .install_from_source(Some(space_a), reader_id, vec![data_ro_cap], vec![], 3_000)
+        .install_from_source(
+            Some(space_a),
+            &format!("/data/apps/{reader_id}"),
+            vec![data_ro_cap],
+            vec![],
+            3_000,
+        )
         .await
         .expect("install Space app sourced from space_a");
 

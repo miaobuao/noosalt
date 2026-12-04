@@ -202,11 +202,12 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   const baseUrl = getBaseUrl();
   await bootApp(page, `${baseUrl}/?profile=pw-userland-srv`);
   await createIdentity(page);
-  await createSpaceViaFiles(page, "SrvSpace");
+  await createSpaceViaFiles(page, "PriorSpace");
 
   const { workbenchFrame } = await getWorkbenchFrame(page);
 
-  // 1. Set default profile display name in Settings -> propagates to SrvSpace via userland SDK.
+  // 1. Set default profile display name in Settings -> stays scoped to Personal Space
+  //    (never overwrites existing Spaces) and seeds newly created Spaces on creation.
   const { appFrame: settingsFrame } = await launchApp(page, workbenchFrame, "sys.settings");
   await settingsFrame.locator('[data-testid="settings-nav-account"]').click();
   const nameInput = settingsFrame.locator('[data-testid="settings-display-name-input"]');
@@ -217,13 +218,37 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     .locator('[data-testid="settings-profile-saved"]')
     .waitFor({ state: "visible", timeout: 15000 });
 
-  // 2. Open Members -> confirm propagated profile + write a private alias into /data/member_aliases.json.
+  await createSpaceViaFiles(page, "SrvSpace");
+
+  // 2. Open Members -> confirm SrvSpace received founder profile while PriorSpace stayed independent,
+  //    and write a private alias into /data/.config/members/aliases.json.
   const { appFrame: membersFrame } = await launchApp(page, workbenchFrame, "sys.members");
+  const srvSpacePill = membersFrame.locator('button[data-space-name="SrvSpace"]');
+  await srvSpacePill.waitFor({ state: "visible", timeout: 15000 });
+  await srvSpacePill.click();
   await membersFrame
     .locator("#membersTitle")
     .getByText("SrvSpace", { exact: true })
     .waitFor({ state: "visible", timeout: 15000 });
   await membersFrame.getByText("Alice Primary").first().waitFor({ state: "visible", timeout: 15000 });
+
+  // Verify PriorSpace was NOT retroactively overwritten by editing Personal Space default profile.
+  const priorSpacePill = membersFrame.locator('button[data-space-name="PriorSpace"]');
+  await priorSpacePill.click();
+  await membersFrame
+    .locator("#membersTitle")
+    .getByText("PriorSpace", { exact: true })
+    .waitFor({ state: "visible", timeout: 15000 });
+  assert.equal(
+    await membersFrame.getByText("Alice Primary").count(),
+    0,
+    "Updating Personal Space default profile MUST NOT overwrite existing Spaces",
+  );
+  await srvSpacePill.click();
+  await membersFrame
+    .locator("#membersTitle")
+    .getByText("SrvSpace", { exact: true })
+    .waitFor({ state: "visible", timeout: 15000 });
 
   const peerHex = "bb".repeat(32);
   const srvSpaceHex = await membersFrame.locator("body").evaluate(async (_el, peer) => {
@@ -370,7 +395,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     const installPromise = storeFrame.locator("body").evaluate(
       async (_el, { spaceHex, id }) => {
         await globalThis.spacekernel.ready();
-        return globalThis.spacekernel.pkg.installFromSource(id, {
+        return globalThis.spacekernel.pkg.installFromSource(`/data/apps/${id}`, {
           sourceSpaceHex: spaceHex,
         });
       },

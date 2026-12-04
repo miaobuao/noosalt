@@ -35,7 +35,6 @@ pub use peer_fabric::{
 pub use projectors::{
     DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,
     LogEventContent, LogEventView, LogPayloadV1, LogProjection, LogSubkeyReducer, NodeFlags,
-    NodeKind, SpaceName, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file,
-    project_log,
+    NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file, project_log,
 };
 pub use runtime_services::{SpaceHandle, SpaceOs, SpaceOsError};

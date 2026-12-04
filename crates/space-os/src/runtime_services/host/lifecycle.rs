@@ -1,34 +1,63 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use peer_fabric::{
-    AccessDomainId, DeviceRef, FabricDataPlane, FabricEvent, FabricFacade, NodeIdentityStatus,
-    ObjectId, SpaceId,
+    DeviceRef, FabricDataPlane, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId,
 };
 
 use super::mappers::{map_key_security_tier, map_sync_phase};
 #[cfg(not(target_arch = "wasm32"))]
 use super::tokio_rt;
 use super::{
-    NEXT_NODE_ID, NodeEntry, get_node, get_node_event_parts, get_node_fs_watches,
-    get_node_service_bus, get_node_streaming, has_recorded_subject, mark_recorded_subject,
-    nodes_map, run_on_runtime,
+    NEXT_NODE_ID, NodeEntry, StagedSpaceRegistry, get_node, get_node_event_parts,
+    get_node_fs_watches, get_node_service_bus, get_node_staged_spaces, get_node_streaming,
+    has_recorded_subject, mark_recorded_subject, nodes_map, run_on_runtime,
 };
-use crate::fs::SpaceFsBackend;
 use crate::runtime_services::accounts::{AccountBinding, record_bound_identity};
 use crate::runtime_services::driver::{OpenNodeRequest, platform_driver};
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::fs_watch::FsWatchRegistry;
 use crate::runtime_services::manifest::{UnitActivation, UnitKind};
-use crate::runtime_services::member_profiles;
 use crate::runtime_services::model::*;
 use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::shell::ShellRuntimeState;
-use crate::runtime_services::space_meta::SpaceIconCache;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
+
+/// Best-effort startup sweep that forgets abandoned non-personal root Spaces
+/// created by the local founder before `SetDomainRoot` committed (e.g. crash or
+/// power loss during two-phase Space creation). The deterministic Personal Space
+/// is never forgotten so userland can resume initialization safely on boot.
+pub(super) async fn sweep_unmaterialized_spaces(
+    fabric: &Arc<dyn FabricFacade>,
+    staged_spaces: &StagedSpaceRegistry,
+) {
+    let Ok(local_user) = fabric.local_user().await else {
+        return;
+    };
+    let personal_domain = SpaceId::personal(local_user).default_domain();
+    let Ok(domains) = fabric.list_domains().await else {
+        return;
+    };
+    for domain in domains {
+        if domain == personal_domain || staged_spaces.contains_domain(domain) {
+            continue;
+        }
+        if let Ok(Some(info)) = fabric.domain_info(domain).await
+            && info.parent_domain.is_none()
+            && info.domain_roots.is_empty()
+            && info.owner == local_user
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort sweep of abandoned unmaterialized Space domains on boot"
+            )]
+            let _ = fabric.forget_domain_tree(domain).await;
+        }
+    }
+}
 
 pub async fn open_node(
     data_dir: String,
@@ -71,6 +100,8 @@ pub(crate) async fn open_node_with_binding(
             .await?;
         let sys = driver.shared_sys_tree()?;
         let fabric = opened.fabric;
+        let staged_spaces = Arc::new(StagedSpaceRegistry::default());
+        sweep_unmaterialized_spaces(&fabric, &staged_spaces).await;
         let id = NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed);
         let mut guard = nodes_map()
             .lock()
@@ -87,7 +118,7 @@ pub(crate) async fn open_node_with_binding(
                 fs_watches: Arc::new(FsWatchRegistry::new()),
                 #[cfg(not(target_arch = "wasm32"))]
                 shell_state: Arc::new(ShellRuntimeState::new()),
-                space_icon_cache: Arc::new(SpaceIconCache::default()),
+                staged_spaces,
                 account_binding,
                 recorded_subject: Mutex::new(None),
                 event_cursor: Arc::new(AtomicU64::new(0)),
@@ -127,6 +158,17 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         entry.fs_watches.clear();
         #[cfg(not(target_arch = "wasm32"))]
         entry.shell_state.try_clear();
+        let local_user = entry.fabric.local_user().await.ok();
+        for staged in entry.staged_spaces.drain_all() {
+            let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == staged.space);
+            if !is_personal {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of uncommitted staged Space on node close"
+                )]
+                let _ = entry.fabric.forget_domain_tree(staged.domain).await;
+            }
+        }
         entry.streaming.abort_all(entry.fabric.as_ref()).await;
         let shutdown_fn = entry.shutdown.lock().ok().and_then(|mut s| s.take());
         if let Some(f) = shutdown_fn {
@@ -156,18 +198,9 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
                 NodeIdentityState::Unlocked {
                     user_hex: hex::encode(user.as_bytes()),
                     device_hex: hex::encode(device.as_bytes()),
+                    personal_space_hex: hex::encode(SpaceId::personal(user).as_bytes()),
                 }
             }
-        };
-        let default_display_name = if matches!(identity, NodeIdentityState::Unlocked { .. }) {
-            let data_plane: Arc<dyn FabricDataPlane> =
-                Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-            member_profiles::read_default_display_name(&data_plane)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
         };
         Ok(NodeStatus {
             node_id,
@@ -177,7 +210,6 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             addrs: status.addrs,
             relay_urls: status.relay_urls,
             relay_connected: status.relay_connected,
-            default_display_name,
             connected_peers: status.connected_peers,
             known_peers: status.known_peers,
             key_security_tier: map_key_security_tier(status.key_security_tier),
@@ -224,11 +256,13 @@ pub async fn list_domain_sync_progress(
 
 pub async fn unlock_node(node_id: u64) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let fabric = get_node(node_id)?;
+        let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
         fabric
             .unlock()
             .await
-            .map_err(|e| ClientError::from_fabric("unlock node", &e))
+            .map_err(|e| ClientError::from_fabric("unlock node", &e))?;
+        sweep_unmaterialized_spaces(&fabric, &staged_spaces).await;
+        Ok(())
     })
     .await
 }
@@ -372,54 +406,6 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
     }
 }
 
-#[derive(Default)]
-struct SpaceMetaObjectTracker {
-    /// Per-domain set of Space metadata objects (`domain_roots`, `/.meta`, `/.meta/info.json`,
-    /// `/.meta/icon.*`). Managed child domains cache an empty set so steady-state non-metadata
-    /// file/log edits resolve in O(1) RAM with zero storage I/O.
-    tracked: BTreeMap<AccessDomainId, BTreeSet<ObjectId>>,
-}
-
-impl SpaceMetaObjectTracker {
-    fn invalidate_domain(&mut self, domain: AccessDomainId) {
-        self.tracked.remove(&domain);
-    }
-
-    async fn refresh_domain(
-        &mut self,
-        data_plane: &Arc<dyn FabricDataPlane>,
-        domain: AccessDomainId,
-    ) {
-        let backend = SpaceFsBackend::for_domain(Arc::clone(data_plane), domain);
-        let objs = backend.space_metadata_watch_objects().await;
-        self.tracked.insert(domain, objs);
-    }
-
-    async fn record_affects_space_metadata(
-        &mut self,
-        data_plane: &Arc<dyn FabricDataPlane>,
-        domain: AccessDomainId,
-        object: ObjectId,
-    ) -> bool {
-        if !self.tracked.contains_key(&domain) {
-            self.refresh_domain(data_plane, domain).await;
-            return self
-                .tracked
-                .get(&domain)
-                .is_some_and(|set| set.contains(&object));
-        }
-        if !self
-            .tracked
-            .get(&domain)
-            .is_some_and(|set| set.contains(&object))
-        {
-            return false;
-        }
-        self.refresh_domain(data_plane, domain).await;
-        true
-    }
-}
-
 fn drain_broadcast_batch<T: Clone>(
     rx: &mut tokio::sync::broadcast::Receiver<T>,
     first: T,
@@ -458,7 +444,6 @@ pub fn subscribe_events(
         let mut fabric_rx = fabric.watch();
         let mut local_rx = service_bus.subscribe_local_events();
         let mut directive_rx = service_bus.subscribe_directives();
-        let mut space_meta_tracker = SpaceMetaObjectTracker::default();
         loop {
             enum NextPoll {
                 Closed,
@@ -555,27 +540,6 @@ pub fn subscribe_events(
                         if let Some(we) = map_fabric_event_to_watch(cur, fev) {
                             watch_events.push(we);
                         }
-                        if let FabricEvent::DomainControlUpdated { domain, .. } = fev {
-                            space_meta_tracker.invalidate_domain(*domain);
-                        } else if let FabricEvent::RecordAccepted {
-                            domain,
-                            object,
-                            record_id,
-                        } = fev
-                            && space_meta_tracker
-                                .record_affects_space_metadata(&data_plane, *domain, *object)
-                                .await
-                        {
-                            let d_hex = hex::encode(domain.as_bytes());
-                            watch_events.push(WatchEvent {
-                                cursor: cur,
-                                kind: WatchEventKind::SpaceChanged,
-                                domain_hex: Some(d_hex.clone()),
-                                space_hex: Some(d_hex),
-                                resource_hex: Some(hex::encode(object.as_bytes())),
-                                detail: hex::encode(record_id.as_bytes()),
-                            });
-                        }
                         // Refresh mounts & prune revoked watches/pubsub/streams IMMEDIATELY
                         // mid-batch on DomainControlUpdated / InvitationUpdated / LocalRetired
                         // so subsequent events in the same batch can NEVER leak past a revocation!
@@ -633,7 +597,6 @@ pub fn subscribe_events(
                         }
                     }
                     if fabric_lagged {
-                        space_meta_tracker.tracked.clear();
                         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
                         fs_watch_events.extend(fs_watches.emit_lagged_for_all_valid(&pm));
                     }
@@ -658,7 +621,6 @@ pub fn subscribe_events(
                     }
                 }
                 NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    space_meta_tracker.tracked.clear();
                     refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     let batch = WatchBatch {

@@ -193,6 +193,14 @@ export const enMessages = {
   joinSpaceTitle: "Join Space",
   joinSpacePlaceholder: "Paste invitation code",
   joinSpaceAction: "Join Space",
+  joinSpacePreviewLabel: "Invited Space",
+  joinSpacePreviewRoleLabel: "Role",
+  joinSpaceDisplayNameLabel: "Your display name in this Space",
+  joinSpaceDisplayNamePlaceholder: "Optional — shown to members of this Space",
+  joinSpaceDisplayNameHint:
+    "Pre-filled from your Personal Space profile. You can customize it for this Space without changing other Spaces.",
+  joinSpaceViewerReadonlyHint:
+    "Viewer invitations are read-only, so a display name will not be published to this Space.",
   joinPendingHost:
     "Invitation recorded — waiting for the inviter's device to come online to finish admission.",
   joinRejected: "This invitation was rejected, revoked, or has expired.",

@@ -166,7 +166,13 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     let domain = AccessDomainId::from_bytes([0x31; 32]);
     let space = node1
         .os
-        .create_space(domain, "SQLite Space", "/", BTreeMap::new(), [0x51; 32])
+        .create_space_with_policy(
+            domain,
+            "/",
+            node_substrate::BaseWritePolicy::DomainEditors,
+            BTreeMap::new(),
+            [0x51; 32],
+        )
         .await
         .expect("create space");
     let ns1 = node1.os.namespace();
@@ -226,7 +232,7 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     // Verify file content survived SQLite crash/restart intact!
     node2
         .os
-        .mount_space(domain, space.data_dir, FsPath::parse("/").expect("root"))
+        .mount_space(domain, space.root_dir, FsPath::parse("/").expect("root"))
         .expect("mount");
     let ns2 = node2.os.namespace();
     let read_back = ns2
@@ -373,10 +379,10 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     let parent_domain = AccessDomainId::from_bytes([0x71; 32]);
     let parent_space = alice
         .os
-        .create_space(
+        .create_space_with_policy(
             parent_domain,
-            "Real Iroh Space",
             "/",
+            node_substrate::BaseWritePolicy::DomainEditors,
             BTreeMap::from([
                 (bob_user.user_id(), GrantableRole::Editor),
                 (cust_user.user_id(), GrantableRole::Viewer),
@@ -641,4 +647,153 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
 
     bob.shutdown().await;
     custodian.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_phase_space_creation_commit_abort_and_startup_sweep_e2e() {
+    use space_os::runtime_services::host;
+    use space_os::runtime_services::model::{FsWritePolicy, HostSpaceFsTarget};
+
+    node_bootstrap::ensure_platform_driver_registered();
+    let dir = TempDirGuard::new("two-phase-space");
+    let data_dir = dir.path.join("node").to_string_lossy().into_owned();
+    let key_file = Some(dir.path.join("master.key").to_string_lossy().into_owned());
+    let bind_addr = Some("127.0.0.1:0".to_owned());
+
+    let nid = host::open_node(data_dir.clone(), key_file.clone(), bind_addr.clone(), true)
+        .await
+        .expect("open node");
+    let init = host::create_node_identity(nid)
+        .await
+        .expect("create node identity");
+
+    // 1. Newly created Personal Space is unmaterialized and hidden until userland commits it!
+    assert!(
+        host::list_spaces(nid).await.expect("list").is_empty(),
+        "unmaterialized Personal Space MUST remain hidden from list_spaces before commit"
+    );
+
+    // 2. Stage a collaborative Space, populate it BEFORE commit, verify hidden -> visible after commit.
+    let staged_ok = host::begin_create_space(nid, None)
+        .await
+        .expect("begin collaborative space");
+    assert!(
+        host::list_spaces(nid).await.expect("list").is_empty(),
+        "staged collaborative Space MUST remain hidden before commit"
+    );
+    let staging_target = HostSpaceFsTarget::Staging {
+        staging_id: staged_ok.staging_id.clone(),
+    };
+    host::host_space_fs_mkdir(
+        nid,
+        staging_target.clone(),
+        "/data".to_owned(),
+        Some(FsWritePolicy::DomainEditors),
+    )
+    .await
+    .expect("mkdir /data");
+    host::host_space_fs_mkdir(
+        nid,
+        staging_target.clone(),
+        "/.meta".to_owned(),
+        Some(FsWritePolicy::ManagersOnly),
+    )
+    .await
+    .expect("mkdir /.meta");
+    host::host_space_fs_mkdir(
+        nid,
+        staging_target.clone(),
+        "/.meta/space".to_owned(),
+        Some(FsWritePolicy::ManagersOnly),
+    )
+    .await
+    .expect("mkdir /.meta/space");
+    let info_bytes = br#"{"schema_version":1,"name":"Alpha Lab"}"#.to_vec();
+    host::host_space_fs_write(
+        nid,
+        staging_target.clone(),
+        "/.meta/space/info.json".to_owned(),
+        info_bytes.clone(),
+        Some(FsWritePolicy::ManagersOnly),
+    )
+    .await
+    .expect("write info.json");
+
+    let committed = host::commit_create_space(nid, staged_ok.staging_id)
+        .await
+        .expect("commit collaborative space");
+    assert_eq!(committed.space_hex, staged_ok.space_hex);
+    let visible = host::list_spaces(nid).await.expect("list after commit");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].space_hex, committed.space_hex);
+
+    let read_back = host::host_space_fs_read(
+        nid,
+        HostSpaceFsTarget::Space {
+            space_hex: committed.space_hex.clone(),
+        },
+        "/.meta/space/info.json".to_owned(),
+    )
+    .await
+    .expect("read committed info.json");
+    assert_eq!(read_back, info_bytes);
+
+    // 3. Explicit abort removes the staged Space immediately.
+    let staged_abort = host::begin_create_space(nid, None)
+        .await
+        .expect("begin aborted space");
+    host::abort_create_space(nid, staged_abort.staging_id.clone())
+        .await
+        .expect("abort space");
+    assert!(
+        host::commit_create_space(nid, staged_abort.staging_id)
+            .await
+            .is_err(),
+        "committing an aborted staging handle must fail"
+    );
+
+    // 4. Simulate crash with an abandoned unmaterialized collaborative Space AND an unmaterialized Personal Space:
+    //    On reopen, `sweep_unmaterialized_spaces` MUST forget the abandoned collaborative Space while
+    //    PRESERVING Personal Space so single-device boot resume can initialize and commit it!
+    let staged_crash = host::begin_create_space(nid, None)
+        .await
+        .expect("begin crash space");
+    let _crashed_hex = staged_crash.space_hex.clone();
+    host::close_node(nid).await.expect("close node");
+
+    let nid2 = host::open_node(data_dir, key_file, bind_addr, true)
+        .await
+        .expect("reopen node");
+    let after_reopen = host::list_spaces(nid2).await.expect("list after reopen");
+    assert_eq!(
+        after_reopen.len(),
+        1,
+        "only the committed collaborative Space should be visible after crash reopen"
+    );
+    assert_eq!(after_reopen[0].space_hex, committed.space_hex);
+
+    // Boot resume of Personal Space MUST succeed cleanly after crash!
+    let resumed_personal = host::begin_create_space(nid2, Some(init.personal_space_hex.clone()))
+        .await
+        .expect("resume personal space after crash");
+    host::host_space_fs_mkdir(
+        nid2,
+        HostSpaceFsTarget::Staging {
+            staging_id: resumed_personal.staging_id.clone(),
+        },
+        "/data".to_owned(),
+        Some(FsWritePolicy::DomainEditors),
+    )
+    .await
+    .expect("mkdir personal /data");
+    let committed_personal = host::commit_create_space(nid2, resumed_personal.staging_id)
+        .await
+        .expect("commit personal space");
+    assert!(committed_personal.is_personal);
+    assert_eq!(committed_personal.space_hex, init.personal_space_hex);
+
+    let final_spaces = host::list_spaces(nid2).await.expect("final list");
+    assert_eq!(final_spaces.len(), 2);
+
+    host::close_node(nid2).await.expect("close node 2");
 }

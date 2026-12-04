@@ -82,10 +82,28 @@ export function describeCapability(
             : "Read Space data",
       };
     }
+    if (path === "/.meta/space") {
+      return {
+        highRisk: rw,
+        label: rw
+          ? zh
+            ? "读写空间基本信息"
+            : "Read and update Space info"
+          : zh
+            ? "读取空间名称与基本信息"
+            : "Read Space name and info",
+      };
+    }
     if (path === "/.meta/members") {
       return {
         highRisk: false,
-        label: zh ? "查看空间成员信息" : "Read Space member profiles",
+        label: rw
+          ? zh
+            ? "查看并更新空间成员资料"
+            : "Read and update Space member profiles"
+          : zh
+            ? "查看空间成员信息"
+            : "Read Space member profiles",
       };
     }
     if (path === "/.meta") {

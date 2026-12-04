@@ -301,9 +301,16 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
     members.insert(carol.user.user_id(), GrantableRole::Editor);
     alice
         .os
-        .create_space(domain, "Monotonic Space", "/space", members, [61; 32])
+        .create_space(domain, "/space", members, [61; 32])
         .await
         .expect("create space");
+    SpaceFsBackend::for_space(Arc::clone(&alice.facade), space)
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
     share_domain_to_peers(&alice, &[&bob, &carol], domain).await;
 
     let carol_fs = SpaceFsBackend::for_space(Arc::clone(&carol.facade), space);
@@ -446,12 +453,24 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
     let domain = space.default_domain();
     let mut members = BTreeMap::new();
     members.insert(carol.user.user_id(), GrantableRole::Editor);
-    let handle = alice
+    let _handle = alice
         .os
-        .create_space(domain, "Quarantine Space", "/space", members, [71; 32])
+        .create_space(domain, "/space", members, [71; 32])
         .await
         .expect("create space");
     let alice_fs = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
+    alice_fs
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
+    let data_dir = alice_fs
+        .resolve_object_ref(&FsPath::parse("/data").expect("p"))
+        .await
+        .expect("resolve data")
+        .object;
     alice_fs
         .mkdir_with_policy(
             &FsPath::parse("/data/owner-official").expect("p"),
@@ -465,7 +484,7 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
         .expect("resolve official");
     share_domain_to_peers(&alice, &[&carol], domain).await;
 
-    let files_dir = handle.data_dir;
+    let files_dir = data_dir;
     let carol_id = carol.user.user_id();
 
     // Attack A: Modified client creates `TYPE_CORE_DIR` with `WritePolicy::Direct(AuthorOnly)`!
@@ -756,18 +775,31 @@ async fn partial_replica_missing_genesis_fails_closed_in_walk_readdir_and_alread
 
     let space = SpaceId::from_bytes([0x81; 32]);
     let domain = space.default_domain();
-    let handle = alice
+    let _handle = alice
         .os
-        .create_space(domain, "Partial Space", "/space", BTreeMap::new(), [81; 32])
+        .create_space(domain, "/space", BTreeMap::new(), [81; 32])
         .await
         .expect("create space");
+    let alice_fs = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
+    alice_fs
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
+    let data_dir = alice_fs
+        .resolve_object_ref(&FsPath::parse("/data").expect("p"))
+        .await
+        .expect("resolve data")
+        .object;
 
     // Link a directory entry targeting an ObjectId whose genesis record is absent locally!
     let ghost_obj = ObjectId::from_bytes([0xFE; 32]);
     append_raw_dir_entry(
         &alice,
         domain,
-        handle.data_dir,
+        data_dir,
         "partial-dir",
         ghost_obj,
         NodeKind::Dir,
@@ -870,7 +902,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     let domain = space.default_domain();
     alice
         .os
-        .create_space(domain, "Media Space", "/space", BTreeMap::new(), [91; 32])
+        .create_space(domain, "/space", BTreeMap::new(), [91; 32])
         .await
         .expect("create space");
 
@@ -879,6 +911,13 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     let space_hex = hex::encode(space.as_bytes());
     let app_id = "org.example.mediareader";
     let backend = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
+    backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir data");
     backend
         .mkdir_with_policy(
             &FsPath::parse("/data/apps").expect("p"),
@@ -943,7 +982,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .pm
         .install_from_source(
             Some(space),
-            app_id,
+            &format!("/data/apps/{app_id}"),
             vec!["fs:mount:rw:/data".to_owned()],
             vec![],
             1_000,
@@ -1094,10 +1133,16 @@ async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_e
     let domain = space.default_domain();
     let _handle = alice
         .os
-        .create_space(domain, "Reduce Space", "/space", BTreeMap::new(), [91; 32])
+        .create_space(domain, "/space", BTreeMap::new(), [91; 32])
         .await
         .expect("create space");
     let fs = SpaceFsBackend::for_space(Arc::clone(&alice.facade), space);
+    fs.mkdir_with_policy(
+        &FsPath::parse("/data").expect("p"),
+        FsWritePolicy::DomainEditors,
+    )
+    .await
+    .expect("mkdir data");
 
     // 1. Mergeable(64) file with 140 concurrent tips -> grouped tree-reduction (64 per group) to 1 tip!
     let file_path = FsPath::parse("/data/many-tips.txt").expect("p");
@@ -1385,16 +1430,16 @@ async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor
     let os = SpaceOs::new(Arc::clone(&facade));
     let space = SpaceId::from_bytes([0xA5; 32]);
     let domain = space.default_domain();
-    os.create_space(
-        domain,
-        "Incremental Log Space",
-        "/space",
-        BTreeMap::new(),
-        [0xA5; 32],
+    os.create_space(domain, "/space", BTreeMap::new(), [0xA5; 32])
+        .await
+        .expect("create space");
+    let fs = SpaceFsBackend::for_space(Arc::clone(&facade), space);
+    fs.mkdir_with_policy(
+        &FsPath::parse("/data").expect("p"),
+        FsWritePolicy::DomainEditors,
     )
     .await
-    .expect("create space");
-    let fs = SpaceFsBackend::for_space(Arc::clone(&facade), space);
+    .expect("mkdir data");
     let log_path = FsPath::parse("/data/incremental-log").expect("p");
     fs.create_log(&log_path, FsLogFlags::default())
         .await

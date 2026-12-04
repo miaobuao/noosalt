@@ -11,7 +11,7 @@ import {
   readSelfProfileFromFs,
   reduceProfileEvents,
   resolveSpaceMembersFromFs,
-  setSelfProfileAndPropagateFs,
+  setSelfProfileFs,
   setSpaceMemberProfileFs,
   spaceMembersBasePath,
   writeMemberAliasFile,
@@ -221,8 +221,6 @@ test("reduceProfileEvents enforces author-binding and arrival-order-independent 
         schema_version: 1,
         profile_rev: rev,
         display_name: name,
-        custom_name_for_space: false,
-        custom_avatar_for_space: false,
         updated_at_ms: updatedAtMs,
       }),
     ),
@@ -301,8 +299,6 @@ test("commitSelfProfileInMount writes author_only avatar before log, redacts red
         frames: 1,
         animated: false,
       },
-      custom_name_for_space: false,
-      custom_avatar_for_space: false,
       updated_at_ms: 100,
     },
   );
@@ -314,8 +310,6 @@ test("commitSelfProfileInMount writes author_only avatar before log, redacts red
       schema_version: 1,
       profile_rev: 1,
       display_name: "Alice Redundant",
-      custom_name_for_space: false,
-      custom_avatar_for_space: false,
       updated_at_ms: 50,
     },
   );
@@ -335,8 +329,6 @@ test("commitSelfProfileInMount writes author_only avatar before log, redacts red
         frames: 1,
         animated: false,
       },
-      customNameForSpace: false,
-      customAvatarForSpace: false,
       updatedAtMs: 200,
     },
     { digest: DIGEST_2, sizeBytes: 5, bytes: new Uint8Array([1, 2, 3, 4, 5]) },
@@ -358,7 +350,7 @@ test("commitSelfProfileInMount writes author_only avatar before log, redacts red
   assert.equal(fs.files.has(`${base}/avatars/${bobAvatar}`), true);
 });
 
-test("setSelfProfileAndPropagateFs preserves independent Space overrides and setSpaceMemberProfileFs resets cleanly", async () => {
+test("setSelfProfileFs updates Personal Space only without cross-Space broadcast, and setSpaceMemberProfileFs stores exact Space facts", async () => {
   const fs = createInMemoryFs(ALICE);
   const api = {
     fs,
@@ -372,15 +364,6 @@ test("setSelfProfileAndPropagateFs preserves independent Space overrides and set
       ],
       capabilities: ["fs:mount:rw:/.meta/members"],
     }),
-    spaces: {
-      async list() {
-        return [
-          { spaceHex: HOME_SPACE, name: "Home", isPersonal: true, role: "Owner", canWrite: true },
-          { spaceHex: SPACE_A, name: "Space A", isPersonal: false, role: "Owner", canWrite: true },
-          { spaceHex: SPACE_B, name: "Space B", isPersonal: false, role: "Editor", canWrite: true },
-        ];
-      },
-    },
     media: {
       async sanitizeRaster(bytes) {
         return {
@@ -395,57 +378,54 @@ test("setSelfProfileAndPropagateFs preserves independent Space overrides and set
           creatorUserHex: null,
         };
       },
-      async readSafeImage(path) {
-        const bytes = await fs.readBytes(path);
-        return {
-          bytes,
-          mime: "image/png",
-          digest: DIGEST_1,
-          width: 64,
-          height: 64,
-          sizeBytes: bytes.byteLength,
-          frames: 1,
-          animated: false,
-          creatorUserHex: ALICE,
-        };
-      },
     },
   };
 
-  // 1. Set initial default profile -> propagates to both SPACE_A and SPACE_B
-  await setSelfProfileAndPropagateFs(api, {
+  // 1. Set initial Personal Space default profile -> writes ONLY Personal Space (no cross-Space propagation).
+  const homeSaved = await setSelfProfileFs(api, {
     displayName: "Alice Default",
     avatarBytes: new Uint8Array([1, 2, 3, 4]),
   });
+  assert.equal(homeSaved.defaultDisplayName, "Alice Default");
+  assert.equal(homeSaved.defaultAvatar?.digest, DIGEST_1);
 
-  // 2. Override ONLY display name in SPACE_A
-  const spAOverride = await setSpaceMemberProfileFs(
+  const profABefore = await readSelfProfileFromFs(api, { spaceHex: SPACE_A });
+  assert.equal(profABefore.defaultDisplayName, "Alice Default");
+  assert.equal(profABefore.spaceDisplayName, null);
+  assert.equal(profABefore.spaceAvatar, null);
+
+  // 2. Set independent Space profile in SPACE_A and SPACE_B
+  const spASaved = await setSpaceMemberProfileFs(
     api,
     { displayName: "Alice Ops" },
     { spaceHex: SPACE_A },
   );
-  assert.equal(spAOverride.spaceDisplayName, "Alice Ops");
-  assert.equal(spAOverride.hasSpaceNameOverride, true);
-  assert.equal(spAOverride.hasSpaceAvatarOverride, false);
+  assert.equal(spASaved.spaceDisplayName, "Alice Ops");
+  assert.equal(spASaved.spaceAvatar, null);
 
-  // 3. Update default display name -> propagates to SPACE_B, does NOT clobber SPACE_A override!
-  await setSelfProfileAndPropagateFs(api, { displayName: "Alice Renamed" });
+  await setSpaceMemberProfileFs(
+    api,
+    { displayName: "Alice Team", avatarBytes: new Uint8Array([1, 2, 3, 4]) },
+    { spaceHex: SPACE_B },
+  );
+
+  // 3. Updating Personal Space default profile NEVER mutates SPACE_A or SPACE_B
+  await setSelfProfileFs(api, { displayName: "Alice Renamed" });
   const profA = await readSelfProfileFromFs(api, { spaceHex: SPACE_A });
   const profB = await readSelfProfileFromFs(api, { spaceHex: SPACE_B });
   assert.equal(profA.defaultDisplayName, "Alice Renamed");
   assert.equal(profA.spaceDisplayName, "Alice Ops");
-  assert.equal(profA.hasSpaceNameOverride, true);
-  assert.equal(profB.spaceDisplayName, "Alice Renamed");
-  assert.equal(profB.hasSpaceNameOverride, false);
+  assert.equal(profB.spaceDisplayName, "Alice Team");
+  assert.equal(profB.spaceAvatar?.digest, DIGEST_1);
 
-  // 4. Reset SPACE_A name override back to default
-  const resetA = await setSpaceMemberProfileFs(
+  // 4. Clearing SPACE_A name sets it to null (pure fact, no fallback to Personal Space default)
+  const clearedA = await setSpaceMemberProfileFs(
     api,
     { displayName: null },
     { spaceHex: SPACE_A },
   );
-  assert.equal(resetA.spaceDisplayName, "Alice Renamed");
-  assert.equal(resetA.hasSpaceNameOverride, false);
+  assert.equal(clearedA.spaceDisplayName, null);
+  assert.equal(clearedA.defaultDisplayName, "Alice Renamed");
 });
 
 test("private member aliases persist in personal /data/.config/members/aliases.json (v1), reject self-alias & v2, and override displayName in resolveSpaceMembersFromFs", async () => {
@@ -464,8 +444,14 @@ test("private member aliases persist in personal /data/.config/members/aliases.j
     schema_version: 1,
     profile_rev: 1,
     display_name: "Robert",
-    custom_name_for_space: false,
-    custom_avatar_for_space: false,
+    updated_at_ms: 100,
+  });
+  // Seed a Personal Space profile for ALICE to verify resolveSpaceMembersFromFs does NOT fabricate
+  // a self-fallback in SPACE_A when ALICE has no profile record in SPACE_A.
+  fs.seedLogEvent(`/spaces/${HOME_SPACE}/.meta/members/profiles`, ALICE, "09".repeat(16), {
+    schema_version: 1,
+    profile_rev: 1,
+    display_name: "Alice Personal Only",
     updated_at_ms: 100,
   });
 
@@ -502,6 +488,10 @@ test("private member aliases persist in personal /data/.config/members/aliases.j
     },
     { spaceHex: SPACE_A, aliases },
   );
+
+  const alice = members.find((m) => m.userHex === ALICE);
+  assert.equal(alice.profileName, null);
+  assert.equal(alice.displayName, null);
 
   const bob = members.find((m) => m.userHex === BOB);
   assert.equal(bob.profileName, "Robert");
@@ -558,8 +548,6 @@ test("memberProfiles aligns avatar bounds with Rust SafeImageBounds::AVATAR_DEFA
         profile_rev: 1,
         display_name: "Alice",
         avatar,
-        custom_name_for_space: false,
-        custom_avatar_for_space: false,
         updated_at_ms: 100,
       }),
     ),

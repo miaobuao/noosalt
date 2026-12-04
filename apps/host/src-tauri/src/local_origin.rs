@@ -2939,12 +2939,42 @@ mod tests {
         )
         .await
         .expect("open node");
-        host::create_node_identity(node_id, Some("Media Test".to_owned()))
+        let init = host::create_node_identity(node_id)
             .await
             .expect("create identity");
-        let space = host::create_space(node_id, "Media Space".to_owned())
+        let personal_staged = host::begin_create_space(node_id, Some(init.personal_space_hex))
             .await
-            .expect("create space");
+            .expect("begin personal space");
+        host::host_space_fs_mkdir(
+            node_id,
+            space_os::runtime_services::model::HostSpaceFsTarget::Staging {
+                staging_id: personal_staged.staging_id.clone(),
+            },
+            "/data".to_owned(),
+            Some(space_os::runtime_services::model::FsWritePolicy::DomainEditors),
+        )
+        .await
+        .expect("mkdir personal /data");
+        host::commit_create_space(node_id, personal_staged.staging_id)
+            .await
+            .expect("commit personal space");
+
+        let staged = host::begin_create_space(node_id, None)
+            .await
+            .expect("begin space");
+        host::host_space_fs_mkdir(
+            node_id,
+            space_os::runtime_services::model::HostSpaceFsTarget::Staging {
+                staging_id: staged.staging_id.clone(),
+            },
+            "/data".to_owned(),
+            Some(space_os::runtime_services::model::FsWritePolicy::DomainEditors),
+        )
+        .await
+        .expect("mkdir /data");
+        let space = host::commit_create_space(node_id, staged.staging_id)
+            .await
+            .expect("commit space");
         let wb = host::proc_spawn_workbench(
             node_id,
             space_os::runtime_services::model::TargetKindInfo::SessionGraphical,

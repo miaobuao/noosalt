@@ -407,18 +407,28 @@ async fn run_always_online_multi_profile_churn(
         let nid = *node_id;
         let sname = space_name.clone();
         init_handles.push(tokio::spawn(async move {
-            let init = host::create_node_identity(nid, Some(format!("Profile {idx}")))
+            let init = host::create_node_identity(nid)
                 .await
                 .expect("initialize profile identity");
-            let space = host::create_space(nid, sname)
+            let staged_personal = host::begin_create_space(nid, Some(init.personal_space_hex))
                 .await
-                .expect("create space on profile");
+                .expect("stage personal space");
+            let _ = host::commit_create_space(nid, staged_personal.staging_id)
+                .await
+                .expect("commit personal space");
+            let staged_space = host::begin_create_space(nid, None)
+                .await
+                .expect("stage space on profile");
+            let _space = host::commit_create_space(nid, staged_space.staging_id)
+                .await
+                .expect("commit space on profile");
             let st = host::node_status(nid).await.expect("profile node_status");
             assert!(
                 st.has_sealed_root,
                 "new management host must seal sovereign root"
             );
-            (init.user_hex, st.endpoint_hex, space.name)
+            let _ = idx;
+            (init.user_hex, st.endpoint_hex, sname)
         }));
     }
 
@@ -471,13 +481,22 @@ async fn run_always_online_multi_profile_churn(
                 AccountNodeState::Open { node_id } => node_id,
                 other => panic!("expected churn profile open, got {other:?}"),
             };
-            host::create_node_identity(new_nid, Some(format!("Churn {cycle}")))
+            let churn_init = host::create_node_identity(new_nid)
                 .await
                 .expect("init churn profile");
-            let sname = format!("ChurnSpace-{cycle}");
-            host::create_space(new_nid, sname.clone())
+            let staged_p = host::begin_create_space(new_nid, Some(churn_init.personal_space_hex))
                 .await
-                .expect("create churn space");
+                .expect("stage churn personal");
+            let _ = host::commit_create_space(new_nid, staged_p.staging_id)
+                .await
+                .expect("commit churn personal");
+            let sname = format!("ChurnSpace-{cycle}");
+            let staged_s = host::begin_create_space(new_nid, None)
+                .await
+                .expect("stage churn space");
+            let _ = host::commit_create_space(new_nid, staged_s.staging_id)
+                .await
+                .expect("commit churn space");
             let st = host::node_status(new_nid).await.expect("churn status");
             assert!(
                 distinct_endpoints.insert(st.endpoint_hex),
@@ -683,15 +702,16 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
         }
         client
             .os
-            .create_space(
-                dom,
-                &format!("Space-{i:04}"),
-                "/space",
-                init_members,
-                seed32(0xA1, i as u64 + 1),
-            )
+            .create_space(dom, "/space", init_members, seed32(0xA1, i as u64 + 1))
             .await
             .expect("client create space");
+        SpaceFsBackend::for_domain(Arc::clone(&client.fabric) as Arc<dyn FabricDataPlane>, dom)
+            .mkdir_with_policy(
+                &FsPath::parse("/data").expect("p"),
+                space_fs::FsWritePolicy::DomainEditors,
+            )
+            .await
+            .expect("mkdir /data");
         spaces.push(dom);
 
         if i < cfg.child_dm_count {
@@ -875,15 +895,19 @@ async fn run_single_client_multi_space_worldwar(cfg: MultiSpaceProfile) {
             let fresh_dom = SpaceId::from_bytes(seed32(0xD0, idx as u64 + 1)).default_domain();
             let mut m = BTreeMap::new();
             m.insert(churn_peer_user, GrantableRole::Editor);
-            os.create_space(
+            os.create_space(fresh_dom, "/space", m, seed32(0xD1, idx as u64 + 1))
+                .await
+                .expect("create dynamic replacement space");
+            SpaceFsBackend::for_domain(
+                Arc::clone(&churn_fab) as Arc<dyn FabricDataPlane>,
                 fresh_dom,
-                &format!("DynamicFresh-{idx:04}"),
-                "/space",
-                m,
-                seed32(0xD1, idx as u64 + 1),
+            )
+            .mkdir_with_policy(
+                &FsPath::parse("/data").expect("p"),
+                space_fs::FsWritePolicy::DomainEditors,
             )
             .await
-            .expect("create dynamic replacement space");
+            .expect("mkdir dynamic /data");
             created.push(fresh_dom);
         }
         created

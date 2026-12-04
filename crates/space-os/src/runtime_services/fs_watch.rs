@@ -546,13 +546,13 @@ impl FsWatchRegistry {
             }
             FabricEvent::DomainControlUpdated { .. } => {
                 for w in candidates {
-                    if !is_domain_root_or_meta_watch(&w.anchor.fs_path) {
-                        continue;
-                    }
                     let Ok(proc_ref) = pm.process(w.pid) else {
                         stale_ids.push(w.watch_id);
                         continue;
                     };
+                    if !can_receive_domain_control_watch(&w.anchor.fs_path, &proc_ref) {
+                        continue;
+                    }
                     if !proc_ref.is_anchor_valid(&w.anchor) {
                         stale_ids.push(w.watch_id);
                         continue;
@@ -567,13 +567,16 @@ impl FsWatchRegistry {
             }
             FabricEvent::DropUserPayloadReceived { .. } => {
                 for w in candidates {
-                    if !w.recursive || !is_domain_root_or_meta_watch(&w.anchor.fs_path) {
+                    if !w.recursive {
                         continue;
                     }
                     let Ok(proc_ref) = pm.process(w.pid) else {
                         stale_ids.push(w.watch_id);
                         continue;
                     };
+                    if !can_receive_domain_control_watch(&w.anchor.fs_path, &proc_ref) {
+                        continue;
+                    }
                     if !proc_ref.is_anchor_valid(&w.anchor) {
                         stale_ids.push(w.watch_id);
                         continue;
@@ -630,13 +633,24 @@ impl FsWatchRegistry {
     }
 }
 
-/// Returns `true` only when `fs_path` is anchored at a domain root (`/spaces/<hex>`,
-/// `/domains/<hex>`) or inside `/.meta` — never for arbitrary `/open/<handle>` files or `/data/*`
-/// subtrees — so domain control / drop notices cannot act as a cross-mount oracle.
-fn is_domain_root_or_meta_watch(fs_path: &FsPath) -> bool {
+/// Authorizes domain-control / drop wakeups on a watch without hardcoding any path names:
+/// allowed only for watches anchored at a domain root (`/spaces/<hex>`, `/domains/<hex>`) or
+/// inside a mounted space/domain path held by a process with domain/space metadata read capability
+/// (never for `/open/<handle>` files or unprivileged data-only subtrees).
+fn can_receive_domain_control_watch(
+    fs_path: &FsPath,
+    proc_ref: &crate::runtime_services::process::AppProcess,
+) -> bool {
     let segs: Vec<&str> = fs_path.segments().collect();
-    matches!(
-        segs.as_slice(),
-        ["spaces" | "domains", _] | ["spaces" | "domains", _, ".meta", ..]
-    )
+    match segs.as_slice() {
+        ["spaces" | "domains", _] => true,
+        ["spaces" | "domains", _, ..] => {
+            use crate::runtime_services::manifest::KernelContract;
+            proc_ref.has_kernel_contract(KernelContract::DomainsRead)
+                || proc_ref.has_kernel_contract(KernelContract::DomainsAllRead)
+                || proc_ref.has_kernel_contract(KernelContract::DomainsGovernance)
+                || proc_ref.has_kernel_contract(KernelContract::SpacesRead)
+        }
+        _ => false,
+    }
 }

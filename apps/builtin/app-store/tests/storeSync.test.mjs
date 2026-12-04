@@ -417,7 +417,6 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
     [`/spaces/${SPACE_A}/data/apps/com.acme.app/assets/icon.svg`, new TextEncoder().encode("<svg/>")],
   ]);
   const dirs = new Map([
-    [`/spaces/${SPACE_B}/data/apps`, []],
     [`/spaces/${SPACE_A}/data/apps/com.acme.app`, [
       { name: "package.json", kind: "File", size: 23 },
       { name: "assets", kind: "Directory", size: 0 },
@@ -429,15 +428,22 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   ]);
   const openHandles = new Map();
   const written = new Map();
+  const mkdirPolicies = new Map();
   const pending = new Map();
   let nextHandleId = 1;
   let nextSession = 1;
 
   const fs = {
     async readdir(path) {
-      return dirs.get(path) ?? [];
+      if (!dirs.has(path)) {
+        const err = new Error(`not found: ${path}`);
+        err.code = "NotFound";
+        throw err;
+      }
+      return dirs.get(path);
     },
-    async mkdir(path) {
+    async mkdir(path, opts) {
+      mkdirPolicies.set(path, opts?.writePolicy ?? null);
       if (!dirs.has(path)) dirs.set(path, []);
     },
     async open(path) {
@@ -488,6 +494,8 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   });
   assert.equal(result.targetPath, `/spaces/${SPACE_B}/data/apps/com.acme.app`);
   assert.equal(result.filesCopied, 2);
+  assert.equal(mkdirPolicies.get(`/spaces/${SPACE_B}/data/apps/com.acme.app`), "managers_only");
+  assert.equal(mkdirPolicies.get(`/spaces/${SPACE_B}/data/apps/com.acme.app/assets`), "managers_only");
   assert.equal(written.get(`/spaces/${SPACE_B}/data/apps/com.acme.app/package.json`), '{"name":"com.acme.app"}');
   assert.equal(written.get(`/spaces/${SPACE_B}/data/apps/com.acme.app/assets/icon.svg`), "<svg/>");
   // Non-File entries (AppendLog) must be skipped.

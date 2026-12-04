@@ -308,6 +308,12 @@ pub struct ResolvedObjectRef {
     pub entry_id_hex: Option<String>,
 }
 
+struct TopologyGuards {
+    domain_roots: BTreeSet<ObjectId>,
+    top_level_children: BTreeSet<ObjectId>,
+    managed_child_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
+}
+
 #[derive(Debug)]
 enum StreamingWriteDestination {
     CreateNew {
@@ -708,6 +714,76 @@ impl SpaceFsBackend {
         Ok((primary, parent_info))
     }
 
+    async fn collect_topology_guards(&self) -> Result<TopologyGuards, FsError> {
+        let domain_info = self
+            .fabric
+            .domain_info(self.domain)
+            .await
+            .map_err(map_fabric_err)?;
+        let mut domain_roots: BTreeSet<ObjectId> = domain_info
+            .as_ref()
+            .map(|i| i.domain_roots.iter().copied().collect())
+            .unwrap_or_default();
+        if let Some(explicit) = self.explicit_root {
+            domain_roots.insert(explicit);
+        }
+        let primary_domain_root = domain_info
+            .as_ref()
+            .and_then(|i| i.domain_roots.first().copied())
+            .or(self.explicit_root);
+        let mut top_level_children: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut managed_child_parents: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
+        if let Some(root_id) = primary_domain_root
+            && let Ok((root_proj, root_policy, _, _)) =
+                self.load_dir_cached(self.domain, root_id).await
+            && root_policy == Some(FsWritePolicy::ManagersOnly)
+        {
+            const MAX_MANAGED_GUARD_DEPTH: usize = 4;
+            let mut visited_managed: BTreeSet<ObjectId> = BTreeSet::new();
+            let mut managed_queue: Vec<(ObjectId, usize)> = Vec::new();
+            visited_managed.insert(root_id);
+            for e in &root_proj.entries {
+                if e.target_domain != self.domain {
+                    continue;
+                }
+                top_level_children.insert(e.target_object);
+                if e.kind == NodeKind::Dir && visited_managed.insert(e.target_object) {
+                    managed_queue.push((e.target_object, 1));
+                }
+            }
+            while let Some((dir_id, depth)) = managed_queue.pop() {
+                let Ok((dir_proj, dir_policy, _, _)) =
+                    self.load_dir_cached(self.domain, dir_id).await
+                else {
+                    continue;
+                };
+                if dir_policy != Some(FsWritePolicy::ManagersOnly) {
+                    continue;
+                }
+                for e in &dir_proj.entries {
+                    if e.target_domain != self.domain {
+                        continue;
+                    }
+                    managed_child_parents
+                        .entry(e.target_object)
+                        .or_default()
+                        .insert(dir_id);
+                    if e.kind == NodeKind::Dir
+                        && depth < MAX_MANAGED_GUARD_DEPTH
+                        && visited_managed.insert(e.target_object)
+                    {
+                        managed_queue.push((e.target_object, depth + 1));
+                    }
+                }
+            }
+        }
+        Ok(TopologyGuards {
+            domain_roots,
+            top_level_children,
+            managed_child_parents,
+        })
+    }
+
     async fn walk_with_siblings(
         &self,
         path: &FsPath,
@@ -728,46 +804,7 @@ impl SpaceFsBackend {
         let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
         visited.insert(cur_obj);
 
-        // Identify domain root & protected top-level structural roots (`data/`, `.meta/`)
-        // so a Byzantine Editor cannot hard-link `DomainRoot`, `data/`, `.meta/`, or `.meta/*`
-        // inside a `DomainEditors` subtree.
-        let domain_info = self
-            .fabric
-            .domain_info(self.domain)
-            .await
-            .map_err(map_fabric_err)?;
-        let domain_roots: BTreeSet<ObjectId> = domain_info
-            .as_ref()
-            .map(|i| i.domain_roots.iter().copied().collect())
-            .unwrap_or_default();
-        let primary_domain_root = domain_info
-            .as_ref()
-            .and_then(|i| i.domain_roots.first().copied());
-        let mut protected_top_level_roots: BTreeSet<ObjectId> = BTreeSet::new();
-        let mut meta_dir_root: Option<ObjectId> = None;
-        if let Some(root_id) = primary_domain_root
-            && let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_id).await
-        {
-            for e in &root_proj.entries {
-                if matches!(
-                    e.name.as_str(),
-                    crate::fs::DATA_DIR_NAME | crate::fs::META_DIR_NAME
-                ) {
-                    protected_top_level_roots.insert(e.target_object);
-                    if e.name.as_str() == crate::fs::META_DIR_NAME {
-                        meta_dir_root = Some(e.target_object);
-                    }
-                }
-            }
-        }
-        let mut protected_meta_entries: BTreeSet<ObjectId> = BTreeSet::new();
-        if let Some(meta_id) = meta_dir_root
-            && let Ok((meta_proj, _, _, _)) = self.load_dir_cached(self.domain, meta_id).await
-        {
-            for e in &meta_proj.entries {
-                protected_meta_entries.insert(e.target_object);
-            }
-        }
+        let guards = self.collect_topology_guards().await?;
 
         for seg in path.segments() {
             if cur_kind != NodeKind::Dir {
@@ -786,19 +823,21 @@ impl SpaceFsBackend {
                 }
                 // Reject directory cycles and links targeting DomainRoot.
                 if visited.contains(&entry.target_object)
-                    || domain_roots.contains(&entry.target_object)
+                    || guards.domain_roots.contains(&entry.target_object)
                 {
                     return Err(FsError::PermissionDenied);
                 }
-                // Top-level structural roots (`data/`, `.meta/`) are reachable ONLY directly from DomainRoot.
-                if protected_top_level_roots.contains(&entry.target_object)
-                    && !domain_roots.contains(&cur_obj)
+                // Direct children of a ManagersOnly DomainRoot are reachable ONLY from DomainRoot.
+                if guards.top_level_children.contains(&entry.target_object)
+                    && !guards.domain_roots.contains(&cur_obj)
                 {
                     return Err(FsError::PermissionDenied);
                 }
-                // System `.meta/*` entries are reachable ONLY directly from `.meta/`.
-                if protected_meta_entries.contains(&entry.target_object)
-                    && Some(cur_obj) != meta_dir_root
+                // Entries inside a top-level ManagersOnly administrative subtree are reachable
+                // ONLY from their authorized ManagersOnly parent directory.
+                if let Some(allowed_parents) =
+                    guards.managed_child_parents.get(&entry.target_object)
+                    && !allowed_parents.contains(&cur_obj)
                 {
                     return Err(FsError::PermissionDenied);
                 }
@@ -1103,43 +1142,7 @@ impl SpaceFsBackend {
         if spec.type_id.as_str() != TYPE_CORE_DIR {
             return Ok(None);
         }
-        let domain_info = self
-            .fabric
-            .domain_info(self.domain)
-            .await
-            .map_err(map_fabric_err)?;
-        let domain_roots: BTreeSet<ObjectId> = domain_info
-            .as_ref()
-            .map(|i| i.domain_roots.iter().copied().collect())
-            .unwrap_or_default();
-        let primary_domain_root = domain_info
-            .as_ref()
-            .and_then(|i| i.domain_roots.first().copied());
-        let mut protected_top_level_roots: BTreeSet<ObjectId> = BTreeSet::new();
-        let mut meta_dir_root: Option<ObjectId> = None;
-        if let Some(root_id) = primary_domain_root
-            && let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_id).await
-        {
-            for e in &root_proj.entries {
-                if matches!(
-                    e.name.as_str(),
-                    crate::fs::DATA_DIR_NAME | crate::fs::META_DIR_NAME
-                ) {
-                    protected_top_level_roots.insert(e.target_object);
-                    if e.name.as_str() == crate::fs::META_DIR_NAME {
-                        meta_dir_root = Some(e.target_object);
-                    }
-                }
-            }
-        }
-        let mut protected_meta_entries: BTreeSet<ObjectId> = BTreeSet::new();
-        if let Some(meta_id) = meta_dir_root
-            && let Ok((meta_proj, _, _, _)) = self.load_dir_cached(self.domain, meta_id).await
-        {
-            for e in &meta_proj.entries {
-                protected_meta_entries.insert(e.target_object);
-            }
-        }
+        let guards = self.collect_topology_guards().await?;
 
         let cur_base_policy = cur_policy.map(fs_policy_to_base);
         let mut out = Vec::with_capacity(proj.entries.len());
@@ -1147,16 +1150,17 @@ impl SpaceFsBackend {
             if entry.target_domain != self.domain {
                 continue;
             }
-            if entry.target_object == dir_obj || domain_roots.contains(&entry.target_object) {
-                continue;
-            }
-            if protected_top_level_roots.contains(&entry.target_object)
-                && !domain_roots.contains(&dir_obj)
+            if entry.target_object == dir_obj || guards.domain_roots.contains(&entry.target_object)
             {
                 continue;
             }
-            if protected_meta_entries.contains(&entry.target_object)
-                && Some(dir_obj) != meta_dir_root
+            if guards.top_level_children.contains(&entry.target_object)
+                && !guards.domain_roots.contains(&dir_obj)
+            {
+                continue;
+            }
+            if let Some(allowed_parents) = guards.managed_child_parents.get(&entry.target_object)
+                && !allowed_parents.contains(&dir_obj)
             {
                 continue;
             }
@@ -1168,48 +1172,6 @@ impl SpaceFsBackend {
             }
         }
         Ok(Some(out))
-    }
-
-    /// Collects the domain's root directory objects, `/.meta` directory targets, and direct
-    /// non-directory file targets under `/.meta/` (such as `info.json` and `icon.*`) for
-    /// trusted host-side `SpaceChanged` event dispatch.
-    ///
-    /// Inspects raw directory entries without requiring child genesis records to have arrived
-    /// yet so out-of-order sync arrival of `(root, .meta, info.json)` always triggers a
-    /// `SpaceChanged` refresh hint once the final piece arrives. All actual reads of Space
-    /// metadata still go through full Byzantine-verified `SpaceFsBackend::read`.
-    pub(crate) async fn space_metadata_watch_objects(&self) -> BTreeSet<ObjectId> {
-        let mut out = BTreeSet::new();
-        let Ok(Some(info)) = self.fabric.domain_info(self.domain).await else {
-            return out;
-        };
-        if info.parent_domain.is_some() {
-            return out;
-        }
-        let mut meta_dirs = BTreeSet::new();
-        for root_obj in info.domain_roots {
-            out.insert(root_obj);
-            if let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_obj).await {
-                for entry in &root_proj.entries {
-                    if entry.target_domain == self.domain
-                        && entry.name.as_str() == crate::fs::META_DIR_NAME
-                    {
-                        out.insert(entry.target_object);
-                        meta_dirs.insert(entry.target_object);
-                    }
-                }
-            }
-        }
-        for meta_obj in meta_dirs {
-            if let Ok((meta_proj, _, _, _)) = self.load_dir_cached(self.domain, meta_obj).await {
-                for entry in &meta_proj.entries {
-                    if entry.target_domain == self.domain && entry.kind == NodeKind::File {
-                        out.insert(entry.target_object);
-                    }
-                }
-            }
-        }
-        out
     }
 
     async fn resolve_parent(
@@ -2056,9 +2018,28 @@ impl FsBackend for SpaceFsBackend {
             let (proj, parent_policy, _, _) =
                 self.load_dir_cached(node.domain, node.object).await?;
             let parent_base_policy = parent_policy.map(fs_policy_to_base);
+            let guards = self.collect_topology_guards().await?;
             let domain_readonly = self.is_domain_readonly(self.domain).await;
             let mut out = Vec::with_capacity(proj.entries.len());
             for entry in &proj.entries {
+                if entry.target_domain == self.domain {
+                    if entry.target_object == node.object
+                        || guards.domain_roots.contains(&entry.target_object)
+                    {
+                        continue;
+                    }
+                    if guards.top_level_children.contains(&entry.target_object)
+                        && !guards.domain_roots.contains(&node.object)
+                    {
+                        continue;
+                    }
+                    if let Some(allowed_parents) =
+                        guards.managed_child_parents.get(&entry.target_object)
+                        && !allowed_parents.contains(&node.object)
+                    {
+                        continue;
+                    }
+                }
                 // Do not dereference or query metadata of cross-domain entries!
                 let (size, version_hex, write_policy, creator_user_hex, readonly) =
                     if entry.target_domain != self.domain {
@@ -2486,6 +2467,15 @@ impl FsBackend for SpaceFsBackend {
         flags: FsLogFlags,
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async move { self.create_log_internal(path, flags, None).await })
+    }
+
+    fn create_log_with_policy<'a>(
+        &'a self,
+        path: &'a FsPath,
+        flags: FsLogFlags,
+        policy: FsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async move { self.create_log_internal(path, flags, Some(policy)).await })
     }
 
     fn append_log<'a>(

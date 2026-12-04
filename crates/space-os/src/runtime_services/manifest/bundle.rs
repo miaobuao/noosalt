@@ -183,7 +183,7 @@ pub async fn build_app_sandboxed(
         build_ns.invalidate();
         return Err(FsError::InvalidInput("package icon cannot be empty".into()));
     }
-    crate::runtime_services::space_meta::validate_and_encode_icon(icon_name, &icon_bytes)?;
+    crate::runtime_services::media::validate_and_encode_icon(icon_name, &icon_bytes)?;
     build_ns.invalidate();
     Ok((out_mem, hex::encode(hasher.finalize().as_bytes())))
 }
@@ -221,7 +221,7 @@ pub(crate) async fn load_safe_icon_data_url(
     if bytes.is_empty() {
         return None;
     }
-    crate::runtime_services::space_meta::validate_and_encode_icon(file_name, &bytes)
+    crate::runtime_services::media::validate_and_encode_icon(file_name, &bytes)
         .ok()
         .map(|(_, url)| url)
 }
@@ -243,6 +243,5 @@ pub(crate) async fn require_valid_package_icon(
     if bytes.is_empty() {
         return Err(FsError::InvalidInput("package icon cannot be empty".into()));
     }
-    crate::runtime_services::space_meta::validate_and_encode_icon(file_name, &bytes)
-        .map(|(_, url)| url)
+    crate::runtime_services::media::validate_and_encode_icon(file_name, &bytes).map(|(_, url)| url)
 }

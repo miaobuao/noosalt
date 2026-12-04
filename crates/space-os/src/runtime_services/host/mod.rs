@@ -10,8 +10,9 @@ use std::future::Future;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use peer_fabric::{DeviceRef, FabricFacade};
+use peer_fabric::{AccessDomainId, DeviceRef, FabricFacade, ObjectId, SpaceId};
 
+use crate::fs::SpaceFsBackend;
 use crate::runtime_services::accounts::AccountBinding;
 use crate::runtime_services::driver::{NetworkReconcileHook, ShutdownHook};
 use crate::runtime_services::error::ClientError;
@@ -21,7 +22,6 @@ use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::service_bus::ServiceBusState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime_services::shell::ShellRuntimeState;
-use crate::runtime_services::space_meta::SpaceIconCache;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
 
 pub use crate::runtime_services::export::{
@@ -56,7 +56,10 @@ pub use fs_ops::{
     fs_file_history, fs_handle_meta, fs_list_mounts, fs_merge_write, fs_mkdir, fs_mutate_log,
     fs_open, fs_read, fs_read_log, fs_read_range, fs_read_tips, fs_read_version, fs_readdir,
     fs_remove, fs_rename, fs_stat, fs_unwatch, fs_watch, fs_write, fs_write_cas, fs_write_chunk,
-    fs_write_with_policy, host_asset_get_meta, host_asset_read_range,
+    fs_write_with_policy, host_asset_get_meta, host_asset_read_range, host_space_fs_append_log,
+    host_space_fs_create_log, host_space_fs_mkdir, host_space_fs_mutate_log, host_space_fs_read,
+    host_space_fs_read_log, host_space_fs_readdir, host_space_fs_remove, host_space_fs_stat,
+    host_space_fs_write,
 };
 pub use identity::{
     approve_pairing, create_node_identity, create_pairing_offer, create_recovery_assist_bundle,
@@ -70,12 +73,73 @@ pub use lifecycle::{
     trigger_sync, unlock_node,
 };
 pub use space_fs::{FsHandleMeta, parse_http_byte_range};
-pub(in crate::runtime_services) use spaces::build_space_info;
 pub use spaces::{
-    cancel_pending_invitation, claim_invitation, clear_space_icon, create_space,
-    get_self_avatar_bytes, list_pending_invitations, list_spaces, read_sys_asset, remove_space,
-    set_space_icon,
+    abort_create_space, begin_create_space, cancel_pending_invitation, claim_invitation,
+    commit_create_space, list_pending_invitations, list_spaces, read_sys_asset, remove_space,
 };
+pub(in crate::runtime_services) use spaces::{build_space_info, is_space_visible};
+
+#[derive(Clone)]
+pub(super) struct StagedSpaceEntry {
+    pub domain: AccessDomainId,
+    pub space: SpaceId,
+    pub root_object: ObjectId,
+    pub backend: Arc<SpaceFsBackend>,
+}
+
+#[derive(Default)]
+pub(crate) struct StagedSpaceRegistry {
+    entries: Mutex<BTreeMap<String, StagedSpaceEntry>>,
+}
+
+impl StagedSpaceRegistry {
+    pub(super) fn insert(
+        &self,
+        staging_id: String,
+        entry: StagedSpaceEntry,
+    ) -> Result<(), ClientError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| ClientError::internal("staged space registry poisoned"))?;
+        guard.insert(staging_id, entry);
+        Ok(())
+    }
+
+    pub(super) fn get(&self, staging_id: &str) -> Result<Option<StagedSpaceEntry>, ClientError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| ClientError::internal("staged space registry poisoned"))?;
+        Ok(guard.get(staging_id).cloned())
+    }
+
+    pub(super) fn remove(&self, staging_id: &str) -> Result<Option<StagedSpaceEntry>, ClientError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| ClientError::internal("staged space registry poisoned"))?;
+        Ok(guard.remove(staging_id))
+    }
+
+    pub(in crate::runtime_services) fn contains_domain(&self, domain: AccessDomainId) -> bool {
+        self.entries
+            .lock()
+            .map(|guard| guard.values().any(|e| e.domain == domain))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn drain_all(&self) -> Vec<StagedSpaceEntry> {
+        self.entries
+            .lock()
+            .map(|mut guard| {
+                let drained = guard.values().cloned().collect();
+                guard.clear();
+                drained
+            })
+            .unwrap_or_default()
+    }
+}
 
 type BoundFabricPair = (AccountBinding, Arc<dyn FabricFacade>);
 type NodeStreamingTuple = (
@@ -94,7 +158,7 @@ struct NodeEntry {
     fs_watches: Arc<FsWatchRegistry>,
     #[cfg(not(target_arch = "wasm32"))]
     shell_state: Arc<ShellRuntimeState>,
-    space_icon_cache: Arc<SpaceIconCache>,
+    staged_spaces: Arc<StagedSpaceRegistry>,
     account_binding: Option<AccountBinding>,
     recorded_subject: Mutex<Option<DeviceRef>>,
     event_cursor: Arc<AtomicU64>,
@@ -164,19 +228,16 @@ pub(in crate::runtime_services) fn get_node(
     Ok(Arc::clone(&entry.fabric))
 }
 
-pub(in crate::runtime_services) fn get_node_with_icon_cache(
+pub(in crate::runtime_services) fn get_node_staged_spaces(
     node_id: u64,
-) -> Result<(Arc<dyn FabricFacade>, Arc<SpaceIconCache>), ClientError> {
+) -> Result<(Arc<dyn FabricFacade>, Arc<StagedSpaceRegistry>), ClientError> {
     let guard = nodes_map()
         .lock()
         .map_err(|_| ClientError::internal("node registry poisoned"))?;
     let entry = guard
         .get(&node_id)
         .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
-    Ok((
-        Arc::clone(&entry.fabric),
-        Arc::clone(&entry.space_icon_cache),
-    ))
+    Ok((Arc::clone(&entry.fabric), Arc::clone(&entry.staged_spaces)))
 }
 
 pub(crate) fn get_node_binding(node_id: u64) -> Result<Option<AccountBinding>, ClientError> {

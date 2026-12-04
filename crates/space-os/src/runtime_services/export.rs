@@ -46,8 +46,11 @@ const EXPORT_LOG_PAGE_LIMIT: u32 = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_EXPORT_DEPTH: usize = 64;
 
-#[cfg(not(target_arch = "wasm32"))]
-const EXCLUDED_DIR_NAMES: &[&str] = &[".config", ".local", ".meta"];
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SpaceExportOptions {
+    pub source_path: Option<String>,
+    pub exclude_dir_names: Vec<String>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,11 +184,6 @@ impl SpaceExportManifest {
             entries,
         })
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn is_excluded_dir_name(name: &str) -> bool {
-    EXCLUDED_DIR_NAMES.contains(&name)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -360,15 +358,14 @@ async fn export_append_log(
     Ok((total_bytes, hex::encode(hasher.finalize())))
 }
 
-/// Exports user-visible content of `space` into `dest_dir` alongside a versioned SHA-256 `manifest.json`.
-///
-/// Private configuration directories (`.config`, `.local`, `.meta`), API keys, MCP tokens,
-/// and recovery/identity secrets are strictly excluded.
+/// Exports content of `space` beneath `options.source_path` (default `/`) into `dest_dir`
+/// alongside a versioned SHA-256 `manifest.json`.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn export_space_to_directory(
     fabric: &Arc<dyn FabricDataPlane>,
     space: SpaceId,
     dest_dir: &Path,
+    options: &SpaceExportOptions,
 ) -> Result<SpaceExportManifest, ClientError> {
     fs::create_dir_all(dest_dir).map_err(|e| {
         ClientError::new(
@@ -377,14 +374,34 @@ pub async fn export_space_to_directory(
         )
     })?;
     let backend = SpaceFsBackend::for_space(Arc::clone(fabric), space);
-    let data_root =
-        FsPath::parse("/data").map_err(|e| ClientError::from_fs("export data root", &e))?;
+    let source_root = match options
+        .source_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            FsPath::parse(raw).map_err(|e| ClientError::from_fs("export source root", &e))?
+        }
+        None => FsPath::root(),
+    };
+    let excluded_names: BTreeSet<String> = options
+        .exclude_dir_names
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let mut entries = Vec::new();
-    let mut stack: Vec<(FsPath, String, usize)> = vec![(data_root, String::new(), 0)];
+    let mut stack: Vec<(FsPath, String, usize)> = vec![(source_root.clone(), String::new(), 0)];
     let mut excluded_recorded = BTreeSet::new();
-    for &d in EXCLUDED_DIR_NAMES {
-        excluded_recorded.insert(format!("/data/{d}"));
+    for name in &excluded_names {
+        let prefix = if source_root.is_root() {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", source_root.as_str())
+        };
+        excluded_recorded.insert(prefix);
     }
 
     while let Some((dir_fs, rel_prefix, depth)) = stack.pop() {
@@ -412,7 +429,7 @@ pub async fn export_space_to_directory(
 
             match child.kind {
                 FsNodeKind::Directory => {
-                    if is_excluded_dir_name(child_name) {
+                    if excluded_names.contains(&child_name.to_ascii_lowercase()) {
                         excluded_recorded.insert(child_fs.as_str().to_owned());
                         continue;
                     }
@@ -547,16 +564,18 @@ pub fn verify_space_export_directory(
     Ok(manifest)
 }
 
-/// Host entrypoint exporting a Space's user-visible content into a target host directory.
+/// Host entrypoint exporting a Space's content into a target host directory.
 pub async fn export_space_content(
     node_id: u64,
     space_hex: String,
     dest_dir: String,
+    source_path: Option<String>,
+    exclude_dir_names: Vec<String>,
 ) -> Result<SpaceExportManifest, ClientError> {
     run_on_runtime(async move {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (node_id, space_hex, dest_dir);
+            let _ = (node_id, space_hex, dest_dir, source_path, exclude_dir_names);
             Err(ClientError::new(
                 ClientErrorCode::Unsupported,
                 "directory export is only available on native hosts",
@@ -575,7 +594,11 @@ pub async fn export_space_content(
             if dest_dir.trim().is_empty() {
                 return Err(ClientError::invalid_input("dest_dir must not be empty"));
             }
-            export_space_to_directory(&fabric, space, Path::new(dest_dir.trim())).await
+            let options = SpaceExportOptions {
+                source_path,
+                exclude_dir_names,
+            };
+            export_space_to_directory(&fabric, space, Path::new(dest_dir.trim()), &options).await
         }
     })
     .await
@@ -641,7 +664,6 @@ mod tests {
         let space = SpaceId::from_bytes([0x75; 32]);
         os.create_space(
             space.default_domain(),
-            "Export Space",
             "/space",
             BTreeMap::new(),
             [0x76; 32],
@@ -650,6 +672,13 @@ mod tests {
         .expect("create space");
 
         let backend = SpaceFsBackend::for_space(Arc::clone(&facade), space);
+        backend
+            .mkdir_with_policy(
+                &FsPath::parse("/data").unwrap(),
+                space_fs::FsWritePolicy::DomainEditors,
+            )
+            .await
+            .expect("mkdir data");
         for dir in [
             "/data/docs",
             "/data/boards",
@@ -723,7 +752,15 @@ mod tests {
             std::process::id(),
             now_wall_ms()
         ));
-        let manifest = export_space_to_directory(&facade, space, &export_dir)
+        let export_options = SpaceExportOptions {
+            source_path: Some("/data".to_owned()),
+            exclude_dir_names: vec![
+                ".config".to_owned(),
+                ".local".to_owned(),
+                ".meta".to_owned(),
+            ],
+        };
+        let manifest = export_space_to_directory(&facade, space, &export_dir, &export_options)
             .await
             .expect("export space");
 

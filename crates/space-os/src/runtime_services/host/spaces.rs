@@ -1,59 +1,29 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, FabricDataPlane, InvitationBundleV1, InvitationId, Role, SpaceId, UserId,
+    AccessDomainId, BaseWritePolicy, DomainGenesisSpec, FabricDataPlane, InvitationBundleV1,
+    InvitationId, SpaceId, UserId,
 };
 use space_fs::{FsError, FsPath};
 
-use super::identity::ensure_root_space_initialized;
 use super::lifecycle::refresh_cross_space_mounts_and_prune;
-use super::mappers::{map_claimer_phase, map_grantable_role, map_role, map_safe_raster};
+use super::mappers::{map_claimer_phase, map_grantable_role, map_role};
 use super::{
-    get_node, get_node_fs, get_node_with_icon_cache, parse_id_hex, rand_32, run_on_runtime,
+    StagedSpaceEntry, StagedSpaceRegistry, get_node, get_node_fs, get_node_staged_spaces,
+    parse_id_hex, rand_32, run_on_runtime,
 };
-use crate::fs::SpaceFsBackend;
+use crate::fs::{SpaceFsBackend, commit_domain_root, create_staged_domain_root};
 use crate::runtime_services::driver::platform_driver;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
-use crate::runtime_services::member_profiles;
 use crate::runtime_services::model::*;
-use crate::runtime_services::space_meta::{
-    SpaceIconCache, clear_space_icon as clear_space_icon_fs, read_space_name,
-    resolve_space_icon_data_url, set_space_icon as set_space_icon_fs,
-};
 
-pub(in crate::runtime_services) async fn build_space_info(
-    fabric: &Arc<dyn FabricDataPlane>,
-    icon_cache: &Arc<SpaceIconCache>,
+pub(in crate::runtime_services) fn build_space_info(
     local_user: Option<UserId>,
     info: peer_fabric::DomainInfoSnapshot,
 ) -> SpaceInfo {
     let space = SpaceId::from_domain(info.domain);
     let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == space);
-    let backend = SpaceFsBackend::for_space(Arc::clone(fabric), space);
-    let name = if info.crypto_ready && !info.domain_roots.is_empty() {
-        read_space_name(&backend)
-            .await
-            .ok()
-            .flatten()
-            .or_else(|| info.label.clone())
-            .unwrap_or_else(|| {
-                if is_personal {
-                    "Personal".to_owned()
-                } else {
-                    hex::encode(space.as_bytes())
-                }
-            })
-    } else {
-        info.label
-            .clone()
-            .unwrap_or_else(|| hex::encode(space.as_bytes()))
-    };
-    let icon_data_url = if info.crypto_ready && !info.domain_roots.is_empty() {
-        resolve_space_icon_data_url(space, &backend, icon_cache).await
-    } else {
-        None
-    };
     let root_resource_hex = info
         .domain_roots
         .first()
@@ -63,19 +33,40 @@ pub(in crate::runtime_services) async fn build_space_info(
         space_hex: hex::encode(space.as_bytes()),
         domain_hex: hex::encode(info.domain.as_bytes()),
         root_resource_hex,
-        name,
         owner_hex: hex::encode(info.owner.as_bytes()),
         role: info.local_role.map(map_role),
         member_count: info.member_count(),
         crypto_ready: info.crypto_ready,
         is_personal,
-        icon_data_url,
     }
+}
+
+/// Returns whether a root Space domain is visible to userland listings.
+///
+/// Actively staged Spaces and unmaterialized non-personal domains founded by the local user
+/// stay hidden until `commit_create_space` publishes `SetDomainRoot`.
+pub(in crate::runtime_services) fn is_space_visible(
+    local_user: Option<UserId>,
+    staged_spaces: &StagedSpaceRegistry,
+    info: &peer_fabric::DomainInfoSnapshot,
+) -> bool {
+    if info.parent_domain.is_some() {
+        return false;
+    }
+    if staged_spaces.contains_domain(info.domain) {
+        return false;
+    }
+    let space = SpaceId::from_domain(info.domain);
+    let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == space);
+    if !is_personal && info.domain_roots.is_empty() && local_user == Some(info.owner) {
+        return false;
+    }
+    true
 }
 
 pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceInfo>, ClientError> {
     run_on_runtime(async move {
-        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let local_user = data_plane.local_user().await.ok();
         let domains = data_plane
@@ -85,9 +76,9 @@ pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceInfo>, ClientError> {
         let mut out = Vec::new();
         for domain in domains {
             if let Ok(Some(info)) = data_plane.domain_info(domain).await
-                && info.parent_domain.is_none()
+                && is_space_visible(local_user, &staged_spaces, &info)
             {
-                out.push(build_space_info(&data_plane, &icon_cache, local_user, info).await);
+                out.push(build_space_info(local_user, info));
             }
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.is_personal));
@@ -96,28 +87,168 @@ pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceInfo>, ClientError> {
     .await
 }
 
-pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, ClientError> {
+/// Phase 1 of two-phase Space creation: creates the `AccessDomain` and a staged `ManagersOnly`
+/// root directory object without emitting `SetDomainRoot`. The Space stays hidden from apps and
+/// sync roots until userland initializes its volume layout and calls `commit_create_space`.
+///
+/// Passing `space_hex = Some(personal)` initializes (or resumes interrupted initialization of)
+/// the deterministic Personal Space before its `DomainRoot` has been committed.
+pub async fn begin_create_space(
+    node_id: u64,
+    space_hex: Option<String>,
+) -> Result<StagedSpaceInfo, ClientError> {
     run_on_runtime(async move {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed.len() > 256 {
-            return Err(ClientError::invalid_input("invalid space name"));
-        }
-        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let (_, pm) = get_node_fs(node_id)?;
+        let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let owner = data_plane
             .local_user()
             .await
-            .map_err(|e| ClientError::from_fabric("create space local_user", &e))?;
-        let space = SpaceId::from_bytes(rand_32()?);
-        let _ = ensure_root_space_initialized(&data_plane, space, trimmed, owner).await?;
+            .map_err(|e| ClientError::from_fabric("begin create space local_user", &e))?;
+        let personal = SpaceId::personal(owner);
+        let space = match space_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let parsed = parse_id_hex(raw, "space", SpaceId::from_hex)?;
+                if parsed != personal {
+                    return Err(ClientError::invalid_input(
+                        "explicit spaceHex in begin_create_space is only permitted for the personal space",
+                    ));
+                }
+                parsed
+            }
+            None => SpaceId::from_bytes(rand_32()?),
+        };
+        let domain = space.default_domain();
+        if staged_spaces.contains_domain(domain) {
+            return Err(ClientError::new(
+                ClientErrorCode::AlreadyExists,
+                "a staged creation session is already active for this space",
+            ));
+        }
+
+        let created_domain = match data_plane
+            .domain_info(domain)
+            .await
+            .map_err(|e| ClientError::from_fabric("begin create space domain_info", &e))?
+        {
+            Some(existing) => {
+                if !existing.domain_roots.is_empty() {
+                    return Err(ClientError::new(
+                        ClientErrorCode::AlreadyExists,
+                        "space domain root is already materialized",
+                    ));
+                }
+                false
+            }
+            None => {
+                data_plane
+                    .create_domain(DomainGenesisSpec {
+                        domain,
+                        parent_domain: None,
+                        initial_members: BTreeMap::new(),
+                    })
+                    .await
+                    .map_err(|e| ClientError::from_fabric("begin create space domain", &e))?;
+                true
+            }
+        };
+
+        let root_object = match create_staged_domain_root(
+            &data_plane,
+            domain,
+            owner,
+            BaseWritePolicy::ManagersOnly,
+            None,
+        )
+        .await
+        {
+            Ok(root) => root,
+            Err(err) => {
+                if created_domain && space != personal {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort rollback of freshly created domain on staged root error"
+                    )]
+                    let _ = fabric.forget_domain_tree(domain).await;
+                }
+                return Err(ClientError::from_fs("create staged domain root", &err));
+            }
+        };
+
+        let staging_id = format!("stg-{}", hex::encode(&rand_32()?[..16]));
+        let backend = Arc::new(SpaceFsBackend::new(data_plane, domain, root_object));
+        staged_spaces.insert(
+            staging_id.clone(),
+            StagedSpaceEntry {
+                domain,
+                space,
+                root_object,
+                backend,
+            },
+        )?;
+
+        Ok(StagedSpaceInfo {
+            staging_id,
+            space_hex: hex::encode(space.as_bytes()),
+            domain_hex: hex::encode(domain.as_bytes()),
+            root_object_hex: hex::encode(root_object.as_bytes()),
+        })
+    })
+    .await
+}
+
+/// Phase 2 of two-phase Space creation: atomically materializes the staged Space by publishing
+/// `DomainControlOp::SetDomainRoot` and refreshing active process mounts.
+pub async fn commit_create_space(
+    node_id: u64,
+    staging_id: String,
+) -> Result<SpaceInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
+        let (_, pm) = get_node_fs(node_id)?;
+        let entry = staged_spaces.remove(&staging_id)?.ok_or_else(|| {
+            ClientError::not_found(format!("unknown staged space '{staging_id}'"))
+        })?;
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let owner = data_plane
+            .local_user()
+            .await
+            .map_err(|e| ClientError::from_fabric("commit create space local_user", &e))?;
+        if let Err(err) = commit_domain_root(&data_plane, entry.domain, entry.root_object).await {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort re-insertion of staged entry after commit failure"
+            )]
+            let _ = staged_spaces.insert(staging_id, entry);
+            return Err(ClientError::from_fs("commit staged domain root", &err));
+        }
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         let info = data_plane
-            .domain_info(space.default_domain())
+            .domain_info(entry.domain)
             .await
-            .map_err(|e| ClientError::from_fabric("create space info", &e))?
-            .ok_or_else(|| ClientError::internal("created space missing"))?;
-        Ok(build_space_info(&data_plane, &icon_cache, Some(owner), info).await)
+            .map_err(|e| ClientError::from_fabric("commit create space info", &e))?
+            .ok_or_else(|| ClientError::internal("committed space missing"))?;
+        Ok(build_space_info(Some(owner), info))
+    })
+    .await
+}
+
+/// Aborts an uncommitted staged Space creation, forgetting non-personal domains cleanly.
+pub async fn abort_create_space(node_id: u64, staging_id: String) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (fabric, staged_spaces) = get_node_staged_spaces(node_id)?;
+        let Some(entry) = staged_spaces.remove(&staging_id)? else {
+            return Ok(());
+        };
+        let local_user = fabric.local_user().await.ok();
+        let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == entry.space);
+        if !is_personal {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of aborted staged Space domain"
+            )]
+            let _ = fabric.forget_domain_tree(entry.domain).await;
+        }
+        Ok(())
     })
     .await
 }
@@ -125,8 +256,7 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
 pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
-        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let (_, pm) = get_node_fs(node_id)?;
+        let (fabric, pm) = get_node_fs(node_id)?;
         let owner = fabric
             .local_user()
             .await
@@ -136,67 +266,12 @@ pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientE
                 "personal home space cannot be removed",
             ));
         }
-        icon_cache.invalidate(space);
         fabric
             .forget_domain_tree(space.default_domain())
             .await
             .map_err(|e| ClientError::from_fabric("remove space forget_domain_tree", &e))?;
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         Ok(())
-    })
-    .await
-}
-
-async fn require_space_icon_maintainer(
-    fabric: &dyn FabricDataPlane,
-    space_hex: &str,
-) -> Result<(SpaceId, peer_fabric::DomainInfoSnapshot), ClientError> {
-    let space = parse_id_hex(space_hex, "space", SpaceId::from_hex)?;
-    let info = fabric
-        .domain_info(space.default_domain())
-        .await
-        .map_err(|e| ClientError::from_fabric("space icon info", &e))?
-        .ok_or_else(|| ClientError::not_found(format!("unknown space '{space_hex}'")))?;
-    if !matches!(info.local_role, Some(Role::Owner | Role::Manager)) {
-        return Err(ClientError::new(
-            ClientErrorCode::PermissionDenied,
-            "only space owners and managers can change the space icon",
-        ));
-    }
-    Ok((space, info))
-}
-
-pub async fn set_space_icon(
-    node_id: u64,
-    space_hex: String,
-    file_name: String,
-    bytes: Vec<u8>,
-) -> Result<SpaceInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-        let local_user = data_plane.local_user().await.ok();
-        let (space, info) = require_space_icon_maintainer(data_plane.as_ref(), &space_hex).await?;
-        let backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), space);
-        let _ = set_space_icon_fs(space, &backend, &icon_cache, &file_name, &bytes)
-            .await
-            .map_err(|e| ClientError::from_fs("set space icon", &e))?;
-        Ok(build_space_info(&data_plane, &icon_cache, local_user, info).await)
-    })
-    .await
-}
-
-pub async fn clear_space_icon(node_id: u64, space_hex: String) -> Result<SpaceInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-        let local_user = data_plane.local_user().await.ok();
-        let (space, info) = require_space_icon_maintainer(data_plane.as_ref(), &space_hex).await?;
-        let backend = SpaceFsBackend::for_space(Arc::clone(&data_plane), space);
-        clear_space_icon_fs(space, &backend, &icon_cache)
-            .await
-            .map_err(|e| ClientError::from_fs("clear space icon", &e))?;
-        Ok(build_space_info(&data_plane, &icon_cache, local_user, info).await)
     })
     .await
 }
@@ -268,25 +343,6 @@ pub async fn cancel_pending_invitation(
             .cancel_pending_invitation(invitation)
             .await
             .map_err(|e| ClientError::from_fabric("cancel pending invitation", &e))
-    })
-    .await
-}
-
-pub async fn get_self_avatar_bytes(
-    node_id: u64,
-) -> Result<Option<SafeRasterImageInfo>, ClientError> {
-    run_on_runtime(async move {
-        let fabric = get_node(node_id)?;
-        let status = fabric
-            .status()
-            .await
-            .map_err(|e| ClientError::from_fabric("self avatar status", &e))?;
-        if !status.is_unlocked() {
-            return Ok(None);
-        }
-        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
-        let img = member_profiles::read_verified_self_avatar(&data_plane).await?;
-        Ok(img.map(map_safe_raster))
     })
     .await
 }

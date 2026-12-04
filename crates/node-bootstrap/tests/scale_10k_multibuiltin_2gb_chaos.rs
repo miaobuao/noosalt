@@ -987,16 +987,17 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
     let domain = space_id.default_domain();
     nodes[OWNER_IDX]
         .os
-        .create_space(
-            domain,
-            "Chaos Battlefield",
-            "/space",
-            BTreeMap::new(),
-            seed32(0xDD, 2),
-        )
+        .create_space(domain, "/space", BTreeMap::new(), seed32(0xDD, 2))
         .await
         .expect("owner create root space");
     let owner_backend = nodes[OWNER_IDX].backend(domain);
+    owner_backend
+        .mkdir_with_policy(
+            &FsPath::parse("/data").expect("p"),
+            space_fs::FsWritePolicy::DomainEditors,
+        )
+        .await
+        .expect("mkdir /data");
     for dir in [
         "/data/Chats",
         "/data/Chats/general",
@@ -1339,7 +1340,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             .grant_picked_space_handle(
                 files_pid,
                 space_id,
-                "/Files/a",
+                "/data/Files/a",
                 HandleResourceKind::Directory,
                 true,
                 true,

@@ -3,26 +3,23 @@
 //! (MUST NOT import `crate::runtime_services`).
 
 pub mod backends;
+pub mod domain_root;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_fs;
 pub mod local_fs;
-pub mod volume_layout;
 
 pub use backends::{
     QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef, SpaceFsBackend, SpaceResourceBackend,
     SpaceStreamingWriteTarget, base_policy_to_fs, fs_policy_to_base, map_fabric_err,
     node_kind_to_fs,
 };
+pub use domain_root::{
+    commit_domain_root, create_staged_domain_root, ensure_domain_root, ensure_managers_only_dir,
+    resolve_domain_root,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_fs::HostFileBackend;
 pub use local_fs::LocalFsBackend;
-pub use volume_layout::{
-    DATA_DIR_NAME, MEMBER_AVATARS_DIR_NAME, MEMBER_PROFILES_LOG_NAME, META_DIR_NAME,
-    META_INFO_FILE_NAME, META_MEMBERS_DIR_NAME, VolumeLayout, anchor_data_subpath,
-    ensure_managers_only_dir, ensure_member_profiles_log, ensure_meta_members_layout,
-    ensure_volume_layout, resolve_data_dir, resolve_member_avatars_dir,
-    resolve_member_profiles_log, resolve_meta_dir, resolve_meta_members_dir,
-};
 
 use peer_fabric::{
     STORAGE_VERSION_V1, StorageGateAction, StorageGateError, evaluate_numeric_storage_gate,

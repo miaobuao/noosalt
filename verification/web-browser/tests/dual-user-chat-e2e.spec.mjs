@@ -9,7 +9,6 @@ import {
   bootApp,
   createIdentity,
   createSpaceViaFiles,
-  fillHostTextBox,
   getBaseUrl,
   getWorkbenchAndFilesFrames,
   getWorkbenchFrame,
@@ -222,11 +221,19 @@ test("two independent browser processes invite, join Space, and exchange multimo
       await filesB.locator('[data-testid="places-join-space-btn"]').click();
       const joinDialog = pageB.locator('dialog[data-testid="join-space-dialog"]');
       await joinDialog.waitFor({ state: "visible", timeout: 15000 });
-      await fillHostTextBox(pageB, inviteToken);
+      await joinDialog.locator("textarea").fill(inviteToken);
+      const joinPreview = joinDialog.locator('[data-testid="join-space-preview"]');
+      await joinPreview.waitFor({ state: "visible", timeout: 15000 });
+      await joinPreview.getByText(spaceName).waitFor({ state: "visible", timeout: 10000 });
+      const joinNameInput = joinDialog.locator('[data-testid="join-space-display-name"]');
+      await joinNameInput.waitFor({ state: "visible", timeout: 10000 });
+      await joinNameInput.fill("Bob Joiner");
       const tJoin = performance.now();
       await joinDialog.getByRole("button", { name: "Join Space", exact: true }).click();
       await joinDialog.waitFor({ state: "hidden", timeout: 60000 });
       await waitForSpaceVolume(pageB, spaceName, { timeout: 60000 });
+      // Confirm Bob's join-time display name flushed to /.meta/members/profiles and synced to Alice!
+      await membersA.getByText("Bob Joiner").first().waitFor({ state: "visible", timeout: 30000 });
       metrics.joinSpaceMs = Math.round(performance.now() - tJoin);
 
       // 4. Both Alice & Bob open sys.chat concurrently (directly exercises concurrent #general init!).

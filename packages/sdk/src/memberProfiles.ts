@@ -16,7 +16,6 @@ import type {
   SafeRasterImage,
   SelfProfileInfo,
   SpaceKernelApi,
-  SpaceStatusSummary,
   FsLogEvent,
 } from "./types.ts";
 
@@ -63,8 +62,6 @@ export interface SpaceMemberProfileEntryWire {
   profile_rev: number;
   display_name?: string | null;
   avatar?: MemberAvatarMetaWire | null;
-  custom_name_for_space: boolean;
-  custom_avatar_for_space: boolean;
   updated_at_ms: number;
 }
 
@@ -80,8 +77,6 @@ export interface ResolvedSpaceMemberProfile {
     displayName: string | null;
     avatar: MemberAvatarInfo | null;
     avatarMeta: MemberAvatarMetaWire | null;
-    customNameForSpace: boolean;
-    customAvatarForSpace: boolean;
     updatedAtMs: number;
   };
   subkeyOwnerHex: string;
@@ -260,6 +255,8 @@ export function reduceProfileEvents(
       continue;
     }
 
+    if (parsed.schema_version !== 1) continue;
+
     let displayName: string | null;
     try {
       displayName = normalizeMemberName(
@@ -287,12 +284,6 @@ export function reduceProfileEvents(
         displayName,
         avatar: avatarMeta ? avatarMetaToInfo(authorHex, avatarMeta) : null,
         avatarMeta,
-        customNameForSpace: Boolean(
-          parsed.custom_name_for_space ?? parsed.customNameForSpace,
-        ),
-        customAvatarForSpace: Boolean(
-          parsed.custom_avatar_for_space ?? parsed.customAvatarForSpace,
-        ),
         updatedAtMs,
       },
       subkeyOwnerHex: ownerHex,
@@ -552,8 +543,6 @@ export async function commitSelfProfileInMount(
   baseEntry: {
     displayName: string | null;
     avatarMeta: MemberAvatarMetaWire | null;
-    customNameForSpace: boolean;
-    customAvatarForSpace: boolean;
     updatedAtMs: number;
   },
   newAvatarImage: { digest: string; sizeBytes: number; bytes: Uint8Array } | null,
@@ -572,8 +561,6 @@ export async function commitSelfProfileInMount(
     profile_rev: 1,
     ...(baseEntry.displayName !== null ? { display_name: baseEntry.displayName } : {}),
     ...(baseEntry.avatarMeta !== null ? { avatar: baseEntry.avatarMeta } : {}),
-    custom_name_for_space: baseEntry.customNameForSpace,
-    custom_avatar_for_space: baseEntry.customAvatarForSpace,
     updated_at_ms: baseEntry.updatedAtMs,
   };
   let prevAvatarDigest: string | null = null;
@@ -587,8 +574,6 @@ export async function commitSelfProfileInMount(
       profile_rev: (prev?.entry.profileRev ?? 0) + 1,
       ...(baseEntry.displayName !== null ? { display_name: baseEntry.displayName } : {}),
       ...(baseEntry.avatarMeta !== null ? { avatar: baseEntry.avatarMeta } : {}),
-      custom_name_for_space: baseEntry.customNameForSpace,
-      custom_avatar_for_space: baseEntry.customAvatarForSpace,
       updated_at_ms: baseEntry.updatedAtMs,
     };
     const encoded = textEncoder.encode(JSON.stringify(committed));
@@ -776,8 +761,6 @@ export async function readSelfProfileFromFs(
       defaultAvatar: null,
       spaceDisplayName: null,
       spaceAvatar: null,
-      hasSpaceNameOverride: false,
-      hasSpaceAvatarOverride: false,
     };
   }
   const personalHex = (opts?.personalSpaceHex ?? resolvePersonalSpaceHex(api))
@@ -801,8 +784,6 @@ export async function readSelfProfileFromFs(
       defaultAvatar,
       spaceDisplayName: null,
       spaceAvatar: null,
-      hasSpaceNameOverride: false,
-      hasSpaceAvatarOverride: false,
     };
   }
 
@@ -812,51 +793,31 @@ export async function readSelfProfileFromFs(
     opts,
   ).catch(() => new Map<string, ResolvedSpaceMemberProfile>());
   const sp = spProfiles.get(selfHex)?.entry;
-  const hasSpaceNameOverride = Boolean(sp?.customNameForSpace);
-  const hasSpaceAvatarOverride = Boolean(sp?.customAvatarForSpace);
   return {
     defaultDisplayName,
     defaultAvatar,
-    spaceDisplayName: hasSpaceNameOverride
-      ? (sp?.displayName ?? null)
-      : (sp?.displayName ?? defaultDisplayName),
-    spaceAvatar: hasSpaceAvatarOverride
-      ? (sp?.avatar ?? null)
-      : (sp?.avatar ?? defaultAvatar),
-    hasSpaceNameOverride,
-    hasSpaceAvatarOverride,
+    spaceDisplayName: sp?.displayName ?? null,
+    spaceAvatar: sp?.avatar ?? null,
   };
 }
 
 /**
- * Updates the user's default profile in Personal Space (`/spaces/<personalHex>/.meta/members`)
- * and independently propagates unchanged default fields to all writable collaborative Spaces
- * without wall-clock LWW.
+ * Updates the user's default profile in Personal Space (`/spaces/<personalHex>/.meta/members`).
+ *
+ * The default profile is used strictly as a pre-filled template when creating or joining
+ * future Spaces; editing it does NOT broadcast or overwrite existing collaborative Spaces.
  */
-export async function setSelfProfileAndPropagateFs(
+export async function setSelfProfileFs(
   api: ProfileRuntimeMetaProvider & {
     fs: ProfileFsSubset;
-    media: Pick<SpaceKernelApi["media"], "sanitizeRaster" | "readSafeImage">;
-    spaces: Pick<SpaceKernelApi["spaces"], "list">;
+    media: Pick<SpaceKernelApi["media"], "sanitizeRaster">;
   },
   patch: ProfilePatch,
   opts?: CallOptions & { nowMs?: number; personalSpaceHex?: string },
 ): Promise<SelfProfileInfo> {
   const selfHex = normalizeUserHex(String(resolveProcessEnv(api).userHex || ""));
   const nowMs = opts?.nowMs ?? Date.now();
-
-  let spaces: SpaceStatusSummary[] = [];
-  try {
-    spaces = await api.spaces.list(opts);
-  } catch {
-    spaces = [];
-  }
-  const personalHex = (
-    opts?.personalSpaceHex ??
-    resolvePersonalSpaceHex(api) ??
-    spaces.find((s) => s.isPersonal)?.spaceHex ??
-    ""
-  )
+  const personalHex = (opts?.personalSpaceHex ?? resolvePersonalSpaceHex(api))
     .trim()
     .toLowerCase();
   if (!personalHex) {
@@ -893,8 +854,6 @@ export async function setSelfProfileAndPropagateFs(
     {
       displayName: nextName,
       avatarMeta: nextAvatarMeta,
-      customNameForSpace: false,
-      customAvatarForSpace: false,
       updatedAtMs: nowMs,
     },
     sanitizedAvatar
@@ -907,96 +866,21 @@ export async function setSelfProfileAndPropagateFs(
     opts,
   );
 
-  let propAvatarImg: { digest: string; sizeBytes: number; bytes: Uint8Array } | null =
-    sanitizedAvatar
-      ? {
-          digest: sanitizedAvatar.digest,
-          sizeBytes: sanitizedAvatar.sizeBytes,
-          bytes: sanitizedAvatar.bytes,
-        }
-      : null;
-
-  if (!propAvatarImg && saved.avatar) {
-    const fileName = memberAvatarFileName(selfHex, saved.avatar.digest);
-    const verified = await api.media
-      .readSafeImage(`${personalBase}/avatars/${fileName}`, AVATAR_BOUNDS, opts)
-      .catch(() => null);
-    if (verified && verified.digest === saved.avatar.digest) {
-      propAvatarImg = {
-        digest: verified.digest,
-        sizeBytes: verified.sizeBytes,
-        bytes: verified.bytes,
-      };
-    }
-  }
-
-  for (const sp of spaces) {
-    if (sp.isPersonal || !sp.canWrite) continue;
-    const spBase = spaceMembersBasePath(sp.spaceHex);
-    try {
-      const existingMap = await readSpaceProfilesFromFs(api.fs, spBase, opts);
-      const existing = existingMap.get(selfHex)?.entry;
-      const customName = Boolean(existing?.customNameForSpace);
-      const customAvatar = Boolean(existing?.customAvatarForSpace);
-      const desiredName = customName
-        ? (existing?.displayName ?? null)
-        : (saved.display_name ?? null);
-      const desiredAvatar = customAvatar
-        ? (existing?.avatarMeta ?? null)
-        : (saved.avatar ?? null);
-
-      const curName = existing?.displayName ?? null;
-      const curAvDigest = existing?.avatarMeta?.digest ?? null;
-      const desAvDigest = desiredAvatar?.digest ?? null;
-
-      const nameDiffers = !customName && curName !== desiredName;
-      const avatarDiffers = !customAvatar && curAvDigest !== desAvDigest;
-      if (!existing && desiredName === null && desiredAvatar === null) continue;
-      if (existing && !nameDiffers && !avatarDiffers) continue;
-
-      const avatarToWrite =
-        avatarDiffers && desAvDigest !== null ? propAvatarImg : null;
-      const finalAvatar =
-        avatarDiffers && desAvDigest !== null && !avatarToWrite
-          ? (existing?.avatarMeta ?? null)
-          : desiredAvatar;
-
-      await commitSelfProfileInMount(
-        api.fs,
-        spBase,
-        selfHex,
-        {
-          displayName: desiredName,
-          avatarMeta: finalAvatar,
-          customNameForSpace: customName,
-          customAvatarForSpace: customAvatar,
-          updatedAtMs: nowMs,
-        },
-        avatarToWrite,
-        opts,
-      );
-    } catch {
-      // Best-effort propagation per writable Space.
-    }
-  }
-
   return {
     defaultDisplayName: saved.display_name ?? null,
     defaultAvatar: saved.avatar ? avatarMetaToInfo(selfHex, saved.avatar) : null,
     spaceDisplayName: null,
     spaceAvatar: null,
-    hasSpaceNameOverride: false,
-    hasSpaceAvatarOverride: false,
   };
 }
 
 /**
- * Sets or resets the local user's Space-specific display name and/or avatar independently.
+ * Updates the local user's independent profile facts (`display_name`, `avatar`) inside a single Space.
  */
 export async function setSpaceMemberProfileFs(
   api: ProfileRuntimeMetaProvider & {
     fs: ProfileFsSubset;
-    media: Pick<SpaceKernelApi["media"], "sanitizeRaster" | "readSafeImage">;
+    media: Pick<SpaceKernelApi["media"], "sanitizeRaster">;
   },
   patch: ProfilePatch,
   opts?: CallOptions & { spaceHex?: string; personalSpaceHex?: string; nowMs?: number },
@@ -1013,63 +897,29 @@ export async function setSpaceMemberProfileFs(
     .toLowerCase();
   const personalBase = personalHex ? spaceMembersBasePath(personalHex) : null;
 
-  const homeProfiles = personalBase
-    ? await readSpaceProfilesFromFs(api.fs, personalBase, opts).catch(
-        () => new Map<string, ResolvedSpaceMemberProfile>(),
-      )
-    : new Map<string, ResolvedSpaceMemberProfile>();
+  const homeProfiles =
+    personalBase && personalHex !== targetSpaceHex
+      ? await readSpaceProfilesFromFs(api.fs, personalBase, opts).catch(
+          () => new Map<string, ResolvedSpaceMemberProfile>(),
+        )
+      : new Map<string, ResolvedSpaceMemberProfile>();
   const defaultEntry = homeProfiles.get(selfHex)?.entry;
 
   const spBase = spaceMembersBasePath(targetSpaceHex);
   const spProfiles = await readSpaceProfilesFromFs(api.fs, spBase, opts);
   const prevSpace = spProfiles.get(selfHex)?.entry;
 
-  let nextName: string | null;
-  let nextCustomName: boolean;
-  if (patch.displayName === undefined) {
-    nextName = prevSpace ? prevSpace.displayName : (defaultEntry?.displayName ?? null);
-    nextCustomName = Boolean(prevSpace?.customNameForSpace);
-  } else if (patch.displayName === null) {
-    nextName = defaultEntry?.displayName ?? null;
-    nextCustomName = false;
-  } else {
-    const cleaned = normalizeMemberName(patch.displayName);
-    if (cleaned !== null) {
-      nextName = cleaned;
-      nextCustomName = true;
-    } else {
-      nextName = defaultEntry?.displayName ?? null;
-      nextCustomName = false;
-    }
-  }
+  const nextName =
+    patch.displayName === undefined
+      ? (prevSpace?.displayName ?? null)
+      : normalizeMemberName(patch.displayName);
 
   let avatarToWrite: { digest: string; sizeBytes: number; bytes: Uint8Array } | null = null;
   let nextAvatarMeta: MemberAvatarMetaWire | null;
-  let nextCustomAvatar: boolean;
   if (patch.avatarBytes === undefined) {
-    nextAvatarMeta = prevSpace ? prevSpace.avatarMeta : (defaultEntry?.avatarMeta ?? null);
-    nextCustomAvatar = Boolean(prevSpace?.customAvatarForSpace);
+    nextAvatarMeta = prevSpace?.avatarMeta ?? null;
   } else if (patch.avatarBytes === null || patch.avatarBytes.byteLength === 0) {
-    nextCustomAvatar = false;
-    const defAv = defaultEntry?.avatarMeta ?? null;
-    if (defAv && personalBase) {
-      const fileName = memberAvatarFileName(selfHex, defAv.digest);
-      const verified = await api.media
-        .readSafeImage(`${personalBase}/avatars/${fileName}`, AVATAR_BOUNDS, opts)
-        .catch(() => null);
-      if (verified && verified.digest === defAv.digest) {
-        avatarToWrite = {
-          digest: verified.digest,
-          sizeBytes: verified.sizeBytes,
-          bytes: verified.bytes,
-        };
-        nextAvatarMeta = defAv;
-      } else {
-        nextAvatarMeta = null;
-      }
-    } else {
-      nextAvatarMeta = null;
-    }
+    nextAvatarMeta = null;
   } else {
     const safe = await api.media.sanitizeRaster(patch.avatarBytes, AVATAR_BOUNDS, opts);
     avatarToWrite = {
@@ -1078,7 +928,6 @@ export async function setSpaceMemberProfileFs(
       bytes: safe.bytes,
     };
     nextAvatarMeta = safeImageToAvatarMeta(safe);
-    nextCustomAvatar = true;
   }
 
   const saved = await commitSelfProfileInMount(
@@ -1088,21 +937,27 @@ export async function setSpaceMemberProfileFs(
     {
       displayName: nextName,
       avatarMeta: nextAvatarMeta,
-      customNameForSpace: nextCustomName,
-      customAvatarForSpace: nextCustomAvatar,
       updatedAtMs: nowMs,
     },
     avatarToWrite,
     opts,
   );
 
+  const savedAvatarInfo = saved.avatar ? avatarMetaToInfo(selfHex, saved.avatar) : null;
+  if (targetSpaceHex === personalHex) {
+    return {
+      defaultDisplayName: saved.display_name ?? null,
+      defaultAvatar: savedAvatarInfo,
+      spaceDisplayName: null,
+      spaceAvatar: null,
+    };
+  }
+
   return {
     defaultDisplayName: defaultEntry?.displayName ?? null,
     defaultAvatar: defaultEntry?.avatar ?? null,
     spaceDisplayName: saved.display_name ?? null,
-    spaceAvatar: saved.avatar ? avatarMetaToInfo(selfHex, saved.avatar) : null,
-    hasSpaceNameOverride: saved.custom_name_for_space,
-    hasSpaceAvatarOverride: saved.custom_avatar_for_space,
+    spaceAvatar: savedAvatarInfo,
   };
 }
 
@@ -1166,15 +1021,12 @@ export async function resolveSpaceMembersFromFs(
   const procEnv = resolveProcessEnv(api);
   const selfHex = String(procEnv.userHex || "").trim().toLowerCase();
   const targetSpaceHex = (opts?.spaceHex ?? procEnv.spaceHex ?? "").trim().toLowerCase();
-  const personalHex = (opts?.personalSpaceHex ?? resolvePersonalSpaceHex(api))
-    .trim()
-    .toLowerCase();
   if (!targetSpaceHex) {
     throw new Error("spaceHex is required to resolve Space members");
   }
   const membersBase = spaceMembersBasePath(targetSpaceHex);
 
-  const [roster, spaceProfiles, homeProfiles] = await Promise.all([
+  const [roster, spaceProfiles] = await Promise.all([
     listCryptographicDomainMembers(api, {
       spaceHex: targetSpaceHex,
       signal: opts?.signal,
@@ -1182,25 +1034,14 @@ export async function resolveSpaceMembersFromFs(
     readSpaceProfilesFromFs(api.fs, membersBase, opts).catch(
       () => new Map<string, ResolvedSpaceMemberProfile>(),
     ),
-    personalHex && personalHex !== targetSpaceHex
-      ? readSpaceProfilesFromFs(api.fs, spaceMembersBasePath(personalHex), opts).catch(
-          () => new Map<string, ResolvedSpaceMemberProfile>(),
-        )
-      : Promise.resolve(new Map<string, ResolvedSpaceMemberProfile>()),
   ]);
 
-  const defaultName = homeProfiles.get(selfHex)?.entry.displayName ?? null;
   const aliases = opts?.aliases ?? {};
 
   return roster.map(({ userHex, role }) => {
     const sp = spaceProfiles.get(userHex)?.entry;
-    let profileName = sp?.displayName ?? null;
-    const hasSpaceNameOverride = Boolean(sp?.customNameForSpace);
-    const hasSpaceAvatarOverride = Boolean(sp?.customAvatarForSpace);
+    const profileName = sp?.displayName ?? null;
     const avatar = sp?.avatar ?? null;
-    if (userHex === selfHex && profileName === null && !hasSpaceNameOverride) {
-      profileName = defaultName;
-    }
     const localAlias =
       userHex !== selfHex && typeof aliases[userHex] === "string"
         ? aliases[userHex]!
@@ -1213,8 +1054,6 @@ export async function resolveSpaceMembersFromFs(
       profileName,
       localAlias,
       avatar,
-      hasSpaceNameOverride,
-      hasSpaceAvatarOverride,
     };
   });
 }

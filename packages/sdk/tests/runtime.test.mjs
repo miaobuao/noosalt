@@ -2018,3 +2018,61 @@ test("sys.open forwards external URL object target and file path targets cleanly
     forceChooser: true,
   });
 });
+
+test("spaces.list refreshes fs.mounts so Spaces created after boot resolve userland metadata", async () => {
+  const personalHex = "11".repeat(32);
+  const newSpaceHex = "22".repeat(32);
+  const harness = createMockRuntimeHarness();
+  const port = createMockPort("spaces-meta-refresh");
+  harness.win.dispatch("message", {
+    source: harness.parentWindow,
+    data: {
+      type: "spacekernel:init",
+      meta: {
+        pid: 42,
+        appId: "sys.settings",
+        mounts: [{ mountPoint: `/spaces/${personalHex}/.meta`, writable: true }],
+      },
+    },
+    ports: [port],
+  });
+  await harness.api.ready();
+
+  const origPost = port.postMessage.bind(port);
+  port.postMessage = (payload, transfers) => {
+    origPost(payload, transfers);
+    queueMicrotask(() => {
+      if (payload.method === "spaces.list") {
+        port.respond({
+          id: payload.id,
+          ok: true,
+          result: [
+            { spaceHex: personalHex, role: "Owner", canWrite: true, isPersonal: true, memberCount: 1, syncState: "synced" },
+            { spaceHex: newSpaceHex, role: "Owner", canWrite: true, isPersonal: false, memberCount: 1, syncState: "synced" },
+          ],
+        });
+      } else if (payload.method === "fs.mounts") {
+        port.respond({
+          id: payload.id,
+          ok: true,
+          result: [
+            { mountPoint: `/spaces/${personalHex}/.meta`, writable: true },
+            { mountPoint: `/spaces/${newSpaceHex}/.meta`, writable: true },
+          ],
+        });
+      } else if (payload.method === "fs.read") {
+        if (payload.params.path === `/spaces/${newSpaceHex}/.meta/space/info.json`) {
+          const text = JSON.stringify({ schema_version: 1, name: "Design Studio" });
+          port.respond({ id: payload.id, ok: true, result: { text } });
+        } else {
+          port.respond({ id: payload.id, ok: false, error: { code: "NotFound", message: "missing" } });
+        }
+      }
+    });
+  };
+
+  const spaces = await harness.api.spaces.list();
+  assert.equal(spaces.length, 2);
+  assert.equal(spaces[0].name, "Personal");
+  assert.equal(spaces[1].name, "Design Studio");
+});

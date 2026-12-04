@@ -99,8 +99,23 @@
           {
             "id": "fs:mount",
             "arguments": {
+              "path": "/.meta/space",
+              "mode": "ro"
+            },
+            "reason": {
+              "en": "Display joined Space names in the workspace sidebar and window titles",
+              "zh": "在侧边栏与窗口标题中展示已加入空间的名称"
+            }
+          },
+          {
+            "id": "fs:mount",
+            "arguments": {
               "path": "/.meta/members",
               "mode": "ro"
+            },
+            "reason": {
+              "en": "Display your profile name and avatar in the workbench header",
+              "zh": "在工作台顶部展示你的个人昵称与头像"
             }
           },
           {

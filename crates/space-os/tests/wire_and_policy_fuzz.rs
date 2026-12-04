@@ -13,13 +13,11 @@ use space_os::runtime_services::manifest::{
     validate_capability_invariants, validate_http_host_pattern, validate_package_id,
     validate_semver,
 };
+use space_os::runtime_services::media::{validate_and_encode_icon, validate_safe_svg};
 use space_os::runtime_services::model::{
     ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, UiScalePct,
 };
 use space_os::runtime_services::process::is_loopback_or_private_literal;
-use space_os::runtime_services::space_meta::{
-    SpaceManifest, validate_and_encode_icon, validate_safe_svg,
-};
 use space_os::{
     AccessDomainId, DirEntryName, DirOpV1, LogPayloadV1, NodeFlags, NodeKind, ObjectId,
     SubkeyClaimV1, UserId,
@@ -248,6 +246,7 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
             || set.contains(&cap_root_rw)
             || set.contains(&cap_data_ro)
             || set.contains(&cap_data_rw)
+            || set.contains(&cap_meta_rw)
             || set.contains(&cap_local_read);
         let has_control_plane = set.contains(&cap_wm) || set.contains(&cap_space_gov);
         let expected_ok = !(has_raw_root && has_control_plane);
@@ -304,7 +303,6 @@ proptest! {
             prop_assert!(matches!(detected_ext, "svg" | "png" | "jpg" | "webp" | "gif"));
             prop_assert!(data_url.starts_with("data:image/"));
         }
-        let _ = SpaceManifest::parse_validated(&icon_bytes);
         let _ = AppManifest::parse_validated(&icon_bytes, "org.example.prop");
     }
 

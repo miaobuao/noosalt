@@ -637,6 +637,14 @@ export function App() {
     }
   }
 
+  const spaceNamesByHex = createMemo(() => {
+    const map = new Map<string, string>();
+    for (const sp of spaces()) {
+      map.set(sp.spaceHex.toLowerCase(), sp.name);
+    }
+    return map;
+  });
+
   const navItems = createMemo<Array<{ id: SectionId; label: string; badge?: number }>>(() => [
     { id: "appearance", label: dict().navAppearance },
     { id: "account", label: dict().navAccount },
@@ -1423,7 +1431,7 @@ export function App() {
             >
               {(s) => (
                 <section class="ns-anim-view space-y-5">
-                    {/* Single Unified Default Personal Profile (Display Name & Avatar synced across Spaces) */}
+                    {/* Default Personal Profile (pre-filled when creating or joining Spaces) */}
                     <Show when={s().userHex}>
                       {(hex) => (
                         <div data-testid="settings-profile-card" class="space-y-2.5">
@@ -2042,6 +2050,7 @@ export function App() {
             <StorageSection
               dict={dict()}
               overview={storageOverview()}
+              spaceNames={spaceNamesByHex()}
               loading={storageLoading()}
               nodeStatus={nodeStatus()}
               subView={storageSubView()}

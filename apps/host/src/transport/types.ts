@@ -102,7 +102,7 @@ export interface AccountsWorkspace {
 export type NodeIdentityState =
   | { kind: "uninitialized" }
   | { kind: "locked" }
-  | { kind: "unlocked"; userHex: string; deviceHex: string };
+  | { kind: "unlocked"; userHex: string; deviceHex: string; personalSpaceHex: string };
 
 export type KeySecurityTierKind =
   | "softwareMemory"
@@ -111,13 +111,22 @@ export type KeySecurityTierKind =
   | "osKeychain"
   | "hardwareBacked";
 
+export interface NodeInit {
+  storeHex: string;
+  userHex: string;
+  deviceHex: string;
+  endpointHex: string;
+  personalSpaceHex: string;
+  recoveryLabel: string | null;
+  standalone: boolean;
+}
+
 export interface NodeStatus {
   nodeId: number;
   storeHex: string;
   identity: NodeIdentityState;
   endpointHex: string;
   addrs: string[];
-  defaultDisplayName: string | null;
   connectedPeers?: number;
   knownPeers?: number;
   keySecurityTier?: KeySecurityTierKind;
@@ -165,17 +174,40 @@ export interface PendingInvitationInfo {
   inviterHex: string;
 }
 
-export interface SpaceInfo {
+export interface KernelSpaceInfo {
   spaceHex: string;
   domainHex: string;
   rootResourceHex: string;
-  name: string;
   ownerHex: string;
   role: MemberRole | null;
   memberCount: number;
   cryptoReady: boolean;
   isPersonal: boolean;
-  iconDataUrl: string | null;
+}
+
+export interface SpaceInfo extends KernelSpaceInfo {
+  name: string;
+}
+
+export interface StagedSpaceInfo {
+  stagingId: string;
+  spaceHex: string;
+  domainHex: string;
+  rootObjectHex: string;
+}
+
+export type HostSpaceFsTarget =
+  | { kind: "staging"; stagingId: string }
+  | { kind: "space"; spaceHex: string };
+
+export interface InvitationBundlePreview {
+  invitationHex: string;
+  domainHex: string;
+  spaceHex: string | null;
+  role: GrantableRoleKind;
+  inviterHex: string;
+  expiresAtUnixSecs: number | null;
+  hintSpaceName: string | null;
 }
 
 export interface ExportedRecoveryCard {
@@ -205,10 +237,8 @@ export interface StorageOverview {
   largeFileThresholdBytes: number;
   spaces: Array<{
     spaceHex: string;
-    name: string;
     isPersonal: boolean;
     canRemove: boolean;
-    iconDataUrl: string | null;
     totalBytes: number;
     filesBytes: number;
     appDataBytes: number;
