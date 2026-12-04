@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::{
-    FsBackend, FsDirEntry, FsError, FsLogEvent, FsLogEventContent, FsLogFlags, FsLogMutationOp,
-    FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
-    FsWritePolicy, ScopedFuture,
+    FsBackend, FsBackendWatchEvent, FsDirEntry, FsError, FsLogEvent, FsLogEventContent, FsLogFlags,
+    FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsSegment,
+    FsStat, FsWatchCallback, FsWatchGuard, FsWritePolicy, ScopedFuture,
 };
 
 #[derive(Clone, Debug)]
@@ -60,10 +61,39 @@ impl MemNode {
     }
 }
 
+struct MemWatcher {
+    path: FsPath,
+    recursive: bool,
+    on_event: FsWatchCallback,
+}
+
+struct MemWatchGuard {
+    id: u64,
+    watchers: Weak<Mutex<BTreeMap<u64, MemWatcher>>>,
+}
+
+impl Drop for MemWatchGuard {
+    fn drop(&mut self) {
+        if let Some(map) = self.watchers.upgrade()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+impl FsWatchGuard for MemWatchGuard {
+    fn is_alive(&self) -> bool {
+        self.watchers.strong_count() > 0
+    }
+}
+
 /// Thread-safe in-memory FS backend for `/out` sandboxed builds and tests.
 /// Stored as a recursive directory tree so files/logs structurally cannot own orphaned children.
 pub struct MemoryBackend {
     root: RwLock<MemDir>,
+    watchers: Arc<Mutex<BTreeMap<u64, MemWatcher>>>,
+    next_watcher: AtomicU64,
 }
 
 impl Default for MemoryBackend {
@@ -76,6 +106,29 @@ impl MemoryBackend {
     pub fn new() -> Self {
         Self {
             root: RwLock::new(MemDir::new(FsWritePolicy::DomainEditors)),
+            watchers: Arc::new(Mutex::new(BTreeMap::new())),
+            next_watcher: AtomicU64::new(1),
+        }
+    }
+
+    fn notify_path_changed(&self, changed: &FsPath) {
+        let callbacks: Vec<FsWatchCallback> = match self.watchers.lock() {
+            Ok(guard) => guard
+                .values()
+                .filter(|w| {
+                    changed == &w.path
+                        || (w.recursive && changed.strip_prefix(&w.path).is_some())
+                        || (!w.recursive && changed.parent().as_ref() == Some(&w.path))
+                })
+                .map(|w| Arc::clone(&w.on_event))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        for cb in callbacks {
+            cb(FsBackendWatchEvent {
+                rel_path: changed.clone(),
+                lagged: false,
+            });
         }
     }
 
@@ -189,6 +242,8 @@ impl MemoryBackend {
         parent
             .children
             .insert(leaf, MemNode::Dir(MemDir::new(effective)));
+        drop(root);
+        self.notify_path_changed(path);
         Ok(())
     }
 
@@ -227,6 +282,8 @@ impl MemoryBackend {
                 write_policy,
             },
         );
+        drop(root);
+        self.notify_path_changed(path);
         Ok(())
     }
 }
@@ -397,6 +454,8 @@ impl FsBackend for MemoryBackend {
                 Some(_) => {}
             }
             parent.children.remove(&leaf);
+            drop(root);
+            self.notify_path_changed(path);
             Ok(())
         })
     }
@@ -451,6 +510,9 @@ impl FsBackend for MemoryBackend {
                 .ok_or(FsError::NotFound)?;
             let (to_parent_mut, to_leaf) = Self::get_parent_dir_mut(&mut root, to)?;
             to_parent_mut.children.insert(to_leaf, node);
+            drop(root);
+            self.notify_path_changed(from);
+            self.notify_path_changed(to);
             Ok(())
         })
     }
@@ -480,6 +542,8 @@ impl FsBackend for MemoryBackend {
                     write_policy: parent_policy,
                 },
             );
+            drop(root);
+            self.notify_path_changed(path);
             Ok(())
         })
     }
@@ -511,6 +575,8 @@ impl FsBackend for MemoryBackend {
                 content: FsLogEventContent::Active(body.to_vec()),
             };
             events.push(ev.clone());
+            drop(root);
+            self.notify_path_changed(path);
             Ok(ev)
         })
     }
@@ -548,7 +614,10 @@ impl FsBackend for MemoryBackend {
                     ev.content = FsLogEventContent::Redacted;
                 }
             }
-            Ok(ev.latest_record_hex.clone())
+            let record_hex = ev.latest_record_hex.clone();
+            drop(root);
+            self.notify_path_changed(path);
+            Ok(record_hex)
         })
     }
 
@@ -610,6 +679,42 @@ impl FsBackend for MemoryBackend {
                 events: page_events,
                 next_cursor,
             })
+        })
+    }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        Box::pin(async move {
+            {
+                let root = self
+                    .root
+                    .read()
+                    .map_err(|_| FsError::Backend("memory lock poisoned".into()))?;
+                if !path.is_root() {
+                    let _ = Self::get_node(&root, path)?;
+                }
+            }
+            let id = self.next_watcher.fetch_add(1, Ordering::Relaxed);
+            let mut guard = self
+                .watchers
+                .lock()
+                .map_err(|_| FsError::Backend("memory watcher lock poisoned".into()))?;
+            guard.insert(
+                id,
+                MemWatcher {
+                    path: path.clone(),
+                    recursive,
+                    on_event,
+                },
+            );
+            Ok(Box::new(MemWatchGuard {
+                id,
+                watchers: Arc::downgrade(&self.watchers),
+            }) as Box<dyn FsWatchGuard>)
         })
     }
 }

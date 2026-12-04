@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    FsBackend, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent, FsLogFlags,
-    FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath, FsReadChunk, FsSegment,
-    FsStat, FsWritePolicy, FsWriteStream, ReadOnlyBackend, SubtreeBackend,
+    FsBackend, FsBackendWatchEvent, FsDirEntry, FsError, FsFileTip, FsFileVersion, FsLogEvent,
+    FsLogFlags, FsLogMutationOp, FsLogReadDirection, FsLogReadPage, FsNodeKind, FsPath,
+    FsReadChunk, FsSegment, FsStat, FsWatchCallback, FsWatchGuard, FsWritePolicy, FsWriteStream,
+    ReadOnlyBackend, SubtreeBackend,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -67,8 +68,68 @@ enum ResolvedTarget {
         rel_path: FsPath,
         backend: Arc<dyn FsBackend>,
         writable: bool,
+        generation: u64,
     },
     SynthesizedAncestor,
+}
+
+type MountWatcherMap = Mutex<BTreeMap<u64, Arc<dyn Fn() + Send + Sync>>>;
+
+struct MountWatcherGuard {
+    id: u64,
+    watchers: Weak<MountWatcherMap>,
+}
+
+impl Drop for MountWatcherGuard {
+    fn drop(&mut self) {
+        if let Some(map) = self.watchers.upgrade()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+impl FsWatchGuard for MountWatcherGuard {
+    fn is_alive(&self) -> bool {
+        self.watchers.strong_count() > 0
+    }
+}
+
+/// Active backend-native watch bound to a resolved `(mount_point, mount_generation)` inside a
+/// [`Namespace`]. Dropping the handle immediately unregisters the backend watch.
+pub struct NamespaceWatchHandle {
+    fs_path: FsPath,
+    mount_point: FsPath,
+    mount_generation: u64,
+    guard: Box<dyn FsWatchGuard>,
+}
+
+impl NamespaceWatchHandle {
+    pub fn fs_path(&self) -> &FsPath {
+        &self.fs_path
+    }
+
+    pub fn mount_point(&self) -> &FsPath {
+        &self.mount_point
+    }
+
+    pub const fn mount_generation(&self) -> u64 {
+        self.mount_generation
+    }
+
+    /// Returns `true` iff the namespace is still active, the backend watch itself is still
+    /// alive, and `self.fs_path` still resolves to the exact `(mount_point, mount_generation)`
+    /// captured at registration time.
+    pub fn is_valid_in(&self, ns: &Namespace) -> bool {
+        if ns.is_invalidated() || !self.guard.is_alive() {
+            return false;
+        }
+        ns.mount_generation_at(&self.fs_path)
+            .is_some_and(|(mp, cur_gen, _)| {
+                mp == self.mount_point && cur_gen == self.mount_generation
+            })
+    }
 }
 
 /// Per-session Plan 9 capability namespace. Unmounted directories remain
@@ -81,6 +142,8 @@ pub struct Namespace {
     next_handle: AtomicU64,
     next_mount_generation: AtomicU64,
     mount_revocation_epoch: AtomicU64,
+    mount_watchers: Arc<MountWatcherMap>,
+    next_mount_watcher: AtomicU64,
 }
 
 /// Pure handle-generation & mount-binding validator used by [`Namespace::verify_handle_mount`]
@@ -123,7 +186,48 @@ impl Namespace {
             next_handle: AtomicU64::new(1),
             next_mount_generation: AtomicU64::new(1),
             mount_revocation_epoch: AtomicU64::new(1),
+            mount_watchers: Arc::new(Mutex::new(BTreeMap::new())),
+            next_mount_watcher: AtomicU64::new(1),
         }
+    }
+
+    fn notify_mount_watchers(&self) {
+        let callbacks: Vec<Arc<dyn Fn() + Send + Sync>> = match self.mount_watchers.lock() {
+            Ok(guard) => guard.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for cb in callbacks {
+            cb();
+        }
+    }
+
+    /// Registers an RAII observer notified whenever this namespace's mount table changes
+    /// (`bind`, `unbind`, or `invalidate`). Used by synthetic devices such as `/dev/mounts`.
+    pub fn subscribe_mounts(
+        &self,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn FsWatchGuard>, FsError> {
+        self.ensure_valid()?;
+        let id = self.next_mount_watcher.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .mount_watchers
+            .lock()
+            .map_err(|_| FsError::Backend("mount watcher lock poisoned".into()))?;
+        guard.insert(id, on_change);
+        Ok(Box::new(MountWatcherGuard {
+            id,
+            watchers: Arc::downgrade(&self.mount_watchers),
+        }))
+    }
+
+    /// Evicts any open file handles whose namespace path sits at or beneath `prefix`.
+    pub fn evict_handles_under(&self, prefix: &FsPath) -> Result<(), FsError> {
+        let mut handles = self
+            .handles
+            .lock()
+            .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+        handles.retain(|_, h| h.path.strip_prefix(prefix).is_none());
+        Ok(())
     }
 
     pub fn invalidate(&self) {
@@ -134,6 +238,9 @@ impl Namespace {
         self.mount_revocation_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut handles) = self.handles.lock() {
             handles.clear();
+        }
+        if let Ok(mut watchers) = self.mount_watchers.lock() {
+            watchers.clear();
         }
     }
 
@@ -164,6 +271,8 @@ impl Namespace {
             next_handle: AtomicU64::new(1),
             next_mount_generation: AtomicU64::new(next_gen),
             mount_revocation_epoch: AtomicU64::new(1),
+            mount_watchers: Arc::new(Mutex::new(BTreeMap::new())),
+            next_mount_watcher: AtomicU64::new(1),
         })
     }
 
@@ -236,6 +345,8 @@ impl Namespace {
             next_handle: AtomicU64::new(1),
             next_mount_generation: AtomicU64::new(next_gen),
             mount_revocation_epoch: AtomicU64::new(1),
+            mount_watchers: Arc::new(Mutex::new(BTreeMap::new())),
+            next_mount_watcher: AtomicU64::new(1),
         })
     }
 
@@ -314,6 +425,7 @@ impl Namespace {
                 .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
             handles.retain(|_, h| h.mount_point != mount_point);
         }
+        self.notify_mount_watchers();
         Ok(())
     }
 
@@ -328,11 +440,14 @@ impl Namespace {
         };
         if removed {
             self.mount_revocation_epoch.fetch_add(1, Ordering::SeqCst);
-            let mut handles = self
-                .handles
-                .lock()
-                .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
-            handles.retain(|_, h| &h.mount_point != mount_point);
+            {
+                let mut handles = self
+                    .handles
+                    .lock()
+                    .map_err(|_| FsError::Backend("handle table poisoned".into()))?;
+                handles.retain(|_, h| &h.mount_point != mount_point);
+            }
+            self.notify_mount_watchers();
         }
         Ok(removed)
     }
@@ -387,6 +502,7 @@ impl Namespace {
                 rel_path,
                 backend: Arc::clone(&entry.backend),
                 writable: entry.writable,
+                generation: entry.generation,
             });
         }
 
@@ -502,6 +618,66 @@ impl Namespace {
             ResolvedTarget::Mounted {
                 rel_path, backend, ..
             } => backend.read(&rel_path).await,
+        }
+    }
+
+    /// Subscribes to change notifications for `path` through the resolved mounted [`FsBackend`].
+    ///
+    /// Emitted events are automatically rebased onto `mount_point` and suppressed immediately if
+    /// the namespace is invalidated or the mount's `(mount_point, mount_generation)` changes.
+    pub async fn watch(
+        self: &Arc<Self>,
+        path: &FsPath,
+        recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> Result<NamespaceWatchHandle, FsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(FsError::Unsupported),
+            ResolvedTarget::Mounted {
+                mount_point,
+                rel_path,
+                backend,
+                generation,
+                ..
+            } => {
+                let ns_weak = Arc::downgrade(self);
+                let watched_path = path.clone();
+                let mp_for_cb = mount_point.clone();
+                let rebased: FsWatchCallback = Arc::new(move |ev: FsBackendWatchEvent| {
+                    let Some(ns) = ns_weak.upgrade() else {
+                        return;
+                    };
+                    if ns.is_invalidated() {
+                        return;
+                    }
+                    let valid = ns
+                        .mount_generation_at(&watched_path)
+                        .is_some_and(|(mp, cur_gen, _)| mp == mp_for_cb && cur_gen == generation);
+                    if !valid {
+                        return;
+                    }
+                    let full_path = mp_for_cb.join_path(&ev.rel_path);
+                    on_event(FsBackendWatchEvent {
+                        rel_path: full_path,
+                        lagged: ev.lagged,
+                    });
+                });
+                let guard = backend.watch(&rel_path, recursive, rebased).await?;
+                let still_valid = !self.is_invalidated()
+                    && self
+                        .mount_generation_at(path)
+                        .is_some_and(|(mp, cur_gen, _)| mp == mount_point && cur_gen == generation);
+                if !still_valid {
+                    drop(guard);
+                    return Err(FsError::NotFound);
+                }
+                Ok(NamespaceWatchHandle {
+                    fs_path: path.clone(),
+                    mount_point,
+                    mount_generation: generation,
+                    guard,
+                })
+            }
         }
     }
 
@@ -839,12 +1015,14 @@ impl Namespace {
                     rel_path: src_rel,
                     backend: src_backend,
                     writable: src_writable,
+                    ..
                 },
                 ResolvedTarget::Mounted {
                     mount_point: dst_mp,
                     rel_path: dst_rel,
                     backend: dst_backend,
                     writable: dst_writable,
+                    ..
                 },
             ) => {
                 if !src_writable || !dst_writable {
@@ -1317,6 +1495,165 @@ mod tests {
                 parent.fork_scoped(&allowed).err(),
                 Some(FsError::SessionInvalidated)
             );
+        });
+    }
+
+    #[test]
+    fn namespace_watch_rebases_isolates_subtrees_tracks_dev_mounts_and_stops_on_unbind() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ns = Arc::new(Namespace::new());
+            let dev = Arc::new(crate::DevBackend::with_namespace(
+                7,
+                "personal",
+                "sys.test",
+                Arc::downgrade(&ns),
+            ));
+            ns.bind(FsPath::parse("/dev").unwrap(), dev, false, "dev")
+                .unwrap();
+
+            // 1. Watching /dev/mounts wakes immediately when any mount is bound or unbound.
+            let dev_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let dev_sink = Arc::clone(&dev_events);
+            let dev_watch = ns
+                .watch(
+                    &FsPath::parse("/dev/mounts").unwrap(),
+                    false,
+                    Arc::new(move |ev| {
+                        dev_sink
+                            .lock()
+                            .unwrap()
+                            .push(ev.rel_path.as_str().to_owned());
+                    }),
+                )
+                .await
+                .unwrap();
+
+            // /dev/null cleanly reports Unsupported.
+            assert_eq!(
+                ns.watch(
+                    &FsPath::parse("/dev/null").unwrap(),
+                    false,
+                    Arc::new(|_| {}),
+                )
+                .await
+                .err(),
+                Some(FsError::Unsupported)
+            );
+
+            // 2. Mount a SubtreeBackend + SingleFileBackend backed by MemoryBackend.
+            let mem = Arc::new(MemoryBackend::new());
+            mem.mkdir(&FsPath::parse("/allowed").unwrap())
+                .await
+                .unwrap();
+            mem.mkdir(&FsPath::parse("/secret").unwrap()).await.unwrap();
+            mem.write(&FsPath::parse("/allowed/doc.txt").unwrap(), b"v1")
+                .await
+                .unwrap();
+
+            let subtree = Arc::new(SubtreeBackend::new(
+                Arc::clone(&mem) as Arc<dyn FsBackend>,
+                FsPath::parse("/allowed").unwrap(),
+            ));
+            ns.bind(FsPath::parse("/work").unwrap(), subtree, true, "work")
+                .unwrap();
+            assert_eq!(*dev_events.lock().unwrap(), vec!["/dev/mounts".to_owned()]);
+
+            let work_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let work_sink = Arc::clone(&work_events);
+            let work_watch = ns
+                .watch(
+                    &FsPath::parse("/work").unwrap(),
+                    true,
+                    Arc::new(move |ev| {
+                        work_sink
+                            .lock()
+                            .unwrap()
+                            .push(ev.rel_path.as_str().to_owned());
+                    }),
+                )
+                .await
+                .unwrap();
+
+            let single = Arc::new(
+                crate::SingleFileBackend::new(
+                    Arc::clone(&mem) as Arc<dyn FsBackend>,
+                    FsPath::parse("/allowed/doc.txt").unwrap(),
+                    "doc.txt",
+                    false,
+                )
+                .unwrap(),
+            );
+            ns.bind(FsPath::parse("/open/h1").unwrap(), single, false, "handle")
+                .unwrap();
+            let file_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let file_sink = Arc::clone(&file_events);
+            let file_watch = ns
+                .watch(
+                    &FsPath::parse("/open/h1/doc.txt").unwrap(),
+                    false,
+                    Arc::new(move |ev| {
+                        file_sink
+                            .lock()
+                            .unwrap()
+                            .push(ev.rel_path.as_str().to_owned());
+                    }),
+                )
+                .await
+                .unwrap();
+
+            // Writing sibling `/secret/key.txt` must NEVER leak into `/work` or `/open/h1`.
+            mem.write(&FsPath::parse("/secret/key.txt").unwrap(), b"secret")
+                .await
+                .unwrap();
+            assert!(work_events.lock().unwrap().is_empty());
+            assert!(file_events.lock().unwrap().is_empty());
+
+            // Writing `/allowed/doc.txt` fires BOTH `/work/doc.txt` and `/open/h1/doc.txt` rebased!
+            mem.write(&FsPath::parse("/allowed/doc.txt").unwrap(), b"v2")
+                .await
+                .unwrap();
+            assert_eq!(
+                *work_events.lock().unwrap(),
+                vec!["/work/doc.txt".to_owned()]
+            );
+            assert_eq!(
+                *file_events.lock().unwrap(),
+                vec!["/open/h1/doc.txt".to_owned()]
+            );
+
+            // Unbinding `/work` immediately silences `work_watch` (even before dropping it)
+            // and wakes `/dev/mounts`!
+            dev_events.lock().unwrap().clear();
+            work_events.lock().unwrap().clear();
+            ns.unbind(&FsPath::parse("/work").unwrap()).unwrap();
+            assert!(!work_watch.is_valid_in(&ns));
+            assert!(file_watch.is_valid_in(&ns));
+            assert!(dev_watch.is_valid_in(&ns));
+            assert_eq!(*dev_events.lock().unwrap(), vec!["/dev/mounts".to_owned()]);
+
+            mem.write(&FsPath::parse("/allowed/doc.txt").unwrap(), b"v3")
+                .await
+                .unwrap();
+            assert!(
+                work_events.lock().unwrap().is_empty(),
+                "unbound mount watch must never deliver subsequent events"
+            );
+            assert_eq!(
+                file_events.lock().unwrap().len(),
+                2,
+                "still-bound handle watch continues delivering"
+            );
+
+            // Dropping `dev_watch` cleanly unregisters without leaking.
+            drop(dev_watch);
+            dev_events.lock().unwrap().clear();
+            ns.unbind(&FsPath::parse("/open/h1").unwrap()).unwrap();
+            assert!(dev_events.lock().unwrap().is_empty());
+            assert!(!file_watch.is_valid_in(&ns));
         });
     }
 }

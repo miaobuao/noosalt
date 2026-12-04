@@ -37,7 +37,9 @@ use crate::runtime_services::model::{
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::{PackageSummary, UpdateIfNotExpandedOutcome};
 use crate::runtime_services::sys_tree::SysTree;
-use crate::runtime_services::sys_views::{SysNamespaceBackend, SysRuntimeContext, SysWatchTopic};
+use crate::runtime_services::sys_views::{
+    SysNamespaceBackend, SysRuntimeContext, SysWatchHub, SysWatchTopic,
+};
 
 pub use app_process::AppProcess;
 #[cfg(kani)]
@@ -381,7 +383,7 @@ pub struct ProcessManager {
     local_fs: Arc<LocalFsBackend>,
     grants: Arc<GrantStore>,
     sys_runtime: Option<Arc<SysRuntimeContext>>,
-    sys_events_tx: tokio::sync::broadcast::Sender<SysWatchTopic>,
+    sys_watch_hub: Arc<SysWatchHub>,
     processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
     next_pid: AtomicU64,
     registry_lock: Mutex<()>,
@@ -392,14 +394,13 @@ impl ProcessManager {
     pub fn with_sys_tree(fabric: Arc<dyn FabricDataPlane>, sys: Arc<SysTree>) -> Self {
         let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&fabric)));
         let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
-        let (sys_events_tx, _) = tokio::sync::broadcast::channel(128);
         Self {
             fabric,
             sys,
             local_fs,
             grants,
             sys_runtime: None,
-            sys_events_tx,
+            sys_watch_hub: Arc::new(SysWatchHub::new()),
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
@@ -417,7 +418,6 @@ impl ProcessManager {
         let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&data_plane)));
         let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
-        let (sys_events_tx, _) = tokio::sync::broadcast::channel(128);
         Self {
             fabric: data_plane,
             sys,
@@ -429,7 +429,7 @@ impl ProcessManager {
                 account_binding,
                 data_dir,
             })),
-            sys_events_tx,
+            sys_watch_hub: Arc::new(SysWatchHub::new()),
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
@@ -438,15 +438,11 @@ impl ProcessManager {
     }
 
     pub(crate) fn notify_sys_topic(&self, topic: SysWatchTopic) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "no active subscribers is normal when no event stream is attached"
-        )]
-        let _ = self.sys_events_tx.send(topic);
+        self.sys_watch_hub.notify(topic);
     }
 
-    pub(crate) fn subscribe_sys_topics(&self) -> tokio::sync::broadcast::Receiver<SysWatchTopic> {
-        self.sys_events_tx.subscribe()
+    pub(crate) fn notify_sys_fabric_event(&self, event: &peer_fabric::FabricEvent) {
+        self.sys_watch_hub.notify_fabric_event(event);
     }
 
     pub(super) fn build_sys_backend(
@@ -458,6 +454,7 @@ impl ProcessManager {
             Arc::clone(&self.sys),
             Arc::clone(&self.local_fs),
             self.sys_runtime.as_ref().map(Arc::clone),
+            Arc::clone(&self.sys_watch_hub),
             caps,
         ))
     }

@@ -1,10 +1,10 @@
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use serde::Serialize;
 
 use crate::{
-    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat, Namespace,
-    ScopedFuture, clamp_byte_range,
+    FsBackend, FsBackendWatchEvent, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk,
+    FsSegment, FsStat, FsWatchCallback, FsWatchGuard, Namespace, ScopedFuture, clamp_byte_range,
 };
 
 #[derive(Serialize)]
@@ -20,6 +20,7 @@ struct DevSessionInfo<'a> {
 #[serde(rename_all = "camelCase")]
 struct DevMountWire {
     mount_point: String,
+    writable: bool,
     readonly: bool,
     source: String,
 }
@@ -68,6 +69,7 @@ impl DevBackend {
                 .into_iter()
                 .map(|m| DevMountWire {
                     mount_point: m.mount_point.as_str().to_owned(),
+                    writable: m.writable,
                     readonly: !m.writable,
                     source: m.label,
                 })
@@ -277,5 +279,32 @@ impl FsBackend for DevBackend {
         _to: &'a FsPath,
     ) -> ScopedFuture<'a, Result<(), FsError>> {
         Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    fn watch<'a>(
+        &'a self,
+        path: &'a FsPath,
+        _recursive: bool,
+        on_event: FsWatchCallback,
+    ) -> ScopedFuture<'a, Result<Box<dyn FsWatchGuard>, FsError>> {
+        Box::pin(async move {
+            match path.as_str() {
+                "/" | "/mounts" => {
+                    let ns = self
+                        .namespace
+                        .upgrade()
+                        .ok_or(FsError::SessionInvalidated)?;
+                    let mounts_rel = FsPath::parse("/mounts")?;
+                    ns.subscribe_mounts(Arc::new(move || {
+                        on_event(FsBackendWatchEvent {
+                            rel_path: mounts_rel.clone(),
+                            lagged: false,
+                        });
+                    }))
+                }
+                "/null" | "/random" | "/session" => Err(FsError::Unsupported),
+                _ => Err(FsError::NotFound),
+            }
+        })
     }
 }
