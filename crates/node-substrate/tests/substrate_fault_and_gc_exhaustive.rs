@@ -18,10 +18,10 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
     BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen, CipherHeaderV1,
-    CipherKind, CipherObjectV1, DagPolicy, DeviceIdentity, DomainControlId, DomainControlRecordV1,
-    DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, KernelError, LocalNode,
-    MAX_RETENTION_PIN_CHUNKS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectNonce,
-    PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    CipherKind, CipherObjectV1, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
+    DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, KernelError,
+    LocalNode, MAX_RETENTION_PIN_CHUNKS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease,
+    ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
     RetentionPinRequest, RetentionRef, SignedRecordV1, TypeId, UserControlOp, UserControlRecordV1,
     UserIdentity, WireValue, WritePolicy,
 };
@@ -382,17 +382,59 @@ fn indeterminate_commit_fault_matrix_blocks_writes_and_gc_until_recovery() {
 fn concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety() {
     let h = setup_harness(0x90);
 
-    // Seed a baseline admitted record, a garbage chunk, an uncommitted chunk for concurrent lease,
-    // an uncommitted chunk for concurrent admission, and an opaque chunk for RetentionPin.
+    // Seed a baseline rooted record, an explicit domain root (so unrooted objects can be leased
+    // concurrently during Sweep), a pre-mark chunk lease (acquired before the GC write barrier
+    // activates), an unrooted object whose chunks are protected solely by an object-only lease,
+    // a garbage chunk, an uncommitted chunk for concurrent lease, an uncommitted chunk for
+    // concurrent admission, and an opaque chunk for RetentionPin.
     let (rec_base, cid_base, bytes_base) = make_external_genesis_record(&h, 0xB1);
     block_on(h.store.put_blob_chunk(cid_base, bytes_base)).expect("base");
     assert!(matches!(
-        block_on(
-            h.node
-                .admit_record_with_fabric_ops(rec_base, AdmissionOrigin::Local, Vec::new(),)
-        ),
+        block_on(h.node.admit_record_with_fabric_ops(
+            rec_base.clone(),
+            AdmissionOrigin::Local,
+            Vec::new(),
+        )),
         Ok(AcceptOutcome::Admitted { .. })
     ));
+    let dc_root = DomainControlRecordV1::sign_with_seal(
+        h.dom_id,
+        BoundedCanonicalSet::singleton(h.phase0).expect("parent"),
+        1,
+        0,
+        None,
+        DomainControlOp::SetDomainRoot {
+            root_object: rec_base.context.object,
+        },
+        None,
+        &h.device,
+    );
+    block_on(h.node.apply_domain_control(dc_root)).expect("set domain root");
+
+    let (rec_obj_lease, cid_obj_lease, bytes_obj_lease) = make_external_genesis_record(&h, 0xB5);
+    block_on(h.store.put_blob_chunk(cid_obj_lease, bytes_obj_lease)).expect("obj lease chunk");
+    assert!(matches!(
+        block_on(h.node.admit_record_with_fabric_ops(
+            rec_obj_lease.clone(),
+            AdmissionOrigin::Local,
+            Vec::new(),
+        )),
+        Ok(AcceptOutcome::Admitted { .. })
+    ));
+
+    let cid_pre_mark_lease = BlobChunkId::from_bytes([0xB4; 32]);
+    block_on(h.store.put_blob_chunk(
+        cid_pre_mark_lease,
+        Bytes::from_static(b"leased-before-mark"),
+    ))
+    .expect("pre mark lease chunk");
+    let _pre_mark_lease = h
+        .node
+        .acquire_object_lease(ObjectLease {
+            objects: BTreeSet::new(),
+            chunks: BTreeSet::from([cid_pre_mark_lease]),
+        })
+        .expect("pre mark lease");
 
     let cid_garbage = BlobChunkId::from_bytes([0xEE; 32]);
     block_on(
@@ -412,7 +454,9 @@ fn concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety()
     .expect("race lease");
 
     // Step 1: Run resumable Mark to completion BEFORE concurrent writes/leases/pins arrive.
-    // Because `cid_race_admit` and `cid_race_lease` are not yet rooted, Mark flags them as candidates!
+    // Because `cid_race_admit`, `cid_race_lease`, and unrooted `cid_obj_lease` are not yet
+    // rooted/leased, Mark flags them as candidates while respecting `cid_base` and
+    // `cid_pre_mark_lease` (acquired before write-barrier activation)!
     let mark_candidates = loop {
         match block_on(h.node.step_gc_mark_only(1)).expect("mark step") {
             GcStepOutcome::BudgetPaused { .. } => continue,
@@ -423,10 +467,14 @@ fn concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety()
     assert!(mark_candidates.contains(&cid_garbage));
     assert!(mark_candidates.contains(&cid_race_admit));
     assert!(mark_candidates.contains(&cid_race_lease));
+    assert!(mark_candidates.contains(&cid_obj_lease));
     assert!(!mark_candidates.contains(&cid_base));
+    assert!(!mark_candidates.contains(&cid_pre_mark_lease));
 
-    // Step 2: Concurrently admit `rec_race_admit`, acquire an `ObjectLease` on `cid_race_lease`,
-    // and register a `RetentionPin` with 10s monotonic TTL!
+    // Step 2: Concurrently admit `rec_race_admit`, acquire a chunk `ObjectLease` on
+    // `cid_race_lease`, acquire an object-only `ObjectLease` on `rec_obj_lease` (whose chunk is
+    // not listed in `lease.chunks` or `barrier_chunks`), and register a `RetentionPin` with 10s
+    // monotonic TTL!
     assert!(matches!(
         block_on(h.node.admit_record_with_fabric_ops(
             rec_race_admit.clone(),
@@ -442,6 +490,13 @@ fn concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety()
             chunks: BTreeSet::from([cid_race_lease]),
         })
         .expect("lease");
+    let _obj_lease = h
+        .node
+        .acquire_object_lease(ObjectLease {
+            objects: BTreeSet::from([(h.dom_id, rec_obj_lease.context.object)]),
+            chunks: BTreeSet::new(),
+        })
+        .expect("object-only lease");
     let (cid_pinned, _receipt) = block_on(h.node.put_pinned_opaque_chunk(
         Bytes::from_static(b"pinned-drop-envelope"),
         rec_race_admit.record_id(),
@@ -459,10 +514,11 @@ fn concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety()
             .expect("pin active")
     );
 
-    // Step 3: Finish Sweep with the stale Mark candidates + pinned chunk:
-    // `write_sweep_gate` re-verifies ALL retention roots -> MUST keep base, race_admit, race_lease,
-    // and pinned, while physically deleting ONLY `cid_garbage`!
+    // Step 3: Finish Sweep with the stale Mark candidates + pre-mark leased + pinned chunk:
+    // `write_sweep_gate` re-verifies ALL retention roots -> MUST keep base, pre_mark_lease,
+    // obj_lease, race_admit, race_lease, and pinned, while physically deleting ONLY `cid_garbage`!
     let mut sweep_input = mark_candidates;
+    sweep_input.push(cid_pre_mark_lease);
     sweep_input.push(cid_pinned);
     let sweep_out = block_on(h.node.finish_gc_sweep(&sweep_input)).expect("sweep");
     let GcStepOutcome::Complete { reclaimable, .. } = sweep_out else {
@@ -474,7 +530,14 @@ fn concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety()
             .expect("get")
             .is_none()
     );
-    for protected in [cid_base, cid_race_admit, cid_race_lease, cid_pinned] {
+    for protected in [
+        cid_base,
+        cid_pre_mark_lease,
+        cid_obj_lease,
+        cid_race_admit,
+        cid_race_lease,
+        cid_pinned,
+    ] {
         assert!(
             block_on(h.store.get_blob_chunk(protected))
                 .expect("get protected")

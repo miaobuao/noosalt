@@ -1074,23 +1074,22 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'concurrent-non-sealing-sibling-seal-bypass',
     layer: 'replica-kernel',
-    invariant: 'evaluate_cone MUST close concurrent non-sealing sibling branches sharing the pre-revocation epoch sealed by a revocation',
+    invariant: 'reduce_branch_sealed_phases MUST close concurrent non-sealing sibling branches sharing the pre-revocation epoch sealed by a revocation',
     file: 'crates/replica-kernel/src/authority.rs',
-    before: `                for &s in &suffix_sealers {
-                    if dag.is_concurrent(p, s)
-                        && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
-                    {
-                        applicable_sealers.push(s);
-                    }
-                }`,
-    after: `                for &s in &suffix_sealers {
-                    if false
-                        && dag.is_concurrent(p, s)
-                        && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
-                    {
-                        applicable_sealers.push(s);
-                    }
-                }`,
+    before: `            for &s in branch_sealers {
+                let shares_epoch = epoch_roots.is_empty()
+                    || epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s));
+                if dag.is_concurrent(p, s) && shares_epoch {
+                    applicable_sealers.push(s);
+                }
+            }`,
+    after: `            for &s in branch_sealers {
+                let shares_epoch = epoch_roots.is_empty()
+                    || epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s));
+                if false && dag.is_concurrent(p, s) && shares_epoch {
+                    applicable_sealers.push(s);
+                }
+            }`,
     cargoArgs: [
       'test',
       '-p',
@@ -1324,7 +1323,7 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'finish-gc-sweep-live-object-reverify-bypass',
     layer: 'node-substrate',
-    invariant: 'finish_gc_sweep MUST re-walk live NS_OBJECTS heads under write_sweep_gate to protect concurrently admitted chunks',
+    invariant: 'finish_gc_sweep MUST walk write-barrier and leased NS_OBJECTS heads under write_sweep_gate to protect concurrently rooted or leased chunks',
     file: 'crates/node-substrate/src/gc.rs',
     before: `            if let Some((live_chunks, live_roots, live_objs)) =
                 self.load_object_live_refs_for_gc(dom_id, obj_id).await?
@@ -1334,6 +1333,27 @@ export const CODE_SECURITY_MUTATIONS = [
                 self.load_object_live_refs_for_gc(dom_id, obj_id).await?
             {
                 let _ = live_chunks;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_fault_and_gc_exhaustive',
+      'concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety',
+    ],
+  },
+  {
+    id: 'finish-gc-sweep-write-barrier-chunks-bypass',
+    layer: 'node-substrate',
+    invariant: 'finish_gc_sweep MUST protect concurrently admitted chunks captured by the GC write barrier during the Mark-to-Sweep window',
+    file: 'crates/node-substrate/src/gc.rs',
+    before: `        protected.extend(barrier_chunks);
+
+        let Some((lw_chunks, mut manifest_roots)) = self.collect_local_work_protection()? else {`,
+    after: `        let _ = barrier_chunks;
+
+        let Some((lw_chunks, mut manifest_roots)) = self.collect_local_work_protection()? else {`,
     cargoArgs: [
       'test',
       '-p',
@@ -1517,6 +1537,33 @@ export const CODE_SECURITY_MUTATIONS = [
         {
             return Err(NodeError::QuotaExceeded);
         }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'streaming_blob_io',
+      'streaming_blob_write_enforces_physical_quota_early_across_concurrent_sessions',
+    ],
+  },
+  {
+    id: 'blob-quota-limit-arithmetic-bypass',
+    layer: 'node-substrate',
+    invariant: 'check_quota_limit MUST reject additions exceeding configured physical storage quota across streaming and batch writes',
+    file: 'crates/node-substrate/src/blob_store.rs',
+    before: `pub(crate) const fn check_quota_limit(current: u64, additional: u64, quota: Option<u64>) -> bool {
+    match quota {
+        Some(limit) => match current.checked_add(additional) {
+            Some(total) => total <= limit,
+            None => false,
+        },
+        None => true,
+    }
+}`,
+    after: `pub(crate) const fn check_quota_limit(_current: u64, _additional: u64, _quota: Option<u64>) -> bool {
+    true
+}`,
     cargoArgs: [
       'test',
       '-p',
@@ -2483,19 +2530,19 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-os',
     invariant: 'walk_with_siblings MUST reject hardlinks targeting entries inside a ManagersOnly administrative subtree from any unauthorized parent directory regardless of directory name',
     file: 'crates/space-os/src/fs/backends.rs',
-    before: `                if let Some(allowed_parents) =
-                    guards.managed_child_parents.get(&entry.target_object)
-                    && !allowed_parents.contains(&cur_obj)
-                {
-                    return Err(FsError::PermissionDenied);
-                }`,
-    after: `                if false
-                    && let Some(allowed_parents) =
+    before: `                    if let Some(allowed_parents) =
                         guards.managed_child_parents.get(&entry.target_object)
-                    && !allowed_parents.contains(&cur_obj)
-                {
-                    return Err(FsError::PermissionDenied);
-                }`,
+                        && !allowed_parents.contains(&dir_node.object)
+                    {
+                        return Err(FsError::PermissionDenied);
+                    }`,
+    after: `                    if false
+                        && let Some(allowed_parents) =
+                            guards.managed_child_parents.get(&entry.target_object)
+                        && !allowed_parents.contains(&dir_node.object)
+                    {
+                        return Err(FsError::PermissionDenied);
+                    }`,
     cargoArgs: [
       'test',
       '-p',

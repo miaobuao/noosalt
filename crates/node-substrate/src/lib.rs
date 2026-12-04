@@ -91,7 +91,7 @@ pub use replica_kernel::{
     RecoveryCardId, RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding,
     RecoveryPhrase, RecoveryPublicKey, RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope,
     RetentionRef, Role, RotationContext, SchemaVersion, SealChunkCoord, SealChunkCount,
-    SealedKeyDistribution, SealedMembership, SignedRecordV1, SigningKeyPair, SpaceId,
+    SealedChunk, SealedKeyDistribution, SealedMembership, SignedRecordV1, SigningKeyPair, SpaceId,
     SubkeyClaimV1, SubkeyId, SymmetricKey, TopicId, TopicScope, TypeId,
     USER_CONTROL_GENESIS_PREV_HASH, UserControlOp, UserControlRecordV1, UserControlSigner,
     UserControlState, UserId, UserIdentity, VerifiedPeerLink, WireValue, WritePolicy, aead_decrypt,
