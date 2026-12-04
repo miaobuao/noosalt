@@ -379,15 +379,10 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'validate_phase_secret MUST reject any candidate PhaseSecret whose hash disagrees with signed phase_secret_commit',
     file: 'crates/replica-kernel/src/causal.rs',
-    before: `    if let Some(expected_commit) = ctrl_rec.phase_secret_commit
-        && derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit
-    {
+    before: `    if derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit {
         return Err(KernelError::Unauthorized);
     }`,
-    after: `    if false
-        && let Some(expected_commit) = ctrl_rec.phase_secret_commit
-        && derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit
-    {
+    after: `    if false && derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit {
         return Err(KernelError::Unauthorized);
     }`,
     cargoArgs: [
@@ -425,16 +420,16 @@ export const CODE_SECURITY_MUTATIONS = [
     invariant: 'plan_object_eviction MUST retroactively evict admitted records whose control phase is newly preempted by Owner',
     file: 'crates/replica-kernel/src/causal.rs',
     before: `        let phase_preempted = invalidated_phases.contains(&meta.policy_phase);
-        let excluded_by_seal = updated_sealed_phases
+        let excluded_by_seal = seal_evals
             .get(&meta.policy_phase)
-            .is_some_and(|allowed| !allowed.contains(&rid));
+            .is_some_and(|eval| eval.membership(rid) == SealedMembership::Excluded);
         if phase_preempted || excluded_by_seal {
             evicted.insert(rid);
         }`,
     after: `        let _phase_preempted = invalidated_phases.contains(&meta.policy_phase);
-        let excluded_by_seal = updated_sealed_phases
+        let excluded_by_seal = seal_evals
             .get(&meta.policy_phase)
-            .is_some_and(|allowed| !allowed.contains(&rid));
+            .is_some_and(|eval| eval.membership(rid) == SealedMembership::Excluded);
         if excluded_by_seal {
             evicted.insert(rid);
         }`,
@@ -520,13 +515,31 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'Owner revocation or demotion of a Manager MUST deterministically preempt concurrent branches authored by that Manager',
     file: 'crates/replica-kernel/src/authority.rs',
-    before: `        if let Some(rev_nodes) = owner_manager_revocations.get(&node.record.author.user)
+    before: `        if preempted_phases.contains(&id) || id == genesis_id {
+            continue;
+        }
+        if node_tiers.get(&id) != Some(&ControlTier::Manager) {
+            continue;
+        }
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        if let Some(rev_nodes) = owner_manager_revocations.get(&node.record.author.user)
             && rev_nodes.iter().any(|&w| dag.is_concurrent(id, w))
         {
             preempted_phases.insert(id);
             node_tiers.remove(&id);
         }`,
-    after: `        if false
+    after: `        if preempted_phases.contains(&id) || id == genesis_id {
+            continue;
+        }
+        if node_tiers.get(&id) != Some(&ControlTier::Manager) {
+            continue;
+        }
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        if false
             && let Some(rev_nodes) = owner_manager_revocations.get(&node.record.author.user)
             && rev_nodes.iter().any(|&w| dag.is_concurrent(id, w))
         {
@@ -729,26 +742,110 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'domain-key-dist-requires-commit-bypass',
     layer: 'replica-kernel',
-    invariant: 'DomainControlRecordV1 MUST reject key_distribution without a matching phase_secret_commit',
+    invariant: 'DomainControlRecordV1::validate_local_structure MUST reject KeyEpochTransition::Establish on non-Genesis control records at wire decode',
     file: 'crates/replica-kernel/src/authority.rs',
-    before: `        if self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
-            return Err(DecodeError::InvalidValue);
-        }`,
-    after: `        if false && self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
-            return Err(DecodeError::InvalidValue);
-        }`,
+    before: `            DomainControlOp::SetDomainMeta { label, app_tag } => {
+                if self.key_epoch.is_establish() {
+                    return Err(DecodeError::InvalidValue);
+                }`,
+    after: `            DomainControlOp::SetDomainMeta { label, app_tag } => {
+                if false && self.key_epoch.is_establish() {
+                    return Err(DecodeError::InvalidValue);
+                }`,
     cargoArgs: [
       'test',
       '-p',
-      'peer-fabric',
+      'replica-kernel',
       '--locked',
-      '--test',
-      'sharded_key_distribution_scale',
-      'owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants',
+      '--lib',
+      'non_rotating_inherit_rejects_epoch_rollback_divergent_merge_and_local_decode_asymmetry',
+    ],
+  },
+  {
+    id: 'non-rotating-inherit-divergent-epoch-rollback-bypass',
+    layer: 'replica-kernel',
+    invariant: 'KeyEpochTransition::Inherit MUST fail closed when active unsealed parent branches carry divergent phase secret epochs',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `                let active_commits = unsealed_active_commits(&self.nodes, base);
+                if active_commits.len() != 1 {
+                    return Err(KernelError::InvalidControlChain);
+                }`,
+    after: `                let active_commits = unsealed_active_commits(&self.nodes, base);
+                if active_commits.is_empty() {
+                    return Err(KernelError::InvalidControlChain);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'non_rotating_inherit_rejects_epoch_rollback_divergent_merge_and_local_decode_asymmetry',
+    ],
+  },
+  {
+    id: 'managed-child-missing-parent-fail-closed-bypass',
+    layer: 'replica-kernel',
+    invariant: 'evaluate_cone MUST fail closed (None) for ManagedChild domains whenever parent DomainState is missing',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `    let parent_state = if genesis.is_managed_child() {
+        let p = parent?;
+        if genesis.parent_domain() != Some(p.genesis.domain) || p.genesis.is_managed_child() {
+            return None;
+        }
+        Some(p)
+    } else {
+        None
+    };`,
+    after: `    let parent_state = if genesis.is_managed_child() {
+        parent.filter(|p| {
+            genesis.parent_domain() == Some(p.genesis.domain) && !p.genesis.is_managed_child()
+        })
+    } else {
+        None
+    };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'managed_child_fails_closed_without_parent_and_rejects_single_node_strip_and_readd',
     ],
   },
 
   // ==================== replica-kernel: sharded key distribution ====================
+  {
+    id: 'external-key-dist-owner-coverage-bypass',
+    layer: 'replica-kernel',
+    invariant: 'validate_key_distribution_payload MUST verify External owner_shard targets sovereign Owner and passes Merkle proof verification against shards_root',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `            if owner_shard.shard_index() >= sc
+                || owner_shard.first_user() != ctx.owner
+                || owner_shard.last_user() != ctx.owner
+                || owner_shard.entries().len() > (rc as usize)
+            {
+                return Err(KernelError::Unauthorized);
+            }
+            owner_proof.verify_shard(*shards_root, owner_shard)?;`,
+    after: `            if false
+                && (owner_shard.shard_index() >= sc
+                    || owner_shard.first_user() != ctx.owner
+                    || owner_shard.last_user() != ctx.owner
+                    || owner_shard.entries().len() > (rc as usize))
+            {
+                return Err(KernelError::Unauthorized);
+            }
+            let _ = (owner_proof, owner_shard);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'validate_key_distribution_rejects_forged_external_and_verifies_inline_plan_root_always',
+    ],
+  },
   {
     id: 'key-shard-merkle-root-check-bypass',
     layer: 'replica-kernel',
@@ -841,13 +938,83 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'user-control-prev-hash-splicing-bypass',
     layer: 'replica-kernel',
-    invariant: 'UserControlState::apply MUST enforce prev_hash chaining so forked tails cannot splice onto a winning history',
+    invariant: 'UserControlState::apply MUST enforce exact prev_hash ancestry so forked tails cannot splice onto another branch',
     file: 'crates/replica-kernel/src/identity.rs',
-    before: `        if record.seq != expected_seq || record.prev_hash != self.head_hash() {
-            return Err(KernelError::InvalidControlChain);
+    before: `            let Some(parent) = self.nodes.get(&record.prev_hash) else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            if record.seq != parent.seq.saturating_add(1) {
+                return Err(KernelError::InvalidControlChain);
+            }
+            let ancestors = self.collect_linear_past(record.prev_hash)?;`,
+    after: `            let parent_hash = if self.nodes.contains_key(&record.prev_hash) {
+                record.prev_hash
+            } else if let Some(tip) = self.canonical_tip {
+                tip
+            } else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            let Some(parent) = self.nodes.get(&parent_hash) else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            if record.seq != parent.seq.saturating_add(1) {
+                return Err(KernelError::InvalidControlChain);
+            }
+            let ancestors = self.collect_linear_past(parent_hash)?;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'identity::tests::root_key_retirement_deterministically_preempts_compromised_device_fork_and_rejects_splicing',
+    ],
+  },
+  {
+    id: 'user-control-irreversible-retire-monotonic-bypass',
+    layer: 'replica-kernel',
+    invariant: 'UserControlState::rebuild_derived MUST keep RetireDevice irreversible and monotonic across concurrent RootKey and ManagementDevice branches',
+    file: 'crates/replica-kernel/src/identity.rs',
+    before: `        let mut retired_devices: BTreeSet<DeviceId> = BTreeSet::new();
+        for &(_, h) in &sorted {
+            let Some(rec) = self.nodes.get(&h) else {
+                continue;
+            };
+            if let UserControlOp::RetireDevice { device } = rec.op {
+                let signer_authorized = match rec.signer {
+                    UserControlSigner::RootKey => true,
+                    UserControlSigner::ManagementDevice(dev) => {
+                        authorized_devices.contains_key(&dev)
+                    }
+                };
+                if signer_authorized && authorized_devices.contains_key(&device) {
+                    retired_devices.insert(device);
+                }
+            }
         }`,
-    after: `        if record.seq != expected_seq {
-            return Err(KernelError::InvalidControlChain);
+    after: `        let mut retired_devices: BTreeSet<DeviceId> = BTreeSet::new();
+        for &(_, h) in &sorted {
+            if preempted.contains(&h) {
+                continue;
+            }
+            let Some(rec) = self.nodes.get(&h) else {
+                continue;
+            };
+            if let UserControlOp::RetireDevice { device } = rec.op {
+                let signer_authorized = match rec.signer {
+                    UserControlSigner::RootKey => true,
+                    UserControlSigner::ManagementDevice(dev) => {
+                        authorized_devices.contains_key(&dev)
+                            && !root_nodes.iter().any(|&(rh, _)| {
+                                !is_user_control_ancestor_or_eq(&self.nodes, h, rh)
+                                    && !is_user_control_ancestor_or_eq(&self.nodes, rh, h)
+                            })
+                    }
+                };
+                if signer_authorized && authorized_devices.contains_key(&device) {
+                    retired_devices.insert(device);
+                }
+            }
         }`,
     cargoArgs: [
       'test',
@@ -855,7 +1022,7 @@ export const CODE_SECURITY_MUTATIONS = [
       'replica-kernel',
       '--locked',
       '--lib',
-      'identity::tests::same_rank_concurrent_user_control_forks_converge_order_independently',
+      'identity::tests::retire_device_is_irreversible_across_concurrent_root_and_manager_branches_in_all_orders',
     ],
   },
   {
@@ -938,38 +1105,36 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'apply_control_verified_mode MUST reject reusing any causal ancestor phase_secret_commit on mandatory key rotations',
     file: 'crates/replica-kernel/src/authority.rs',
-    before: `            let reused_commit = if is_head_continuation {
-                self.nodes
-                    .values()
-                    .any(|n| n.record.phase_secret_commit == Some(commit))
-            } else {
-                let ancestor_ids = collect_past(&self.nodes, record.parents.iter().copied());
-                ancestor_ids.iter().any(|aid| {
+    before: `                let reused_commit = if is_head_continuation {
                     self.nodes
-                        .get(aid)
-                        .and_then(|n| n.record.phase_secret_commit)
-                        == Some(commit)
-                })
-            };
-            if reused_commit {
-                return Err(KernelError::InvalidControlChain);
-            }`,
-    after: `            let reused_commit = if is_head_continuation {
-                self.nodes
-                    .values()
-                    .any(|n| n.record.phase_secret_commit == Some(commit))
-            } else {
-                let ancestor_ids = collect_past(&self.nodes, record.parents.iter().copied());
-                ancestor_ids.iter().any(|aid| {
+                        .values()
+                        .any(|n| n.admitted_effective_commit == *commit)
+                } else {
+                    let ancestor_ids = collect_past(&self.nodes, record.parents.iter().copied());
+                    ancestor_ids.iter().any(|aid| {
+                        self.nodes
+                            .get(aid)
+                            .is_some_and(|n| n.admitted_effective_commit == *commit)
+                    })
+                };
+                if reused_commit {
+                    return Err(KernelError::InvalidControlChain);
+                }`,
+    after: `                let reused_commit = if is_head_continuation {
                     self.nodes
-                        .get(aid)
-                        .and_then(|n| n.record.phase_secret_commit)
-                        == Some(commit)
-                })
-            };
-            if false && reused_commit {
-                return Err(KernelError::InvalidControlChain);
-            }`,
+                        .values()
+                        .any(|n| n.admitted_effective_commit == *commit)
+                } else {
+                    let ancestor_ids = collect_past(&self.nodes, record.parents.iter().copied());
+                    ancestor_ids.iter().any(|aid| {
+                        self.nodes
+                            .get(aid)
+                            .is_some_and(|n| n.admitted_effective_commit == *commit)
+                    })
+                };
+                if false && reused_commit {
+                    return Err(KernelError::InvalidControlChain);
+                }`,
     cargoArgs: [
       'test',
       '-p',
@@ -2014,21 +2179,21 @@ export const CODE_SECURITY_MUTATIONS = [
   // ==================== space-os ====================
   {
     id: 'fs-watch-anchor-revocation-bypass',
-    layer: 'space-os',
-    invariant: 'FsWatchRegistry MUST drop and suppress watch events once the underlying FS mount generation is revoked',
-    file: 'crates/space-os/src/runtime_services/fs_watch.rs',
-    before: `                    if !proc_ref.is_anchor_valid(&w.anchor) {
-                        stale_ids.push(w.watch_id);
-                        continue;
-                    }
-
-                    let mut did_match = false;`,
-    after: `                    if false && !proc_ref.is_anchor_valid(&w.anchor) {
-                        stale_ids.push(w.watch_id);
-                        continue;
-                    }
-
-                    let mut did_match = false;`,
+    layer: 'space-fs',
+    invariant: 'Namespace::watch callback MUST drop and suppress watch events once the underlying FS mount generation is revoked',
+    file: 'crates/space-fs/src/namespace.rs',
+    before: `                    let valid = ns
+                        .mount_generation_at(&watched_path)
+                        .is_some_and(|(mp, cur_gen, _)| mp == mp_for_cb && cur_gen == generation);
+                    if !valid {
+                        return;
+                    }`,
+    after: `                    let valid = ns
+                        .mount_generation_at(&watched_path)
+                        .is_some_and(|(mp, cur_gen, _)| mp == mp_for_cb && cur_gen == generation);
+                    if false && !valid {
+                        return;
+                    }`,
     cargoArgs: [
       'test',
       '-p',

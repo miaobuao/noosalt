@@ -537,17 +537,16 @@ impl crate::engine::FabricNode {
                 let Some(keys) = mailbox_map.get(&bucket) else {
                     break;
                 };
-                if fabric
-                    .handle_inbound_blind_envelope(
-                        custodian,
-                        custodian_boot_epoch,
-                        bucket,
-                        seq,
-                        keys,
-                        *envelope,
-                    )
-                    .await
-                    .is_err()
+                if Box::pin(fabric.handle_inbound_blind_envelope(
+                    custodian,
+                    custodian_boot_epoch,
+                    bucket,
+                    seq,
+                    keys,
+                    *envelope,
+                ))
+                .await
+                .is_err()
                 {
                     break;
                 }
@@ -608,13 +607,13 @@ impl crate::engine::FabricNode {
                 .await
             }
             BlindPayloadV1::InviteClaim(claim) => {
-                self.handle_inbound_offline_invite_claim(
+                Box::pin(self.handle_inbound_offline_invite_claim(
                     custodian,
                     custodian_boot_epoch,
                     bucket,
                     seq,
                     *claim,
-                )
+                ))
                 .await
             }
             BlindPayloadV1::InviteAdmission(admission) => {
@@ -1373,7 +1372,18 @@ impl crate::engine::FabricNode {
             if entries.is_empty() {
                 break;
             }
-            let mut progressed = false;
+            let pending_recs: Vec<node_substrate::SignedRecordV1> = entries
+                .iter()
+                .filter_map(|e| match &e.envelope {
+                    DropEnvelopeV1::DomainRecord(rec) => Some(rec.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut progressed = if !pending_recs.is_empty() {
+                self.node.harvest_sealed_witnesses(&pending_recs).await? > 0
+            } else {
+                false
+            };
             for entry in entries {
                 let del_op = FabricKvOp::Delete {
                     bucket: FabricBucket::PendingDeps as u8,

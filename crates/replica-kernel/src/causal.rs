@@ -19,7 +19,7 @@ use protocol_core::{
     derive_record_sig_msg_wire, derive_subkey_id, verify_ed25519,
 };
 
-use crate::authority::{DomainState, Role};
+use crate::authority::{DomainState, PhaseFrontierSeal, Role, SealedMembership};
 use crate::blob::{BlobRef, ManifestBranchRef};
 use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlState};
@@ -1261,7 +1261,7 @@ pub fn check_base_write_policy(
         return false;
     };
     let in_group = match policy {
-        BaseWritePolicy::Group(g) => domain.is_user_in_group_at(phase, g, author),
+        BaseWritePolicy::Group(g) => domain.is_user_in_group_at(phase, g, author, parent),
         BaseWritePolicy::ManagersOnly
         | BaseWritePolicy::AuthorOnly
         | BaseWritePolicy::DomainEditors => false,
@@ -1300,20 +1300,22 @@ pub fn can_user_edit_object(
     )
 }
 
-/// Validates a candidate `PhaseSecret` against `domain`'s control DAG commitment and optional
-/// previously-registered secret. Returns `Ok(true)` if new, `Ok(false)` if idempotent duplicate.
+/// Validates a candidate `PhaseSecret` against `domain`'s control DAG effective epoch commitment
+/// and optional previously-registered secret. Fails closed if `phase` is unknown, preempted, or
+/// has no effective commitment. Returns `Ok(true)` if new, `Ok(false)` if idempotent duplicate.
 pub fn validate_phase_secret(
     domain: &DomainState,
     phase: DomainControlId,
     secret: &PhaseSecret,
     existing: Option<&PhaseSecret>,
 ) -> Result<bool, KernelError> {
-    let ctrl_rec = domain
-        .control_record_by_id(phase)
-        .ok_or(KernelError::InvalidControlChain)?;
-    if let Some(expected_commit) = ctrl_rec.phase_secret_commit
-        && derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit
-    {
+    if domain.control_record_by_id(phase).is_none() {
+        return Err(KernelError::InvalidControlChain);
+    }
+    let expected_commit = domain
+        .effective_phase_secret_commit(phase)
+        .ok_or(KernelError::Unauthorized)?;
+    if derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit {
         return Err(KernelError::Unauthorized);
     }
     if let Some(prev) = existing {
@@ -1405,6 +1407,75 @@ pub struct AdmissionContextView<'a> {
     /// Current active retention refs ONLY for candidate superseded `(scope, parent_id)` entries
     /// (at most `parents.len() + 1` entries — strictly O(1) w.r.t. total object size).
     pub parent_active_refs: &'a BTreeMap<(RefScope, RecordId), Vec<RetentionRef>>,
+    /// Pre-evaluated frontier-seal membership when `record.context.policy_phase` is sealed.
+    /// Callers compute this via [`PhaseFrontierSeal::evaluate_object`] over locally admitted
+    /// records plus authenticated witness edges from [`harvest_sealed_frontier_witnesses`].
+    pub sealed_membership: Option<SealedMembership>,
+}
+
+/// Authenticates and harvests backward `(RecordId -> parents)` witness edges from `candidates`
+/// strictly reachable from `seal`'s signed frontier tips for `object`.
+///
+/// Cryptographically DoS-immune: only records whose `RecordId` matches a frontier tip in `seal`
+/// or a parent referenced by an already-authenticated witness/admitted record (and whose `object`
+/// and outer Ed25519 signature verify) are ever stored. Returns the number of newly harvested
+/// witness entries.
+pub fn harvest_sealed_frontier_witnesses(
+    seal: &PhaseFrontierSeal,
+    object: ObjectId,
+    admitted_parents: &BTreeMap<RecordId, Vec<RecordId>>,
+    candidates: &[&SignedRecordV1],
+    witness_parents: &mut BTreeMap<RecordId, Vec<RecordId>>,
+) -> usize {
+    if !seal.object_has_frontier(object) || candidates.is_empty() {
+        return 0;
+    }
+    let mut by_id: BTreeMap<RecordId, &SignedRecordV1> = BTreeMap::new();
+    for &rec in candidates {
+        if rec.context.object == object {
+            by_id.insert(rec.record_id(), rec);
+        }
+    }
+    if by_id.is_empty() {
+        return 0;
+    }
+    let mut stack: Vec<RecordId> = seal.frontier_tips_for_object(object).into_iter().collect();
+    let mut visited = BTreeSet::new();
+    let mut harvested = 0usize;
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(parents) = admitted_parents.get(&cur) {
+            for &p in parents {
+                if !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+            continue;
+        }
+        if let Some(parents) = witness_parents.get(&cur) {
+            for &p in parents {
+                if !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+            continue;
+        }
+        if let Some(&rec) = by_id.get(&cur)
+            && rec.verify_outer_signature().is_ok()
+        {
+            let parents = rec.context.parents.as_slice().to_vec();
+            for &p in &parents {
+                if !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+            witness_parents.insert(cur, parents);
+            harvested = harvested.saturating_add(1);
+        }
+    }
+    harvested
 }
 
 /// Structured O(1) state delta produced when a single record is admitted.
@@ -1559,24 +1630,49 @@ pub fn verify_and_plan_accept(
         };
     }
 
-    if let Some(allowed_set) = domain.sealed_phases().get(&record.context.policy_phase) {
-        if !allowed_set.contains(&record_id) {
-            return match origin {
-                AdmissionOrigin::Local => AcceptPlan::LocalWork(Box::new(LocalWorkEntry {
-                    reason: LocalWorkReason::ClosedPhase,
-                    record,
-                })),
-                AdmissionOrigin::Remote => AcceptPlan::Rejected {
-                    record_id,
-                    err: KernelError::ClosedPhase,
-                },
-            };
-        }
-        if !user_state.was_device_ever_authorized(record.context.author.device) {
-            return AcceptPlan::Rejected {
-                record_id,
-                err: KernelError::DeviceRetired,
-            };
+    if let Some(seal) = domain.sealed_phases().get(&record.context.policy_phase) {
+        let membership = match view.sealed_membership {
+            Some(m) => m,
+            None => {
+                if seal.is_direct_tip_in_all_clauses(record.context.object, record_id) {
+                    SealedMembership::Included
+                } else if !seal.object_has_frontier(record.context.object) {
+                    SealedMembership::Excluded
+                } else {
+                    SealedMembership::Unresolved
+                }
+            }
+        };
+        match membership {
+            SealedMembership::Excluded => {
+                return match origin {
+                    AdmissionOrigin::Local => AcceptPlan::LocalWork(Box::new(LocalWorkEntry {
+                        reason: LocalWorkReason::ClosedPhase,
+                        record,
+                    })),
+                    AdmissionOrigin::Remote => AcceptPlan::Rejected {
+                        record_id,
+                        err: KernelError::ClosedPhase,
+                    },
+                };
+            }
+            SealedMembership::Unresolved => {
+                return match origin {
+                    AdmissionOrigin::Local => AcceptPlan::LocalWork(Box::new(LocalWorkEntry {
+                        reason: LocalWorkReason::ClosedPhase,
+                        record,
+                    })),
+                    AdmissionOrigin::Remote => AcceptPlan::PendingTransient { record_id },
+                };
+            }
+            SealedMembership::Included => {
+                if !user_state.was_device_ever_authorized(record.context.author.device) {
+                    return AcceptPlan::Rejected {
+                        record_id,
+                        err: KernelError::DeviceRetired,
+                    };
+                }
+            }
         }
     } else {
         if !user_state.is_device_active(record.context.author.device) {
@@ -1720,12 +1816,67 @@ pub fn verify_and_plan_accept(
                     tips_removed.push(existing.canonical_genesis_id);
                     tips_added.push(new_canonical);
                 }
+                // Canonicalize genesis active refs to the minimum admitted genesis `RecordId` so
+                // alternate genesis arrival permutations (`[G1, G2]` vs `[G2, G1]`) converge to
+                // bit-identical `ObjectHeadCoreV1`, `active_refs`, and blob refcounts.
+                let genesis_refs_still_active = !has_non_genesis
+                    || matches!(
+                        existing.genesis.write_policy,
+                        WritePolicy::SubkeyAuthorOnly { .. }
+                    );
+                let mut active_refs_removed = Vec::new();
+                let mut active_refs_added = None;
+                let mut blob_refcount_deltas = BTreeMap::new();
+                let mut removed_tree_roots = Vec::new();
+                let mut added_tree_roots = Vec::new();
+                let genesis_active_ref_id = if new_canonical != existing.canonical_genesis_id
+                    && genesis_refs_still_active
+                {
+                    if let Some(old_gid) = existing.genesis_active_ref_id {
+                        if let Some(old_refs) =
+                            view.parent_active_refs.get(&(RefScope::Object, old_gid))
+                        {
+                            add_blob_refcount_delta(&mut blob_refcount_deltas, old_refs, -1);
+                            for r in old_refs {
+                                if let RetentionRef::Blob(blob) = r
+                                    && let Some(root) = blob.tree_root()
+                                {
+                                    removed_tree_roots.push(root.clone());
+                                }
+                            }
+                        }
+                        active_refs_removed.push((RefScope::Object, old_gid));
+                    }
+                    if !same_domain_refs.is_empty() {
+                        add_blob_refcount_delta(&mut blob_refcount_deltas, &same_domain_refs, 1);
+                        for r in &same_domain_refs {
+                            if let RetentionRef::Blob(blob) = r
+                                && let Some(root) = blob.tree_root()
+                            {
+                                added_tree_roots.push(root.clone());
+                            }
+                        }
+                        active_refs_added =
+                            Some(((RefScope::Object, record_id), same_domain_refs.clone()));
+                        Some(record_id)
+                    } else {
+                        None
+                    }
+                } else {
+                    existing.genesis_active_ref_id
+                };
+                blob_refcount_deltas.retain(|_, v| *v != 0);
+                let new_refs = if active_refs_added.is_some() {
+                    same_domain_refs
+                } else {
+                    Vec::new()
+                };
                 let updated_core = ObjectHeadCoreV1 {
                     domain: existing.domain,
                     object: existing.object,
                     genesis: existing.genesis.clone(),
                     canonical_genesis_id: new_canonical,
-                    genesis_active_ref_id: existing.genesis_active_ref_id,
+                    genesis_active_ref_id,
                     genesis_count: existing.genesis_count.saturating_add(1),
                     admitted_count: existing.admitted_count.saturating_add(1),
                 };
@@ -1738,13 +1889,13 @@ pub fn verify_and_plan_accept(
                     genesis_added: Some(record_id),
                     tips_removed,
                     tips_added,
-                    active_refs_removed: Vec::new(),
-                    active_refs_added: None,
+                    active_refs_removed,
+                    active_refs_added,
                     superseded_parents: Vec::new(),
-                    new_refs: Vec::new(),
-                    blob_refcount_deltas: BTreeMap::new(),
-                    added_tree_roots: Vec::new(),
-                    removed_tree_roots: Vec::new(),
+                    new_refs,
+                    blob_refcount_deltas,
+                    added_tree_roots,
+                    removed_tree_roots,
                     is_genesis_idempotent_replay: true,
                 }));
             }
@@ -2052,15 +2203,32 @@ pub struct ObjectEvictionDelta {
 pub fn plan_object_eviction(
     current_head: &ObjectHeadStateV1,
     all_object_records: &BTreeMap<RecordId, RecordMetaV1>,
+    witness_parents: &BTreeMap<RecordId, Vec<RecordId>>,
     invalidated_phases: &BTreeSet<DomainControlId>,
-    updated_sealed_phases: &BTreeMap<DomainControlId, Arc<BTreeSet<RecordId>>>,
+    updated_sealed_phases: &BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>>,
 ) -> Option<ObjectEvictionDelta> {
+    let mut seal_evals = BTreeMap::new();
+    for meta in all_object_records.values() {
+        let phase = meta.policy_phase;
+        if let Some(seal) = updated_sealed_phases.get(&phase)
+            && !seal_evals.contains_key(&phase)
+        {
+            let eval = seal.evaluate_object(current_head.object, |rid| {
+                all_object_records
+                    .get(&rid)
+                    .map(|m| m.parents.as_slice())
+                    .or_else(|| witness_parents.get(&rid).map(Vec::as_slice))
+            });
+            seal_evals.insert(phase, eval);
+        }
+    }
+
     let mut evicted = BTreeSet::new();
     for (&rid, meta) in all_object_records {
         let phase_preempted = invalidated_phases.contains(&meta.policy_phase);
-        let excluded_by_seal = updated_sealed_phases
+        let excluded_by_seal = seal_evals
             .get(&meta.policy_phase)
-            .is_some_and(|allowed| !allowed.contains(&rid));
+            .is_some_and(|eval| eval.membership(rid) == SealedMembership::Excluded);
         if phase_preempted || excluded_by_seal {
             evicted.insert(rid);
         }
@@ -2156,7 +2324,6 @@ pub fn plan_object_eviction(
 
     let mut tips = BTreeSet::new();
     let mut active_refs: BTreeMap<(RefScope, RecordId), Vec<RetentionRef>> = BTreeMap::new();
-    let mut canonical_genesis_refs_inserted = false;
     let has_non_genesis = surviving.len() > surviving_genesis.len();
     let canonical_genesis_tip = surviving_genesis.iter().next().copied();
 
@@ -2168,9 +2335,8 @@ pub fn plan_object_eviction(
             if !has_non_genesis && canonical_genesis_tip == Some(rid) {
                 tips.insert(rid);
             }
-            if !canonical_genesis_refs_inserted && !meta.same_domain_refs.is_empty() {
+            if canonical_genesis_tip == Some(rid) && !meta.same_domain_refs.is_empty() {
                 active_refs.insert((RefScope::Object, rid), meta.same_domain_refs.clone());
-                canonical_genesis_refs_inserted = true;
             }
         } else {
             for &p in meta.parents.iter() {
@@ -2248,30 +2414,26 @@ mod tests {
         }
 
         let dom = AccessDomainId::from_bytes([0x55; 32]);
-        let dc_gen = DomainControlRecordV1::sign(
-            dom,
-            BoundedCanonicalSet::empty(),
-            0,
-            0,
-            None,
-            DomainControlOp::Genesis {
-                spec: DomainGenesisV1 {
-                    domain: dom,
-                    topology: DomainTopology::Root,
-                    founder: owner.user_id(),
-                },
-                initial_members: BTreeMap::from([
-                    (editor.user_id(), GrantableRole::Editor),
-                    (viewer.user_id(), GrantableRole::Viewer),
-                ]),
+        let secret0 = PhaseSecret::from_bytes([0x66; 32]);
+        let commit0 = derive_phase_secret_commit(dom, &secret0);
+        let dc_gen = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: dom,
+                topology: DomainTopology::Root,
+                founder: owner.user_id(),
             },
+            BTreeMap::from([
+                (editor.user_id(), GrantableRole::Editor),
+                (viewer.user_id(), GrantableRole::Viewer),
+            ]),
+            commit0,
+            None,
             &o_dev,
         );
         let phase0 = replica
             .apply_domain_control(dc_gen)
             .expect("gen")
             .control_id;
-        let secret0 = PhaseSecret::from_bytes([0x66; 32]);
         replica
             .register_phase_secret(dom, phase0, secret0.clone())
             .expect("sec");
@@ -2439,20 +2601,17 @@ mod tests {
         let users = BTreeMap::from([(owner.user_id(), u_state)]);
 
         let dom_id = AccessDomainId::from_bytes([0x63; 32]);
-        let dc0 = DomainControlRecordV1::sign(
-            dom_id,
-            BoundedCanonicalSet::empty(),
-            0,
-            0,
-            None,
-            DomainControlOp::Genesis {
-                spec: DomainGenesisV1 {
-                    domain: dom_id,
-                    topology: DomainTopology::Root,
-                    founder: owner.user_id(),
-                },
-                initial_members: BTreeMap::new(),
+        let sec = PhaseSecret::from_bytes([0x64; 32]);
+        let commit0 = derive_phase_secret_commit(dom_id, &sec);
+        let dc0 = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: dom_id,
+                topology: DomainTopology::Root,
+                founder: owner.user_id(),
             },
+            BTreeMap::new(),
+            commit0,
+            None,
             &owner_d,
         );
         let phase0 = dc0.control_id();
@@ -2473,7 +2632,14 @@ mod tests {
         let phase1 = dc1.control_id();
         domain.apply_control(dc1, &users, None).expect("dc1");
 
-        let sec = PhaseSecret::from_bytes([0x64; 32]);
+        // validate_phase_secret MUST fail closed on non-rotating Inherit phases too!
+        let wrong_sec = PhaseSecret::from_bytes([0x99; 32]);
+        assert_eq!(
+            validate_phase_secret(&domain, phase1, &wrong_sec, None),
+            Err(KernelError::Unauthorized)
+        );
+        assert_eq!(validate_phase_secret(&domain, phase1, &sec, None), Ok(true));
+
         let spec = ObjectGenesisV1 {
             type_id: TypeId::new("core.file@1").expect("tid"),
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -2573,6 +2739,7 @@ mod tests {
             parent_states: &parent_states,
             parent_metas: &parent_metas,
             parent_active_refs: &parent_active_refs,
+            sealed_membership: None,
         };
         let plan = verify_and_plan_accept(&view, r2_inverted, AdmissionOrigin::Remote);
         assert!(matches!(
@@ -2582,5 +2749,223 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn alternate_genesis_arrival_orders_converge_to_bit_identical_active_ref_and_head() {
+        let owner = UserIdentity::from_seed([0x71; 32]);
+        let d1 = DeviceIdentity::from_seed(owner.user_id(), [0x72; 32]);
+        let d2 = DeviceIdentity::from_seed(owner.user_id(), [0x73; 32]);
+        let uc0 = UserControlRecordV1::sign_genesis(
+            &owner,
+            UserControlOp::AuthorizeDevice {
+                device: d1.device_id(),
+                hpke_pubkey: d1.hpke_public_key(),
+            },
+        );
+        let uc1 = UserControlRecordV1::sign_next(
+            &owner,
+            &uc0,
+            UserControlOp::AuthorizeDevice {
+                device: d2.device_id(),
+                hpke_pubkey: d2.hpke_public_key(),
+            },
+        );
+        let dom = AccessDomainId::from_bytes([0x74; 32]);
+        let sec = PhaseSecret::from_bytes([0x75; 32]);
+        let commit0 = derive_phase_secret_commit(dom, &sec);
+        let dc0 = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: dom,
+                topology: DomainTopology::Root,
+                founder: owner.user_id(),
+            },
+            BTreeMap::new(),
+            commit0,
+            None,
+            &d1,
+        );
+        let phase0 = dc0.control_id();
+
+        let desc = crate::blob::ChunkDescriptor::new(
+            BlobChunkId::from_bytes([0x76; 32]),
+            dom,
+            crate::blob::ChunkEncoding::none(
+                protocol_core::ChunkLogicalLen::try_from_u32(32).expect("len"),
+            ),
+            crate::blob::ChunkKey::from_bytes([0x77; 32]),
+            ContentHash::from_bytes([0x78; 32]),
+        );
+        let blob = BlobRef::new(dom, vec![desc]).expect("blob");
+        let payload = RecordPayloadV1::External(blob.clone());
+        let spec = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(8).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: owner.user_id(),
+            creation_nonce: [0x79; 32],
+            initial_content_root: Some(payload.content_root()),
+        };
+        let oid = spec.derive_object_id(dom);
+        let refs = BoundedCanonicalSet::singleton(RetentionRef::Blob(blob)).expect("refs");
+        let pt = RecordPlaintextV1::genesis(spec, Some(payload), refs).expect("pt");
+        let g1 = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom,
+                object: oid,
+                author: d1.device_ref(),
+                policy_phase: phase0,
+                parents: BoundedCanonicalSet::empty(),
+            },
+            &pt,
+            &sec,
+            ObjectNonce::from_bytes([0x11; 24]),
+            &d1,
+        )
+        .expect("g1");
+        let g2 = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom,
+                object: oid,
+                author: d2.device_ref(),
+                policy_phase: phase0,
+                parents: BoundedCanonicalSet::empty(),
+            },
+            &pt,
+            &sec,
+            ObjectNonce::from_bytes([0x22; 24]),
+            &d2,
+        )
+        .expect("g2");
+        assert_ne!(g1.record_id(), g2.record_id());
+
+        let run = |first: SignedRecordV1, second: SignedRecordV1| -> MemoryReplica {
+            let mut r = MemoryReplica::default();
+            r.apply_user_control(uc0.clone()).expect("uc0");
+            r.apply_user_control(uc1.clone()).expect("uc1");
+            r.apply_domain_control(dc0.clone()).expect("dc0");
+            r.register_phase_secret(dom, phase0, sec.clone())
+                .expect("sec");
+            assert!(matches!(
+                r.accept_record(first, AdmissionOrigin::Remote),
+                AcceptOutcome::Admitted { .. }
+            ));
+            assert!(matches!(
+                r.accept_record(second, AdmissionOrigin::Remote),
+                AcceptOutcome::Admitted { .. }
+            ));
+            r
+        };
+
+        let rep_a = run(g1.clone(), g2.clone());
+        let rep_b = run(g2.clone(), g1.clone());
+        let head_a = rep_a.object_head(dom, oid).expect("head a");
+        let head_b = rep_b.object_head(dom, oid).expect("head b");
+        assert_eq!(
+            head_a, head_b,
+            "[G1, G2] and [G2, G1] must be bit-identical"
+        );
+        assert_eq!(head_a.core(), head_b.core());
+        let expected_min = g1.record_id().min(g2.record_id());
+        assert_eq!(head_a.core().canonical_genesis_id, expected_min);
+        assert_eq!(head_a.core().genesis_active_ref_id, Some(expected_min));
+        assert_eq!(
+            rep_a.domain_live_blob_chunks(dom),
+            rep_b.domain_live_blob_chunks(dom)
+        );
+    }
+
+    #[test]
+    fn managed_child_group_write_policy_fails_closed_when_parent_missing() {
+        let owner = UserIdentity::from_seed([0x81; 32]);
+        let editor = UserIdentity::from_seed([0x82; 32]);
+        let o_dev = DeviceIdentity::from_seed(owner.user_id(), [0x83; 32]);
+        let e_dev = DeviceIdentity::from_seed(editor.user_id(), [0x84; 32]);
+        let mut users = BTreeMap::new();
+        for (u, d) in [(&owner, &o_dev), (&editor, &e_dev)] {
+            let mut st = UserControlState::default();
+            st.apply(UserControlRecordV1::sign_genesis(
+                u,
+                UserControlOp::AuthorizeDevice {
+                    device: d.device_id(),
+                    hpke_pubkey: d.hpke_public_key(),
+                },
+            ))
+            .expect("uc");
+            users.insert(u.user_id(), st);
+        }
+
+        let parent_id = AccessDomainId::from_bytes([0x85; 32]);
+        let p_sec = PhaseSecret::from_bytes([0x86; 32]);
+        let p_dc0 = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: parent_id,
+                topology: DomainTopology::Root,
+                founder: owner.user_id(),
+            },
+            BTreeMap::from([(editor.user_id(), GrantableRole::Editor)]),
+            derive_phase_secret_commit(parent_id, &p_sec),
+            None,
+            &o_dev,
+        );
+        let parent_anchor = p_dc0.control_id();
+        let parent_dom = DomainState::from_genesis(p_dc0, &users, None).expect("parent");
+
+        let child_id = AccessDomainId::from_bytes([0x87; 32]);
+        let c_sec = PhaseSecret::from_bytes([0x88; 32]);
+        let c_dc0 = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: child_id,
+                topology: DomainTopology::ManagedChild {
+                    parent_domain: parent_id,
+                    parent_control_anchor: parent_anchor,
+                },
+                founder: owner.user_id(),
+            },
+            BTreeMap::from([(editor.user_id(), GrantableRole::Editor)]),
+            derive_phase_secret_commit(child_id, &c_sec),
+            None,
+            &o_dev,
+        );
+        let c_phase0 = c_dc0.control_id();
+        let mut child_dom =
+            DomainState::from_genesis(c_dc0, &users, Some(&parent_dom)).expect("child");
+        let grp = GroupId::from_bytes([0x89; 32]);
+        let c_dc1 = DomainControlRecordV1::sign(
+            child_id,
+            BoundedCanonicalSet::singleton(c_phase0).expect("p"),
+            1,
+            0,
+            Some(parent_anchor),
+            DomainControlOp::SetGroupMember {
+                group: grp,
+                user: editor.user_id(),
+                present: true,
+            },
+            &o_dev,
+        );
+        let c_phase1 = c_dc1.control_id();
+        child_dom
+            .apply_control(c_dc1, &users, Some(&parent_dom))
+            .expect("group add");
+
+        assert!(check_base_write_policy(
+            &child_dom,
+            c_phase1,
+            Some(&parent_dom),
+            BaseWritePolicy::Group(grp),
+            editor.user_id(),
+            owner.user_id(),
+        ));
+        assert!(!check_base_write_policy(
+            &child_dom,
+            c_phase1,
+            None,
+            BaseWritePolicy::Group(grp),
+            editor.user_id(),
+            owner.user_id(),
+        ));
+        assert!(!child_dom.is_user_in_group_at(c_phase1, grp, editor.user_id(), None));
     }
 }

@@ -1090,13 +1090,6 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
     let mut parent_head = cur_dom_state.head();
     let mut cur_depth = cur_dom_state.depth_of(parent_head).expect("head depth");
     let owner_epoch = cur_dom_state.owner_epoch();
-    let current_phase_secret = nodes[OWNER_IDX]
-        .local
-        .domain_phase_secret(domain, parent_head)
-        .expect("read owner phase secret")
-        .expect("owner phase secret exists");
-    let current_phase_commit =
-        node_substrate::derive_phase_secret_commit(domain, &current_phase_secret);
     let mut pending_ucs: Vec<UserControlRecordV1> = Vec::with_capacity(250);
     let mut pending_batch: Vec<DomainControlRecordV1> = Vec::with_capacity(250);
 
@@ -1114,7 +1107,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         pending_ucs.push(uc);
 
         cur_depth = cur_depth.saturating_add(1);
-        let add_rec = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+        let add_rec = DomainControlRecordV1::sign(
             domain,
             BoundedCanonicalSet::singleton(parent_head).expect("single parent"),
             cur_depth,
@@ -1124,9 +1117,6 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                 user: user.user_id(),
                 role: GrantableRole::Editor,
             },
-            None,
-            Some(current_phase_commit),
-            None,
             &nodes[OWNER_IDX].device,
         );
         parent_head = add_rec.control_id();
@@ -1909,10 +1899,9 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         .find(|dc| dc.control_id() == rotated_head)
         .expect("rotated control record");
     let rot_kd = rot_dc
-        .key_distribution
-        .as_ref()
+        .key_distribution()
         .expect("mandatory key distribution");
-    let (rot_shards_root, rot_shard_count, rot_recipient_count) = match rot_kd.as_ref() {
+    let (rot_shards_root, rot_shard_count, rot_recipient_count) = match rot_kd {
         KeyDistributionPayloadV1::External {
             shards_root,
             shard_count,
@@ -2073,12 +2062,6 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
         let remove_start = profile
             .total_roster_members
             .saturating_sub(profile.dynamic_churn_members);
-        let cur_sec = nodes[OWNER_IDX]
-            .local
-            .domain_phase_secret(domain, parent_cid)
-            .expect("sec")
-            .expect("exists");
-        let cur_commit = node_substrate::derive_phase_secret_commit(domain, &cur_sec);
         let base_new_idx = 500_000_u64;
         for c in 0..profile.dynamic_churn_members {
             let new_user = UserIdentity::from_seed(seed32(0x10, base_new_idx + c as u64));
@@ -2094,7 +2077,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                 },
             ));
             next_depth = next_depth.saturating_add(1);
-            let admit_dc = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+            let admit_dc = DomainControlRecordV1::sign(
                 domain,
                 BoundedCanonicalSet::singleton(parent_cid).expect("p"),
                 next_depth,
@@ -2104,9 +2087,6 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                     user: new_user.user_id(),
                     role: GrantableRole::Editor,
                 },
-                None,
-                Some(cur_commit),
-                None,
                 &nodes[OWNER_IDX].device,
             );
             parent_cid = admit_dc.control_id();
@@ -2624,7 +2604,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             .find(|dc| dc.control_id() == grant_head)
             .expect("grant dc");
         assert!(
-            grant_dc.key_distribution.is_none(),
+            grant_dc.key_distribution().is_none(),
             "O(1) GrantPhaseAccess MUST NOT trigger a full roster key rotation"
         );
         let _ = rot_shards_root;

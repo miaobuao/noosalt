@@ -17,10 +17,10 @@ use replica_kernel::{
     DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
     DomainTopology, ENCRYPTED_CARD_ARMOR_PREFIX, EncryptedRecoveryCard, GrantableRole,
     HistorySealV1, IdentityProfileId, MAX_INLINE_SEAL_RECORDS, MAX_RETAINED_REFS_PER_RECORD,
-    MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, OperationId, PhaseSecret,
-    RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RecoveryCard, RetentionRef, SignedRecordV1, SubkeyClaimV1, TypeId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
+    MemoryReplica, ObjectFlags, ObjectFrontierTipV1, ObjectGenesisV1, ObjectId, ObjectNonce,
+    OperationId, PhaseSecret, RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, RecoveryCard, RetentionRef, SignedRecordV1, SubkeyClaimV1, TypeId,
+    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
     derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 
@@ -206,27 +206,22 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
         let seed_byte = u8::try_from(seed).expect("seed fits u8");
         let dom_id = AccessDomainId::from_bytes([seed_byte.wrapping_add(1); 32]);
 
-        let dc_gen = DomainControlRecordV1::sign(
-            dom_id,
-            BoundedCanonicalSet::empty(),
-            0,
-            0,
-            None,
-            DomainControlOp::Genesis {
-                spec: DomainGenesisV1 {
-                    domain: dom_id,
-                    topology: DomainTopology::Root,
-                    founder: owner.user_id(),
-                },
-                initial_members: BTreeMap::from([
-                    (editor.user_id(), GrantableRole::Editor),
-                    (viewer.user_id(), GrantableRole::Viewer),
-                ]),
+        let secret0 = PhaseSecret::from_bytes([0x44; 32]);
+        let dc_gen = DomainControlRecordV1::sign_genesis(
+            DomainGenesisV1 {
+                domain: dom_id,
+                topology: DomainTopology::Root,
+                founder: owner.user_id(),
             },
+            BTreeMap::from([
+                (editor.user_id(), GrantableRole::Editor),
+                (viewer.user_id(), GrantableRole::Viewer),
+            ]),
+            derive_phase_secret_commit(dom_id, &secret0),
+            None,
             &owner_dev,
         );
         let phase0 = dc_gen.control_id();
-        let secret0 = PhaseSecret::from_bytes([0x44; 32]);
 
         let mut replica = MemoryReplica::default();
         for uc in &ucs {
@@ -487,17 +482,19 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                 }
 
                 _ if step % 15 == 10 => {
-                    let admitted_in_phase =
-                        replica.admitted_records_in_phase(dom_id, current_phase);
+                    let admitted_tips = replica
+                        .admitted_frontier_tips_in_phases(dom_id, &BTreeSet::from([current_phase]));
                     let mut seal_vec = Vec::new();
-                    for &rid in &admitted_in_phase {
+                    for tip in admitted_tips {
                         if rng.next_usize(4) != 0 {
-                            seal_vec.push(rid);
+                            seal_vec.push(tip);
                         }
                     }
-                    let seal_set =
-                        BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(seal_vec)
-                            .expect("seal set");
+                    let seal_set = BoundedCanonicalSet::<
+                        ObjectFrontierTipV1,
+                        MAX_INLINE_SEAL_RECORDS,
+                    >::try_new(seal_vec)
+                    .expect("seal set");
                     let seq_byte = u8::try_from((ctrl_depth + 1) % 256).expect("seq byte");
                     let new_secret = PhaseSecret::from_bytes([seq_byte.wrapping_add(0x50); 32]);
                     let parents = BoundedCanonicalSet::singleton(current_phase).expect("p");
@@ -509,6 +506,7 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     ];
                     let sealed_kd = seal_sharded_key_distribution(
                         dom_id,
+                        owner.user_id(),
                         derive_parents_digest(parents.as_slice()),
                         0,
                         &new_secret,
@@ -517,7 +515,7 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                         || [seq_byte.wrapping_add(0x11); 32],
                     )
                     .expect("seal kd");
-                    let dc_rot = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+                    let dc_rot = DomainControlRecordV1::sign_rotation(
                         dom_id,
                         parents,
                         ctrl_depth,
@@ -525,8 +523,8 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                         None,
                         DomainControlOp::RotatePhase,
                         Some(HistorySealV1::Inline(seal_set)),
-                        Some(commit),
-                        Some(sealed_kd.payload),
+                        commit,
+                        sealed_kd.payload,
                         &owner_dev,
                     );
                     ctrl_depth += 1;
@@ -570,7 +568,7 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
 
         let mut pending: Vec<SignedRecordV1> = all_records.iter().rev().cloned().collect();
         loop {
-            let mut progressed = false;
+            let mut progressed = replica_b.harvest_sealed_witnesses(&pending) > 0;
             let mut next_pending = Vec::new();
             for rec in pending.drain(..) {
                 match replica_b.accept_record(rec.clone(), AdmissionOrigin::Remote) {

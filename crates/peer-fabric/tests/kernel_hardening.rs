@@ -44,8 +44,22 @@ fn sign_rotating_control(
         .iter()
         .map(|d| (d.device_ref(), d.hpke_public_key()))
         .collect();
+    let owner = match op {
+        DomainControlOp::TransferOwnership { new_owner }
+            if recipients.iter().any(|d| d.user_id() == new_owner) =>
+        {
+            new_owner
+        }
+        DomainControlOp::AdvanceParentAnchor
+            if recipients.iter().any(|d| d.user_id() == signer.user_id()) =>
+        {
+            signer.user_id()
+        }
+        _ => recipients[0].user_id(),
+    };
     let sealed = seal_sharded_key_distribution(
         domain,
+        owner,
         derive_parents_digest(parents.as_slice()),
         owner_epoch,
         secret,
@@ -54,7 +68,7 @@ fn sign_rotating_control(
         || [eph_tag; 32],
     )
     .expect("seal test key dist");
-    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+    DomainControlRecordV1::sign_rotation(
         domain,
         parents,
         depth,
@@ -62,8 +76,8 @@ fn sign_rotating_control(
         parent_control_anchor,
         op,
         history_seal,
-        Some(commit),
-        Some(sealed.payload),
+        commit,
+        sealed.payload,
         signer,
     )
 }
@@ -307,20 +321,15 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
     );
 
     let dom = AccessDomainId::from_bytes([0xB2; 32]);
-    let dc0 = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let dc0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        BTreeMap::new(),
+        node_substrate::ContentHash::from_bytes([0xB3; 32]),
+        None,
         &dev1,
     );
     let dc1 = DomainControlRecordV1::sign(
@@ -432,49 +441,39 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
     let p_dom = AccessDomainId::from_bytes([0xC1; 32]);
     let c_dom = AccessDomainId::from_bytes([0xC2; 32]);
 
-    let p0 = DomainControlRecordV1::sign(
-        p_dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: p_dom,
-                topology: DomainTopology::Root,
-                founder: u_parent.user_id(),
-            },
-            initial_members: BTreeMap::from([
-                (u_mgr_a.user_id(), GrantableRole::Manager),
-                (u_mgr_b.user_id(), GrantableRole::Manager),
-                (u_member.user_id(), GrantableRole::Editor),
-            ]),
+    let p0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: p_dom,
+            topology: DomainTopology::Root,
+            founder: u_parent.user_id(),
         },
+        BTreeMap::from([
+            (u_mgr_a.user_id(), GrantableRole::Manager),
+            (u_mgr_b.user_id(), GrantableRole::Manager),
+            (u_member.user_id(), GrantableRole::Editor),
+        ]),
+        node_substrate::ContentHash::from_bytes([0xC3; 32]),
+        None,
         &d_parent,
     );
     let p0_id = p0.control_id();
     // Parent Owner creates ManagedChild with parent's current owner as sovereign owner.
-    let c0 = DomainControlRecordV1::sign(
-        c_dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        Some(p0_id),
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: c_dom,
-                topology: DomainTopology::ManagedChild {
-                    parent_domain: p_dom,
-                    parent_control_anchor: p0_id,
-                },
-                founder: u_parent.user_id(),
+    let c0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: c_dom,
+            topology: DomainTopology::ManagedChild {
+                parent_domain: p_dom,
+                parent_control_anchor: p0_id,
             },
-            initial_members: BTreeMap::from([
-                (u_mgr_a.user_id(), GrantableRole::Manager),
-                (u_mgr_b.user_id(), GrantableRole::Manager),
-                (u_member.user_id(), GrantableRole::Editor),
-            ]),
+            founder: u_parent.user_id(),
         },
+        BTreeMap::from([
+            (u_mgr_a.user_id(), GrantableRole::Manager),
+            (u_mgr_b.user_id(), GrantableRole::Manager),
+            (u_member.user_id(), GrantableRole::Editor),
+        ]),
+        node_substrate::ContentHash::from_bytes([0xC4; 32]),
+        None,
         &d_parent,
     );
     let c0_id = c0.control_id();
@@ -511,8 +510,8 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
     let c1_b_id = c1_b.control_id();
 
     // Owner stages a chunked HistorySeal and merges both concurrent tips with RotatePhase.
-    let chunk_recs: Vec<node_substrate::RecordId> = Vec::new();
-    let seal_root = derive_history_seal_root(&[chunk_recs]);
+    let chunk_frontiers: Vec<node_substrate::ObjectFrontierTipV1> = Vec::new();
+    let seal_root = derive_history_seal_root(&[chunk_frontiers]);
     let total_chunks = SealChunkCount::new(1).expect("nz");
     let coord = SealChunkCoord::new(0, total_chunks).expect("coord");
     let c_chunk = DomainControlRecordV1::sign(
@@ -524,7 +523,7 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
         DomainControlOp::SealHistoryChunk {
             seal_root,
             coord,
-            records: BoundedCanonicalSet::default(),
+            frontiers: BoundedCanonicalSet::default(),
         },
         &d_parent,
     );
@@ -691,22 +690,15 @@ async fn locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret() 
     let good_sec = PhaseSecret::from_bytes([0x77; 32]);
     let wrong_sec = PhaseSecret::from_bytes([0x88; 32]);
     let commit = derive_phase_secret_commit(dom, &good_sec);
-    let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: user.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let dc0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: user.user_id(),
         },
+        BTreeMap::new(),
+        commit,
         None,
-        Some(commit),
         &dev,
     );
     let c0 = node.apply_domain_control(dc0).await.expect("dc0");
@@ -789,27 +781,22 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
     }
 
     let dom = AccessDomainId::from_bytes([0x6B; 32]);
-    let dc0 = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: owner_u.user_id(),
-            },
-            initial_members: BTreeMap::from([
-                (mgr_u.user_id(), GrantableRole::Manager),
-                (viewer_u.user_id(), GrantableRole::Viewer),
-            ]),
+    let sec0 = PhaseSecret::from_bytes([0x6C; 32]);
+    let dc0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: owner_u.user_id(),
         },
+        BTreeMap::from([
+            (mgr_u.user_id(), GrantableRole::Manager),
+            (viewer_u.user_id(), GrantableRole::Viewer),
+        ]),
+        derive_phase_secret_commit(dom, &sec0),
+        None,
         &owner_d,
     );
     let c0 = node.apply_domain_control(dc0).await.expect("dc0");
-    let sec0 = PhaseSecret::from_bytes([0x6C; 32]);
     node.register_phase_secret(dom, c0, sec0.clone())
         .await
         .expect("sec0");
@@ -1006,7 +993,11 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
             user: viewer_u.user_id(),
         },
         Some(HistorySealV1::Inline(
-            BoundedCanonicalSet::try_new(vec![r0.record_id(), r1.record_id()]).expect("seal"),
+            BoundedCanonicalSet::try_new(vec![node_substrate::ObjectFrontierTipV1 {
+                object: r1.context.object,
+                tip: r1.record_id(),
+            }])
+            .expect("seal"),
         )),
         &PhaseSecret::from_bytes([0x84; 32]),
         &[&owner_d],
@@ -1015,18 +1006,21 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
     );
     node.apply_domain_control(dc3).await.expect("c3");
 
+    // Before frontier tip `r1` is witnessed, `r0` alone is unresolved (fail-closed PendingTransient);
+    // once `[r0, r1]` arrive together (or `r1` witnesses `r0`), BOTH admit cleanly after member removal!
     assert!(matches!(
-        node.admit_record_with_fabric_ops(r0, AdmissionOrigin::Remote, Vec::new())
+        node.admit_record_with_fabric_ops(r0.clone(), AdmissionOrigin::Remote, Vec::new())
             .await
-            .expect("admit r0"),
-        AcceptOutcome::Admitted { .. }
+            .expect("unwitnessed r0"),
+        AcceptOutcome::PendingDependency { .. }
     ));
-    assert!(matches!(
-        node.admit_record_with_fabric_ops(r1, AdmissionOrigin::Remote, Vec::new())
-            .await
-            .expect("admit r1 after member removed"),
-        AcceptOutcome::Admitted { .. }
-    ));
+    let batch_outcomes = node
+        .admit_record_batch(vec![r0, r1], AdmissionOrigin::Remote, Vec::new())
+        .await
+        .expect("admit sealed frontier batch [r0, r1]");
+    assert_eq!(batch_outcomes.len(), 2);
+    assert!(matches!(batch_outcomes[0], AcceptOutcome::Admitted { .. }));
+    assert!(matches!(batch_outcomes[1], AcceptOutcome::Admitted { .. }));
 }
 
 #[tokio::test]

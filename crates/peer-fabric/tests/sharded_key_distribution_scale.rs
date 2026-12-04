@@ -396,13 +396,22 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
     assert_eq!(recipients.len(), 10_000);
 
     let parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x07; 32])]);
+    let owner_user = recipients[0].0.user;
     let mut eph_ctr = 0u64;
-    let sealed =
-        seal_sharded_key_distribution(dom, parents_digest, 0, &secret, commit, &recipients, || {
+    let sealed = seal_sharded_key_distribution(
+        dom,
+        owner_user,
+        parents_digest,
+        0,
+        &secret,
+        commit,
+        &recipients,
+        || {
             eph_ctr += 1;
             seed32(0xFE, eph_ctr)
-        })
-        .expect("seal 10k sharded HPKE tree");
+        },
+    )
+    .expect("seal 10k sharded HPKE tree");
     let payload = sealed.payload;
     let bundles = sealed.shards;
 
@@ -412,24 +421,34 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
             shards_root,
             shard_count,
             recipient_count,
-        } => (
-            *plan_root,
-            *shards_root,
-            shard_count.get(),
-            recipient_count.get(),
-        ),
+            owner_shard,
+            owner_proof,
+        } => {
+            assert_eq!(owner_shard.first_user(), owner_user);
+            assert_eq!(owner_shard.last_user(), owner_user);
+            assert!(owner_proof.verify_shard(*shards_root, owner_shard).is_ok());
+            (
+                *plan_root,
+                *shards_root,
+                shard_count.get(),
+                recipient_count.get(),
+            )
+        }
         KeyDistributionPayloadV1::Inline { .. } => panic!("10,000 recipients MUST use External"),
     };
     assert_eq!(recipient_count, 10_000);
-    // 5,000 users x 2 devices each -> 32 users (64 devices) per shard -> ceil(5000 / 32) = 157 shards.
-    assert_eq!(shard_count, 157);
-    assert_eq!(bundles.len(), 157);
+    // 1 isolated single-user Owner shard + 4,999 users packed <= 32 users per shard => 157 or 158 shards.
+    assert!(
+        (157..=158).contains(&shard_count),
+        "expected 157..=158 shards, got {shard_count}"
+    );
+    assert_eq!(bundles.len(), shard_count as usize);
 
-    // Signed payload inside DomainControlRecordV1 stays O(1) (<= 96 bytes, NOT 1+ MiB!).
+    // Signed payload inside DomainControlRecordV1 stays O(log N) (single-user Owner shard + depth-2 proof <= 4 KiB, NOT 1+ MiB!).
     let payload_wire = payload.to_canonical_bytes();
     assert!(
-        payload_wire.len() <= 96,
-        "External KeyDistributionPayloadV1 must be O(1) <= 96 bytes, got {}",
+        payload_wire.len() <= 4096,
+        "External KeyDistributionPayloadV1 must stay O(log N) <= 4 KiB, got {}",
         payload_wire.len()
     );
 
@@ -529,22 +548,15 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
 
     let live_dom = AccessDomainId::from_bytes([0x55; 32]);
     let init_secret = PhaseSecret::from_bytes([0x56; 32]);
-    let genesis_dc = DomainControlRecordV1::sign_with_seal_and_commit(
-        live_dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: live_dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members,
+    let genesis_dc = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: live_dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        initial_members,
+        derive_phase_secret_commit(live_dom, &init_secret),
         None,
-        Some(derive_phase_secret_commit(live_dom, &init_secret)),
         &alice_d,
     );
     let gen_head = genesis_dc.control_id();
@@ -578,17 +590,21 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
         .expect("rotated dc");
     let rotated_dc_bytes = rotated_dc.to_canonical_bytes().len();
     assert!(
-        rotated_dc_bytes < 420,
-        "rotated DomainControlRecordV1 for 140 members must be O(1) < 420 bytes, got {rotated_dc_bytes}"
+        rotated_dc_bytes < 2048,
+        "rotated DomainControlRecordV1 for 140 members must be O(log N) < 2048 bytes, got {rotated_dc_bytes}"
     );
-    match rotated_dc.key_distribution.as_deref() {
+    match rotated_dc.key_distribution() {
         Some(KeyDistributionPayloadV1::External {
             shard_count,
             recipient_count,
             ..
         }) => {
             assert_eq!(recipient_count.get(), 140);
-            assert_eq!(shard_count.get(), 3);
+            assert!(
+                (3..=5).contains(&shard_count.get()),
+                "expected 3..=5 shards for 140 members, got {}",
+                shard_count.get()
+            );
         }
         other => panic!("expected External sharded tree for 140 members, got {other:?}"),
     }
@@ -722,12 +738,20 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
     let parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x03; 32])]);
     let wrong_parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x04; 32])]);
     let mut eph_ctr = 0u64;
-    let sealed =
-        seal_sharded_key_distribution(dom, parents_digest, 1, &secret, commit, &recipients, || {
+    let sealed = seal_sharded_key_distribution(
+        dom,
+        recipients[0].0.user,
+        parents_digest,
+        1,
+        &secret,
+        commit,
+        &recipients,
+        || {
             eph_ctr += 1;
             seed32(0xE4, eph_ctr)
-        })
-        .expect("seal");
+        },
+    )
+    .expect("seal");
     let payload = sealed.payload;
     let bundles = sealed.shards;
     let KeyDistributionPayloadV1::External {
@@ -910,22 +934,15 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
 
     let live_dom = AccessDomainId::from_bytes([0x66; 32]);
     let s0 = PhaseSecret::from_bytes([0x67; 32]);
-    let gen_dc = DomainControlRecordV1::sign_with_seal_and_commit(
-        live_dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: live_dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members: members,
+    let gen_dc = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: live_dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        members,
+        derive_phase_secret_commit(live_dom, &s0),
         None,
-        Some(derive_phase_secret_commit(live_dom, &s0)),
         &alice_d,
     );
     let gen_head = gen_dc.control_id();
@@ -1015,7 +1032,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         .expect("dcs")
         .into_iter()
         .find(|r| r.control_id() == post_remove_phase)
-        .and_then(|r| r.key_distribution)
+        .and_then(|r| r.key_distribution().cloned())
         .expect("post_remove key_dist")
         .shards_root();
 
@@ -1088,7 +1105,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         .find(|r| r.control_id() == grant_cid)
         .expect("grant dc");
     assert!(
-        grant_dc.key_distribution.is_none(),
+        grant_dc.key_distribution().is_none(),
         "GrantPhaseAccess must NOT re-seal or rotate the shard tree"
     );
     let shards_root_after = alice_node
@@ -1096,7 +1113,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         .expect("dcs")
         .into_iter()
         .find(|r| r.control_id() == post_remove_phase)
-        .and_then(|r| r.key_distribution)
+        .and_then(|r| r.key_distribution().cloned())
         .expect("post_remove key_dist")
         .shards_root();
     assert_eq!(shards_root_before, shards_root_after);
@@ -1376,6 +1393,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     let mut eph = 0u64;
     let sealed = seal_sharded_key_distribution(
         dom,
+        whale_user,
         whale_parents_digest,
         0,
         &secret,
@@ -1437,6 +1455,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     assert_eq!(
         seal_sharded_key_distribution(
             dom,
+            whale_user,
             whale_parents_digest,
             0,
             &secret,
@@ -1495,6 +1514,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         derive_parents_digest(&[DomainControlId::from_bytes([0x02; 32])]);
     let bad_commit_sealed = seal_sharded_key_distribution(
         dom,
+        whale_dev.user_id(),
         bad_commit_parents_digest,
         0,
         &secret,
@@ -2129,9 +2149,10 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
         node_substrate::NodeError::Kernel(KernelError::InvalidControlChain)
     ));
 
-    // 1c. key_distribution: Some with phase_secret_commit: None -> InvalidControlChain!
+    // 1c. Establish epoch transition on non-Genesis op -> InvalidControlChain!
     let dummy_inline = seal_sharded_key_distribution(
         dom,
+        alice_u.user_id(),
         next_parents_digest,
         st.owner_epoch(),
         &rot_secret,
@@ -2141,7 +2162,7 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     )
     .expect("seal inline")
     .payload;
-    let missing_commit_dc = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+    let bad_establish_dc = DomainControlRecordV1::sign_with_epoch(
         dom,
         parents.clone(),
         depth,
@@ -2152,53 +2173,55 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
             app_tag: None,
         },
         None,
-        None, // <-- missing phase_secret_commit while key_distribution is Some!
-        Some(dummy_inline),
+        node_substrate::KeyEpochTransition::Establish {
+            commit: derive_phase_secret_commit(dom, &rot_secret),
+            distribution: Some(Box::new(dummy_inline)),
+        },
         &alice_d,
     );
-    assert!(
-        DomainControlRecordV1::from_canonical_bytes(&missing_commit_dc.to_canonical_bytes())
-            .is_err(),
-        "key_distribution without phase_secret_commit MUST fail canonical wire decode"
-    );
     let err = alice_node
-        .apply_domain_control(missing_commit_dc)
+        .apply_domain_control(bad_establish_dc)
         .await
-        .expect_err("key_distribution without phase_secret_commit MUST fail");
+        .expect_err("Establish transition on non-Genesis op MUST fail");
     assert!(matches!(
         err,
         node_substrate::NodeError::Kernel(KernelError::InvalidControlChain)
     ));
 
     // 1d. Inline shard containing a never-authorized device -> DeviceRetired!
+    let fresh_rot_secret = PhaseSecret::from_bytes([0xE9; 32]);
+    let fresh_rot_commit = derive_phase_secret_commit(dom, &fresh_rot_secret);
     let rogue_dev = DeviceRef {
         user: carol_u.user_id(),
         device: DeviceId::from_bytes([0xDD; 32]),
     };
     let rogue_inline = seal_sharded_key_distribution(
         dom,
+        alice_u.user_id(),
         next_parents_digest,
         st.owner_epoch(),
-        &rot_secret,
-        derive_phase_secret_commit(dom, &rot_secret),
-        &[(rogue_dev, carol_d.hpke_public_key())],
+        &fresh_rot_secret,
+        fresh_rot_commit,
+        &[
+            (alice_d.device_ref(), alice_d.hpke_public_key()),
+            (rogue_dev, carol_d.hpke_public_key()),
+        ],
         || [0x23; 32],
     )
     .expect("seal rogue inline")
     .payload;
-    let rogue_inline_dc = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+    let rogue_inline_dc = DomainControlRecordV1::sign_rotation(
         dom,
         parents.clone(),
         depth,
         st.owner_epoch(),
         None,
-        DomainControlOp::SetDomainMeta {
-            label: Some("rogue".into()),
-            app_tag: None,
-        },
-        None,
-        Some(derive_phase_secret_commit(dom, &rot_secret)),
-        Some(rogue_inline),
+        DomainControlOp::RotatePhase,
+        Some(node_substrate::HistorySealV1::Inline(
+            BoundedCanonicalSet::default(),
+        )),
+        fresh_rot_commit,
+        rogue_inline,
         &alice_d,
     );
     let err = alice_node

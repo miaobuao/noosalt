@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use replica_kernel::{
-    AccessDomainId, BlobChunkId, ChunkDescriptor, ChunkFingerprint, ContentHash, DeviceId,
-    DeviceIdentity, DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1,
-    DomainState, Ed25519Signature, EndpointId, HandshakeAuth, KernelError, LocalWorkEntry,
-    ManifestBranchRef, ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator,
-    PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RecoveryPhrase, RefScope,
-    RetentionRef, UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity,
-    VerifiedPeerLink, WireValue, derive_phase_secret_commit, validate_phase_secret,
+    AccessDomainId, BlobChunkId, ChunkDescriptor, ChunkFingerprint, ContentHash,
+    DeviceEndpointBeaconV1, DeviceEndpointDirectory, DeviceId, DeviceIdentity,
+    DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState,
+    Ed25519Signature, EndpointId, HandshakeAuth, KernelError, LocalWorkEntry, ManifestBranchRef,
+    ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator, PeerHandshakeResponder,
+    PhaseSecret, RecordId, RecordMetaV1, RecoveryPhrase, RefScope, RetentionRef, UserControlOp,
+    UserControlRecordV1, UserControlState, UserId, UserIdentity, VerifiedPeerLink, WireValue,
+    derive_phase_secret_commit, validate_phase_secret,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -31,17 +32,17 @@ use crate::store_schema::{
     ALL_KERNEL_NAMESPACES, BoundedLruCache, CachePolicy, MAX_CACHED_DEDUP_ENTRIES,
     META_KEY_BOOT_EPOCH, META_KEY_HANDOVER_PENDING_SEQ, META_KEY_KERNEL_STORE_VERSION,
     META_KEY_PHYSICAL_BLOB_BYTES, META_KEY_PHYSICAL_QUOTA_BYTES, META_KEY_RECOVERY_BACKUP_AT,
-    META_KEY_SEALED_DEVICE, META_KEY_SEALED_ROOT, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS, NS_DOMAINS,
-    NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS,
-    NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS,
-    NS_PHASE_SECRETS, NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_RETENTION_PINS,
-    NS_SCOPE_ORIGIN_INDEX, NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1,
-    decode_local_work, decode_u64_meta, domain_control_key, encode_retention_pin, encode_u64_meta,
-    object_head_key, parse_object_active_ref_key, phase_secret_key, record_object_prefix,
-    record_row_key, seal_device_identity, seal_phase_secret_row, seal_root_entropy,
-    unseal_active_refs_row, unseal_device_identity, unseal_object_head_row,
-    unseal_phase_secret_row, unseal_root_entropy, user_control_key, verify_object_genesis_mac,
-    verify_object_tip_mac,
+    META_KEY_SEALED_DEVICE, META_KEY_SEALED_ROOT, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS,
+    NS_DEVICE_ENDPOINTS, NS_DOMAINS, NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS,
+    NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX,
+    NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS,
+    NS_RETENTION_PINS, NS_SCOPE_ORIGIN_INDEX, NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1,
+    StoredRecordRowV1, decode_local_work, decode_u64_meta, device_endpoint_key, domain_control_key,
+    encode_retention_pin, encode_u64_meta, object_head_key, parse_object_active_ref_key,
+    phase_secret_key, record_object_prefix, record_row_key, seal_device_identity,
+    seal_phase_secret_row, seal_root_entropy, unseal_active_refs_row, unseal_device_identity,
+    unseal_object_head_row, unseal_phase_secret_row, unseal_root_entropy, user_control_key,
+    verify_object_genesis_mac, verify_object_tip_mac,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -254,11 +255,16 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) handover_pending_seq: Option<u64>,
     pub(crate) recovery_backup_exported_at_ms: Option<u64>,
     pub(crate) users: BTreeMap<UserId, UserControlState>,
+    pub(crate) device_endpoints: DeviceEndpointDirectory,
     pub(crate) domains: BTreeMap<AccessDomainId, DomainState>,
     pub(crate) phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
     pub(crate) phase_secrets_by_commit: BTreeMap<(AccessDomainId, ContentHash), PhaseSecret>,
     pub(crate) pending_deps: BTreeMap<RecordId, StoredPendingDepV1>,
     pub(crate) waiting_children_by_parent: BTreeMap<RecordId, BTreeSet<RecordId>>,
+    /// Authenticated transient `(RecordId -> parents)` witness edges reachable backward from
+    /// active `PhaseFrontierSeal` tips for out-of-order sealed-phase replay.
+    pub(crate) sealed_witness_parents:
+        BTreeMap<(AccessDomainId, ObjectId), BTreeMap<RecordId, Vec<RecordId>>>,
     pub(crate) local_works: Vec<LocalWorkEntry>,
     pub(crate) gc: LocalGcState,
     pub(crate) snapshot_rev: u64,
@@ -288,7 +294,7 @@ impl NodeRuntimeState {
 
     /// Resolves the phase secret for `(domain, phase)` in $O(1)$: checks explicit
     /// `(domain, phase)` first, then matches any known secret for `domain` whose
-    /// cryptographic `phase_secret_commit` matches `dom.control_record_by_id(phase)`.
+    /// cryptographic commitment matches `dom.effective_phase_secret_commit(phase)`.
     pub(crate) fn resolve_phase_secret(
         &self,
         domain: AccessDomainId,
@@ -300,8 +306,7 @@ impl NodeRuntimeState {
         let commit = self
             .domains
             .get(&domain)
-            .and_then(|dom| dom.control_record_by_id(phase))
-            .and_then(|dc| dc.phase_secret_commit)?;
+            .and_then(|dom| dom.effective_phase_secret_commit(phase))?;
         self.phase_secrets_by_commit.get(&(domain, commit))
     }
 
@@ -359,6 +364,7 @@ impl NodeRuntimeState {
 
 struct LoadedHotState {
     users: BTreeMap<UserId, UserControlState>,
+    device_endpoints: DeviceEndpointDirectory,
     domains: BTreeMap<AccessDomainId, DomainState>,
     phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
     pending_deps: BTreeMap<RecordId, StoredPendingDepV1>,
@@ -638,11 +644,13 @@ impl LocalNode {
                 handover_pending_seq: root_reconcile.new_pending_seq,
                 recovery_backup_exported_at_ms,
                 users: hot.users,
+                device_endpoints: hot.device_endpoints,
                 domains: hot.domains,
                 phase_secrets: hot.phase_secrets,
                 phase_secrets_by_commit,
                 pending_deps: hot.pending_deps,
                 waiting_children_by_parent: hot.waiting_children_by_parent,
+                sealed_witness_parents: BTreeMap::new(),
                 local_works: hot.local_works,
                 gc,
                 snapshot_rev: 1,
@@ -657,16 +665,33 @@ impl LocalNode {
         master_key: &[u8; 32],
         unlock_secrets: bool,
     ) -> Result<LoadedHotState, NodeError> {
-        // 1. Replay UserControl chains in exact `(UserId, seq_be)` key order.
+        // 1. Replay UserControl DAG rows in exact `(UserId, seq_be, record_hash)` key order.
         let mut users: BTreeMap<UserId, UserControlState> = BTreeMap::new();
         for (key, raw) in Self::scan_all_ns(store, NS_USERS).await? {
             let rec = UserControlRecordV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
-            if key != user_control_key(rec.user, rec.seq) {
+            if key != user_control_key(rec.user, rec.seq, rec.record_hash()) {
                 return Err(NodeError::Hal(HalError::Corrupt(
                     "corrupt user control key binding".into(),
                 )));
             }
             users.entry(rec.user).or_default().apply(rec)?;
+        }
+
+        // 1b. Reload signed mutable `DeviceEndpointBeaconV1` rows from `NS_DEVICE_ENDPOINTS`.
+        let mut device_endpoints = DeviceEndpointDirectory::default();
+        for (key, raw) in Self::scan_all_ns(store, NS_DEVICE_ENDPOINTS).await? {
+            let beacon =
+                DeviceEndpointBeaconV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            if key != device_endpoint_key(beacon.device_ref()) {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt device endpoint beacon key binding".into(),
+                )));
+            }
+            if let Some(u_state) = users.get(&beacon.user)
+                && let Err(_retired_or_stale) = device_endpoints.apply(beacon, u_state)
+            {
+                // Ignore stale or retired device beacons persisted before retirement.
+            }
         }
 
         // 2. Group DomainControl DAG rows by domain (already ordered by `(depth_be, cid)`).
@@ -734,6 +759,9 @@ impl LocalNode {
                 let phase = DomainControlId::from_bytes(p_bytes);
                 let secret = unseal_phase_secret_row(master_key, store_id, domain, phase, &raw)?;
                 if let Some(dom) = domains.get(&domain) {
+                    if dom.is_phase_preempted(phase) {
+                        continue;
+                    }
                     let existing = phase_secrets.get(&(domain, phase));
                     if validate_phase_secret(dom, phase, &secret, existing)? {
                         phase_secrets.insert((domain, phase), secret);
@@ -772,6 +800,7 @@ impl LocalNode {
 
         Ok(LoadedHotState {
             users,
+            device_endpoints,
             domains,
             phase_secrets,
             pending_deps,
@@ -965,10 +994,12 @@ impl LocalNode {
             guard.handover_pending_seq = root_reconcile.new_pending_seq;
             guard.recovery_backup_exported_at_ms = recovery_backup_exported_at_ms;
             guard.users = hot.users;
+            guard.device_endpoints = hot.device_endpoints;
             guard.domains = hot.domains;
             guard.replace_phase_secrets(hot.phase_secrets);
             guard.pending_deps = hot.pending_deps;
             guard.waiting_children_by_parent = hot.waiting_children_by_parent;
+            guard.sealed_witness_parents.clear();
             guard.local_works = hot.local_works;
             guard.gc = rebuilt_gc;
             guard.quota = rebuilt_quota;
@@ -1746,21 +1777,13 @@ impl LocalNode {
         let r1 = UserControlRecordV1::sign_next(
             user,
             &r0,
-            UserControlOp::SetDeviceEndpoint {
-                device: device.device_id(),
-                endpoint,
-            },
-        );
-        let r2 = UserControlRecordV1::sign_next(
-            user,
-            &r1,
             UserControlOp::SetManagementHost {
                 device: device.device_id(),
             },
         );
         staged_user.apply(r0.clone())?;
         staged_user.apply(r1.clone())?;
-        staged_user.apply(r2.clone())?;
+        let initial_beacon = DeviceEndpointBeaconV1::sign(&device, endpoint, 0, Vec::new())?;
 
         let mut nonce = [0u8; 24];
         self.env.fill_random(&mut nonce);
@@ -1789,13 +1812,18 @@ impl LocalNode {
             });
             has_sealed_root = true;
         }
-        for rec in [r0, r1, r2] {
+        for rec in [r0, r1] {
             ops.push(KvWriteOp::Put {
                 ns: NS_USERS,
-                key: user_control_key(rec.user, rec.seq),
+                key: user_control_key(rec.user, rec.seq, rec.record_hash()),
                 value: Bytes::from(rec.to_canonical_bytes()),
             });
         }
+        ops.push(KvWriteOp::Put {
+            ns: NS_DEVICE_ENDPOINTS,
+            key: device_endpoint_key(initial_beacon.device_ref()),
+            value: Bytes::from(initial_beacon.to_canonical_bytes()),
+        });
         self.persist_batch_durable(ops).await?;
 
         let mut guard = self.lock_inner()?;
@@ -1806,6 +1834,7 @@ impl LocalNode {
         )));
         guard.has_sealed_root = has_sealed_root;
         guard.handover_pending_seq = None;
+        let _ = guard.device_endpoints.apply(initial_beacon, &staged_user)?;
         guard.users.insert(user.user_id(), staged_user);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(device)
@@ -1869,31 +1898,19 @@ impl LocalNode {
             value: Bytes::from(sealed),
         }];
 
-        let mut initial_user_lens: BTreeMap<UserId, usize> = BTreeMap::new();
         let mut touched_users: BTreeSet<UserId> = BTreeSet::new();
         for uc in user_controls {
             let entry = staged_users.entry(uc.user).or_default();
-            initial_user_lens
-                .entry(uc.user)
-                .or_insert_with(|| entry.records().len());
             entry.apply(uc.clone())?;
             touched_users.insert(uc.user);
         }
         for u in touched_users {
             if let Some(st) = staged_users.get(&u) {
-                let old_len = initial_user_lens.get(&u).copied().unwrap_or(0);
-                let new_len = st.records().len();
                 for rec in st.records() {
                     ops.push(KvWriteOp::Put {
                         ns: NS_USERS,
-                        key: user_control_key(rec.user, rec.seq),
+                        key: user_control_key(rec.user, rec.seq, rec.record_hash()),
                         value: Bytes::from(rec.to_canonical_bytes()),
-                    });
-                }
-                for stale_seq in new_len..old_len {
-                    ops.push(KvWriteOp::Delete {
-                        ns: NS_USERS,
-                        key: user_control_key(u, stale_seq as u64),
                     });
                 }
             }
@@ -1904,6 +1921,13 @@ impl LocalNode {
         {
             return Err(NodeError::Kernel(KernelError::Unauthorized));
         }
+        let local_beacon =
+            DeviceEndpointBeaconV1::sign(&device, self.net.local_endpoint_id(), 0, Vec::new())?;
+        ops.push(KvWriteOp::Put {
+            ns: NS_DEVICE_ENDPOINTS,
+            key: device_endpoint_key(local_beacon.device_ref()),
+            value: Bytes::from(local_beacon.to_canonical_bytes()),
+        });
         let mut has_sealed_root = false;
         if let Some(root_entropy) = sealed_root_entropy {
             let is_mgmt = staged_users
@@ -2015,6 +2039,9 @@ impl LocalNode {
         )));
         guard.has_sealed_root = has_sealed_root;
         guard.handover_pending_seq = None;
+        if let Some(u_state) = staged_users.get(&user_id) {
+            let _ = guard.device_endpoints.apply(local_beacon, u_state)?;
+        }
         guard.users = staged_users;
         guard.domains = staged_domains;
         guard.replace_phase_secrets(staged_secrets);
@@ -2108,10 +2135,12 @@ impl LocalNode {
         guard.handover_pending_seq = root_reconcile.new_pending_seq;
         guard.recovery_backup_exported_at_ms = recovery_backup_exported_at_ms;
         guard.users = hot.users;
+        guard.device_endpoints = hot.device_endpoints;
         guard.domains = hot.domains;
         guard.replace_phase_secrets(hot.phase_secrets);
         guard.pending_deps = hot.pending_deps;
         guard.waiting_children_by_parent = hot.waiting_children_by_parent;
+        guard.sealed_witness_parents.clear();
         guard.local_works = hot.local_works;
         for pin in existing_pins {
             guard.gc.restore_retention_pin(pin);
@@ -2215,6 +2244,9 @@ impl LocalNode {
         {
             let mut guard = self.lock_inner()?;
             guard.domains.remove(&domain);
+            guard
+                .sealed_witness_parents
+                .retain(|&(d, _), _| d != domain);
             guard.phase_secrets.retain(|&(d, _), _| d != domain);
             guard
                 .phase_secrets_by_commit
@@ -2296,7 +2328,8 @@ impl LocalNode {
     ) -> Result<(VerifiedPeerLink, Ed25519Signature), NodeError> {
         let guard = self.lock_inner()?;
         let local_device = &guard.unlocked()?.local_device;
-        Ok(initiator.verify_server_and_finish(local_device, server_auth, &guard.users)?)
+        let peer_user = guard.users.get(&server_auth.hello.device.user);
+        Ok(initiator.verify_server_and_finish(local_device, server_auth, peer_user)?)
     }
 
     pub fn finish_responder_handshake(
@@ -2306,6 +2339,7 @@ impl LocalNode {
     ) -> Result<VerifiedPeerLink, NodeError> {
         let guard = self.lock_inner()?;
         let _ = guard.unlocked()?;
-        Ok(responder.verify_client_finish(client_sig, &guard.users)?)
+        let peer_user = guard.users.get(&responder.client_device().user);
+        Ok(responder.verify_client_finish(client_sig, peer_user)?)
     }
 }

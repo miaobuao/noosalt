@@ -15,14 +15,15 @@ use protocol_core::{
     WireValue, compress_blob_chunk, decompress_blob_chunk_exact, split_fastcdc,
 };
 use replica_kernel::{
-    BlobRef, CipherObjectV1, DomainBootstrapBundle, DomainControlRecordV1, DomainFeatureFlags,
-    DomainGenesisV1, DomainInvitationV1, DomainTopology, EncryptedRecoveryCard, HandshakeAuth,
-    HandshakeHello, HistorySealV1, InvitationBundleV1, InvitationWireReq, InvitationWireResp,
-    JoinGrantSpec, KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1,
-    KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef,
-    ObjectGenesisV1, ObjectHeadCoreV1, PairingBundleV1, PairingWireReq, PairingWireResp,
-    RangeNodeDigest, RecordMetaV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryWireReq,
-    RecoveryWireResp, RefScope, SignedRecordV1, UserControlRecordV1,
+    BlobRef, CipherObjectV1, DeviceEndpointBeaconV1, DomainBootstrapBundle, DomainControlRecordV1,
+    DomainFeatureFlags, DomainGenesisV1, DomainInvitationV1, DomainTopology, EncryptedRecoveryCard,
+    HandshakeAuth, HandshakeHello, HistorySealV1, InvitationBundleV1, InvitationWireReq,
+    InvitationWireResp, JoinGrantSpec, KeyDistributionPayloadV1, KeyEpochTransition,
+    KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectFrontierTipV1, ObjectGenesisV1,
+    ObjectHeadCoreV1, PairingBundleV1, PairingWireReq, PairingWireResp, RangeNodeDigest,
+    RecordMetaV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryWireReq, RecoveryWireResp,
+    RefScope, SignedRecordV1, UserControlRecordV1,
 };
 use space_os::runtime_services::model::ClientPreferences;
 use space_os::{DirOpV1, LogPayloadV1, NodeFlags, NodeKind};
@@ -47,6 +48,9 @@ fuzz_target!(|data: &[u8]| {
     check_canonical::<SignedRecordV1>(data);
     check_canonical::<DomainControlRecordV1>(data);
     check_canonical::<UserControlRecordV1>(data);
+    check_canonical::<DeviceEndpointBeaconV1>(data);
+    check_canonical::<KeyEpochTransition>(data);
+    check_canonical::<ObjectFrontierTipV1>(data);
     check_canonical::<DomainGenesisV1>(data);
     check_canonical::<DomainTopology>(data);
     check_canonical::<DomainFeatureFlags>(data);

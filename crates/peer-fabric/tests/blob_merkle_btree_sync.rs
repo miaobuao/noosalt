@@ -10,7 +10,7 @@ use node_substrate::hal::RawStorePort;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset, BlobRef,
-    BoundedCanonicalSet, ChunkDescriptor, DagPolicy, DeviceIdentity, DomainControlOp,
+    BoundedCanonicalSet, ChunkDescriptor, ChunkKey, DagPolicy, DeviceIdentity,
     DomainControlRecordV1, DomainGenesisV1, DomainIndexKey, DomainTopology, EndpointId,
     GrantableRole, LocalNode, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
     ManifestBranchNodeV1, ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1,
@@ -104,20 +104,15 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
     let secret = PhaseSecret::from_bytes([0x88; 32]);
     let mut initial_members = BTreeMap::new();
     initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        initial_members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -149,7 +144,7 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
             &pt,
             BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast),
             |_| None,
-            [i + 1; 32],
+            ChunkKey::from_bytes([i + 1; 32]),
             ObjectNonce::from_bytes([i + 20; 24]),
         )
         .expect("seal");
@@ -167,28 +162,28 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
     let (l0_obj, l0_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Leaf(descs[0..4].to_vec()),
-        [0x11; 32],
+        ChunkKey::from_bytes([0x11; 32]),
         ObjectNonce::from_bytes([0x21; 24]),
     )
     .expect("l0");
     let (l1_obj, l1_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Leaf(descs[4..8].to_vec()),
-        [0x12; 32],
+        ChunkKey::from_bytes([0x12; 32]),
         ObjectNonce::from_bytes([0x22; 24]),
     )
     .expect("l1");
     let (mid_obj, mid_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Internal(vec![l0_ref.clone(), l1_ref.clone()]),
-        [0x13; 32],
+        ChunkKey::from_bytes([0x13; 32]),
         ObjectNonce::from_bytes([0x23; 24]),
     )
     .expect("mid");
     let (root_obj, root_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Internal(vec![mid_ref.clone()]),
-        [0x14; 32],
+        ChunkKey::from_bytes([0x14; 32]),
         ObjectNonce::from_bytes([0x24; 24]),
     )
     .expect("root");
@@ -530,20 +525,15 @@ async fn range_selective_on_demand_merkle_btree_pull_fetches_only_intersecting_p
     let secret = PhaseSecret::from_bytes([0x92; 32]);
     let mut initial_members = BTreeMap::new();
     initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        initial_members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -575,7 +565,7 @@ async fn range_selective_on_demand_merkle_btree_pull_fetches_only_intersecting_p
             &pt,
             BlobCompressionPolicy::Off,
             |_| None,
-            [i + 51; 32],
+            ChunkKey::from_bytes([i + 51; 32]),
             ObjectNonce::from_bytes([i + 61; 24]),
         )
         .expect("seal");
@@ -593,28 +583,28 @@ async fn range_selective_on_demand_merkle_btree_pull_fetches_only_intersecting_p
     let (l0_obj, l0_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Leaf(descs[0..4].to_vec()),
-        [0x41; 32],
+        ChunkKey::from_bytes([0x41; 32]),
         ObjectNonce::from_bytes([0x51; 24]),
     )
     .expect("l0");
     let (l1_obj, l1_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Leaf(descs[4..8].to_vec()),
-        [0x42; 32],
+        ChunkKey::from_bytes([0x42; 32]),
         ObjectNonce::from_bytes([0x52; 24]),
     )
     .expect("l1");
     let (mid_obj, mid_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Internal(vec![l0_ref.clone(), l1_ref.clone()]),
-        [0x43; 32],
+        ChunkKey::from_bytes([0x43; 32]),
         ObjectNonce::from_bytes([0x53; 24]),
     )
     .expect("mid");
     let (root_obj, root_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Internal(vec![mid_ref.clone()]),
-        [0x44; 32],
+        ChunkKey::from_bytes([0x44; 32]),
         ObjectNonce::from_bytes([0x54; 24]),
     )
     .expect("root");
@@ -782,20 +772,15 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
     let secret = PhaseSecret::from_bytes([0xCC; 32]);
     let mut initial_members = BTreeMap::new();
     initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        initial_members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -821,7 +806,7 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
         &inline_bytes,
         BlobCompressionPolicy::Off,
         |_| None,
-        [0xE1; 32],
+        ChunkKey::from_bytes([0xE1; 32]),
         ObjectNonce::from_bytes([0xE2; 24]),
     )
     .expect("seal inline");
@@ -883,7 +868,7 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
             &pt,
             BlobCompressionPolicy::Off,
             |_| None,
-            [i + 0x51; 32],
+            ChunkKey::from_bytes([i + 0x51; 32]),
             ObjectNonce::from_bytes([i + 0x61; 24]),
         )
         .expect("seal");
@@ -900,28 +885,28 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
     let (l0_obj, l0_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Leaf(descs[0..4].to_vec()),
-        [0x71; 32],
+        ChunkKey::from_bytes([0x71; 32]),
         ObjectNonce::from_bytes([0x81; 24]),
     )
     .expect("l0");
     let (l1_obj, l1_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Leaf(descs[4..8].to_vec()),
-        [0x72; 32],
+        ChunkKey::from_bytes([0x72; 32]),
         ObjectNonce::from_bytes([0x82; 24]),
     )
     .expect("l1");
     let (mid_obj, mid_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Internal(vec![l0_ref.clone(), l1_ref.clone()]),
-        [0x73; 32],
+        ChunkKey::from_bytes([0x73; 32]),
         ObjectNonce::from_bytes([0x83; 24]),
     )
     .expect("mid");
     let (root_obj, root_ref) = seal_manifest_branch(
         dom,
         &ManifestBranchNodeV1::Internal(vec![mid_ref.clone()]),
-        [0x74; 32],
+        ChunkKey::from_bytes([0x74; 32]),
         ObjectNonce::from_bytes([0x84; 24]),
     )
     .expect("root");

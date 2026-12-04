@@ -4,17 +4,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
+use std::sync::Arc;
+
+type PreservedWitnessMap = BTreeMap<(AccessDomainId, ObjectId), Vec<(RecordId, Vec<RecordId>)>>;
+type ActiveObjectSeals<'a> = (
+    AccessDomainId,
+    ObjectId,
+    Vec<Arc<PhaseFrontierSeal>>,
+    Vec<&'a SignedRecordV1>,
+);
 
 use bytes::Bytes;
 use replica_kernel::{
     AcceptOutcome, AcceptPlan, AccessDomainId, AdmissionContextView, AdmissionOrigin, BlobChunkId,
-    BoundedCanonicalSet, CipherObjectV1, ControlApplyDelta, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainState, JoinGrantSpec, KernelError, LocalWorkEntry,
-    MAX_MERGEABLE_PARENTS, ManifestBranchNodeV1, ManifestBranchRef, ObjectHeadCoreV1, ObjectId,
-    PhaseSecret, RecordAdmissionState, RecordId, RecordMetaV1, RefScope, RetentionRef, Role,
-    SignedRecordV1, SubkeyId, UserControlOp, UserControlRecordV1, UserId, WireValue,
-    certified_replay_prefix_ids, open_manifest_branch, plan_object_eviction, validate_phase_secret,
-    verify_and_plan_accept,
+    BoundedCanonicalSet, CipherObjectV1, ControlApplyDelta, DeviceEndpointBeaconV1, DeviceRef,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, JoinGrantSpec,
+    KernelError, LocalWorkEntry, MAX_MERGEABLE_PARENTS, ManifestBranchNodeV1, ManifestBranchRef,
+    ObjectHeadCoreV1, ObjectId, PhaseFrontierSeal, PhaseSecret, RecordAdmissionState, RecordId,
+    RecordMetaV1, RefScope, RetentionRef, Role, SealedMembership, SignedRecordV1, SubkeyId,
+    UserControlOp, UserControlRecordV1, UserId, WireValue, certified_replay_prefix_ids,
+    harvest_sealed_frontier_witnesses, open_manifest_branch, plan_object_eviction,
+    validate_phase_secret, verify_and_plan_accept,
 };
 use tokio::sync::oneshot;
 
@@ -25,18 +35,19 @@ use crate::lifecycle::{
 };
 use crate::local_kv::FabricKvOp;
 use crate::store_schema::{
-    MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_LOCAL_WORKS,
+    MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DEVICE_ENDPOINTS, NS_DOMAINS, NS_LOCAL_WORKS,
     NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS,
     NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX,
     NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_SCOPE_ORIGIN_INDEX,
     NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1, blob_refcount_key,
-    compute_object_genesis_mac, compute_object_tip_mac, decode_u64_meta, domain_control_key,
-    encode_local_work, encode_scope_origin_value, encode_u64_meta, object_active_ref_key,
-    object_head_key, parse_phase_record_key, parse_record_scope_index_key, pending_manifest_key,
-    phase_record_key, phase_record_prefix, phase_secret_key, record_index_key,
-    record_object_prefix, record_row_key, record_scope_index_key, record_scope_prefix,
-    scope_origin_index_key, seal_active_refs_row, seal_object_head_row, seal_pending_manifest_row,
-    seal_phase_secret_row, tree_blob_owner_key, unseal_active_refs_row, user_control_key,
+    compute_object_genesis_mac, compute_object_tip_mac, decode_u64_meta, device_endpoint_key,
+    domain_control_key, encode_local_work, encode_scope_origin_value, encode_u64_meta,
+    object_active_ref_key, object_head_key, parse_phase_record_key, parse_record_scope_index_key,
+    pending_manifest_key, phase_record_key, phase_record_prefix, phase_secret_key,
+    record_index_key, record_object_prefix, record_row_key, record_scope_index_key,
+    record_scope_prefix, scope_origin_index_key, seal_active_refs_row, seal_object_head_row,
+    seal_pending_manifest_row, seal_phase_secret_row, tree_blob_owner_key, unseal_active_refs_row,
+    user_control_key,
 };
 
 pub(crate) struct QueuedAdmitItem {
@@ -61,7 +72,7 @@ impl LocalNode {
     ) -> Result<UserControlRecordV1, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (record, staged_state, root_reconcile) = {
+        let (record, staged_state, root_reconcile, pruned_endpoints) = {
             let guard = self.lock_inner()?;
             let dev = &guard.unlocked()?.local_device;
             let mut st = guard.users.get(&dev.user_id()).cloned().unwrap_or_default();
@@ -70,26 +81,37 @@ impl LocalNode {
             let record =
                 UserControlRecordV1::sign_by_device_with_prev(dev, next_u_seq, prev_hash, op);
             st.apply(record.clone())?;
+            let mut staged_endpoints = guard.device_endpoints.clone();
+            let pruned = staged_endpoints.prune_inactive_for_user(&st);
             let root_reconcile = reconcile_sealed_root_policy(
                 Some(dev.device_id()),
                 Some(&st),
                 guard.has_sealed_root,
                 guard.handover_pending_seq,
             );
-            (record, st, root_reconcile)
+            (record, st, root_reconcile, pruned)
         };
 
         let mut ops = vec![KvWriteOp::Put {
             ns: NS_USERS,
-            key: user_control_key(record.user, record.seq),
+            key: user_control_key(record.user, record.seq, record.record_hash()),
             value: Bytes::from(record.to_canonical_bytes()),
         }];
+        for pruned_dev in &pruned_endpoints {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_DEVICE_ENDPOINTS,
+                key: device_endpoint_key(*pruned_dev),
+            });
+        }
         root_reconcile.push_delete_ops(&mut ops);
         self.persist_batch_durable(ops).await?;
 
         let mut guard = self.lock_inner()?;
         guard.has_sealed_root = root_reconcile.new_has_sealed_root;
         guard.handover_pending_seq = root_reconcile.new_pending_seq;
+        let _ = guard
+            .device_endpoints
+            .prune_inactive_for_user(&staged_state);
         guard.users.insert(record.user, staged_state);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(record)
@@ -98,16 +120,14 @@ impl LocalNode {
     pub async fn apply_user_control(&self, record: UserControlRecordV1) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (already_present, old_len, staged_state, root_reconcile) = {
+        let (already_present, staged_state, root_reconcile, pruned_endpoints) = {
             let guard = self.lock_inner()?;
             let existing = guard.users.get(&record.user).cloned().unwrap_or_default();
-            let old_len = existing.records().len();
-            let already = existing
-                .records()
-                .get(usize::try_from(record.seq).unwrap_or(usize::MAX))
-                .is_some_and(|r| r == &record);
+            let already = existing.has_record(record.record_hash());
             let mut st = existing;
             st.apply(record.clone())?;
+            let mut staged_endpoints = guard.device_endpoints.clone();
+            let pruned = staged_endpoints.prune_inactive_for_user(&st);
             let local_dev = guard
                 .unlocked()
                 .ok()
@@ -123,28 +143,27 @@ impl LocalNode {
                 }
                 _ => None,
             };
-            (already, old_len, st, root_reconcile)
+            (already, st, root_reconcile, pruned)
         };
         let needs_root_op =
             root_reconcile.is_some_and(|r| r.delete_sealed_root || r.delete_pending_seq);
-        if already_present && !needs_root_op {
+        if already_present && !needs_root_op && pruned_endpoints.is_empty() {
             return Ok(());
         }
 
-        let new_len = staged_state.records().len();
-        let mut ops = Vec::with_capacity(1 + old_len.saturating_sub(new_len));
+        let mut ops = Vec::with_capacity(1 + pruned_endpoints.len());
         if !already_present {
             ops.push(KvWriteOp::Put {
                 ns: NS_USERS,
-                key: user_control_key(record.user, record.seq),
+                key: user_control_key(record.user, record.seq, record.record_hash()),
                 value: Bytes::from(record.to_canonical_bytes()),
             });
-            for stale_seq in new_len..old_len {
-                ops.push(KvWriteOp::Delete {
-                    ns: NS_USERS,
-                    key: user_control_key(record.user, stale_seq as u64),
-                });
-            }
+        }
+        for pruned_dev in &pruned_endpoints {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_DEVICE_ENDPOINTS,
+                key: device_endpoint_key(*pruned_dev),
+            });
         }
         if let Some(reconcile) = root_reconcile {
             reconcile.push_delete_ops(&mut ops);
@@ -156,6 +175,9 @@ impl LocalNode {
             guard.has_sealed_root = reconcile.new_has_sealed_root;
             guard.handover_pending_seq = reconcile.new_pending_seq;
         }
+        let _ = guard
+            .device_endpoints
+            .prune_inactive_for_user(&staged_state);
         guard.users.insert(record.user, staged_state);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(())
@@ -176,11 +198,10 @@ impl LocalNode {
             let guard = self.lock_inner()?;
             if guard.handover_pending_seq.is_none()
                 && records.iter().all(|r| {
-                    guard.users.get(&r.user).is_some_and(|st| {
-                        st.records()
-                            .get(usize::try_from(r.seq).unwrap_or(usize::MAX))
-                            .is_some_and(|existing| existing == r)
-                    })
+                    guard
+                        .users
+                        .get(&r.user)
+                        .is_some_and(|st| st.has_record(r.record_hash()))
                 })
             {
                 return Ok(0);
@@ -191,28 +212,27 @@ impl LocalNode {
 
         let (staged_users, kv_ops, accepted_count, root_reconcile) = {
             let guard = self.lock_inner()?;
-            let mut staged: BTreeMap<UserId, (usize, replica_kernel::UserControlState)> =
-                BTreeMap::new();
+            let mut staged: BTreeMap<UserId, replica_kernel::UserControlState> = BTreeMap::new();
             let mut written_records: Vec<UserControlRecordV1> = Vec::new();
             let mut accepted = 0usize;
 
             for record in records {
-                let (_, st) = staged.entry(record.user).or_insert_with(|| {
-                    let existing = guard.users.get(&record.user).cloned().unwrap_or_default();
-                    let old_len = existing.records().len();
-                    (old_len, existing)
-                });
-                let already = st
-                    .records()
-                    .get(usize::try_from(record.seq).unwrap_or(usize::MAX))
-                    .is_some_and(|r| r == &record);
-                if already {
+                let st = staged
+                    .entry(record.user)
+                    .or_insert_with(|| guard.users.get(&record.user).cloned().unwrap_or_default());
+                if st.has_record(record.record_hash()) {
                     continue;
                 }
                 if st.apply(record.clone()).is_ok() {
                     written_records.push(record);
                     accepted = accepted.saturating_add(1);
                 }
+            }
+
+            let mut staged_endpoints = guard.device_endpoints.clone();
+            let mut pruned_endpoints: Vec<DeviceRef> = Vec::new();
+            for st in staged.values() {
+                pruned_endpoints.extend(staged_endpoints.prune_inactive_for_user(st));
             }
 
             let local_dev = guard
@@ -223,7 +243,6 @@ impl LocalNode {
                 Some((local_user, local_dev_id)) => {
                     let effective_state = staged
                         .get(&local_user)
-                        .map(|(_, st)| st)
                         .or_else(|| guard.users.get(&local_user));
                     Some(reconcile_sealed_root_policy(
                         Some(local_dev_id),
@@ -237,25 +256,22 @@ impl LocalNode {
             let needs_root_op =
                 root_reconcile.is_some_and(|r| r.delete_sealed_root || r.delete_pending_seq);
 
-            if accepted == 0 && !needs_root_op {
+            if accepted == 0 && !needs_root_op && pruned_endpoints.is_empty() {
                 return Ok(0);
             }
-            let mut ops = Vec::with_capacity(written_records.len() + 2);
+            let mut ops = Vec::with_capacity(written_records.len() + pruned_endpoints.len() + 2);
             for record in written_records {
                 ops.push(KvWriteOp::Put {
                     ns: NS_USERS,
-                    key: user_control_key(record.user, record.seq),
+                    key: user_control_key(record.user, record.seq, record.record_hash()),
                     value: Bytes::from(record.to_canonical_bytes()),
                 });
             }
-            for (&user, (old_len, st)) in &staged {
-                let new_len = st.records().len();
-                for stale_seq in new_len..*old_len {
-                    ops.push(KvWriteOp::Delete {
-                        ns: NS_USERS,
-                        key: user_control_key(user, stale_seq as u64),
-                    });
-                }
+            for pruned_dev in pruned_endpoints {
+                ops.push(KvWriteOp::Delete {
+                    ns: NS_DEVICE_ENDPOINTS,
+                    key: device_endpoint_key(pruned_dev),
+                });
             }
             if let Some(reconcile) = root_reconcile {
                 reconcile.push_delete_ops(&mut ops);
@@ -271,11 +287,133 @@ impl LocalNode {
             guard.has_sealed_root = reconcile.new_has_sealed_root;
             guard.handover_pending_seq = reconcile.new_pending_seq;
         }
-        for (user, (_, st)) in staged_users {
+        for (user, st) in staged_users {
+            let _ = guard.device_endpoints.prune_inactive_for_user(&st);
             guard.users.insert(user, st);
         }
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(accepted_count)
+    }
+
+    /// Verifies and persists a device-signed mutable `DeviceEndpointBeaconV1` outside the
+    /// immutable `UserControlState` authority chain (latest `(monotonic_seq, hash)` wins).
+    pub async fn apply_device_endpoint_beacon(
+        &self,
+        beacon: DeviceEndpointBeaconV1,
+    ) -> Result<bool, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let updated = {
+            let guard = self.lock_inner()?;
+            let user_state = guard
+                .users
+                .get(&beacon.user)
+                .ok_or(KernelError::UnknownUser)?;
+            let mut staged = guard.device_endpoints.clone();
+            staged.apply(beacon.clone(), user_state)?
+        };
+        if !updated {
+            return Ok(false);
+        }
+        let ops = vec![KvWriteOp::Put {
+            ns: NS_DEVICE_ENDPOINTS,
+            key: device_endpoint_key(beacon.device_ref()),
+            value: Bytes::from(beacon.to_canonical_bytes()),
+        }];
+        self.persist_batch_durable(ops).await?;
+        let mut guard = self.lock_inner()?;
+        if let Some(user_state) = guard.users.get(&beacon.user).cloned() {
+            let _ = guard.device_endpoints.apply(beacon, &user_state)?;
+        }
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Best-effort batched intake of `DeviceEndpointBeaconV1`s committing all newer valid beacons
+    /// in one atomic durable KV batch.
+    pub async fn apply_device_endpoint_beacons_batch(
+        &self,
+        beacons: Vec<DeviceEndpointBeaconV1>,
+    ) -> Result<usize, NodeError> {
+        if beacons.is_empty() {
+            return Ok(0);
+        }
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let (accepted_beacons, ops) = {
+            let guard = self.lock_inner()?;
+            let mut staged = guard.device_endpoints.clone();
+            let mut accepted: BTreeMap<DeviceRef, DeviceEndpointBeaconV1> = BTreeMap::new();
+            for beacon in beacons {
+                let Some(user_state) = guard.users.get(&beacon.user) else {
+                    continue;
+                };
+                if staged.apply(beacon.clone(), user_state) == Ok(true) {
+                    accepted.insert(beacon.device_ref(), beacon);
+                }
+            }
+            if accepted.is_empty() {
+                return Ok(0);
+            }
+            let kv_ops: Vec<KvWriteOp> = accepted
+                .values()
+                .map(|b| KvWriteOp::Put {
+                    ns: NS_DEVICE_ENDPOINTS,
+                    key: device_endpoint_key(b.device_ref()),
+                    value: Bytes::from(b.to_canonical_bytes()),
+                })
+                .collect();
+            (accepted, kv_ops)
+        };
+        let count = accepted_beacons.len();
+        self.persist_batch_durable(ops).await?;
+        let mut guard = self.lock_inner()?;
+        for (_, beacon) in accepted_beacons {
+            if let Some(user_state) = guard.users.get(&beacon.user).cloned() {
+                let _ = guard.device_endpoints.apply(beacon, &user_state)?;
+            }
+        }
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(count)
+    }
+
+    /// Signs and persists a fresh `DeviceEndpointBeaconV1` for the local device's current
+    /// transport `EndpointId` and optional dialable address hints.
+    pub async fn publish_local_endpoint_beacon(
+        &self,
+        addrs: Vec<String>,
+    ) -> Result<DeviceEndpointBeaconV1, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let endpoint = self.net.local_endpoint_id();
+        let beacon = {
+            let guard = self.lock_inner()?;
+            let dev = &guard.unlocked()?.local_device;
+            let user_state = guard
+                .users
+                .get(&dev.user_id())
+                .ok_or(KernelError::UnknownUser)?;
+            let next_seq = guard
+                .device_endpoints
+                .beacon_for(dev.device_ref(), user_state)
+                .map_or(0, |b| b.monotonic_seq.saturating_add(1));
+            let signed = DeviceEndpointBeaconV1::sign(dev, endpoint, next_seq, addrs)?;
+            let mut staged = guard.device_endpoints.clone();
+            let _ = staged.apply(signed.clone(), user_state)?;
+            signed
+        };
+        let ops = vec![KvWriteOp::Put {
+            ns: NS_DEVICE_ENDPOINTS,
+            key: device_endpoint_key(beacon.device_ref()),
+            value: Bytes::from(beacon.to_canonical_bytes()),
+        }];
+        self.persist_batch_durable(ops).await?;
+        let mut guard = self.lock_inner()?;
+        if let Some(user_state) = guard.users.get(&beacon.user).cloned() {
+            let _ = guard.device_endpoints.apply(beacon.clone(), &user_state)?;
+        }
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(beacon)
     }
 
     pub async fn apply_domain_control(
@@ -403,7 +541,7 @@ impl LocalNode {
             let mut new_records: Vec<(DomainControlId, DomainControlRecordV1)> = Vec::new();
             let mut applied_ids: Vec<DomainControlId> = Vec::new();
             let mut merged_invalidated: BTreeSet<DomainControlId> = BTreeSet::new();
-            let mut merged_sealed: BTreeMap<DomainControlId, std::sync::Arc<BTreeSet<RecordId>>> =
+            let mut merged_sealed: BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>> =
                 BTreeMap::new();
             let mut last_delta: Option<ControlApplyDelta> = None;
 
@@ -515,6 +653,7 @@ impl LocalNode {
         > = BTreeMap::new();
         let mut evicted_record_keys: Vec<(AccessDomainId, ObjectId, RecordId)> = Vec::new();
         let mut cascade_rejected_pending: BTreeSet<RecordId> = BTreeSet::new();
+        let mut preserved_witnesses: PreservedWitnessMap = BTreeMap::new();
 
         if let Some(delta) = &delta_opt
             && delta.requires_record_reconciliation()
@@ -527,12 +666,14 @@ impl LocalNode {
             self.plan_domain_control_eviction_ops(
                 domain_id,
                 delta,
+                None,
                 &store_id,
                 master_key,
                 &mut kv_ops,
                 &mut domain_heads,
                 &mut domain_keys,
                 &mut cascade_rejected_pending,
+                &mut preserved_witnesses,
             )
             .await?;
             for (oid, head_opt) in domain_heads {
@@ -555,12 +696,14 @@ impl LocalNode {
                 self.plan_domain_control_eviction_ops(
                     *child_id,
                     child_delta,
+                    None,
                     &store_id,
                     master_key,
                     &mut kv_ops,
                     &mut child_heads,
                     &mut child_keys,
                     &mut cascade_rejected_pending,
+                    &mut preserved_witnesses,
                 )
                 .await?;
                 for (oid, head_opt) in child_heads {
@@ -581,6 +724,15 @@ impl LocalNode {
             guard.domains.insert(domain_id, staged_domain);
             for (child_id, staged_child, _) in staged_children {
                 guard.domains.insert(child_id, staged_child);
+            }
+            for ((w_dom, w_obj), edges) in preserved_witnesses {
+                let entry = guard
+                    .sealed_witness_parents
+                    .entry((w_dom, w_obj))
+                    .or_default();
+                for (rid, parents) in edges {
+                    entry.insert(rid, parents);
+                }
             }
 
             for rid in cascade_rejected_pending {
@@ -612,38 +764,47 @@ impl LocalNode {
         &self,
         domain_id: AccessDomainId,
         delta: &ControlApplyDelta,
+        restrict_objects: Option<&BTreeSet<ObjectId>>,
         store_id: &[u8; 32],
         master_key: &[u8; 32],
         kv_ops: &mut Vec<KvWriteOp>,
         evicted_cache_heads: &mut BTreeMap<ObjectId, Option<CachedObjectHead>>,
         evicted_record_keys: &mut Vec<(ObjectId, RecordId)>,
         cascade_rejected_pending: &mut BTreeSet<RecordId>,
+        preserved_witnesses: &mut PreservedWitnessMap,
     ) -> Result<(), NodeError> {
         let invalidated: BTreeSet<DomainControlId> =
             delta.newly_invalidated_phases.iter().copied().collect();
 
         // 1. Discover ONLY objects touched by invalidated or newly sealed phases via `NS_PHASE_RECORDS`.
-        let mut affected_objects = BTreeSet::new();
-        for &phase in invalidated.iter().chain(delta.updated_sealed_phases.keys()) {
-            let rows = Self::scan_prefix_all(
-                &self.store,
-                NS_PHASE_RECORDS,
-                phase_record_prefix(domain_id, phase),
-            )
-            .await?;
-            for (k, _) in rows {
-                let (d, p, oid, _rid) = parse_phase_record_key(&k)?;
-                if d == domain_id && p == phase {
-                    affected_objects.insert(oid);
+        let affected_objects: BTreeSet<ObjectId> = if let Some(subset) = restrict_objects {
+            subset.clone()
+        } else {
+            let mut found = BTreeSet::new();
+            for &phase in invalidated.iter().chain(delta.updated_sealed_phases.keys()) {
+                let rows = Self::scan_prefix_all(
+                    &self.store,
+                    NS_PHASE_RECORDS,
+                    phase_record_prefix(domain_id, phase),
+                )
+                .await?;
+                for (k, _) in rows {
+                    let (d, p, oid, _rid) = parse_phase_record_key(&k)?;
+                    if d == domain_id && p == phase {
+                        found.insert(oid);
+                    }
                 }
             }
-        }
+            found
+        };
 
         // 2. For each affected object, load verified head + records and invoke pure `plan_object_eviction`.
         let mut blob_deltas: BTreeMap<BlobChunkId, i64> = BTreeMap::new();
         let mut tree_roots_by_chunk: BTreeMap<(AccessDomainId, BlobChunkId), ManifestBranchRef> =
             BTreeMap::new();
         let mut all_evicted_rids: BTreeSet<RecordId> = BTreeSet::new();
+        let mut loaded_obj_parents: BTreeMap<ObjectId, BTreeMap<RecordId, Vec<RecordId>>> =
+            BTreeMap::new();
 
         for obj_id in affected_objects {
             let Some(head) = self.load_object_head_cached(domain_id, obj_id).await? else {
@@ -670,15 +831,74 @@ impl LocalNode {
                 row.verify_authenticated(master_key, store_id, domain_id, obj_id, rid)?;
                 all_metas.insert(rid, row.meta);
             }
+            loaded_obj_parents.insert(
+                obj_id,
+                all_metas
+                    .iter()
+                    .map(|(&rid, m)| (rid, m.parents.as_slice().to_vec()))
+                    .collect(),
+            );
+
+            let witness_map: BTreeMap<RecordId, Vec<RecordId>> = {
+                let guard = self.lock_inner()?;
+                guard
+                    .sealed_witness_parents
+                    .get(&(domain_id, obj_id))
+                    .cloned()
+                    .unwrap_or_default()
+            };
 
             let Some(evict) = plan_object_eviction(
                 &head,
                 &all_metas,
+                &witness_map,
                 &invalidated,
                 &delta.updated_sealed_phases,
             ) else {
                 continue;
             };
+
+            let mut needed_witnesses = BTreeSet::new();
+            for seal in delta.updated_sealed_phases.values() {
+                if seal.object_has_frontier(obj_id) {
+                    let mut stack: Vec<RecordId> =
+                        seal.frontier_tips_for_object(obj_id).into_iter().collect();
+                    while let Some(cur) = stack.pop() {
+                        if !needed_witnesses.insert(cur) {
+                            continue;
+                        }
+                        if let Some(meta) = all_metas.get(&cur) {
+                            for &p in meta.parents.iter() {
+                                if !needed_witnesses.contains(&p) {
+                                    stack.push(p);
+                                }
+                            }
+                        } else if let Some(parents) = witness_map.get(&cur) {
+                            for &p in parents {
+                                if !needed_witnesses.contains(&p) {
+                                    stack.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let obj_preserved: Vec<(RecordId, Vec<RecordId>)> = evict
+                .evicted_record_ids
+                .iter()
+                .filter(|rid| needed_witnesses.contains(rid))
+                .filter_map(|rid| {
+                    all_metas
+                        .get(rid)
+                        .map(|m| (*rid, m.parents.as_slice().to_vec()))
+                })
+                .collect();
+            if !obj_preserved.is_empty() {
+                preserved_witnesses
+                    .entry((domain_id, obj_id))
+                    .or_default()
+                    .extend(obj_preserved);
+            }
 
             for root in head.live_manifest_roots() {
                 tree_roots_by_chunk
@@ -885,6 +1105,83 @@ impl LocalNode {
         }
 
         // 3. Reject pending records in invalidated/sealed phases + transitive waiting descendants.
+        //    For any sealed phase that still has pending dependencies, resolve whether ALL objects
+        //    in the seal's frontier are locally complete; if so, any pending record not in the
+        //    resulting `⋃ past(F_i[o])` is provably `Excluded` and immediately rejected.
+        let pending_sealed_phases: BTreeSet<DomainControlId> = {
+            let guard = self.lock_inner()?;
+            guard
+                .pending_deps
+                .values()
+                .filter(|dep| {
+                    dep.domain == domain_id
+                        && delta.updated_sealed_phases.contains_key(&dep.policy_phase)
+                })
+                .map(|dep| dep.policy_phase)
+                .collect()
+        };
+        let mut complete_seal_allowed: BTreeMap<DomainControlId, BTreeSet<RecordId>> =
+            BTreeMap::new();
+        for phase in pending_sealed_phases {
+            let Some(seal) = delta.updated_sealed_phases.get(&phase) else {
+                continue;
+            };
+            if seal.is_empty() {
+                complete_seal_allowed.insert(phase, BTreeSet::new());
+                continue;
+            }
+            let seal_objects: BTreeSet<ObjectId> = seal
+                .clauses()
+                .first()
+                .map(|c| c.keys().copied().collect())
+                .unwrap_or_default();
+            let mut all_complete = true;
+            let mut allowed_union = BTreeSet::new();
+            for obj_id in seal_objects {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    loaded_obj_parents.entry(obj_id)
+                {
+                    let raw_rows = Self::scan_prefix_all(
+                        &self.store,
+                        NS_RECORDS,
+                        record_object_prefix(domain_id, obj_id),
+                    )
+                    .await?;
+                    let mut pmap = BTreeMap::new();
+                    for (k, raw) in raw_rows {
+                        if k.len() != 96 {
+                            return Err(NodeError::Hal(HalError::Corrupt(
+                                "corrupt record key length".into(),
+                            )));
+                        }
+                        let mut rid_bytes = [0u8; 32];
+                        rid_bytes.copy_from_slice(&k[64..96]);
+                        let rid = RecordId::from_bytes(rid_bytes);
+                        let row = StoredRecordRowV1::from_canonical_bytes(&raw)
+                            .map_err(KernelError::from)?;
+                        row.verify_authenticated(master_key, store_id, domain_id, obj_id, rid)?;
+                        pmap.insert(rid, row.meta.parents.as_slice().to_vec());
+                    }
+                    e.insert(pmap);
+                }
+                let pmap = &loaded_obj_parents[&obj_id];
+                let guard = self.lock_inner()?;
+                let witness_map = guard.sealed_witness_parents.get(&(domain_id, obj_id));
+                let eval = seal.evaluate_object(obj_id, |rid| {
+                    pmap.get(&rid)
+                        .or_else(|| witness_map.and_then(|w| w.get(&rid)))
+                        .map(Vec::as_slice)
+                });
+                if !eval.complete {
+                    all_complete = false;
+                    break;
+                }
+                allowed_union.extend(eval.included);
+            }
+            if all_complete {
+                complete_seal_allowed.insert(phase, allowed_union);
+            }
+        }
         {
             let guard = self.lock_inner()?;
             let mut queue: Vec<RecordId> = all_evicted_rids.iter().copied().collect();
@@ -893,8 +1190,7 @@ impl LocalNode {
                     continue;
                 }
                 let bad = invalidated.contains(&dep.policy_phase)
-                    || delta
-                        .updated_sealed_phases
+                    || complete_seal_allowed
                         .get(&dep.policy_phase)
                         .is_some_and(|allowed| !allowed.contains(&rid));
                 if bad && cascade_rejected_pending.insert(rid) {
@@ -981,9 +1277,7 @@ impl LocalNode {
                 .iter()
                 .filter_map(|(&rid, dep)| {
                     let matches_phase = dep.policy_phase == phase
-                        || dom
-                            .control_record_by_id(dep.policy_phase)
-                            .and_then(|dc| dc.phase_secret_commit)
+                        || dom.effective_phase_secret_commit(dep.policy_phase)
                             == Some(secret_commit);
                     (dep.domain == domain && matches_phase && dep.missing_parents.is_empty())
                         .then_some(rid)
@@ -1140,7 +1434,7 @@ impl LocalNode {
                 }
                 needed_users.insert(dc.author.user);
                 if let Some(replica_kernel::KeyDistributionPayloadV1::Inline { shard, .. }) =
-                    dc.key_distribution.as_deref()
+                    dc.key_distribution()
                 {
                     for entry in shard.entries() {
                         needed_users.insert(entry.recipient.user);
@@ -1359,6 +1653,240 @@ impl LocalNode {
             .await
     }
 
+    /// Authenticates and harvests backward `(RecordId -> parents)` witness edges from `candidates`
+    /// for any object referenced by an active `PhaseFrontierSeal`, returning the number of newly
+    /// learned witness edges (and reconciling any object whose sealed frontier just completed).
+    pub async fn harvest_sealed_witnesses(
+        &self,
+        candidates: &[SignedRecordV1],
+    ) -> Result<usize, NodeError> {
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let (store_id, master_key) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            (guard.store_id, unlocked.master_key.clone())
+        };
+        let refs: Vec<&SignedRecordV1> = candidates.iter().collect();
+        let (count, touched) = self
+            .harvest_sealed_witnesses_locked(&refs, &store_id, &master_key)
+            .await?;
+        if !touched.is_empty() {
+            self.reconcile_sealed_objects_locked(&touched, &store_id, &master_key)
+                .await?;
+        }
+        Ok(count)
+    }
+
+    async fn harvest_sealed_witnesses_locked(
+        &self,
+        candidates: &[&SignedRecordV1],
+        store_id: &[u8; 32],
+        master_key: &[u8; 32],
+    ) -> Result<(usize, BTreeSet<(AccessDomainId, ObjectId)>), NodeError> {
+        if candidates.is_empty() {
+            return Ok((0, BTreeSet::new()));
+        }
+        let mut by_dom_obj: BTreeMap<(AccessDomainId, ObjectId), Vec<&SignedRecordV1>> =
+            BTreeMap::new();
+        for &rec in candidates {
+            by_dom_obj
+                .entry((rec.context.domain, rec.context.object))
+                .or_default()
+                .push(rec);
+        }
+        let active_seals_by_obj: Vec<ActiveObjectSeals<'_>> = {
+            let guard = self.lock_inner()?;
+            let mut work = Vec::new();
+            for ((dom_id, obj_id), recs) in by_dom_obj {
+                let Some(dom) = guard.domains.get(&dom_id) else {
+                    continue;
+                };
+                if dom.sealed_phases().is_empty() {
+                    continue;
+                }
+                let matching: Vec<Arc<PhaseFrontierSeal>> = dom
+                    .sealed_phases()
+                    .values()
+                    .filter(|s| s.object_has_frontier(obj_id))
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    work.push((dom_id, obj_id, matching, recs));
+                }
+            }
+            work
+        };
+        if active_seals_by_obj.is_empty() {
+            return Ok((0, BTreeSet::new()));
+        }
+
+        let mut total_harvested = 0usize;
+        let mut touched_objects = BTreeSet::new();
+        for (dom_id, obj_id, seals, recs) in active_seals_by_obj {
+            let raw_rows = Self::scan_prefix_all(
+                &self.store,
+                NS_RECORDS,
+                record_object_prefix(dom_id, obj_id),
+            )
+            .await?;
+            let mut admitted_parents: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
+            for (k, raw) in raw_rows {
+                if k.len() != 96 {
+                    return Err(NodeError::Hal(HalError::Corrupt(
+                        "corrupt record key length".into(),
+                    )));
+                }
+                let mut rid_bytes = [0u8; 32];
+                rid_bytes.copy_from_slice(&k[64..96]);
+                let rid = RecordId::from_bytes(rid_bytes);
+                let row =
+                    StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+                row.verify_authenticated(master_key, store_id, dom_id, obj_id, rid)?;
+                admitted_parents.insert(rid, row.meta.parents.as_slice().to_vec());
+            }
+
+            let mut guard = self.lock_inner()?;
+            let entry = guard
+                .sealed_witness_parents
+                .entry((dom_id, obj_id))
+                .or_default();
+            let mut obj_harvested = 0usize;
+            for seal in &seals {
+                obj_harvested = obj_harvested.saturating_add(harvest_sealed_frontier_witnesses(
+                    seal,
+                    obj_id,
+                    &admitted_parents,
+                    &recs,
+                    entry,
+                ));
+            }
+            if entry.is_empty() {
+                guard.sealed_witness_parents.remove(&(dom_id, obj_id));
+            }
+            if obj_harvested > 0 {
+                total_harvested = total_harvested.saturating_add(obj_harvested);
+                touched_objects.insert((dom_id, obj_id));
+            }
+        }
+        Ok((total_harvested, touched_objects))
+    }
+
+    async fn reconcile_sealed_objects_locked(
+        &self,
+        objects: &BTreeSet<(AccessDomainId, ObjectId)>,
+        store_id: &[u8; 32],
+        master_key: &[u8; 32],
+    ) -> Result<(), NodeError> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let mut by_domain: BTreeMap<AccessDomainId, BTreeSet<ObjectId>> = BTreeMap::new();
+        for &(dom, obj) in objects {
+            by_domain.entry(dom).or_default().insert(obj);
+        }
+
+        let mut kv_ops: Vec<KvWriteOp> = Vec::new();
+        let mut evicted_cache_heads: BTreeMap<
+            (AccessDomainId, ObjectId),
+            Option<CachedObjectHead>,
+        > = BTreeMap::new();
+        let mut evicted_record_keys: Vec<(AccessDomainId, ObjectId, RecordId)> = Vec::new();
+        let mut cascade_rejected_pending: BTreeSet<RecordId> = BTreeSet::new();
+        let mut preserved_witnesses: PreservedWitnessMap = BTreeMap::new();
+
+        for (dom_id, obj_set) in by_domain {
+            let active_seals: BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>> = {
+                let guard = self.lock_inner()?;
+                let Some(dom) = guard.domains.get(&dom_id) else {
+                    continue;
+                };
+                dom.sealed_phases()
+                    .iter()
+                    .filter(|(_, seal)| obj_set.iter().any(|&o| seal.object_has_frontier(o)))
+                    .map(|(&p, s)| (p, Arc::clone(s)))
+                    .collect()
+            };
+            if active_seals.is_empty() {
+                continue;
+            }
+            let synthetic_delta = ControlApplyDelta {
+                control_id: DomainControlId::from_bytes([0u8; 32]),
+                newly_invalidated_phases: Vec::new(),
+                updated_sealed_phases: active_seals,
+                rotation_context: replica_kernel::RotationContext {
+                    domain: dom_id,
+                    parents_digest: replica_kernel::derive_parents_digest(&[]),
+                    owner_epoch: 0,
+                    requires_rotation: false,
+                    invalidates_admin_state: false,
+                    owner: UserId::from_bytes([0u8; 32]),
+                    post_members: BTreeSet::new(),
+                    revoked_users: BTreeSet::new(),
+                    added_users: BTreeSet::new(),
+                },
+            };
+            let mut domain_heads = BTreeMap::new();
+            let mut domain_keys = Vec::new();
+            self.plan_domain_control_eviction_ops(
+                dom_id,
+                &synthetic_delta,
+                Some(&obj_set),
+                store_id,
+                master_key,
+                &mut kv_ops,
+                &mut domain_heads,
+                &mut domain_keys,
+                &mut cascade_rejected_pending,
+                &mut preserved_witnesses,
+            )
+            .await?;
+            for (oid, head_opt) in domain_heads {
+                evicted_cache_heads.insert((dom_id, oid), head_opt);
+            }
+            for (oid, rid) in domain_keys {
+                evicted_record_keys.push((dom_id, oid, rid));
+            }
+        }
+
+        if kv_ops.is_empty() && preserved_witnesses.is_empty() {
+            return Ok(());
+        }
+        if !kv_ops.is_empty() {
+            self.persist_batch_durable(kv_ops).await?;
+        }
+        let mut guard = self.lock_inner()?;
+        for ((w_dom, w_obj), edges) in preserved_witnesses {
+            let entry = guard
+                .sealed_witness_parents
+                .entry((w_dom, w_obj))
+                .or_default();
+            for (rid, parents) in edges {
+                entry.insert(rid, parents);
+            }
+        }
+        for rid in cascade_rejected_pending {
+            guard.clear_pending_dep(rid);
+        }
+        if let Ok(unlocked) = guard.unlocked_mut() {
+            for ((ev_dom, oid), head_opt) in evicted_cache_heads {
+                match head_opt {
+                    Some(head) => unlocked.object_cache.insert((ev_dom, oid), head),
+                    None => unlocked.object_cache.remove(&(ev_dom, oid)),
+                }
+            }
+            for (ev_dom, oid, rid) in evicted_record_keys {
+                unlocked.record_meta_cache.remove(&(ev_dom, oid, rid));
+            }
+        }
+        let _ = guard.gc.bump_generation();
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(())
+    }
+
     async fn admit_single_with_outcome_ops_locked(
         &self,
         record: SignedRecordV1,
@@ -1371,14 +1899,28 @@ impl LocalNode {
             (guard.store_id, unlocked.master_key.clone())
         };
 
+        let (_, mut sealed_reconcile_objects) = self
+            .harvest_sealed_witnesses_locked(&[&record], &store_id, &master_key)
+            .await?;
+
+        let dom_id = record.context.domain;
+        let obj_id = record.context.object;
         let mut overlay = BatchOverlay::default();
         let outcome = self
             .stage_one_record(record, origin, &store_id, &master_key, &mut overlay)
             .await?;
 
+        if matches!(outcome, AcceptOutcome::Admitted { .. }) {
+            sealed_reconcile_objects.insert((dom_id, obj_id));
+        }
+
         let extra_fabric_ops = ops_for_outcome(&outcome);
         self.commit_overlay_locked(overlay, extra_fabric_ops, &store_id, &master_key)
             .await?;
+        if !sealed_reconcile_objects.is_empty() {
+            self.reconcile_sealed_objects_locked(&sealed_reconcile_objects, &store_id, &master_key)
+                .await?;
+        }
         Ok(outcome)
     }
 
@@ -1394,10 +1936,17 @@ impl LocalNode {
             (guard.store_id, unlocked.master_key.clone())
         };
 
+        let candidate_refs: Vec<&SignedRecordV1> = entries.iter().map(|e| &e.record).collect();
+        let (_, mut sealed_reconcile_objects) = self
+            .harvest_sealed_witnesses_locked(&candidate_refs, &store_id, &master_key)
+            .await?;
+
         let mut overlay = BatchOverlay::default();
         let mut outcomes = Vec::with_capacity(entries.len());
 
         for entry in entries {
+            let dom_id = entry.record.context.domain;
+            let obj_id = entry.record.context.object;
             let outcome = self
                 .stage_one_record(
                     entry.record,
@@ -1408,6 +1957,7 @@ impl LocalNode {
                 )
                 .await?;
             if matches!(outcome, AcceptOutcome::Admitted { .. }) {
+                sealed_reconcile_objects.insert((dom_id, obj_id));
                 overlay.kv_ops.extend(
                     entry
                         .fabric_ops_on_admit
@@ -1420,6 +1970,10 @@ impl LocalNode {
 
         self.commit_overlay_locked(overlay, batch_fabric_ops, &store_id, &master_key)
             .await?;
+        if !sealed_reconcile_objects.is_empty() {
+            self.reconcile_sealed_objects_locked(&sealed_reconcile_objects, &store_id, &master_key)
+                .await?;
+        }
         Ok(outcomes)
     }
 
@@ -1592,6 +2146,62 @@ impl LocalNode {
             }
         }
 
+        // 2c. If `policy_phase` is frontier-sealed, evaluate `SealedMembership` over admitted
+        //     object records + overlay records + authenticated `sealed_witness_parents`.
+        let seal_opt: Option<Arc<PhaseFrontierSeal>> = {
+            let guard = self.lock_inner()?;
+            guard
+                .domains
+                .get(&domain_id)
+                .and_then(|d| d.sealed_phases().get(&record.context.policy_phase))
+                .cloned()
+        };
+        let sealed_membership = if let Some(seal) = seal_opt {
+            if seal.is_direct_tip_in_all_clauses(object_id, record_id) {
+                Some(SealedMembership::Included)
+            } else if !seal.object_has_frontier(object_id) {
+                Some(SealedMembership::Excluded)
+            } else {
+                let raw_rows = Self::scan_prefix_all(
+                    &self.store,
+                    NS_RECORDS,
+                    record_object_prefix(domain_id, object_id),
+                )
+                .await?;
+                let mut admitted_parents: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
+                for (k, raw) in raw_rows {
+                    if k.len() != 96 {
+                        return Err(NodeError::Hal(HalError::Corrupt(
+                            "corrupt record key length".into(),
+                        )));
+                    }
+                    let mut rid_bytes = [0u8; 32];
+                    rid_bytes.copy_from_slice(&k[64..96]);
+                    let rid = RecordId::from_bytes(rid_bytes);
+                    let row =
+                        StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+                    row.verify_authenticated(master_key, store_id, domain_id, object_id, rid)?;
+                    admitted_parents.insert(rid, row.meta.parents.as_slice().to_vec());
+                }
+                for (&(d, o, rid), meta) in &overlay.record_metas {
+                    if d == domain_id && o == object_id {
+                        admitted_parents.insert(rid, meta.parents.as_slice().to_vec());
+                    }
+                }
+                let guard = self.lock_inner()?;
+                let witness_map = guard.sealed_witness_parents.get(&(domain_id, object_id));
+                let eval = seal.evaluate_object(object_id, |rid| {
+                    admitted_parents
+                        .get(&rid)
+                        .or_else(|| witness_map.and_then(|m| m.get(&rid)))
+                        .map(Vec::as_slice)
+                });
+                Some(eval.membership(record_id))
+            }
+        } else {
+            None
+        };
+
         // 3. Run pure synchronous single-step verifier under a brief hot-state lock.
         let plan = {
             let guard = self.lock_inner()?;
@@ -1610,6 +2220,7 @@ impl LocalNode {
                 parent_states: &parent_states,
                 parent_metas: &parent_metas,
                 parent_active_refs: &parent_active_refs,
+                sealed_membership,
             };
             verify_and_plan_accept(&view, record, origin)
         };
@@ -2015,6 +2626,14 @@ impl LocalNode {
                     .any(|e| e.record.record_id() == entry.record.record_id())
                 {
                     guard.local_works.push(entry);
+                }
+            }
+            for &(dom_id, obj_id, rid) in overlay.record_metas.keys() {
+                if let Some(wmap) = guard.sealed_witness_parents.get_mut(&(dom_id, obj_id)) {
+                    wmap.remove(&rid);
+                    if wmap.is_empty() {
+                        guard.sealed_witness_parents.remove(&(dom_id, obj_id));
+                    }
                 }
             }
             if let Ok(unlocked) = guard.unlocked_mut() {

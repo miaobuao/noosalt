@@ -485,10 +485,10 @@ impl FabricCeremonies for FabricNode {
                     .approver_pairings
                     .get_mut(&ceremony)
                     .ok_or(FabricError::Unauthorized)?;
-                let candidate = match entry.state {
+                let candidate = match &entry.state {
                     ApproverPairingState::Offered => None,
-                    ApproverPairingState::Verified { candidate } => Some(candidate),
-                    ApproverPairingState::Rejected { candidate } => candidate,
+                    ApproverPairingState::Verified { candidate } => Some(candidate.clone()),
+                    ApproverPairingState::Rejected { candidate } => candidate.clone(),
                     ApproverPairingState::Approving { .. }
                     | ApproverPairingState::Approved { .. } => {
                         return Err(FabricError::Unauthorized);
@@ -556,10 +556,7 @@ impl FabricCeremonies for FabricNode {
         root_entropy: [u8; 32],
         assist: RecoveryAssistBundleV1,
     ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
-        Box::pin(async move {
-            self.recover_identity_from_peer_with_root_impl(root_entropy, assist)
-                .await
-        })
+        Box::pin(self.recover_identity_from_peer_with_root_impl(root_entropy, assist))
     }
 
     fn recover_identity_standalone(
@@ -595,7 +592,7 @@ impl FabricCeremonies for FabricNode {
         &self,
         bundle: InvitationBundleV1,
     ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>> {
-        Box::pin(async move { self.claim_invitation_impl(bundle).await })
+        Box::pin(self.claim_invitation_impl(bundle))
     }
 
     fn list_pending_invitations(
@@ -709,22 +706,16 @@ impl FabricDataPlane for FabricNode {
                 topology,
                 founder: dev.user_id(),
             };
+            let _ = parent_anchor;
             let mut secret_bytes = Zeroizing::new([0u8; 32]);
             self.node.env().fill_random(&mut *secret_bytes);
             let phase_secret = PhaseSecret::from_bytes(*secret_bytes);
             let commit = derive_phase_secret_commit(spec.domain, &phase_secret);
-            let record = DomainControlRecordV1::sign_with_seal_and_commit(
-                spec.domain,
-                BoundedCanonicalSet::empty(),
-                0,
-                0,
-                parent_anchor,
-                DomainControlOp::Genesis {
-                    spec: genesis,
-                    initial_members: spec.initial_members,
-                },
+            let record = DomainControlRecordV1::sign_genesis(
+                genesis,
+                spec.initial_members,
+                commit,
                 None,
-                Some(commit),
                 &dev,
             );
             let head = self.node.apply_domain_control(record).await?;
@@ -1601,8 +1592,10 @@ impl FabricNode {
 
         let (mut parents, mut depth) = dom.next_parents_and_depth();
         let merging_multiple_tips = parents.len() > 1;
+        let divergent_unsealed_epochs =
+            dom.has_divergent_unsealed_epochs(parents.as_slice(), parent_state.as_ref());
         let base_owner_epoch = match (parent_state.as_ref(), parent_anchor) {
-            (Some(p), Some(anchor)) => p.owner_epoch_at(anchor).unwrap_or(dom.owner_epoch()),
+            (Some(p), Some(anchor)) => p.owner_epoch_at(anchor, None).unwrap_or(dom.owner_epoch()),
             _ => dom.owner_epoch(),
         };
         let (owner_epoch, must_rotate_secret, needs_seal) = match &op {
@@ -1624,22 +1617,26 @@ impl FabricNode {
                     .is_some_and(|old| *old > role.as_role());
                 (
                     base_owner_epoch,
-                    parent_strips_member || merging_multiple_tips,
+                    parent_strips_member || merging_multiple_tips || divergent_unsealed_epochs,
                     is_downgrade
                         || parent_strips_member
                         || parent_demotes_manager
-                        || merging_multiple_tips,
+                        || merging_multiple_tips
+                        || divergent_unsealed_epochs,
                 )
             }
             DomainControlOp::SetGroupMember { present: false, .. } => (
                 base_owner_epoch,
-                parent_strips_member || merging_multiple_tips,
+                parent_strips_member || merging_multiple_tips || divergent_unsealed_epochs,
                 true,
             ),
             _ => (
                 base_owner_epoch,
-                parent_strips_member || merging_multiple_tips,
-                parent_strips_member || parent_demotes_manager || merging_multiple_tips,
+                parent_strips_member || merging_multiple_tips || divergent_unsealed_epochs,
+                parent_strips_member
+                    || parent_demotes_manager
+                    || merging_multiple_tips
+                    || divergent_unsealed_epochs,
             ),
         };
 
@@ -1647,25 +1644,32 @@ impl FabricNode {
         let history_seal = if needs_seal {
             let unsealed = self
                 .node
-                .admitted_records_in_unsealed_phases_async(domain, Some(parents.as_slice()))
+                .admitted_frontier_tips_in_unsealed_phases_async(domain, Some(parents.as_slice()))
                 .await?;
             if unsealed.len() <= MAX_INLINE_SEAL_RECORDS {
-                let set =
-                    BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(unsealed)
-                        .map_err(|_| KernelError::InvalidControlChain)?;
+                let set = BoundedCanonicalSet::<
+                    node_substrate::ObjectFrontierTipV1,
+                    MAX_INLINE_SEAL_RECORDS,
+                >::try_new(unsealed)
+                .map_err(|_| KernelError::InvalidControlChain)?;
                 Some(HistorySealV1::Inline(set))
             } else {
-                let chunk_sets: Vec<BoundedCanonicalSet<RecordId, MAX_INLINE_SEAL_RECORDS>> =
-                    unsealed
-                        .chunks(MAX_INLINE_SEAL_RECORDS)
-                        .map(|slice| {
-                            BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(
-                                slice.to_vec(),
-                            )
-                            .map_err(|_| KernelError::InvalidControlChain)
-                        })
-                        .collect::<Result<_, _>>()?;
-                let chunk_vecs: Vec<Vec<RecordId>> = chunk_sets
+                let chunk_sets: Vec<
+                    BoundedCanonicalSet<
+                        node_substrate::ObjectFrontierTipV1,
+                        MAX_INLINE_SEAL_RECORDS,
+                    >,
+                > = unsealed
+                    .chunks(MAX_INLINE_SEAL_RECORDS)
+                    .map(|slice| {
+                        BoundedCanonicalSet::<
+                            node_substrate::ObjectFrontierTipV1,
+                            MAX_INLINE_SEAL_RECORDS,
+                        >::try_new(slice.to_vec())
+                        .map_err(|_| KernelError::InvalidControlChain)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let chunk_vecs: Vec<Vec<node_substrate::ObjectFrontierTipV1>> = chunk_sets
                     .iter()
                     .map(|set| set.as_slice().to_vec())
                     .collect();
@@ -1675,7 +1679,7 @@ impl FabricNode {
                 let total_chunks = SealChunkCount::new(total_chunks_raw)
                     .map_err(|_| KernelError::InvalidControlChain)?;
                 let chunk_epoch = base_owner_epoch;
-                for (idx, records) in chunk_sets.into_iter().enumerate() {
+                for (idx, frontiers) in chunk_sets.into_iter().enumerate() {
                     let chunk_index =
                         u32::try_from(idx).map_err(|_| KernelError::InvalidControlChain)?;
                     let coord = SealChunkCoord::new(chunk_index, total_chunks)
@@ -1689,7 +1693,7 @@ impl FabricNode {
                         DomainControlOp::SealHistoryChunk {
                             seal_root,
                             coord,
-                            records,
+                            frontiers,
                         },
                         &dev,
                     );
@@ -1726,6 +1730,12 @@ impl FabricNode {
         };
         let phase_commit = derive_phase_secret_commit(domain, &next_secret);
         let parents_digest = derive_parents_digest(parents.as_slice());
+
+        let post_owner = match (&op, parent_state.as_ref(), parent_anchor) {
+            (DomainControlOp::TransferOwnership { new_owner }, _, _) => *new_owner,
+            (_, Some(p), Some(anchor)) => p.owner_at(anchor, None).unwrap_or(dom.current_owner()),
+            _ => dom.current_owner(),
+        };
 
         let mut sealed_key_dist = None;
         if rotated {
@@ -1772,6 +1782,7 @@ impl FabricNode {
             if !recipients.is_empty() {
                 let sealed = seal_sharded_key_distribution(
                     domain,
+                    post_owner,
                     parents_digest,
                     owner_epoch,
                     &next_secret,
@@ -1786,9 +1797,6 @@ impl FabricNode {
                 sealed_key_dist = Some((sealed, recipients.len()));
             }
         }
-        let key_dist_payload = sealed_key_dist
-            .as_ref()
-            .map(|(sealed, _)| sealed.payload.clone());
         let is_revocation_or_demotion = matches!(
             &op,
             DomainControlOp::RemoveMember { .. }
@@ -1797,18 +1805,31 @@ impl FabricNode {
                 | DomainControlOp::SetGroupMember { present: false, .. }
         ) || parent_strips_member
             || parent_demotes_manager;
-        let record = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
-            domain,
-            parents,
-            depth,
-            owner_epoch,
-            parent_anchor,
-            op,
-            history_seal,
-            Some(phase_commit),
-            key_dist_payload,
-            &dev,
-        );
+        let record = if let Some((ref sealed, _)) = sealed_key_dist {
+            DomainControlRecordV1::sign_rotation(
+                domain,
+                parents,
+                depth,
+                owner_epoch,
+                parent_anchor,
+                op,
+                history_seal,
+                phase_commit,
+                sealed.payload.clone(),
+                &dev,
+            )
+        } else {
+            DomainControlRecordV1::sign_with_seal(
+                domain,
+                parents,
+                depth,
+                owner_epoch,
+                parent_anchor,
+                op,
+                history_seal,
+                &dev,
+            )
+        };
         let new_control_for_drop = record.clone();
         staged_seal_chunks.push(record);
         let new_head = self

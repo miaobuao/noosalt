@@ -483,9 +483,12 @@ pub(crate) fn compute_reconcile_available_slots(
     out_ranges_len: usize,
     remaining_incoming: usize,
 ) -> usize {
+    // Reserve at most 1 slot for a coalesced `[lower, ∞)` tail range whenever later incoming
+    // ranges remain, so earliest mismatched ranges can always split greedily without livelock.
+    let tail_reserve = usize::from(remaining_incoming > 0);
     MAX_RECONCILE_RANGES_PER_FRAME
         .saturating_sub(out_ranges_len)
-        .saturating_sub(remaining_incoming)
+        .saturating_sub(tail_reserve)
 }
 
 pub(crate) fn plan_reconcile_split_parts(
@@ -530,7 +533,30 @@ pub fn reconcile_step(
     for (r_idx, range) in incoming_ranges.iter().enumerate() {
         let upper = range.upper;
         let remaining_incoming = incoming_ranges.len().saturating_sub(r_idx + 1);
-        // Reserve at least 1 output range slot per remaining incoming range so we never overflow MAX_RECONCILE_RANGES_PER_FRAME.
+        // True Negentropy tail coalescing: once only 1 output slot remains and multiple incoming
+        // ranges remain, coalesce the entire suffix `[lower, ∞)` into a single tail `Skip` (if
+        // every remaining incoming range is `Skip`) or `Fingerprint` covering `[lower, ∞)`.
+        if out_ranges.len() >= MAX_RECONCILE_RANGES_PER_FRAME - 1 && remaining_incoming > 0 {
+            let tail_all_skip = incoming_ranges[r_idx..]
+                .iter()
+                .all(|r| matches!(r.payload, ReconcileRangePayload::Skip));
+            let tail_payload = if tail_all_skip {
+                ReconcileRangePayload::Skip
+            } else {
+                let (tail_lo, tail_hi) = index.range_bounds(lower, ReconcileBound::Infinity);
+                ReconcileRangePayload::Fingerprint(index.fingerprint(tail_lo, tail_hi))
+            };
+            push_range_coalesced(
+                &mut out_ranges,
+                ReconcileRangeV1 {
+                    upper: ReconcileBound::Infinity,
+                    payload: tail_payload,
+                },
+            );
+            break;
+        }
+        // Greedily allocate remaining frame slots to the earliest mismatched prefix ranges while
+        // reserving 1 slot for tail coalescing whenever later incoming ranges exist.
         let available_slots =
             compute_reconcile_available_slots(out_ranges.len(), remaining_incoming);
 
@@ -783,5 +809,179 @@ mod tests {
         let mut sorted_base = base;
         sorted_base.sort_unstable();
         assert_eq!(discovered, sorted_base);
+    }
+
+    #[test]
+    fn rbsr_512_mismatched_large_ranges_converge_without_livelock() {
+        // Construct two completely disjoint large datasets distributed across 512+ distinct buckets,
+        // each bucket containing > RECONCILE_ID_LIST_THRESHOLD (40) items on BOTH sides.
+        // Feed a saturated 512-range mismatched Fingerprint frame directly into `reconcile_step`
+        // (the exact worst-case input that previously triggered an infinite ping-pong livelock).
+        const BUCKETS: usize = MAX_RECONCILE_RANGES_PER_FRAME;
+        const ITEMS_PER_BUCKET: usize = RECONCILE_ID_LIST_THRESHOLD + 8;
+
+        let make_bucket_id = |bucket: usize, side: u8, item: usize| -> RecordId {
+            let mut raw = [0u8; 32];
+            let b_u16 = u16::try_from(bucket).expect("bucket fits u16");
+            raw[0..2].copy_from_slice(&b_u16.to_be_bytes());
+            raw[2] = side;
+            let i_u32 = u32::try_from(item).expect("item fits u32");
+            raw[3..7].copy_from_slice(&i_u32.to_be_bytes());
+            RecordId::from_bytes(raw)
+        };
+
+        let mut a_ids = Vec::with_capacity(BUCKETS * ITEMS_PER_BUCKET);
+        let mut b_ids = Vec::with_capacity(BUCKETS * ITEMS_PER_BUCKET);
+        for bucket in 0..BUCKETS {
+            for item in 0..ITEMS_PER_BUCKET {
+                a_ids.push(make_bucket_id(bucket, 0x01, item));
+                b_ids.push(make_bucket_id(bucket, 0x02, item));
+            }
+        }
+        let idx_a = ReconcileIndex::from_ids(a_ids.clone());
+        let idx_b = ReconcileIndex::from_ids(b_ids.clone());
+
+        // Build an exact 512-range frame where EVERY single range mismatches and has 40 items on both sides.
+        let mut saturated_ranges = Vec::with_capacity(BUCKETS);
+        let mut lower = ReconcileBound::ZERO;
+        for bucket in 0..BUCKETS {
+            let upper = if bucket + 1 == BUCKETS {
+                ReconcileBound::Infinity
+            } else {
+                let mut bound = [0u8; 32];
+                let next_b = u16::try_from(bucket + 1).expect("next bucket fits u16");
+                bound[0..2].copy_from_slice(&next_b.to_be_bytes());
+                ReconcileBound::Finite(RecordId::from_bytes(bound))
+            };
+            let (lo, hi) = idx_a.range_bounds(lower, upper);
+            assert_eq!(hi - lo, ITEMS_PER_BUCKET);
+            saturated_ranges.push(ReconcileRangeV1 {
+                upper,
+                payload: ReconcileRangePayload::Fingerprint(idx_a.fingerprint(lo, hi)),
+            });
+            lower = upper;
+        }
+        let initial_saturated =
+            ReconcileMessageV1::new(saturated_ranges).expect("512-range saturated frame valid");
+        assert_eq!(
+            initial_saturated.ranges().len(),
+            MAX_RECONCILE_RANGES_PER_FRAME
+        );
+
+        // First step MUST make strict progress by splitting the earliest mismatched range and
+        // coalescing the overflowing suffix into a single tail Fingerprint rather than echoing 512 ranges.
+        let first_step = reconcile_step(&idx_b, &initial_saturated).expect("first step");
+        let first_resp = first_step
+            .response
+            .as_ref()
+            .expect("must continue reconciling");
+        assert!(first_resp.ranges().len() <= MAX_RECONCILE_RANGES_PER_FRAME);
+        assert!(
+            first_resp.ranges()[0].upper < initial_saturated.ranges()[0].upper,
+            "earliest mismatched range must split strictly"
+        );
+        assert_eq!(
+            first_resp.ranges().last().expect("non-empty").upper,
+            ReconcileBound::Infinity
+        );
+        assert_ne!(
+            first_resp, &initial_saturated,
+            "must never echo an identical saturated frame"
+        );
+
+        // Run the full reconciliation loop to convergence starting from the saturated 512-range frame!
+        let mut a_needs = Vec::new();
+        let mut b_needs = Vec::new();
+        let mut msg = Some(initial_saturated);
+        let mut turn_b = true;
+        let mut rounds = 0usize;
+        let mut prev_wire: Option<Vec<u8>> = None;
+        while let Some(m) = msg {
+            rounds += 1;
+            assert!(
+                rounds <= 128,
+                "512 saturated mismatched buckets must converge in finite rounds (hit {rounds})"
+            );
+            assert!(m.ranges().len() <= MAX_RECONCILE_RANGES_PER_FRAME);
+            let wire = m.to_canonical_bytes();
+            if let Some(ref prev) = prev_wire {
+                assert_ne!(
+                    prev, &wire,
+                    "identical consecutive frame indicates livelock"
+                );
+            }
+            prev_wire = Some(wire.clone());
+            let decoded = ReconcileMessageV1::from_canonical_bytes(&wire).expect("canonical wire");
+            assert_eq!(decoded, m);
+            if turn_b {
+                let out = reconcile_step(&idx_b, &decoded).expect("b step");
+                assert!(out.have_for_peer.len() <= MAX_RECONCILE_OFFER_IDS_PER_STEP);
+                b_needs.extend(out.need_from_peer);
+                a_needs.extend(out.have_for_peer);
+                msg = out.response;
+            } else {
+                let out = reconcile_step(&idx_a, &decoded).expect("a step");
+                assert!(out.have_for_peer.len() <= MAX_RECONCILE_OFFER_IDS_PER_STEP);
+                a_needs.extend(out.need_from_peer);
+                b_needs.extend(out.have_for_peer);
+                msg = out.response;
+            }
+            turn_b = !turn_b;
+        }
+
+        a_needs.sort_unstable();
+        a_needs.dedup();
+        b_needs.sort_unstable();
+        b_needs.dedup();
+        let mut expected_a = b_ids;
+        let mut expected_b = a_ids;
+        expected_a.sort_unstable();
+        expected_b.sort_unstable();
+        assert_eq!(a_needs, expected_a);
+        assert_eq!(b_needs, expected_b);
+    }
+
+    #[test]
+    fn rbsr_tail_coalescing_preserves_all_skip_suffix_as_skip() {
+        // Fill exactly MAX_RECONCILE_RANGES_PER_FRAME - 1 output ranges (127 buckets split 4-way = 508,
+        // plus 1 bucket split 3-way = 511) followed by two trailing Skip ranges; tail coalescing
+        // must emit Skip rather than reopening already-converged suffix ranges.
+        let mut b_ids = Vec::new();
+        let mut incoming_ranges = Vec::new();
+        for bucket in 0u16..128 {
+            let upper = ReconcileBound::Finite(RecordId::from_bytes({
+                let mut raw = [0u8; 32];
+                raw[0..2].copy_from_slice(&(bucket + 1).to_be_bytes());
+                raw
+            }));
+            for item in 0u32..40 {
+                let mut raw = [0u8; 32];
+                raw[0..2].copy_from_slice(&bucket.to_be_bytes());
+                raw[2..6].copy_from_slice(&item.to_be_bytes());
+                b_ids.push(RecordId::from_bytes(raw));
+            }
+            incoming_ranges.push(ReconcileRangeV1 {
+                upper,
+                payload: ReconcileRangePayload::Fingerprint(ReconcileAccumulator::ZERO.finalize()),
+            });
+        }
+        incoming_ranges.push(ReconcileRangeV1 {
+            upper: ReconcileBound::Finite(RecordId::from_bytes([0xFE; 32])),
+            payload: ReconcileRangePayload::Skip,
+        });
+        incoming_ranges.push(ReconcileRangeV1 {
+            upper: ReconcileBound::Infinity,
+            payload: ReconcileRangePayload::Skip,
+        });
+
+        let idx_b = ReconcileIndex::from_ids(b_ids);
+        let frame = ReconcileMessageV1::new(incoming_ranges).expect("valid frame");
+        let step = reconcile_step(&idx_b, &frame).expect("step");
+        let resp = step.response.expect("must have response");
+        assert_eq!(resp.ranges().len(), MAX_RECONCILE_RANGES_PER_FRAME);
+        assert_eq!(
+            resp.ranges().last().expect("last").payload,
+            ReconcileRangePayload::Skip
+        );
     }
 }

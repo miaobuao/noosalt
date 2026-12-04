@@ -19,13 +19,13 @@ use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId,
     BlobCompressionPolicy, BlobCompressionPreset, BlobManifestV1, BlobRef, BoundedCanonicalSet,
     ChunkDescriptor, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1, DagPolicy,
-    DeviceIdentity, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
-    DomainIndexKey, DomainTopology, EndpointId, GcStepOutcome, KernelError, LocalNode,
-    MANIFEST_BRANCH_FANOUT, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
-    ManifestBranchNodeV1, ManifestBranchRef, ObjectFlags, ObjectGenesisV1, ObjectNonce,
-    PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1,
-    SymmetricKey, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
-    aead_encrypt, open_manifest_branch, seal_manifest_branch,
+    DeviceIdentity, DomainControlId, DomainControlRecordV1, DomainGenesisV1, DomainIndexKey,
+    DomainTopology, EndpointId, GcStepOutcome, KernelError, LocalNode, MANIFEST_BRANCH_FANOUT,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ManifestBranchNodeV1, ManifestBranchRef,
+    ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1, RecordPayloadV1,
+    RecordPlaintextV1, RetentionRef, SignedRecordV1, SymmetricKey, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WireValue, WritePolicy, aead_encrypt, open_manifest_branch,
+    seal_manifest_branch,
 };
 use replica_kernel::seal_chunk;
 
@@ -171,20 +171,15 @@ async fn boot_node_with_domain(
 
     let dom = AccessDomainId::from_bytes([seed.wrapping_add(20); 32]);
     let phase_secret = PhaseSecret::from_bytes([seed.wrapping_add(10); 32]);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: user.user_id(),
-            },
-            initial_members: BTreeMap::new(),
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: user.user_id(),
         },
+        BTreeMap::new(),
+        node_substrate::derive_phase_secret_commit(dom, &phase_secret),
+        None,
         &dev,
     );
     let phase_id = d_gen.control_id();
@@ -408,7 +403,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
                 &pt,
                 policy,
                 |_| None,
-                [i + 1; 32],
+                node_substrate::ChunkKey::from_bytes([i + 1; 32]),
                 ObjectNonce::from_bytes([i + 10; 24]),
             )
             .expect("seal data chunk");
@@ -426,14 +421,14 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let (leaf0_obj, leaf0_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Leaf(data_descs[0..3].to_vec()),
-            [0xA1; 32],
+            node_substrate::ChunkKey::from_bytes([0xA1; 32]),
             ObjectNonce::from_bytes([0xB1; 24]),
         )
         .expect("seal leaf0");
         let (leaf1_obj, leaf1_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Leaf(data_descs[3..6].to_vec()),
-            [0xA2; 32],
+            node_substrate::ChunkKey::from_bytes([0xA2; 32]),
             ObjectNonce::from_bytes([0xB2; 24]),
         )
         .expect("seal leaf1");
@@ -443,14 +438,14 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let (mid_obj, mid_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Internal(vec![leaf0_ref.clone(), leaf1_ref.clone()]),
-            [0xA3; 32],
+            node_substrate::ChunkKey::from_bytes([0xA3; 32]),
             ObjectNonce::from_bytes([0xB3; 24]),
         )
         .expect("seal mid");
         let (root_obj, root_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Internal(vec![mid_ref.clone()]),
-            [0xA4; 32],
+            node_substrate::ChunkKey::from_bytes([0xA4; 32]),
             ObjectNonce::from_bytes([0xB4; 24]),
         )
         .expect("seal root");
@@ -727,7 +722,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let (amp_h2_obj, amp_h2_ref) = seal_manifest_branch(
             dom,
             &amp_h2_node,
-            [0xA1; 32],
+            node_substrate::ChunkKey::from_bytes([0xA1; 32]),
             ObjectNonce::from_bytes([0xA1; 24]),
         )
         .expect("seal amp h2");
@@ -742,7 +737,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let (amp_h3_obj, amp_h3_ref) = seal_manifest_branch(
             dom,
             &amp_h3_node,
-            [0xA2; 32],
+            node_substrate::ChunkKey::from_bytes([0xA2; 32]),
             ObjectNonce::from_bytes([0xA2; 24]),
         )
         .expect("seal amp h3");
@@ -772,7 +767,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
             &tiny_pt,
             BlobCompressionPolicy::Off,
             |_| None,
-            [0xE1; 32],
+            node_substrate::ChunkKey::from_bytes([0xE1; 32]),
             ObjectNonce::from_bytes([0xE1; 24]),
         )
         .expect("seal tiny");
@@ -789,21 +784,21 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let (tiny_l1_obj, tiny_l1_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Leaf(vec![tiny_desc.clone(); 128]),
-            [0xE2; 32],
+            node_substrate::ChunkKey::from_bytes([0xE2; 32]),
             ObjectNonce::from_bytes([0xE2; 24]),
         )
         .expect("tiny l1");
         let (tiny_h2_obj, tiny_h2_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Internal(vec![tiny_l1_ref.clone(); 128]),
-            [0xE3; 32],
+            node_substrate::ChunkKey::from_bytes([0xE3; 32]),
             ObjectNonce::from_bytes([0xE3; 24]),
         )
         .expect("tiny h2");
         let (tiny_h3_obj, tiny_h3_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Internal(vec![tiny_h2_ref.clone(); 2]),
-            [0xE4; 32],
+            node_substrate::ChunkKey::from_bytes([0xE4; 32]),
             ObjectNonce::from_bytes([0xE4; 24]),
         )
         .expect("tiny h3");
@@ -838,6 +833,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         branch_map.insert(tiny_h2_ref.chunk_id(), tiny_h2_obj);
         branch_map.insert(tiny_h3_ref.chunk_id(), tiny_h3_obj);
         let plan_cap_kernel_err = replica_kernel::read_blob_range(
+            dom,
             &plan_cap_blob,
             0,
             plan_cap_blob.total_logical_length(),
@@ -853,21 +849,21 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let (single_l1_obj, single_l1_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Leaf(vec![tiny_desc.clone()]),
-            [0xE5; 32],
+            node_substrate::ChunkKey::from_bytes([0xE5; 32]),
             ObjectNonce::from_bytes([0xE5; 24]),
         )
         .expect("single l1");
         let (visit_h2_obj, visit_h2_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Internal(vec![single_l1_ref.clone(); 128]),
-            [0xE6; 32],
+            node_substrate::ChunkKey::from_bytes([0xE6; 32]),
             ObjectNonce::from_bytes([0xE6; 24]),
         )
         .expect("visit h2");
         let (visit_h3_obj, visit_h3_ref) = seal_manifest_branch(
             dom,
             &ManifestBranchNodeV1::Internal(vec![visit_h2_ref.clone(); 40]),
-            [0xE7; 32],
+            node_substrate::ChunkKey::from_bytes([0xE7; 32]),
             ObjectNonce::from_bytes([0xE7; 24]),
         )
         .expect("visit h3");
@@ -899,6 +895,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         branch_map.insert(visit_h2_ref.chunk_id(), visit_h2_obj);
         branch_map.insert(visit_h3_ref.chunk_id(), visit_h3_obj);
         let visit_cap_kernel_err = replica_kernel::read_blob_range(
+            dom,
             &visit_cap_blob,
             0,
             visit_cap_blob.total_logical_length(),

@@ -11,11 +11,17 @@ use protocol_core::{
     UserId, derive_phase_secret_commit,
 };
 
-use crate::authority::{ControlApplyDelta, DomainControlOp, DomainControlRecordV1, DomainState};
+use std::sync::Arc;
+
+use crate::authority::{
+    ControlApplyDelta, DomainControlOp, DomainControlRecordV1, DomainState, ObjectFrontierTipV1,
+    PhaseFrontierSeal,
+};
 use crate::causal::{
     AcceptOutcome, AcceptPlan, AdmissionContextView, AdmissionOrigin, LocalWorkEntry,
     ObjectHeadStateV1, RecordAdmissionState, RecordMetaV1, RecordPlaintextV1, SignedRecordV1,
-    can_user_edit_object, plan_object_eviction, validate_phase_secret, verify_and_plan_accept,
+    can_user_edit_object, harvest_sealed_frontier_witnesses, plan_object_eviction,
+    validate_phase_secret, verify_and_plan_accept,
 };
 use crate::error::KernelError;
 use crate::identity::{UserControlRecordV1, UserControlState};
@@ -38,6 +44,9 @@ pub struct MemoryReplica {
     record_scopes: BTreeMap<RecordId, crate::causal::RefScope>,
     pending_parent_deps: BTreeMap<RecordId, Vec<RecordId>>,
     waiting_children_by_parent: BTreeMap<RecordId, BTreeSet<RecordId>>,
+    /// Authenticated transient `(RecordId -> parents)` witness edges reachable backward from
+    /// active `PhaseFrontierSeal` tips for out-of-order sealed-phase replay.
+    sealed_witness_parents: BTreeMap<(AccessDomainId, ObjectId), BTreeMap<RecordId, Vec<RecordId>>>,
     local_works: Vec<LocalWorkEntry>,
 }
 
@@ -125,6 +134,46 @@ impl MemoryReplica {
         out
     }
 
+    /// Computes compact per-object causal frontier tips covering all admitted records in `phases`.
+    pub fn admitted_frontier_tips_in_phases(
+        &self,
+        domain: AccessDomainId,
+        phases: &BTreeSet<DomainControlId>,
+    ) -> Vec<ObjectFrontierTipV1> {
+        let mut objects = BTreeSet::new();
+        for &phase in phases {
+            if let Some(objs) = self.phase_objects.get(&(domain, phase)) {
+                objects.extend(objs.iter().copied());
+            }
+        }
+        let mut out = Vec::new();
+        for oid in objects {
+            let start = (domain, oid, RecordId::from_bytes([0u8; 32]));
+            let end = (domain, oid, RecordId::from_bytes([0xFF; 32]));
+            let mut in_phases: BTreeSet<RecordId> = BTreeSet::new();
+            let mut referenced_parents: BTreeSet<RecordId> = BTreeSet::new();
+            for (&(_, _, rid), (_, _, meta)) in self.records.range(start..=end) {
+                if phases.contains(&meta.policy_phase) {
+                    in_phases.insert(rid);
+                    for &p in meta.parents.iter() {
+                        referenced_parents.insert(p);
+                    }
+                }
+            }
+            for rid in in_phases {
+                if !referenced_parents.contains(&rid) {
+                    out.push(ObjectFrontierTipV1 {
+                        object: oid,
+                        tip: rid,
+                    });
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     pub fn apply_user_control(&mut self, record: UserControlRecordV1) -> Result<(), KernelError> {
         self.users.entry(record.user).or_default().apply(record)
     }
@@ -140,8 +189,7 @@ impl MemoryReplica {
         let commit = self
             .domains
             .get(&domain)
-            .and_then(|dom| dom.control_record_by_id(phase))
-            .and_then(|dc| dc.phase_secret_commit)?;
+            .and_then(|dom| dom.effective_phase_secret_commit(phase))?;
         self.phase_secrets_by_commit.get(&(domain, commit))
     }
 
@@ -243,6 +291,66 @@ impl MemoryReplica {
         Ok(delta)
     }
 
+    /// Harvests authenticated backward `(RecordId -> parents)` witness edges from a batch of
+    /// candidate records for any currently frontier-sealed phase, returning the count of newly
+    /// learned witness edges (and running retroactive eviction on any affected object).
+    pub fn harvest_sealed_witnesses(&mut self, candidates: &[SignedRecordV1]) -> usize {
+        let mut by_dom_obj: BTreeMap<(AccessDomainId, ObjectId), Vec<&SignedRecordV1>> =
+            BTreeMap::new();
+        for rec in candidates {
+            by_dom_obj
+                .entry((rec.context.domain, rec.context.object))
+                .or_default()
+                .push(rec);
+        }
+        let mut total_harvested = 0usize;
+        for ((domain_id, object_id), recs) in by_dom_obj {
+            let seals: BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>> = self
+                .domains
+                .get(&domain_id)
+                .map(|d| {
+                    d.sealed_phases()
+                        .iter()
+                        .filter(|(_, s)| s.object_has_frontier(object_id))
+                        .map(|(&p, s)| (p, Arc::clone(s)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if seals.is_empty() {
+                continue;
+            }
+            let start = (domain_id, object_id, RecordId::from_bytes([0u8; 32]));
+            let end = (domain_id, object_id, RecordId::from_bytes([0xFF; 32]));
+            let admitted_parents: BTreeMap<RecordId, Vec<RecordId>> = self
+                .records
+                .range(start..=end)
+                .map(|(&(_, _, rid), (_, _, m))| (rid, m.parents.as_slice().to_vec()))
+                .collect();
+            let witness_entry = self
+                .sealed_witness_parents
+                .entry((domain_id, object_id))
+                .or_default();
+            let mut obj_harvested = 0usize;
+            for seal in seals.values() {
+                obj_harvested = obj_harvested.saturating_add(harvest_sealed_frontier_witnesses(
+                    seal,
+                    object_id,
+                    &admitted_parents,
+                    &recs,
+                    witness_entry,
+                ));
+            }
+            if witness_entry.is_empty() {
+                self.sealed_witness_parents.remove(&(domain_id, object_id));
+            }
+            if obj_harvested > 0 {
+                total_harvested = total_harvested.saturating_add(obj_harvested);
+                self.reconcile_single_object(domain_id, object_id, &BTreeSet::new(), &seals);
+            }
+        }
+        total_harvested
+    }
+
     pub fn accept_record(
         &mut self,
         record: SignedRecordV1,
@@ -251,6 +359,47 @@ impl MemoryReplica {
         let domain_id = record.context.domain;
         let object_id = record.context.object;
         let record_id = record.record_id();
+
+        // Harvest authenticated parent-witness edges when `policy_phase` is frontier-sealed so
+        // out-of-order top-down or bottom-up sealed replay resolves `⋂ past(F_i[object])`.
+        let mut harvested_witnesses = 0usize;
+        let sealed_membership = if let Some(seal) = self
+            .domains
+            .get(&domain_id)
+            .and_then(|d| d.sealed_phases().get(&record.context.policy_phase))
+            .cloned()
+        {
+            let start = (domain_id, object_id, RecordId::from_bytes([0u8; 32]));
+            let end = (domain_id, object_id, RecordId::from_bytes([0xFF; 32]));
+            let admitted_parents: BTreeMap<RecordId, Vec<RecordId>> = self
+                .records
+                .range(start..=end)
+                .map(|(&(_, _, rid), (_, _, m))| (rid, m.parents.as_slice().to_vec()))
+                .collect();
+            let witness_entry = self
+                .sealed_witness_parents
+                .entry((domain_id, object_id))
+                .or_default();
+            harvested_witnesses = harvest_sealed_frontier_witnesses(
+                &seal,
+                object_id,
+                &admitted_parents,
+                &[&record],
+                witness_entry,
+            );
+            let eval = seal.evaluate_object(object_id, |rid| {
+                admitted_parents
+                    .get(&rid)
+                    .or_else(|| witness_entry.get(&rid))
+                    .map(Vec::as_slice)
+            });
+            if witness_entry.is_empty() {
+                self.sealed_witness_parents.remove(&(domain_id, object_id));
+            }
+            Some(eval.membership(record_id))
+        } else {
+            None
+        };
 
         let domain = self.domains.get(&domain_id);
         let parent_domain = domain
@@ -302,6 +451,7 @@ impl MemoryReplica {
             parent_states: &parent_states,
             parent_metas: &parent_metas,
             parent_active_refs: &parent_active_refs,
+            sealed_membership,
         };
         let plan = verify_and_plan_accept(&view, record, origin);
         let outcome = plan.to_outcome();
@@ -324,6 +474,12 @@ impl MemoryReplica {
             }
             AcceptPlan::Admit(delta) => {
                 self.clear_pending_entry(delta.record_id);
+                if let Some(wmap) = self.sealed_witness_parents.get_mut(&(domain_id, object_id)) {
+                    wmap.remove(&delta.record_id);
+                    if wmap.is_empty() {
+                        self.sealed_witness_parents.remove(&(domain_id, object_id));
+                    }
+                }
                 self.record_states
                     .insert(delta.record_id, RecordAdmissionState::Admitted);
                 self.record_scopes.insert(delta.record_id, delta.meta.scope);
@@ -344,6 +500,45 @@ impl MemoryReplica {
                     (domain_id, object_id, delta.record_id),
                     (*delta.record, *delta.plaintext, delta.meta),
                 );
+                // If admitting this record completed any previously-unresolved `PhaseFrontierSeal`
+                // clause for `object_id`, immediately run retroactive eviction on `object_id` so
+                // previously-admitted out-of-seal siblings are evicted identically across all orders!
+                let active_seals: BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>> = self
+                    .domains
+                    .get(&domain_id)
+                    .map(|d| {
+                        d.sealed_phases()
+                            .iter()
+                            .filter(|(_, s)| s.object_has_frontier(object_id))
+                            .map(|(&p, s)| (p, Arc::clone(s)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !active_seals.is_empty() {
+                    self.reconcile_single_object(
+                        domain_id,
+                        object_id,
+                        &BTreeSet::new(),
+                        &active_seals,
+                    );
+                }
+            }
+        }
+
+        if harvested_witnesses > 0 && !matches!(outcome, AcceptOutcome::Admitted { .. }) {
+            let active_seals: BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>> = self
+                .domains
+                .get(&domain_id)
+                .map(|d| {
+                    d.sealed_phases()
+                        .iter()
+                        .filter(|(_, s)| s.object_has_frontier(object_id))
+                        .map(|(&p, s)| (p, Arc::clone(s)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !active_seals.is_empty() {
+                self.reconcile_single_object(domain_id, object_id, &BTreeSet::new(), &active_seals);
             }
         }
 
@@ -373,6 +568,99 @@ impl MemoryReplica {
         }
     }
 
+    fn reconcile_single_object(
+        &mut self,
+        domain_id: AccessDomainId,
+        obj_id: ObjectId,
+        invalidated: &BTreeSet<DomainControlId>,
+        sealed_phases: &BTreeMap<DomainControlId, Arc<PhaseFrontierSeal>>,
+    ) {
+        let Some(head) = self.object_heads.get(&(domain_id, obj_id)).cloned() else {
+            return;
+        };
+        let start = (domain_id, obj_id, RecordId::from_bytes([0u8; 32]));
+        let end = (domain_id, obj_id, RecordId::from_bytes([0xFF; 32]));
+        let all_metas: BTreeMap<RecordId, RecordMetaV1> = self
+            .records
+            .range(start..=end)
+            .map(|(&(_, _, rid), (_, _, m))| (rid, m.clone()))
+            .collect();
+        let empty_witnesses = BTreeMap::new();
+        let witness_ref = self
+            .sealed_witness_parents
+            .get(&(domain_id, obj_id))
+            .unwrap_or(&empty_witnesses);
+        let Some(evict) =
+            plan_object_eviction(&head, &all_metas, witness_ref, invalidated, sealed_phases)
+        else {
+            return;
+        };
+        // Preserve parent-witness edges for any evicted record that is still referenced backward
+        // from an active frontier tip (e.g. a concurrent sealer tip excluded by clause intersection).
+        let mut needed_witnesses = BTreeSet::new();
+        for seal in sealed_phases.values() {
+            if seal.object_has_frontier(obj_id) {
+                let mut stack: Vec<RecordId> =
+                    seal.frontier_tips_for_object(obj_id).into_iter().collect();
+                while let Some(cur) = stack.pop() {
+                    if !needed_witnesses.insert(cur) {
+                        continue;
+                    }
+                    if let Some(meta) = all_metas.get(&cur) {
+                        for &p in meta.parents.iter() {
+                            if !needed_witnesses.contains(&p) {
+                                stack.push(p);
+                            }
+                        }
+                    } else if let Some(parents) = witness_ref.get(&cur) {
+                        for &p in parents {
+                            if !needed_witnesses.contains(&p) {
+                                stack.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let preserved: Vec<(RecordId, Vec<RecordId>)> = evict
+            .evicted_record_ids
+            .iter()
+            .filter(|rid| needed_witnesses.contains(rid))
+            .filter_map(|rid| {
+                all_metas
+                    .get(rid)
+                    .map(|m| (*rid, m.parents.as_slice().to_vec()))
+            })
+            .collect();
+        if !preserved.is_empty() {
+            let entry = self
+                .sealed_witness_parents
+                .entry((domain_id, obj_id))
+                .or_default();
+            for (rid, parents) in preserved {
+                entry.insert(rid, parents);
+            }
+        }
+        self.apply_blob_refcount_deltas(domain_id, &evict.blob_refcount_deltas);
+        let mut evicted_ids = Vec::new();
+        for rid in &evict.evicted_record_ids {
+            self.records.remove(&(domain_id, obj_id, *rid));
+            self.record_scopes.remove(rid);
+            evicted_ids.push(*rid);
+        }
+        match evict.updated_head {
+            Some(new_head) => {
+                self.object_heads.insert((domain_id, obj_id), new_head);
+            }
+            None => {
+                self.object_heads.remove(&(domain_id, obj_id));
+            }
+        }
+        for rid in evicted_ids {
+            self.mark_deterministically_rejected(rid);
+        }
+    }
+
     fn reconcile_domain_records(&mut self, domain_id: AccessDomainId, delta: &ControlApplyDelta) {
         let invalidated: BTreeSet<DomainControlId> =
             delta.newly_invalidated_phases.iter().copied().collect();
@@ -383,47 +671,16 @@ impl MemoryReplica {
             }
         }
 
-        let mut all_evicted = Vec::new();
         for obj_id in affected_objects {
-            let Some(head) = self.object_heads.get(&(domain_id, obj_id)).cloned() else {
-                continue;
-            };
-            let start = (domain_id, obj_id, RecordId::from_bytes([0u8; 32]));
-            let end = (domain_id, obj_id, RecordId::from_bytes([0xFF; 32]));
-            let all_metas: BTreeMap<RecordId, RecordMetaV1> = self
-                .records
-                .range(start..=end)
-                .map(|(&(_, _, rid), (_, _, m))| (rid, m.clone()))
-                .collect();
-            let Some(evict) = plan_object_eviction(
-                &head,
-                &all_metas,
+            self.reconcile_single_object(
+                domain_id,
+                obj_id,
                 &invalidated,
                 &delta.updated_sealed_phases,
-            ) else {
-                continue;
-            };
-            self.apply_blob_refcount_deltas(domain_id, &evict.blob_refcount_deltas);
-            for rid in &evict.evicted_record_ids {
-                self.records.remove(&(domain_id, obj_id, *rid));
-                self.record_scopes.remove(rid);
-                all_evicted.push(*rid);
-            }
-            match evict.updated_head {
-                Some(new_head) => {
-                    self.object_heads.insert((domain_id, obj_id), new_head);
-                }
-                None => {
-                    self.object_heads.remove(&(domain_id, obj_id));
-                }
-            }
+            );
         }
 
-        for rid in all_evicted {
-            self.mark_deterministically_rejected(rid);
-        }
-
-        // Also reject any pending records whose policy_phase was invalidated or closed out of seal.
+        // Reject any pending records whose policy_phase was invalidated or closed with an empty seal.
         let pending_to_reject: Vec<RecordId> = self
             .record_states
             .iter()
@@ -436,7 +693,7 @@ impl MemoryReplica {
                         || delta
                             .updated_sealed_phases
                             .get(&policy_phase)
-                            .is_some_and(|allowed| !allowed.contains(&rid));
+                            .is_some_and(|seal| seal.is_empty());
                     bad.then_some(rid)
                 }
                 _ => None,

@@ -2,14 +2,15 @@
 //! `(parents_digest, owner_epoch)`, incremental `GrantPhaseAccess`, and Owner concurrent-tip
 //! auto-merge rotation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use node_substrate::{
-    AccessDomainId, ContentHash, DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainState, HpkeBox, KernelError, KeyDistributionPayloadV1,
-    KeyShardInclusionProofV1, NodeError, PhaseSecret, UserControlRecordV1, UserId,
-    derive_parents_digest, domain_separated_hash, hpke_seal, open_grant_phase_access_envelope,
-    open_key_distribution_shard, seal_grant_phase_access_envelope,
+    AccessDomainId, ContentHash, DeviceEndpointBeaconV1, DeviceIdentity, DeviceRef,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, HpkeBox, KernelError,
+    KeyDistributionPayloadV1, KeyShardInclusionProofV1, NodeError, PhaseSecret,
+    UserControlRecordV1, UserId, derive_parents_digest, domain_separated_hash, hpke_seal,
+    open_grant_phase_access_envelope, open_key_distribution_shard,
+    seal_grant_phase_access_envelope,
 };
 use zeroize::Zeroizing;
 
@@ -108,9 +109,7 @@ impl FabricNode {
             if dom.is_phase_preempted(phase_cid) {
                 continue;
             }
-            if let Some(commit) = dom
-                .control_record_by_id(phase_cid)
-                .and_then(|dc| dc.phase_secret_commit)
+            if let Some(commit) = dom.effective_phase_secret_commit(phase_cid)
                 && !seen_commits.insert(commit)
             {
                 continue;
@@ -164,7 +163,7 @@ impl FabricNode {
         let Some(head_dc) = dom.control_record_by_id(dom.head()) else {
             return Ok(false);
         };
-        let Some(kdist) = head_dc.key_distribution.as_deref() else {
+        let Some(kdist) = head_dc.key_distribution() else {
             return Ok(false);
         };
         match kdist {
@@ -284,10 +283,8 @@ impl FabricNode {
         {
             let expected_commit = self
                 .node
-                .domain_control_records(domain)?
-                .into_iter()
-                .find(|r| r.control_id() == target_phase)
-                .and_then(|r| r.phase_secret_commit);
+                .domain_state(domain)?
+                .and_then(|dom| dom.effective_phase_secret_commit(target_phase));
             if let Ok(sec) = open_grant_phase_access_envelope(
                 local_dev,
                 domain,
@@ -329,9 +326,31 @@ impl FabricNode {
                 KeyDistributionPayloadV1::External {
                     plan_root,
                     shards_root,
+                    owner_shard,
+                    owner_proof,
                     ..
                 } => {
-                    if let Some(queue) = external_fetches {
+                    let mut opened_inline_owner = false;
+                    if owner_shard.contains_user(local_dev.user_id())
+                        && let Ok(sec) = open_key_distribution_shard(
+                            local_dev,
+                            domain,
+                            parents_digest,
+                            owner_epoch,
+                            commit,
+                            *plan_root,
+                            *shards_root,
+                            owner_shard,
+                            owner_proof,
+                        )
+                        && self
+                            .register_phase_secret_with_commit_propagation(domain, phase_id, sec)
+                            .await?
+                    {
+                        updated = true;
+                        opened_inline_owner = true;
+                    }
+                    if !opened_inline_owner && let Some(queue) = external_fetches {
                         queue.push(ExternalKeyFetchTask {
                             phase_id,
                             parents_digest,
@@ -363,6 +382,7 @@ impl FabricNode {
         push_only: bool,
         offered_domain_controls: Vec<DomainControlRecordV1>,
         offered_user_controls: Vec<UserControlRecordV1>,
+        offered_endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
     ) -> Result<PeerLinkResp, FabricError> {
         let existing_summary = self.node.domain_sync_summary(domain)?;
         let is_same_user_device = self.node.local_user_opt() == Some(peer.user);
@@ -389,6 +409,7 @@ impl FabricNode {
                 &offered_domain_controls,
             )?;
 
+        let mut allowed_uc_users_opt: Option<BTreeSet<UserId>> = None;
         if all_offered_ucs_known && all_offered_dcs_known {
             offered_scoped_dcs = offered_domain_controls
                 .iter()
@@ -442,6 +463,7 @@ impl FabricNode {
                     }
                 }
             }
+            allowed_uc_users_opt = Some(allowed_uc_users);
 
             if !offered_domain_controls.is_empty() {
                 let mut grouped_runs: Vec<(AccessDomainId, Vec<(DomainControlRecordV1, bool)>)> =
@@ -484,7 +506,7 @@ impl FabricNode {
                             run_records
                                 .iter()
                                 .filter(|(dc, _)| {
-                                    dc.key_distribution.is_some()
+                                    dc.key_distribution().is_some()
                                         || matches!(dc.op, DomainControlOp::GrantPhaseAccess { .. })
                                 })
                                 .map(|(dc, _)| {
@@ -500,8 +522,8 @@ impl FabricNode {
                                         dc.control_id(),
                                         dc.parents_digest(),
                                         dc.owner_epoch,
-                                        dc.phase_secret_commit,
-                                        dc.key_distribution.clone(),
+                                        dc.phase_secret_commit(),
+                                        dc.key_distribution().cloned(),
                                         grant_op,
                                     )
                                 })
@@ -544,7 +566,7 @@ impl FabricNode {
                                             parents_digest,
                                             epoch,
                                             commit,
-                                            key_dist.as_deref(),
+                                            key_dist.as_ref(),
                                             grant_ref,
                                             None,
                                         )
@@ -569,6 +591,26 @@ impl FabricNode {
                         all_scoped_dcs_valid = false;
                     }
                 }
+            }
+        }
+        if !offered_endpoint_beacons.is_empty() {
+            let allowed_uc_users = match allowed_uc_users_opt {
+                Some(users) => users,
+                None => self.node.domain_allowed_uc_users(
+                    domain,
+                    peer.user,
+                    peer_is_member_before || is_same_user_device,
+                )?,
+            };
+            let filtered_beacons: Vec<_> = offered_endpoint_beacons
+                .into_iter()
+                .filter(|b| allowed_uc_users.contains(&b.user))
+                .collect();
+            if !filtered_beacons.is_empty() {
+                let _ = self
+                    .node
+                    .apply_device_endpoint_beacons_batch(filtered_beacons)
+                    .await?;
             }
         }
         if controls_applied || secrets_updated {
@@ -598,6 +640,7 @@ impl FabricNode {
                     shared_objects: ObjectScope::All,
                     remote_aoi_version: 0,
                     phase_secret_envelopes: Vec::new(),
+                    endpoint_beacons: Vec::new(),
                 },
             )));
         }
@@ -640,6 +683,26 @@ impl FabricNode {
             MAX_SYNC_CONTROL_PAGE_ITEMS,
         )?;
 
+        let mut endpoint_beacons = if !user_controls.is_empty() {
+            let mut page_users: BTreeSet<UserId> = user_controls.iter().map(|uc| uc.user).collect();
+            if user_control_offset == 0 {
+                if let Some(local_u) = self.node.local_user_opt() {
+                    page_users.insert(local_u);
+                }
+                page_users.insert(peer.user);
+            }
+            self.node.endpoint_beacons_for_users(&page_users)?
+        } else if user_control_offset == 0 {
+            self.node.domain_sync_endpoint_beacons(
+                domain,
+                &[peer.user],
+                MAX_SYNC_CONTROL_PAGE_ITEMS,
+            )?
+        } else {
+            Vec::new()
+        };
+        endpoint_beacons.truncate(MAX_SYNC_CONTROL_PAGE_ITEMS);
+
         let can_serve_key_dist = match summary_opt.as_ref().and_then(|s| s.head_key_dist) {
             Some(node_substrate::HeadKeyDistKind::Inline) => true,
             Some(node_substrate::HeadKeyDistKind::External) => {
@@ -656,7 +719,7 @@ impl FabricNode {
             // pairing/recovery bootstrap): seal authorized phase secrets for phases on this page.
             let mut page_phases: Vec<DomainControlId> = domain_controls
                 .iter()
-                .filter(|dc| dc.domain == domain && dc.phase_secret_commit.is_some())
+                .filter(|dc| dc.domain == domain && dc.phase_secret_commit().is_some())
                 .map(DomainControlRecordV1::control_id)
                 .collect();
             if domain_control_offset == 0
@@ -686,6 +749,7 @@ impl FabricNode {
                 shared_objects: shared_s,
                 remote_aoi_version: local_aoi_version,
                 phase_secret_envelopes,
+                endpoint_beacons,
             },
         )))
     }
@@ -716,6 +780,11 @@ impl FabricNode {
             .local_user_opt()
             .and_then(|u| self.node.user_control_records(u).ok())
             .unwrap_or_default();
+        let self_beacons = self
+            .node
+            .local_user_opt()
+            .and_then(|u| self.node.user_endpoint_beacons(u).ok())
+            .unwrap_or_default();
 
         let mut d_pull_off = 0u64;
         let mut u_pull_off = 0u64;
@@ -728,13 +797,15 @@ impl FabricNode {
         let mut staged_user_controls: Vec<UserControlRecordV1> = Vec::new();
         let mut staged_domain_controls: Vec<DomainControlRecordV1> = Vec::new();
         let mut staged_phase_envelopes: Vec<(DomainControlId, HpkeBox)> = Vec::new();
+        let mut staged_endpoint_beacons: Vec<DeviceEndpointBeaconV1> = Vec::new();
 
         for page_idx in 0..MAX_CONTROL_SYNC_PAGES {
-            let offered_uc = if first_pull && !pushed_bootstrap {
-                let take = self_ucs.len().min(MAX_SYNC_CONTROL_PAGE_ITEMS);
-                self_ucs[..take].to_vec()
+            let (offered_uc, offered_beacons) = if first_pull && !pushed_bootstrap {
+                let take_u = self_ucs.len().min(MAX_SYNC_CONTROL_PAGE_ITEMS);
+                let take_b = self_beacons.len().min(MAX_SYNC_CONTROL_PAGE_ITEMS);
+                (self_ucs[..take_u].to_vec(), self_beacons[..take_b].to_vec())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let req = PeerLinkReq::SyncControls {
                 domain,
@@ -746,6 +817,7 @@ impl FabricNode {
                 push_only: false,
                 offered_domain_controls: Vec::new(),
                 offered_user_controls: offered_uc,
+                offered_endpoint_beacons: offered_beacons,
             };
             let resp = self.stream_rpc(stream, &req).await?;
             if matches!(resp, PeerLinkResp::Unauthorized)
@@ -765,22 +837,34 @@ impl FabricNode {
                     .node
                     .domain_essential_bootstrap_user_controls(domain, &[])?;
                 let all_member_uc = self.node.domain_member_user_controls(domain)?;
-                let mut seen_uc_keys: BTreeSet<(UserId, u64)> = BTreeSet::new();
+                let mut seen_uc_hashes: BTreeSet<ContentHash> = BTreeSet::new();
                 let mut all_local_ucs = Vec::with_capacity(all_member_uc.len());
                 for uc in essential_uc.into_iter().chain(all_member_uc) {
-                    if seen_uc_keys.insert((uc.user, uc.seq)) {
+                    if seen_uc_hashes.insert(uc.record_hash()) {
                         all_local_ucs.push(uc);
                     }
                 }
+                let all_local_beacons = self.node.domain_sync_endpoint_beacons(
+                    domain,
+                    &[],
+                    MAX_SYNC_CONTROL_PAGE_ITEMS.saturating_mul(MAX_CONTROL_SYNC_PAGES),
+                )?;
                 let mut u_off = 0usize;
                 let mut d_off = 0usize;
-                while u_off < all_local_ucs.len() || d_off < all_local_dcs.len() {
+                let mut b_off = 0usize;
+                while u_off < all_local_ucs.len()
+                    || d_off < all_local_dcs.len()
+                    || b_off < all_local_beacons.len()
+                {
                     let u_end = u_off
                         .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
                         .min(all_local_ucs.len());
                     let d_end = d_off
                         .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
                         .min(all_local_dcs.len());
+                    let b_end = b_off
+                        .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                        .min(all_local_beacons.len());
                     let push_req = PeerLinkReq::SyncControls {
                         domain,
                         aoi: local_aoi.clone(),
@@ -791,6 +875,7 @@ impl FabricNode {
                         push_only: true,
                         offered_domain_controls: all_local_dcs[d_off..d_end].to_vec(),
                         offered_user_controls: all_local_ucs[u_off..u_end].to_vec(),
+                        offered_endpoint_beacons: all_local_beacons[b_off..b_end].to_vec(),
                     };
                     let push_resp = self.stream_rpc(stream, &push_req).await?;
                     if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
@@ -798,6 +883,7 @@ impl FabricNode {
                     }
                     u_off = u_end;
                     d_off = d_end;
+                    b_off = b_end;
                 }
                 continue;
             }
@@ -814,6 +900,7 @@ impl FabricNode {
                 shared_objects,
                 remote_aoi_version: _,
                 phase_secret_envelopes,
+                endpoint_beacons,
             } = *ctrl_payload;
 
             if remote_head_observed.is_none() {
@@ -826,6 +913,7 @@ impl FabricNode {
             staged_user_controls.extend(user_controls);
             staged_domain_controls.extend(domain_controls);
             staged_phase_envelopes.extend(phase_secret_envelopes);
+            staged_endpoint_beacons.extend(endpoint_beacons);
 
             d_pull_off = d_pull_off.saturating_add(pulled_d);
             u_pull_off = u_pull_off.saturating_add(pulled_u);
@@ -844,16 +932,29 @@ impl FabricNode {
             }
         }
 
-        // Push ONLY the exact delta controls & UCRs that responder didn't already report!
+        // Push ONLY the exact delta controls, UCRs & endpoint beacons that responder didn't already report!
         if !pushed_bootstrap && local_summary.is_some() {
             let remote_dcs: BTreeSet<DomainControlId> = staged_domain_controls
                 .iter()
                 .map(DomainControlRecordV1::control_id)
                 .collect();
-            let remote_ucs: BTreeSet<(UserId, u64)> = staged_user_controls
+            let remote_ucs: BTreeSet<ContentHash> = staged_user_controls
                 .iter()
-                .map(|uc| (uc.user, uc.seq))
+                .map(UserControlRecordV1::record_hash)
                 .collect();
+            let mut remote_beacons: BTreeMap<DeviceRef, &DeviceEndpointBeaconV1> = BTreeMap::new();
+            for b in &staged_endpoint_beacons {
+                let key = DeviceRef {
+                    user: b.user,
+                    device: b.device,
+                };
+                match remote_beacons.get(&key) {
+                    Some(prev) if prev.monotonic_seq > b.monotonic_seq => {}
+                    _ => {
+                        remote_beacons.insert(key, b);
+                    }
+                }
+            }
 
             let mut delta_dcs = Vec::new();
             if known_domain_head != remote_head_observed {
@@ -878,20 +979,43 @@ impl FabricNode {
                 .into_iter()
                 .chain(self.node.domain_member_user_controls(domain)?)
             {
-                let key = (uc.user, uc.seq);
+                let key = uc.record_hash();
                 if !remote_ucs.contains(&key) && seen_delta_uc.insert(key) {
                     delta_ucs.push(uc);
                 }
             }
+            let mut delta_beacons = Vec::new();
+            for b in self.node.domain_sync_endpoint_beacons(
+                domain,
+                &[],
+                MAX_SYNC_CONTROL_PAGE_ITEMS.saturating_mul(MAX_CONTROL_SYNC_PAGES),
+            )? {
+                let key = DeviceRef {
+                    user: b.user,
+                    device: b.device,
+                };
+                let remote_has_same_or_newer = remote_beacons.get(&key).is_some_and(|rb| {
+                    rb.monotonic_seq > b.monotonic_seq
+                        || (rb.monotonic_seq == b.monotonic_seq && *rb == &b)
+                });
+                if !remote_has_same_or_newer {
+                    delta_beacons.push(b);
+                }
+            }
             let mut u_off = 0usize;
             let mut d_off = 0usize;
-            while u_off < delta_ucs.len() || d_off < delta_dcs.len() {
+            let mut b_off = 0usize;
+            while u_off < delta_ucs.len() || d_off < delta_dcs.len() || b_off < delta_beacons.len()
+            {
                 let u_end = u_off
                     .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
                     .min(delta_ucs.len());
                 let d_end = d_off
                     .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
                     .min(delta_dcs.len());
+                let b_end = b_off
+                    .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                    .min(delta_beacons.len());
                 let push_req = PeerLinkReq::SyncControls {
                     domain,
                     aoi: local_aoi.clone(),
@@ -902,6 +1026,7 @@ impl FabricNode {
                     push_only: true,
                     offered_domain_controls: delta_dcs[d_off..d_end].to_vec(),
                     offered_user_controls: delta_ucs[u_off..u_end].to_vec(),
+                    offered_endpoint_beacons: delta_beacons[b_off..b_end].to_vec(),
                 };
                 let push_resp = self.stream_rpc(stream, &push_req).await?;
                 if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
@@ -909,6 +1034,7 @@ impl FabricNode {
                 }
                 u_off = u_end;
                 d_off = d_end;
+                b_off = b_end;
             }
         }
 
@@ -925,6 +1051,7 @@ impl FabricNode {
         let mut revoked_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
         let mut external_key_fetches: Vec<ExternalKeyFetchTask> = Vec::new();
         let local_dev_opt = self.node.local_device().ok();
+        let mut allowed_pull_users_opt: Option<BTreeSet<UserId>> = None;
 
         if !all_pulled_ucs_known || !all_pulled_dcs_known {
             let mut allowed_pull_users =
@@ -969,6 +1096,7 @@ impl FabricNode {
                     }
                 }
             }
+            allowed_pull_users_opt = Some(allowed_pull_users);
 
             if !all_pulled_dcs_known {
                 // Group staged domain controls into contiguous same-domain runs so large control-chain
@@ -1006,7 +1134,7 @@ impl FabricNode {
                             run_records
                                 .iter()
                                 .filter(|(dc, _)| {
-                                    dc.key_distribution.is_some()
+                                    dc.key_distribution().is_some()
                                         || matches!(dc.op, DomainControlOp::GrantPhaseAccess { .. })
                                 })
                                 .map(|(dc, _)| {
@@ -1022,8 +1150,8 @@ impl FabricNode {
                                         dc.control_id(),
                                         dc.parents_digest(),
                                         dc.owner_epoch,
-                                        dc.phase_secret_commit,
-                                        dc.key_distribution.clone(),
+                                        dc.phase_secret_commit(),
+                                        dc.key_distribution().cloned(),
                                         grant_op,
                                     )
                                 })
@@ -1070,7 +1198,7 @@ impl FabricNode {
                                         parents_digest,
                                         epoch,
                                         commit,
-                                        key_dist.as_deref(),
+                                        key_dist.as_ref(),
                                         grant_ref,
                                         Some(&mut external_key_fetches),
                                     )
@@ -1092,6 +1220,24 @@ impl FabricNode {
                         }
                     }
                 }
+            }
+        }
+        if !staged_endpoint_beacons.is_empty() {
+            let allowed_pull_users = match allowed_pull_users_opt {
+                Some(users) => users,
+                None => self
+                    .node
+                    .domain_allowed_uc_users(domain, verified.peer().user, true)?,
+            };
+            let filtered_beacons: Vec<_> = staged_endpoint_beacons
+                .into_iter()
+                .filter(|b| allowed_pull_users.contains(&b.user))
+                .collect();
+            if !filtered_beacons.is_empty() {
+                let _ = self
+                    .node
+                    .apply_device_endpoint_beacons_batch(filtered_beacons)
+                    .await?;
             }
         }
 
@@ -1142,7 +1288,7 @@ impl FabricNode {
             let local_dcs = self.node.domain_control_records(domain)?;
             let mut catchup_external = Vec::new();
             for dc in &local_dcs {
-                if dc.key_distribution.is_none()
+                if dc.key_distribution().is_none()
                     && !matches!(dc.op, DomainControlOp::GrantPhaseAccess { .. })
                 {
                     continue;
@@ -1163,8 +1309,8 @@ impl FabricNode {
                         phase_id,
                         dc.parents_digest(),
                         dc.owner_epoch,
-                        dc.phase_secret_commit,
-                        dc.key_distribution.as_deref(),
+                        dc.phase_secret_commit(),
+                        dc.key_distribution(),
                         grant_ref,
                         Some(&mut catchup_external),
                     )
@@ -1226,7 +1372,7 @@ impl FabricNode {
                     if self.node.domain_phase_secret(domain, phase_id)?.is_some() {
                         continue;
                     }
-                    if let Some(commit) = dc.phase_secret_commit
+                    if let Some(commit) = dom.effective_phase_secret_commit(phase_id)
                         && !seen_commits.insert(commit)
                     {
                         continue;

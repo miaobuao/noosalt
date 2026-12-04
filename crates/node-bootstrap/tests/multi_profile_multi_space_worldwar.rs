@@ -172,16 +172,14 @@ impl MultiSpaceNode {
                 hpke_pubkey: device.hpke_public_key(),
             },
         );
-        let u1 = UserControlRecordV1::sign_next(
-            &user,
-            &u0,
-            UserControlOp::SetDeviceEndpoint {
-                device: device.device_id(),
-                endpoint,
-            },
-        );
         local.apply_user_control(u0).await.expect("apply u0");
-        local.apply_user_control(u1).await.expect("apply u1");
+        local
+            .apply_device_endpoint_beacon(
+                node_substrate::DeviceEndpointBeaconV1::sign(&device, endpoint, 0, Vec::new())
+                    .expect("beacon"),
+            )
+            .await
+            .expect("apply endpoint beacon");
         let fabric = FabricNode::boot(
             Arc::clone(&local),
             PeerCaps::new(
@@ -303,16 +301,14 @@ impl MultiSpaceNode {
                 hpke_pubkey: device.hpke_public_key(),
             },
         );
-        let u1 = UserControlRecordV1::sign_next(
-            &user,
-            &u0,
-            UserControlOp::SetDeviceEndpoint {
-                device: device.device_id(),
-                endpoint,
-            },
-        );
         local.apply_user_control(u0).await.expect("apply u0");
-        local.apply_user_control(u1).await.expect("apply u1");
+        local
+            .apply_device_endpoint_beacon(
+                node_substrate::DeviceEndpointBeaconV1::sign(&device, endpoint, 0, Vec::new())
+                    .expect("beacon"),
+            )
+            .await
+            .expect("apply endpoint beacon");
         let fabric = FabricNode::boot(
             Arc::clone(&local),
             PeerCaps::new(

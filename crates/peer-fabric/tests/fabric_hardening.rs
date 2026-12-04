@@ -493,6 +493,9 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
     ))
     .await
     .expect("send preamble");
+    let spoof_beacon =
+        node_substrate::DeviceEndpointBeaconV1::sign(&spoof_dev, fake_ep, 0, Vec::new())
+            .expect("spoof beacon");
     s.send_frame(Bytes::from(
         PairingWireReq::Join {
             ceremony: offer.offer.ceremony,
@@ -500,6 +503,7 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
             candidate_device: spoof_dev.device_id(),
             candidate_hpke: spoof_dev.hpke_public_key(),
             candidate_endpoint: fake_ep,
+            candidate_beacon: Box::new(spoof_beacon),
             candidate_sig: spoof_sig,
         }
         .to_canonical_bytes(),
@@ -1324,7 +1328,7 @@ async fn handshake_protocol_flags_negotiation_exchange_codes_addr_sanitization_a
                 peer_fabric::SealChunkCount::new(1).expect("cnt"),
             )
             .expect("coord"),
-            records: node_substrate::BoundedCanonicalSet::empty(),
+            frontiers: node_substrate::BoundedCanonicalSet::empty(),
         },
         &a_dev,
     );

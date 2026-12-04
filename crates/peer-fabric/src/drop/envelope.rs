@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use node_substrate::{
-    AccessDomainId, AeadBox, CoreError, DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef,
-    DomainControlId, DomainControlRecordV1, Ed25519PublicKey, Ed25519Signature, Encoder, HpkeBox,
-    HpkePublicKey, InvitationId, InvitationWireReq, ObjectId, ObjectNonce, PhaseSecret, RecordId,
-    SchemaVersion, SignedRecordV1, SymmetricKey, UserControlRecordV1, UserId, WireValue,
-    aead_decrypt, aead_encrypt, derive_content_hash, domain_separated_hash, hpke_seal,
-    verify_ed25519,
+    AccessDomainId, AeadBox, CoreError, DecodeError, Decoder, DeviceEndpointBeaconV1, DeviceId,
+    DeviceIdentity, DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519PublicKey,
+    Ed25519Signature, Encoder, HpkeBox, HpkePublicKey, InvitationId, InvitationWireReq, ObjectId,
+    ObjectNonce, PhaseSecret, RecordId, SchemaVersion, SignedRecordV1, SymmetricKey,
+    UserControlRecordV1, UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash,
+    domain_separated_hash, hpke_seal, verify_ed25519,
 };
 use zeroize::Zeroizing;
 
@@ -545,6 +545,7 @@ pub enum OfflineInviteAdmissionV1 {
         page_index: u16,
         total_pages: u16,
         member_user_controls: Vec<UserControlRecordV1>,
+        member_endpoint_beacons: Vec<DeviceEndpointBeaconV1>,
         domain_controls: Vec<DomainControlRecordV1>,
         phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
     },
@@ -562,10 +563,11 @@ impl WireValue for OfflineInviteAdmissionV1 {
                 page_index,
                 total_pages,
                 member_user_controls,
+                member_endpoint_beacons,
                 domain_controls,
                 phase_secrets,
             } => {
-                encoder.array(8);
+                encoder.array(9);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 invitation_id.encode(encoder);
@@ -574,6 +576,10 @@ impl WireValue for OfflineInviteAdmissionV1 {
                 encoder.array(member_user_controls.len() as u64);
                 for uc in member_user_controls {
                     uc.encode(encoder);
+                }
+                encoder.array(member_endpoint_beacons.len() as u64);
+                for beacon in member_endpoint_beacons {
+                    beacon.encode(encoder);
                 }
                 encoder.array(domain_controls.len() as u64);
                 for dc in domain_controls {
@@ -600,11 +606,11 @@ impl WireValue for OfflineInviteAdmissionV1 {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(8)?;
+        let len = decoder.bounded_array_len_max(9)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 8) => {
+            (0, 9) => {
                 let invitation_id = InvitationId::decode(decoder)?;
                 let page_index =
                     u16::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
@@ -620,6 +626,11 @@ impl WireValue for OfflineInviteAdmissionV1 {
                 let mut member_user_controls = Vec::with_capacity(nu);
                 for _ in 0..nu {
                     member_user_controls.push(UserControlRecordV1::decode(decoder)?);
+                }
+                let nb = decoder.bounded_array_len_max(512)?;
+                let mut member_endpoint_beacons = Vec::with_capacity(nb);
+                for _ in 0..nb {
+                    member_endpoint_beacons.push(DeviceEndpointBeaconV1::decode(decoder)?);
                 }
                 let nd = decoder.bounded_array_len_max(512)?;
                 let mut domain_controls = Vec::with_capacity(nd);
@@ -644,6 +655,7 @@ impl WireValue for OfflineInviteAdmissionV1 {
                     page_index,
                     total_pages,
                     member_user_controls,
+                    member_endpoint_beacons,
                     domain_controls,
                     phase_secrets,
                 })

@@ -684,9 +684,13 @@ fn reconcile_index_prefix_diff_256bit_conservation() {
     assert_eq!(diff.count(), (hi - lo) as u64);
 }
 
-/// Proves `reconcile_step`'s slot-budget reservation, range splitting, and offer-prefix clamping
-/// across the entire `usize` domain:
-/// - output ranges can never exceed `MAX_RECONCILE_RANGES_PER_FRAME` (while reserving 1 slot per remaining range);
+/// Proves `reconcile_step`'s tail-coalescing slot budget, anti-livelock greedy splitting, and
+/// offer-prefix clamping across the entire `usize` domain:
+/// - output ranges can never exceed `MAX_RECONCILE_RANGES_PER_FRAME` (reserving 1 slot for a
+///   coalesced `[lower, ∞)` tail whenever `remaining > 0`);
+/// - the earliest unresolved range (`out_len <= 1`, after at most one coalesced leading `Skip`)
+///   ALWAYS has `>= 2` available slots and therefore strictly splits whenever `local_len >= 2`
+///   regardless of how many incoming ranges remain (eliminating 512-range ping-pong livelock);
 /// - split fanout stays strictly within `2..=min(RECONCILE_SPLIT_FACTOR, available_slots, local_len)`;
 /// - offer-prefix consumption `take_n` always guarantees `1 <= take_n < local_len` and `have + take_n <= MAX_RECONCILE_OFFER_IDS_PER_STEP`.
 #[kani::proof]
@@ -701,12 +705,23 @@ fn reconcile_step_slot_and_offer_budget_bounds() {
     let local_len: usize = kani::any();
     let have_len: usize = kani::any();
 
+    let tail_reserve = usize::from(remaining > 0);
     let slots = compute_reconcile_available_slots(out_len, remaining);
     assert!(slots <= MAX_RECONCILE_RANGES_PER_FRAME);
-    if out_len.saturating_add(remaining) <= MAX_RECONCILE_RANGES_PER_FRAME {
-        assert_eq!(out_len + remaining + slots, MAX_RECONCILE_RANGES_PER_FRAME);
+    if out_len.saturating_add(tail_reserve) <= MAX_RECONCILE_RANGES_PER_FRAME {
+        assert_eq!(
+            out_len + tail_reserve + slots,
+            MAX_RECONCILE_RANGES_PER_FRAME
+        );
     } else {
         assert_eq!(slots, 0);
+    }
+
+    // Anti-livelock guarantee: the earliest unresolved range sees at most 1 coalesced leading Skip,
+    // so it ALWAYS receives >= 2 slots even when 511 incoming ranges remain behind it.
+    if out_len <= 1 && local_len >= 2 {
+        assert!(slots >= 2);
+        assert!(plan_reconcile_split_parts(slots, local_len).is_some());
     }
 
     if let Some(parts) = plan_reconcile_split_parts(slots, local_len) {
@@ -714,15 +729,16 @@ fn reconcile_step_slot_and_offer_budget_bounds() {
         assert!(parts <= RECONCILE_SPLIT_FACTOR);
         assert!(parts <= slots);
         assert!(parts <= local_len);
-        assert!(out_len + parts + remaining <= MAX_RECONCILE_RANGES_PER_FRAME);
+        assert!(out_len + parts + tail_reserve <= MAX_RECONCILE_RANGES_PER_FRAME);
     }
 
     if let Some(take_n) = plan_reconcile_offer_prefix(have_len, slots, local_len) {
         assert!(take_n >= 1 && take_n < local_len);
         assert!(have_len <= MAX_RECONCILE_OFFER_IDS_PER_STEP);
         assert!(have_len + take_n <= MAX_RECONCILE_OFFER_IDS_PER_STEP);
-        // Emitting `[lower, split_id)` + `[split_id, upper)` consumes 2 slots <= available_slots.
-        assert!(out_len + 2 + remaining <= MAX_RECONCILE_RANGES_PER_FRAME);
+        // Emitting `[lower, split_id)` + `[split_id, upper)` consumes 2 slots <= available_slots,
+        // still leaving `tail_reserve` slot for a coalesced `[upper, ∞)` tail range.
+        assert!(out_len + 2 + tail_reserve <= MAX_RECONCILE_RANGES_PER_FRAME);
     }
 }
 

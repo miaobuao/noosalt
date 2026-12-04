@@ -187,6 +187,7 @@ impl FabricNode {
                 push_only,
                 offered_domain_controls,
                 offered_user_controls,
+                offered_endpoint_beacons,
             } => {
                 self.handle_sync_controls_request(
                     peer,
@@ -199,6 +200,7 @@ impl FabricNode {
                     push_only,
                     offered_domain_controls,
                     offered_user_controls,
+                    offered_endpoint_beacons,
                 )
                 .await
             }

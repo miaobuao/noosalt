@@ -276,7 +276,7 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
     let (_, leaf_ref) = seal_manifest_branch(
         dom,
         &leaf_node,
-        [0x61; 32],
+        ChunkKey::from_bytes([0x61; 32]),
         ObjectNonce::from_bytes([0x71; 24]),
     )
     .expect("seal leaf");
@@ -286,7 +286,7 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
     let (_, root_ref) = seal_manifest_branch(
         dom,
         &internal_node,
-        [0x62; 32],
+        ChunkKey::from_bytes([0x62; 32]),
         ObjectNonce::from_bytes([0x72; 24]),
     )
     .expect("seal internal");
@@ -319,6 +319,7 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
     let parents_digest_ext = derive_parents_digest(&[phase]);
     let ext_sealed = seal_sharded_key_distribution(
         dom,
+        recipients[0].0.user,
         parents_digest_ext,
         1,
         &secret,
@@ -333,7 +334,11 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
     )
     .expect("seal external");
     mutate_and_check_canonical(&ext_sealed.payload, &mut rng);
-    let (ref shard0, ref proof0) = ext_sealed.shards[0];
+    let (shard0, proof0) = ext_sealed
+        .shards
+        .iter()
+        .max_by_key(|(s, _)| s.entries().len())
+        .expect("at least one shard");
     assert!(shard0.to_canonical_bytes().len() > 1_000);
     mutate_and_check_canonical(shard0, &mut rng);
     mutate_and_check_canonical(proof0, &mut rng);
@@ -341,6 +346,7 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
     let parents_digest_inline = derive_parents_digest(&[DomainControlId::from_bytes([0x23; 32])]);
     let inline_sealed = seal_sharded_key_distribution(
         dom,
+        recipients[0].0.user,
         parents_digest_inline,
         2,
         &secret,

@@ -359,20 +359,15 @@ async fn rbsr_4500_cold_records_small_delta_proves_sublinear_wire_bandwidth() {
     let secret = PhaseSecret::from_bytes([0xAA; 32]);
     let mut initial_members = BTreeMap::new();
     initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        initial_members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -572,20 +567,15 @@ async fn rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation() {
     let secret = PhaseSecret::from_bytes([0x66; 32]);
     let mut members = BTreeMap::new();
     members.insert(bob_u.user_id(), GrantableRole::Editor);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members: members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -723,15 +713,12 @@ async fn paginated_control_sync_converges_over_300_controls_across_multiple_page
         .last()
         .expect("a uc0")
         .clone();
-    for seq in 1u64..=310 {
-        let mut ep_b = [0u8; 32];
-        ep_b[..8].copy_from_slice(&seq.to_le_bytes());
+    for _seq in 1u64..=310 {
         let uc = UserControlRecordV1::sign_next(
             &alice_u,
             &prev_uc,
-            UserControlOp::SetDeviceEndpoint {
+            UserControlOp::SetManagementHost {
                 device: alice_d.device_id(),
-                endpoint: EndpointId::from_bytes(ep_b),
             },
         );
         alice_node
@@ -757,20 +744,15 @@ async fn paginated_control_sync_converges_over_300_controls_across_multiple_page
     let secret = PhaseSecret::from_bytes([0x45; 32]);
     let mut members = BTreeMap::new();
     members.insert(bob_u.user_id(), GrantableRole::Editor);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members: members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -1016,20 +998,15 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
     let secret = PhaseSecret::from_bytes([0x69; 32]);
     let mut members = BTreeMap::new();
     members.insert(bob_u.user_id(), GrantableRole::Editor);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members: members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -1172,6 +1149,7 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
         push_only: true,
         offered_domain_controls: Vec::new(),
         offered_user_controls: vec![stranger_uc],
+        offered_endpoint_beacons: Vec::new(),
     };
     let attack_resp = send_raw_rpc(Arc::clone(&eve_node), push_attack).await;
     assert_eq!(
@@ -1379,6 +1357,7 @@ impl RawConnection for ByzantineRawConnection {
                                 shared_objects: ObjectScope::All,
                                 remote_aoi_version: 0,
                                 phase_secret_envelopes: Vec::new(),
+                                endpoint_beacons: Vec::new(),
                             },
                         ))
                     };
@@ -1715,15 +1694,12 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
             .await
             .expect("uc0");
         let mut prev_uc = uc0;
-        for seq in 1u64..15 {
-            let mut ep_b = [0u8; 32];
-            ep_b[..8].copy_from_slice(&seq.to_le_bytes());
+        for _seq in 1u64..15 {
             let uc = UserControlRecordV1::sign_next(
                 u,
                 &prev_uc,
-                UserControlOp::SetDeviceEndpoint {
+                UserControlOp::SetManagementHost {
                     device: d.device_id(),
-                    endpoint: EndpointId::from_bytes(ep_b),
                 },
             );
             alice_node
@@ -1737,20 +1713,15 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
 
     let dom = AccessDomainId::from_bytes([0xD5; 32]);
     let secret = PhaseSecret::from_bytes([0xD6; 32]);
-    let d_gen = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::default(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members,
+    let d_gen = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        initial_members,
+        node_substrate::derive_phase_secret_commit(dom, &secret),
+        None,
         &alice_d,
     );
     let phase_id = d_gen.control_id();
@@ -1968,15 +1939,12 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
         .last()
         .expect("c uc0")
         .clone();
-    for seq in 1u64..=270 {
-        let mut ep_b = [0u8; 32];
-        ep_b[..8].copy_from_slice(&seq.to_le_bytes());
+    for _seq in 1u64..=270 {
         let uc = UserControlRecordV1::sign_next(
             &carol_u,
             &prev_carol_uc,
-            UserControlOp::SetDeviceEndpoint {
+            UserControlOp::SetManagementHost {
                 device: carol_d.device_id(),
-                endpoint: EndpointId::from_bytes(ep_b),
             },
         );
         carol_node
@@ -2054,20 +2022,15 @@ async fn sync_controls_onboards_new_member_across_256_plus_controls_and_members(
     }
 
     let dom = AccessDomainId::from_bytes([0x4F; 32]);
-    let dc0 = DomainControlRecordV1::sign(
-        dom,
-        BoundedCanonicalSet::empty(),
-        0,
-        0,
-        None,
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: dom,
-                topology: DomainTopology::Root,
-                founder: alice_u.user_id(),
-            },
-            initial_members: BTreeMap::from([(carol_u.user_id(), GrantableRole::Editor)]),
+    let dc0 = DomainControlRecordV1::sign_genesis(
+        DomainGenesisV1 {
+            domain: dom,
+            topology: DomainTopology::Root,
+            founder: alice_u.user_id(),
         },
+        BTreeMap::from([(carol_u.user_id(), GrantableRole::Editor)]),
+        node_substrate::ContentHash::from_bytes([0x4E; 32]),
+        None,
         &alice_d,
     );
     let mut prev_head = alice_node

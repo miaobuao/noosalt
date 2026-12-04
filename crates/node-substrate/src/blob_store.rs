@@ -9,8 +9,8 @@ use replica_kernel::blob::{
 };
 use replica_kernel::{
     AccessDomainId, BlobChunkId, BlobCompressionPolicy, BlobManifestV1, BlobRef, ChunkDescriptor,
-    ChunkFingerprint, CipherObjectV1, CoreError, DomainControlId, DomainIndexKey, KernelError,
-    MANIFEST_BRANCH_FANOUT, MAX_CHUNK_BYTES, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1,
+    ChunkFingerprint, ChunkKey, CipherObjectV1, CoreError, DomainControlId, DomainIndexKey,
+    KernelError, MANIFEST_BRANCH_FANOUT, MAX_CHUNK_BYTES, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1,
     ManifestBranchRef, ObjectNonce, SealedChunk, WireValue, open_chunk, open_manifest_branch,
     seal_chunk, seal_manifest_branch, split_fastcdc,
 };
@@ -513,7 +513,7 @@ impl LocalNode {
                             })
                             .cloned()
                     },
-                    dek,
+                    ChunkKey::from_bytes(dek),
                     ObjectNonce::from_bytes(nonce_raw),
                 )?;
 
@@ -559,7 +559,7 @@ impl LocalNode {
                         let (obj, bref) = seal_manifest_branch(
                             dom,
                             node,
-                            dek,
+                            ChunkKey::from_bytes(dek),
                             ObjectNonce::from_bytes(nonce_raw),
                         )?;
                         let raw = Bytes::from(obj.to_canonical_bytes());
@@ -731,7 +731,7 @@ impl LocalNode {
                             })
                             .cloned()
                     },
-                    dek,
+                    ChunkKey::from_bytes(dek),
                     ObjectNonce::from_bytes(nonce_raw),
                 )?;
 
@@ -770,8 +770,12 @@ impl LocalNode {
                     let mut nonce_raw = [0u8; 24];
                     self.env.fill_random(&mut dek);
                     self.env.fill_random(&mut nonce_raw);
-                    let (obj, bref) =
-                        seal_manifest_branch(dom, node, dek, ObjectNonce::from_bytes(nonce_raw))?;
+                    let (obj, bref) = seal_manifest_branch(
+                        dom,
+                        node,
+                        ChunkKey::from_bytes(dek),
+                        ObjectNonce::from_bytes(nonce_raw),
+                    )?;
                     let raw = Bytes::from(obj.to_canonical_bytes());
                     let added = raw.len() as u64;
                     guard
