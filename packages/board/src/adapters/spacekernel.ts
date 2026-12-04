@@ -53,9 +53,17 @@ export function createSpaceKernelBoardAdapter(
 
   const stateListeners = new Set<(state: BoardCrdtState) => void>();
   const presenceListeners = new Set<(ev: BoardRemotePresenceEvent) => void>();
+  const errorListeners = new Set<(error: Error | null) => void>();
+  let lastError: Error | null = null;
+  let openError: Error | null = null;
 
   function emitState() {
     for (const fn of stateListeners) fn(localState);
+  }
+
+  function emitError(err: Error | null) {
+    lastError = err;
+    for (const fn of errorListeners) fn(err);
   }
 
   function runCoalescedRefresh() {
@@ -137,7 +145,12 @@ export function createSpaceKernelBoardAdapter(
 
         return opened;
       })
-      .catch(() => null);
+      .catch((err) => {
+        const normalized = err instanceof Error ? err : new Error(String(err));
+        openError = normalized;
+        if (!disposed) emitError(normalized);
+        return null;
+      });
 
   return {
     canWrite,
@@ -155,6 +168,13 @@ export function createSpaceKernelBoardAdapter(
         presenceListeners.delete(fn);
       };
     },
+    subscribeError(fn) {
+      errorListeners.add(fn);
+      if (lastError) fn(lastError);
+      return () => {
+        errorListeners.delete(fn);
+      };
+    },
     async applyDelta(delta) {
       if (!canWrite || disposed) return;
       // Apply optimistically immediately so zero frames or initial strokes are dropped
@@ -165,12 +185,24 @@ export function createSpaceKernelBoardAdapter(
       emitState();
 
       const opened = bundle ?? (await readyPromise);
-      if (!opened || disposed) return;
-      const res = await opened.applyDelta(delta);
       if (disposed) return;
-      localState = mergeBoardStates(res.state, localState);
-      emitState();
-      options.onMutated?.();
+      if (!opened) {
+        const err = openError ?? new Error("Board storage unavailable");
+        emitError(err);
+        throw err;
+      }
+      try {
+        const res = await opened.applyDelta(delta);
+        if (disposed) return;
+        if (lastError) emitError(null);
+        localState = mergeBoardStates(res.state, localState);
+        emitState();
+        options.onMutated?.();
+      } catch (err) {
+        const normalized = err instanceof Error ? err : new Error(String(err));
+        if (!disposed) emitError(normalized);
+        throw normalized;
+      }
     },
     publishPresence(packet: BoardPresencePacket) {
       if (disposed || !bundle) return;
@@ -198,6 +230,7 @@ export function createSpaceKernelBoardAdapter(
       }
       stateListeners.clear();
       presenceListeners.clear();
+      errorListeners.clear();
     },
   };
 }

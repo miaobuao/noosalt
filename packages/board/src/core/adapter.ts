@@ -22,6 +22,7 @@ export interface BoardSyncAdapter {
   getState(): BoardCrdtState;
   subscribeState(fn: (state: BoardCrdtState) => void): () => void;
   subscribePresence(fn: (event: BoardRemotePresenceEvent) => void): () => void;
+  subscribeError?(fn: (error: Error | null) => void): () => void;
   applyDelta(delta: BoardCrdtDelta): Promise<void>;
   publishPresence(packet: BoardPresencePacket): void;
   refresh(): Promise<void>;
@@ -64,6 +65,7 @@ export interface BoardLabels {
   bgDot: string;
   bgGrid: string;
   bgPlain: string;
+  saveError?: string;
 }
 
 export const DEFAULT_BOARD_LABELS: BoardLabels = {
@@ -97,4 +99,5 @@ export const DEFAULT_BOARD_LABELS: BoardLabels = {
   bgDot: "Dots",
   bgGrid: "Grid",
   bgPlain: "Plain",
+  saveError: "Changes could not be saved.",
 };
