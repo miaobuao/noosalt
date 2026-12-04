@@ -51,7 +51,7 @@ export const enMessages = {
   passwordStrengthStrong: "Strong",
   exportRecoveryTitle: "Export Recovery Backup",
   exportRecoverySubtitle:
-    "Save a backup to recover your identity if this device is ever lost. You can re-export a fresh backup anytime from the management host.",
+    "Save a backup to recover your identity if this device is ever lost. Syncing existing Spaces requires an active device's assist code; standalone recovery starts a fresh empty Personal Space.",
   exportRecoveryNoRootTitle: "Recovery backup can only be exported on your primary device",
   exportRecoveryNoRootBody:
     "For security, only the current management host holds the sealed recovery root. Switch to that device or transfer management host authority in Devices & Pairing.",
@@ -70,7 +70,7 @@ export const enMessages = {
   generatingCard: "Generating backup...",
   saveCardTitle: "Save Recovery Backup",
   saveCardDesc:
-    "Copy or download this backup and keep it in a safe place. You can export another backup anytime from Settings.",
+    "Copy or download this backup and keep it in a safe place. It restores your identity key (not an offline copy of Space files); you can re-export anytime from Settings.",
   identityIdLabel: "Identity ID",
   hintPrefix: "Hint:",
   copyRecoveryText: "Copy Backup Text",
@@ -262,6 +262,12 @@ export const enMessages = {
   removeMemberAction: "Remove member",
   transferOwnershipTitle: "Transfer Space ownership?",
   transferOwnershipAction: "Transfer ownership",
+  transferOwnershipWarning:
+    "This action cannot be undone. You will lose Owner privileges for this Space immediately.",
+  roleOwner: "Owner",
+  roleManager: "Manager",
+  roleEditor: "Editor",
+  roleViewer: "Viewer",
   govSpaceLabel: "Space:",
   govMemberLabel: "Member:",
   govRoleLabel: "Role:",

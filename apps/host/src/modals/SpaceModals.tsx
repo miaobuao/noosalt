@@ -1,9 +1,11 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
+import { Camera } from "lucide-solid";
 import type { HostMessageDict } from "../i18n/en.ts";
 import type {
   InvitationClaimedInfo,
   PendingInvitationInfo,
 } from "../transport/types.ts";
+import { isCameraQrScanSupported, QrScannerDialog } from "./QrScannerDialog.tsx";
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
 
 export interface CreateSpaceDialogProps {
@@ -116,6 +118,7 @@ export interface JoinSpaceDialogProps {
 
 export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
   const [bundle, setBundle] = createSignal("");
+  const [qrScanOpen, setQrScanOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
@@ -123,6 +126,7 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
   createEffect(() => {
     if (props.open) {
       setBundle("");
+      setQrScanOpen(false);
       setBusy(false);
       setError(null);
       setNotice(null);
@@ -179,7 +183,7 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
             }}
             onClick={props.onClose}
           >
-            {props.messages.cancel}
+            {notice() ? props.messages.close : props.messages.cancel}
           </button>
           <button
             type="button"
@@ -198,6 +202,24 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
     >
       <div class="space-y-4">
         <form id="join-space-form" class="space-y-3" onSubmit={handleSubmit}>
+          <Show when={isCameraQrScanSupported()}>
+            <div class="flex justify-end">
+              <button
+                type="button"
+                data-testid="join-space-qr-scan-btn"
+                class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-xs font-medium border cursor-pointer"
+                style={{
+                  "border-color": "var(--ui-border)",
+                  background: "var(--ui-surface)",
+                  color: "var(--ui-ink)",
+                }}
+                onClick={() => setQrScanOpen(true)}
+              >
+                <Camera size={13} />
+                <span>{props.messages.qrScanAction}</span>
+              </button>
+            </div>
+          </Show>
           <textarea
             rows={4}
             autofocus
@@ -313,6 +335,16 @@ export function JoinSpaceDialog(props: JoinSpaceDialogProps) {
           </div>
         </Show>
       </div>
+      <QrScannerDialog
+        open={qrScanOpen()}
+        messages={props.messages}
+        onDetected={(val) => {
+          setBundle(val);
+          setQrScanOpen(false);
+          setError(null);
+        }}
+        onClose={() => setQrScanOpen(false)}
+      />
     </TopLayerDialog>
   );
 }

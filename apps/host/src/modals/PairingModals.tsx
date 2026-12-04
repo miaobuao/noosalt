@@ -20,7 +20,8 @@ function detectLocalDeviceHint(): string {
   else if (/Android/i.test(ua)) os = "Android";
   else if (/iPhone|iPad|iPod/i.test(ua)) os = "iOS";
   else if (/Linux/i.test(ua)) os = "Linux";
-  const runtime = isTauri ? "Desktop" : "Web";
+  const isMobileOs = os === "iOS" || os === "Android";
+  const runtime = isTauri ? (isMobileOs ? "App" : "Desktop") : "Web";
   return os ? `${os} · ${runtime}` : runtime;
 }
 
@@ -459,7 +460,11 @@ export function DevicesPairingDialog(props: DevicesPairingDialogProps) {
                     <Show when={assistCopied()} fallback={<Copy size={13} />}>
                       <Check size={13} />
                     </Show>
-                    <span>{props.messages.copyRecoveryAssistCode}</span>
+                    <span>
+                      {assistCopied()
+                        ? props.messages.copied
+                        : props.messages.copyRecoveryAssistCode}
+                    </span>
                   </button>
                 </div>
                 <Show when={assistCode()}>

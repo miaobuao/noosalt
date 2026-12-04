@@ -208,6 +208,18 @@ export function HostStage(props: HostStageProps) {
 
   function triggerSystemBack(): void {
     if (disposed || props.inert || workbenchPid === null) return;
+    const seatTarget = compositor.getSeatTarget();
+    if (
+      seatTarget &&
+      seatTarget !== CompositorStateMachine.SEAT_WM &&
+      seatTarget !== CompositorStateMachine.SEAT_HOST
+    ) {
+      const focusedSurface = surfacesById.get(seatTarget);
+      if (focusedSurface && backCapablePids.has(focusedSurface.pid)) {
+        pushEventToPid(focusedSurface.pid, "nav-back", {});
+        return;
+      }
+    }
     const grant = compositor.issueWmInteractiveGrant();
     pushEventToPid(workbenchPid, "compositor-event", {
       payload: {
@@ -1922,6 +1934,7 @@ export function HostStage(props: HostStageProps) {
           sc.alt === ev.altKey &&
           sc.shift === ev.shiftKey
         ) {
+          ev.preventDefault();
           const grant = compositor.issueWmInteractiveGrant();
           pushEventToPid(workbenchPid, "compositor-event", {
             payload: {
@@ -1936,6 +1949,25 @@ export function HostStage(props: HostStageProps) {
       }
     };
     window.addEventListener("keydown", onKeyDown);
+
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
+      if (disposed) return;
+      for (const meta of windowMetaBySurfaceId.values()) {
+        if (meta.dirty) {
+          ev.preventDefault();
+          ev.returnValue = "";
+          return;
+        }
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+
+    const onConnectivityChange = () => {
+      if (disposed) return;
+      void broadcastSpacesChanged();
+    };
+    window.addEventListener("online", onConnectivityChange);
+    window.addEventListener("offline", onConnectivityChange);
 
     // Periodic nested-iframe container integrity sweep (500ms Web / 150ms Native).
     const sweepIntervalMs = props.bridge.kind === "tauri" ? 150 : 500;
@@ -2057,6 +2089,9 @@ export function HostStage(props: HostStageProps) {
       window.visualViewport?.removeEventListener("resize", onResize);
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("online", onConnectivityChange);
+      window.removeEventListener("offline", onConnectivityChange);
       unlistenNativeUiRpc?.();
       unsubEvents?.();
       webShell.disposeAll();
