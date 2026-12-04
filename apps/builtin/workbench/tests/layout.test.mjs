@@ -21,8 +21,11 @@ import { resolveInstanceTitle } from "../src/layout/instanceTitle.ts";
 import {
   buildPersistedSession,
   collectReferencedSurfaceIds,
+  findReusableWindowInstance,
+  groupInstalledPackagesByDomain,
   parsePersistedSession,
   remapPersistedSession,
+  resolveRestoredWindowDomainHex,
 } from "../src/storage/workbenchSession.ts";
 import {
   computeActiveChain,
@@ -422,5 +425,77 @@ test("resolveInstanceTitle prioritizes live windowTitle, then activeTarget, then
   assert.equal(
     resolveInstanceTitle({ ...base, windowTitle: null, activeTarget: null, name: { en: "Settings", zh: "设置" } }, "en"),
     "Settings",
+  );
+});
+
+test("workbench package grouping, session domain restore, and Space-scoped instance reuse preserve Space context", () => {
+  const personal = "0".repeat(64);
+  const teamA = "a".repeat(64);
+  const teamB = "b".repeat(64);
+
+  const grouped = groupInstalledPackagesByDomain(
+    [
+      { appId: "sys.files", name: { en: "Files" }, sourceSpaceHex: null },
+      { appId: "com.acme.tracker", name: { en: "Tracker A" }, sourceSpaceHex: teamA.toUpperCase() },
+      { appId: "com.acme.tracker", name: { en: "Tracker B" }, sourceSpaceHex: teamB },
+    ],
+    personal,
+  );
+  assert.deepEqual(
+    (grouped[personal] ?? []).map((p) => p.appId),
+    ["sys.files"],
+  );
+  assert.deepEqual(
+    (grouped[teamA] ?? []).map((p) => p.appId),
+    ["com.acme.tracker"],
+  );
+  assert.deepEqual(
+    (grouped[teamB] ?? []).map((p) => p.appId),
+    ["com.acme.tracker"],
+  );
+
+  const joined = [
+    { spaceHex: personal },
+    { spaceHex: teamA },
+  ];
+  assert.equal(
+    resolveRestoredWindowDomainHex(
+      { appId: "sys.chat", domainKind: "space", domainId: teamA.toUpperCase() },
+      joined,
+      personal,
+    ),
+    teamA,
+  );
+  assert.equal(
+    resolveRestoredWindowDomainHex(
+      { appId: "sys.chat", domainKind: "space", domainId: teamB },
+      joined,
+      personal,
+    ),
+    personal,
+  );
+
+  const openInstances = [
+    {
+      instanceId: "i1",
+      surfaceId: "s1",
+      appId: "sys.files",
+      domainKind: "space",
+      domainId: teamA,
+      role: "window",
+      sourceSpaceHex: null,
+    },
+  ];
+  assert.equal(
+    findReusableWindowInstance(openInstances, "sys.files", teamB, null),
+    undefined,
+  );
+  assert.equal(
+    findReusableWindowInstance(openInstances, "sys.files", teamA, null)?.surfaceId,
+    "s1",
+  );
+  assert.equal(
+    findReusableWindowInstance(openInstances, "sys.files", null, null)?.surfaceId,
+    "s1",
   );
 });

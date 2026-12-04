@@ -52,7 +52,12 @@ export interface AppDrawerProps {
   onLaunchApp: (
     appId: string,
     spaceHex: string | null,
-    opts?: { split?: boolean; pin?: boolean; originRect?: Rect },
+    opts?: {
+      split?: boolean;
+      pin?: boolean;
+      originRect?: Rect;
+      sourceSpaceHex?: string | null;
+    },
   ) => void;
   onToggleDockPin: (pin: DockPinSpec) => void;
   onMoveSpace: (spaceHex: string, delta: -1 | 1) => void;
@@ -170,7 +175,11 @@ export function AppDrawer(props: AppDrawerProps) {
     props.spaces.forEach((space, index) => {
       const seen = new Set<string>();
       const rawApps: PackageSummary[] = [];
-      for (const pkg of props.spaceAppsByDomain[space.spaceHex] ?? []) {
+      const domainApps =
+        props.spaceAppsByDomain[space.spaceHex.toLowerCase()] ??
+        props.spaceAppsByDomain[space.spaceHex] ??
+        [];
+      for (const pkg of domainApps) {
         if (!isCustomSpacePackage(pkg, space) || seen.has(pkg.appId)) continue;
         seen.add(pkg.appId);
         rawApps.push(pkg);
@@ -201,7 +210,7 @@ export function AppDrawer(props: AppDrawerProps) {
       const { space, apps: rawApps, index } = entry;
       if (filter !== "all" && filter !== space.spaceHex) continue;
       if (!q) {
-        if (rawApps.length > 0) {
+        if (rawApps.length > 0 || props.spaces.length > 1) {
           out.push({ space, apps: rawApps, index });
         }
         continue;
@@ -299,6 +308,7 @@ export function AppDrawer(props: AppDrawerProps) {
             props.onLaunchApp(app.appId, space?.spaceHex ?? null, {
               split: e.metaKey || e.ctrlKey,
               originRect: rectFromEl(iconEl),
+              sourceSpaceHex: space?.spaceHex ?? app.sourceSpaceHex ?? null,
             });
             props.onClose?.();
           }}

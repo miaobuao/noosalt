@@ -4,6 +4,7 @@ import {
   parseVersionedJsonObject,
   serializeVersionedJson,
   type InstanceRecord,
+  type PackageSummary,
 } from "@spacekernel/sdk";
 import {
   closeSurface,
@@ -452,4 +453,63 @@ export function remapPersistedSession(
     activeSurfaceId:
       mappedActive && allLiveMapped.has(mappedActive) ? mappedActive : null,
   };
+}
+
+export function groupInstalledPackagesByDomain<
+  T extends Pick<PackageSummary, "appId" | "sourceSpaceHex">,
+>(
+  packages: readonly T[],
+  fallbackDomainHex: string,
+): Record<string, T[]> {
+  const out: Record<string, T[]> = {};
+  const fallbackKey = fallbackDomainHex.trim().toLowerCase() || "global";
+  for (const pkg of packages) {
+    const src = pkg.sourceSpaceHex?.trim().toLowerCase();
+    const key = src && src.length > 0 ? src : fallbackKey;
+    const bucket = out[key];
+    if (bucket) {
+      bucket.push(pkg);
+    } else {
+      out[key] = [pkg];
+    }
+  }
+  return out;
+}
+
+export function resolveRestoredWindowDomainHex(
+  desc: Pick<PersistedWindowDescriptor, "domainId">,
+  joinedSpaces: ReadonlyArray<{ spaceHex: string }>,
+  fallbackHomeHex: string | null,
+): string | null {
+  const saved = desc.domainId?.trim().toLowerCase();
+  if (saved) {
+    const match = joinedSpaces.find((s) => s.spaceHex.trim().toLowerCase() === saved);
+    if (match) return match.spaceHex;
+  }
+  return fallbackHomeHex;
+}
+
+export function findReusableWindowInstance<
+  T extends Pick<InstanceRecord, "appId" | "domainId" | "sourceSpaceHex">,
+>(
+  instances: readonly T[],
+  appId: string,
+  requestedSpaceHex: string | null,
+  sourceSpaceHex?: string | null,
+): T | undefined {
+  const normalizedSpace = requestedSpaceHex?.trim().toLowerCase() || null;
+  const normalizedSource = sourceSpaceHex?.trim().toLowerCase() || null;
+  return instances.find((inst) => {
+    if (inst.appId !== appId) return false;
+    if (normalizedSpace && inst.domainId.trim().toLowerCase() !== normalizedSpace) {
+      return false;
+    }
+    if (
+      normalizedSource &&
+      (inst.sourceSpaceHex ?? "").trim().toLowerCase() !== normalizedSource
+    ) {
+      return false;
+    }
+    return true;
+  });
 }

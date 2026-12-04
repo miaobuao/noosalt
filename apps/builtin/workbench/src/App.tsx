@@ -99,8 +99,11 @@ import {
 import {
   buildPersistedSession,
   collectReferencedSurfaceIds,
+  findReusableWindowInstance,
+  groupInstalledPackagesByDomain,
   parsePersistedSessionEnvelope,
   remapPersistedSession,
+  resolveRestoredWindowDomainHex,
   serializePersistedSession,
   type PersistedWorkbenchSession,
 } from "./storage/workbenchSession";
@@ -819,7 +822,7 @@ export default function App() {
     try {
       const list = await api.pkg.listInstalled();
       const key = personalSpaceHex() ?? targetSpaces[0]?.spaceHex ?? "global";
-      setSpaceAppsByDomain({ [key]: list });
+      setSpaceAppsByDomain(groupInstalledPackagesByDomain(list, key));
     } catch {
       // Keep existing installed package list on transient RPC failure.
     }
@@ -1318,11 +1321,11 @@ export default function App() {
     if (!launchDomainHex) return;
 
     if (!opts?.split && !opts?.pin) {
-      const existing = windowInstances().find(
-        (inst) =>
-          inst.appId === appId &&
-          (!opts?.sourceSpaceHex ||
-            inst.sourceSpaceHex === opts.sourceSpaceHex),
+      const existing = findReusableWindowInstance(
+        windowInstances(),
+        appId,
+        spaceHex,
+        opts?.sourceSpaceHex,
       );
       if (existing) {
         handleFocusSurface(existing.surfaceId, originRect);
@@ -1789,7 +1792,11 @@ export default function App() {
             for (const oldSid of toRestore) {
               const desc = persisted.windows[oldSid];
               if (!desc) continue;
-              const domainHex = fallbackHomeHex;
+              const domainHex = resolveRestoredWindowDomainHex(
+                desc,
+                spaces(),
+                fallbackHomeHex,
+              );
               if (!domainHex) continue;
               try {
                 const res = await api.wm.launch({
