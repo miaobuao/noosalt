@@ -1728,27 +1728,6 @@ impl crate::engine::FabricNode {
         }
     }
 
-    #[cfg(test)]
-    pub(super) async fn handle_inbound_drop_item(
-        &self,
-        custodian: EndpointId,
-        custodian_boot_epoch: NonZeroU64,
-        bucket: DropBucketId,
-        seq: NonZeroU64,
-        envelope: DropEnvelopeV1,
-    ) -> Result<(), crate::engine::FabricError> {
-        let _ = Box::pin(self.handle_inbound_drop_item_counted(
-            custodian,
-            custodian_boot_epoch,
-            bucket,
-            seq,
-            envelope,
-            true,
-        ))
-        .await?;
-        Ok(())
-    }
-
     pub(super) async fn handle_inbound_drop_item_counted(
         &self,
         custodian: EndpointId,

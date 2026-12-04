@@ -157,17 +157,18 @@ async fn live_seq_gap_recovery_does_not_deadlock_on_drop_recv_gate() {
     let mut events = bob_fab.watch();
     let res = tokio::time::timeout(
         Duration::from_secs(5),
-        bob_fab.handle_inbound_drop_item(
+        bob_fab.handle_inbound_drop_item_counted(
             custodian,
             NonZeroU64::MIN,
             bucket,
             NonZeroU64::new(2).expect("nz"), // seq=2 > expected_seq=1 triggers live gap fallback Sync!
             DropEnvelopeV1::DomainRecord(rec2),
+            true,
         ),
     )
     .await
     .expect("MUST NOT deadlock on drop_recv_gate during live seq gap fallback Sync");
-    res.expect("handle_inbound_drop_item succeeds");
+    let _ = res.expect("handle_inbound_drop_item_counted succeeds");
 
     let mut saw_gap = false;
     while let Ok(ev) = events.try_recv() {
