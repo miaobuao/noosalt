@@ -295,17 +295,30 @@ Streaming: `await api.http.stream(req, (chunkUint8Array) => { ... })` -> `{ stat
 
 ### `u.example.tasks/assets/main.js`
 ```js
-const DATA_PATH = "/data/tasks.json";
 const api = window.spacekernel;
 
+let dataPath = null;
+let mountDir = null;
 let state = { items: [] };
 let lastVersionHex = null;
 
+async function resolveDataPath() {
+  const mounts = await api.fs.mounts();
+  const target = mounts.find((m) => m.mountPoint.endsWith("/data/Tasks"));
+  if (!target) {
+    throw new Error("No authorized Space mount for /data/Tasks");
+  }
+  mountDir = target.mountPoint;
+  dataPath = `${mountDir}/tasks.json`;
+  return dataPath;
+}
+
 async function loadState() {
+  const path = dataPath ?? (await resolveDataPath());
   try {
-    const st = await api.fs.stat(DATA_PATH);
+    const st = await api.fs.stat(path);
     lastVersionHex = st.versionHex ?? null;
-    const raw = await api.fs.readText(DATA_PATH);
+    const raw = await api.fs.readText(path);
     const parsed = JSON.parse(raw);
     state = Array.isArray(parsed?.items) ? parsed : { items: [] };
   } catch (err) {
@@ -319,13 +332,14 @@ async function loadState() {
 }
 
 async function saveState() {
+  const path = dataPath ?? (await resolveDataPath());
   const payload = JSON.stringify({ version: 1, ...state }, null, 2);
   try {
-    lastVersionHex = await api.fs.versions.writeCas(DATA_PATH, payload, lastVersionHex);
+    lastVersionHex = await api.fs.versions.writeCas(path, payload, lastVersionHex);
   } catch (err) {
     if (err?.code === "Conflict") {
-      await api.fs.writeText(DATA_PATH, payload);
-      const st = await api.fs.stat(DATA_PATH);
+      await api.fs.writeText(path, payload);
+      const st = await api.fs.stat(path);
       lastVersionHex = st.versionHex ?? null;
     } else {
       throw err;
@@ -361,21 +375,15 @@ async function boot() {
   render();
 
   api.onEnvChange(() => render());
-  api.onSpaceChange(async () => {
-    await loadState();
-    render();
-  });
 
-  try {
-    const ps = await api.connect("sys.pubsub@1");
-    ps.onEvent((ev) => {
-      if (ev.raw?.kind === "recordAccepted") {
+  if (mountDir) {
+    try {
+      await api.fs.watch(mountDir, () => {
         void loadState().then(render);
-      }
-    });
-    await ps.call("watch", { includeParent: true });
-  } catch {
-    // Graceful fallback if watch permission was not granted
+      }, { recursive: true });
+    } catch {
+      // Graceful fallback if watch is unavailable
+    }
   }
 }
 
@@ -405,9 +413,9 @@ Also verify:
 3. Every Tier-2 capability (`fs:mount` other than `/.meta/members` ro, `io:http`, `io:media`, `io:shell`, `fs:local`, userland `srv:connect`) has a localized `reason` object, and raw root storage (`fs:local`, `fs:mount("/")`, `fs:mount("/data")`) is never combined with `kernel.wm@1` or `kernel.domains.governance@1`.
 
 ### Handing Off to the User for Installation
-Agent's workspace (`/open/*` or `/(data|var)/scratch/*`) is isolated from the Space's `/apps` partition, which requires `ManagersOnly` write policy for App Store discovery. After creating `<app-id>/` in the workspace, tell the user:
+Agent's workspace (`/open/*` or `/spaces/<personalHex>/data/.config/agent/scratch/*`) is isolated from the Space's `/spaces/<spaceHex>/data/apps/` directory, which requires `ManagersOnly` write policy for App Store discovery. After creating `<app-id>/` in the workspace, tell the user:
 1. Ensure they are a Space **Owner** or **Manager**.
-2. Publish the folder into the Space's `/apps/<app-id>` partition:
-   - Via **Terminal**: run `app-copy /space/<relative-path>/<app-id> /space/apps/<app-id>` (automatically stamps `ManagersOnly` policy and verifies `schemaVersion: 1`), **or**
-   - Via **Files**: switch to the Space's physical root `/apps` directory and copy `<app-id>/` into it.
+2. Publish the folder into `/spaces/<spaceHex>/data/apps/<app-id>`:
+   - Via **Terminal**: run `app-copy /spaces/<spaceHex>/data/<relative-path>/<app-id> /spaces/<spaceHex>/data/apps/<app-id>` (automatically stamps `ManagersOnly` policy and verifies `schemaVersion: 1`), **or**
+   - Via **Files**: open the target Space's `apps` folder (`/spaces/<spaceHex>/data/apps`, created with `ManagersOnly` policy) and copy `<app-id>/` into it.
 3. Open **App Store**, refresh, review the requested permissions, and click **Install**.
