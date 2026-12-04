@@ -28,6 +28,9 @@
     "@lezer/highlight": "1.2.5",
     "@spacekernel/sdk": "workspace:*",
     "diff": "^9.0.0",
-    "solid-js": "1.9.20"
+    "solid-js": "1.9.20",
+    "y-codemirror.next": "^0.3.6",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
   }
 }

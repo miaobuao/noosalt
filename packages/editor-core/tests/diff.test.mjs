@@ -10,9 +10,8 @@ import {
   resolveMergeRegions,
 } from "../src/diff.ts";
 import {
-  commitEditorMergeSession,
-  prepareLocalConflictMerge,
-  prepareMultiTipMerge,
+  autoMergeLocalConflictCrdt,
+  autoMergeMultiTipCrdt,
 } from "../src/conflictSession.ts";
 
 test("computeLineDiff reports identical documents without changes", () => {
@@ -198,10 +197,10 @@ test("mergeThreeWay detects conflicting pure insertions at the exact same anchor
   assert.ok(formatted.includes("<<<<<<< Mine\nmine-mid\n=======\nremote-mid\n>>>>>>> Theirs"));
 });
 
-test("prepareLocalConflictMerge auto-merges clean edits and commits via writeCas", async () => {
+test("autoMergeLocalConflictCrdt auto-merges same-line edits and commits via writeCas", async () => {
   const contents = new Map([
-    ["v1", "title\nbody\nfooter\n"],
-    ["v2", "title\nbody\nfooter (remote)\n"],
+    ["v1", "我们实现 CRDT 了吗？\nfooter\n"],
+    ["v2", "我们实现 Markdown CRDT 了吗？\nfooter (remote)\n"],
   ]);
   const calls = [];
   const mockFs = {
@@ -224,52 +223,43 @@ test("prepareLocalConflictMerge auto-merges clean edits and commits via writeCas
     },
   };
 
-  const session = await prepareLocalConflictMerge(mockFs, "/doc.md", {
-    baseText: "title\nbody\nfooter\n",
+  const result = await autoMergeLocalConflictCrdt(mockFs, "/doc.md", {
+    baseText: "我们实现 CRDT 了吗？\nfooter\n",
     baseVersionHex: "v1",
-    oursText: "title (mine)\nbody\nfooter\n",
+    oursText: "我们实现了 CRDT 了吗？\nfooter\n",
   });
-  assert.equal(session.mode, "local-vs-remote");
-  assert.equal(session.mergeResult.clean, true);
+  assert.equal(result.versionHex, "v3");
   assert.equal(
-    session.mergeResult.mergedText,
-    "title (mine)\nbody\nfooter (remote)\n",
+    result.mergedText,
+    "我们实现了 Markdown CRDT 了吗？\nfooter (remote)\n",
   );
-
-  const nextHex = await commitEditorMergeSession(
-    mockFs,
-    "/doc.md",
-    session,
-    session.mergeResult.mergedText,
-  );
-  assert.equal(nextHex, "v3");
   assert.deepEqual(calls, [
     {
       kind: "writeCas",
-      content: "title (mine)\nbody\nfooter (remote)\n",
+      content: "我们实现了 Markdown CRDT 了吗？\nfooter (remote)\n",
       expected: "v2",
     },
   ]);
 });
 
-test("prepareMultiTipMerge uses DAG LCA to auto-merge offline forks and commits via versions.merge", async () => {
+test("autoMergeMultiTipCrdt uses DAG LCA to auto-merge offline forks (including same-line edits) and commits via versions.merge", async () => {
   const contents = new Map([
-    ["v1", "A\nB\nC\n"],
-    ["v2a", "A-left\nB\nC\n"],
-    ["v2b", "A\nB\nC-right\n"],
+    ["v1", "const count = 1;\nA\nB\nC\n"],
+    ["v2a", "const total = 1;\nA-left\nB\nC\n"],
+    ["v2b", "const count = 2;\nA\nB\nC-right\n"],
   ]);
   const calls = [];
   const mockFs = {
     readText: async () => contents.get("v2a"),
     versions: {
       list: async () => [
-        { versionHex: "v1", authorUserHex: "aa", authorDeviceHex: "11", totalLength: 6, parentCount: 0, parentVersionHexes: [] },
-        { versionHex: "v2a", authorUserHex: "aa", authorDeviceHex: "11", totalLength: 11, parentCount: 1, parentVersionHexes: ["v1"] },
-        { versionHex: "v2b", authorUserHex: "bb", authorDeviceHex: "22", totalLength: 12, parentCount: 1, parentVersionHexes: ["v1"] },
+        { versionHex: "v1", authorUserHex: "aa", authorDeviceHex: "11", totalLength: 23, parentCount: 0, parentVersionHexes: [] },
+        { versionHex: "v2a", authorUserHex: "aa", authorDeviceHex: "11", totalLength: 28, parentCount: 1, parentVersionHexes: ["v1"] },
+        { versionHex: "v2b", authorUserHex: "bb", authorDeviceHex: "22", totalLength: 29, parentCount: 1, parentVersionHexes: ["v1"] },
       ],
       tips: async () => [
-        { versionHex: "v2a", size: 11 },
-        { versionHex: "v2b", size: 12 },
+        { versionHex: "v2a", size: 28 },
+        { versionHex: "v2b", size: 29 },
       ],
       readText: async (_path, hex) => contents.get(hex),
       writeCas: async () => {
@@ -282,26 +272,17 @@ test("prepareMultiTipMerge uses DAG LCA to auto-merge offline forks and commits 
     },
   };
 
-  const session = await prepareMultiTipMerge(mockFs, "/notes.md");
-  assert.ok(session);
-  assert.equal(session.mode, "multi-tip");
-  assert.equal(session.baseVersionHex, "v1");
-  assert.deepEqual(session.parentVersionHexes, ["v2a", "v2b"]);
-  assert.equal(session.mergeResult.clean, true);
-  assert.equal(session.mergeResult.mergedText, "A-left\nB\nC-right\n");
-
-  const mergedHex = await commitEditorMergeSession(
-    mockFs,
-    "/notes.md",
-    session,
-    session.mergeResult.mergedText,
-  );
-  assert.equal(mergedHex, "v3-merged");
+  const result = await autoMergeMultiTipCrdt(mockFs, "/notes.md");
+  assert.ok(result);
+  assert.equal(result.baseVersionHex, "v1");
+  assert.deepEqual(result.parentVersionHexes, ["v2a", "v2b"]);
+  assert.equal(result.versionHex, "v3-merged");
+  assert.equal(result.mergedText, "const total = 2;\nA-left\nB\nC-right\n");
   assert.deepEqual(calls, [
     {
       kind: "merge",
       parents: ["v2a", "v2b"],
-      content: "A-left\nB\nC-right\n",
+      content: "const total = 2;\nA-left\nB\nC-right\n",
     },
   ]);
 });

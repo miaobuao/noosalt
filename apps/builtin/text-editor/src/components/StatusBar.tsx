@@ -1,7 +1,9 @@
 import { Show, createMemo } from "solid-js";
 import {
+  CollabPresenceAvatars,
   LANGUAGE_OPTIONS,
   formatByteSize,
+  type CollabPeer,
   type EolStyle,
   type LanguageId,
 } from "@spacekernel/editor-core";
@@ -28,6 +30,7 @@ export interface StatusBarProps {
   wordWrap: boolean;
   largeFileMode: boolean;
   readOnly: boolean;
+  collabPeers: CollabPeer[];
   dict: TextEditorDict;
   onOpenGoto: () => void;
   onLanguageChange: (lang: LanguageId) => void;
@@ -94,6 +97,13 @@ export function StatusBar(props: StatusBarProps) {
       </div>
 
       <div class="flex min-w-0 items-center gap-1">
+        <CollabPresenceAvatars
+          peers={props.collabPeers}
+          label={props.dict.collaboratorsOnline}
+          compact
+          testId="collab-presence-avatars-compact"
+          class="hidden max-[560px]:inline-flex"
+        />
         <div class="inline-flex items-center" title={props.dict.languageLabel}>
           <NsSelect<LanguageId>
             aria-label={props.dict.languageLabel}

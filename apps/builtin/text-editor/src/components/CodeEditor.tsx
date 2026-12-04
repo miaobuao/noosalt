@@ -58,6 +58,7 @@ import {
   createEditorBaseTheme,
   createSyntaxHighlightExtension,
   loadLanguageExtension,
+  type CollabEditorBinding,
   type FindQueryState,
   type LanguageId,
   type SearchStats,
@@ -78,6 +79,10 @@ export interface EditorController {
   loadDocument: (
     text: string,
     opts?: { preserveScroll?: boolean; resetHistory?: boolean },
+  ) => void;
+  attachCollab: (
+    binding: CollabEditorBinding | null,
+    opts?: { preserveScroll?: boolean },
   ) => void;
   getText: () => string;
   getDocLength: () => number;
@@ -118,7 +123,10 @@ export interface CodeEditorProps {
   onFontSizeChange?: (nextSize: number) => void;
 }
 
-function extractMetrics(state: EditorState): EditorMetricsSnapshot {
+function extractMetrics(
+  state: EditorState,
+  collab: CollabEditorBinding | null,
+): EditorMetricsSnapshot {
   const main = state.selection.main;
   const lineInfo = state.doc.lineAt(main.head);
   let selectionChars = 0;
@@ -134,19 +142,21 @@ function extractMetrics(state: EditorState): EditorMetricsSnapshot {
     },
     lineCount: state.doc.lines,
     charCount: state.doc.length,
-    canUndo: undoDepth(state) > 0,
-    canRedo: redoDepth(state) > 0,
+    canUndo: collab ? collab.undoManager.undoStack.length > 0 : undoDepth(state) > 0,
+    canRedo: collab ? collab.undoManager.redoStack.length > 0 : redoDepth(state) > 0,
   };
 }
 
 export function CodeEditor(props: CodeEditorProps) {
   let hostEl: HTMLDivElement | undefined;
   let view: EditorView | null = null;
+  let activeCollab: CollabEditorBinding | null = null;
   let suppressChangeEvent = false;
   let langLoadSeq = 0;
   let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
   const [zoomHudSize, setZoomHudSize] = createSignal<number | null>(null);
 
+  const collabComp = new Compartment();
   const baseThemeComp = new Compartment();
   const syntaxThemeComp = new Compartment();
   const languageComp = new Compartment();
@@ -253,16 +263,19 @@ export function CodeEditor(props: CodeEditorProps) {
       },
     ]);
 
+    const historyOrCollabExt: Extension = activeCollab
+      ? activeCollab.extension
+      : [history(), keymap.of(historyKeymap)];
+
     const extensions: Extension[] = [
       shortcutKeymap,
       keymap.of([
         ...closeBracketsKeymap,
         ...defaultKeymap,
-        ...historyKeymap,
         ...foldKeymap,
         indentWithTab,
       ]),
-      history(),
+      collabComp.of(historyOrCollabExt),
       drawSelection(),
       dropCursor(),
       EditorState.allowMultipleSelections.of(true),
@@ -292,7 +305,7 @@ export function CodeEditor(props: CodeEditorProps) {
           props.onDocChange(update.state.doc.length);
         }
         if (update.docChanged || update.selectionSet) {
-          props.onMetricsChange(extractMetrics(update.state));
+          props.onMetricsChange(extractMetrics(update.state, activeCollab));
         }
       }),
     ];
@@ -322,7 +335,7 @@ export function CodeEditor(props: CodeEditorProps) {
       parent: hostEl,
     });
     view = editorView;
-    props.onMetricsChange(extractMetrics(editorView.state));
+    props.onMetricsChange(extractMetrics(editorView.state, activeCollab));
 
     const controller: EditorController = {
       loadDocument(text, opts) {
@@ -340,6 +353,7 @@ export function CodeEditor(props: CodeEditorProps) {
         suppressChangeEvent = true;
         try {
           if (resetHistory) {
+            activeCollab = null;
             const nextState = buildState(text, currentLangExt);
             view.setState(nextState);
           } else {
@@ -361,7 +375,42 @@ export function CodeEditor(props: CodeEditorProps) {
               view.scrollDOM.scrollLeft = prevScrollLeft;
             });
           }
-          props.onMetricsChange(extractMetrics(view.state));
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
+        } finally {
+          suppressChangeEvent = false;
+        }
+      },
+
+      attachCollab(binding, opts) {
+        if (!view) return;
+        const preserveScroll = opts?.preserveScroll ?? false;
+        const prevScrollTop = preserveScroll ? view.scrollDOM.scrollTop : 0;
+        const prevScrollLeft = preserveScroll ? view.scrollDOM.scrollLeft : 0;
+        const prevMain = view.state.selection.main;
+        const prevLine = preserveScroll
+          ? view.state.doc.lineAt(prevMain.head)
+          : null;
+        const prevCol = prevLine ? prevMain.head - prevLine.from : 0;
+        const nextDoc = binding ? binding.ytext.toString() : view.state.doc.toString();
+
+        activeCollab = binding;
+        suppressChangeEvent = true;
+        try {
+          view.setState(buildState(nextDoc, currentLangExt));
+          if (preserveScroll && prevLine) {
+            const clampedLineNum = Math.min(prevLine.number, view.state.doc.lines);
+            const targetLine = view.state.doc.line(clampedLineNum);
+            const targetPos = Math.min(targetLine.from + prevCol, targetLine.to);
+            view.dispatch({
+              selection: EditorSelection.cursor(targetPos),
+            });
+            requestAnimationFrame(() => {
+              if (!view) return;
+              view.scrollDOM.scrollTop = prevScrollTop;
+              view.scrollDOM.scrollLeft = prevScrollLeft;
+            });
+          }
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
         } finally {
           suppressChangeEvent = false;
         }
@@ -390,13 +439,23 @@ export function CodeEditor(props: CodeEditorProps) {
 
       undo() {
         if (!view) return;
-        undo(view);
+        if (activeCollab) {
+          activeCollab.undoManager.undo();
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
+        } else {
+          undo(view);
+        }
         view.focus();
       },
 
       redo() {
         if (!view) return;
-        redo(view);
+        if (activeCollab) {
+          activeCollab.undoManager.redo();
+          props.onMetricsChange(extractMetrics(view.state, activeCollab));
+        } else {
+          redo(view);
+        }
         view.focus();
       },
 
