@@ -606,6 +606,45 @@ impl WireValue for BlindChunkStoredMeta {
     }
 }
 
+/// Least-privilege capability scope bound to an issued whitelist Access Token.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum BlindAccessTokenScope {
+    /// Full blind custodian access (`Put`, `ChunkPut`, `ChunkGet`, `Subscribe`, and `PushAgent`).
+    #[default]
+    FullCustodian = 0,
+    /// Read-only blind mailbox subscription access (`Subscribe` only; rejected on writes and chunk ops).
+    SubscribeOnly = 1,
+    /// Push Agent service access (`PushAgent` services only; rejected on custodian ops).
+    PushAgent = 2,
+}
+
+impl BlindAccessTokenScope {
+    /// Returns `true` iff a token issued with `self` satisfies `required`.
+    pub const fn allows(self, required: Self) -> bool {
+        match required {
+            Self::FullCustodian => matches!(self, Self::FullCustodian),
+            Self::SubscribeOnly => matches!(self, Self::FullCustodian | Self::SubscribeOnly),
+            Self::PushAgent => matches!(self, Self::FullCustodian | Self::PushAgent),
+        }
+    }
+}
+
+impl WireValue for BlindAccessTokenScope {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::FullCustodian),
+            1 => Ok(Self::SubscribeOnly),
+            2 => Ok(Self::PushAgent),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
 /// Sealed local record for one issued whitelist Access Token.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BlindAccessTokenRecord {
@@ -613,6 +652,7 @@ pub struct BlindAccessTokenRecord {
     pub token_secret: Zeroizing<[u8; 32]>,
     pub label: String,
     pub quota_bytes: Option<u64>,
+    pub scope: BlindAccessTokenScope,
     pub revoked: bool,
     pub created_at_ms: u64,
 }
@@ -624,6 +664,7 @@ impl fmt::Debug for BlindAccessTokenRecord {
             .field("token_secret", &"[REDACTED]")
             .field("label", &self.label)
             .field("quota_bytes", &self.quota_bytes)
+            .field("scope", &self.scope)
             .field("revoked", &self.revoked)
             .field("created_at_ms", &self.created_at_ms)
             .finish()
@@ -636,6 +677,7 @@ pub struct BlindAccessTokenInfo {
     pub token_id: [u8; 16],
     pub label: String,
     pub quota_bytes: Option<u64>,
+    pub scope: BlindAccessTokenScope,
     pub used_bytes: u64,
     pub revoked: bool,
     pub created_at_ms: u64,
@@ -647,6 +689,12 @@ pub struct IssuedBlindAccessToken {
     pub info: BlindAccessTokenInfo,
     pub token: BlindAccessTokenPair,
     pub connection_uri: String,
+}
+
+impl IssuedBlindAccessToken {
+    pub const fn scope(&self) -> BlindAccessTokenScope {
+        self.info.scope
+    }
 }
 
 impl fmt::Debug for IssuedBlindAccessToken {
@@ -667,7 +715,7 @@ fn encode_sealed_access_tokens(
     SchemaVersion.encode(&mut enc);
     enc.array(tokens.len() as u64);
     for rec in tokens.values() {
-        enc.array(6);
+        enc.array(7);
         enc.bytes(&rec.token_id);
         enc.bytes(rec.token_secret.as_slice());
         enc.text(&rec.label);
@@ -675,6 +723,7 @@ fn encode_sealed_access_tokens(
             None => enc.null(),
             Some(q) => enc.unsigned(q),
         }
+        rec.scope.encode(&mut enc);
         enc.boolean(rec.revoked);
         enc.unsigned(rec.created_at_ms);
     }
@@ -712,7 +761,7 @@ fn decode_sealed_access_tokens(
     let mut out = BTreeMap::new();
     let mut prev_id: Option<[u8; 16]> = None;
     for _ in 0..count {
-        dec.array(6)
+        dec.array(7)
             .map_err(|e| HalError::Corrupt(format!("corrupt sealed blind token row: {e:?}")))?;
         let token_id: [u8; 16] = dec
             .fixed_bytes()
@@ -755,6 +804,8 @@ fn decode_sealed_access_tokens(
                 HalError::Corrupt(format!("corrupt sealed blind token quota: {e:?}"))
             })?)
         };
+        let scope = BlindAccessTokenScope::decode(&mut dec)
+            .map_err(|e| HalError::Corrupt(format!("corrupt sealed blind token scope: {e:?}")))?;
         let revoked = dec
             .boolean()
             .map_err(|e| HalError::Corrupt(format!("corrupt sealed blind token revoked: {e:?}")))?;
@@ -768,6 +819,7 @@ fn decode_sealed_access_tokens(
                 token_secret,
                 label,
                 quota_bytes,
+                scope,
                 revoked,
                 created_at_ms,
             },
@@ -942,7 +994,7 @@ pub(crate) struct BlindChunkEntry {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum VerifiedBlindCaller {
+pub enum VerifiedBlindCaller {
     Public {
         source_endpoint: EndpointId,
         source_subnet: Option<CanonicalSubnetPrefix>,
@@ -951,6 +1003,7 @@ pub(crate) enum VerifiedBlindCaller {
     AccessToken {
         token_id: [u8; 16],
         quota_bytes: Option<u64>,
+        scope: BlindAccessTokenScope,
     },
 }
 
@@ -971,7 +1024,7 @@ impl VerifiedBlindCaller {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BlindAdmissionError {
+pub enum BlindAdmissionError {
     Unauthorized,
 }
 
@@ -1437,6 +1490,7 @@ impl BlindChunkStore {
             VerifiedBlindCaller::AccessToken {
                 token_id,
                 quota_bytes,
+                ..
             } => {
                 let eff_token_cap = match quota_bytes {
                     Some(q) => q.min(limits.total_bytes),
@@ -1719,12 +1773,27 @@ impl FabricNode {
         Ok(())
     }
 
-    /// Issues a new whitelist Access Token stored in AEAD-sealed local KV and returns its
-    /// metadata together with a copyable `blind://v1/...` connection URI.
+    /// Issues a new whitelist Access Token with [`BlindAccessTokenScope::FullCustodian`] stored in
+    /// AEAD-sealed local KV and returns its metadata together with a copyable `blind://v1/...` URI.
     pub async fn create_blind_access_token(
         &self,
         label: String,
         quota_bytes: Option<u64>,
+    ) -> Result<IssuedBlindAccessToken, FabricError> {
+        self.create_scoped_blind_access_token(
+            label,
+            quota_bytes,
+            BlindAccessTokenScope::FullCustodian,
+        )
+        .await
+    }
+
+    /// Issues a new least-privilege scoped whitelist Access Token stored in AEAD-sealed local KV.
+    pub async fn create_scoped_blind_access_token(
+        &self,
+        label: String,
+        quota_bytes: Option<u64>,
+        scope: BlindAccessTokenScope,
     ) -> Result<IssuedBlindAccessToken, FabricError> {
         if !is_valid_token_label(&label) {
             return Err(KernelError::Decode(DecodeError::InvalidValue).into());
@@ -1761,6 +1830,7 @@ impl FabricNode {
             token_secret: token_secret.clone(),
             label: label.clone(),
             quota_bytes,
+            scope,
             revoked: false,
             created_at_ms,
         };
@@ -1795,6 +1865,7 @@ impl FabricNode {
             token_id,
             label,
             quota_bytes,
+            scope,
             used_bytes: 0,
             revoked: false,
             created_at_ms,
@@ -1823,6 +1894,7 @@ impl FabricNode {
                     token_id: rec.token_id,
                     label: rec.label.clone(),
                     quota_bytes: rec.quota_bytes,
+                    scope: rec.scope,
                     used_bytes,
                     revoked: rec.revoked,
                     created_at_ms: rec.created_at_ms,
@@ -1914,21 +1986,36 @@ impl FabricNode {
     pub(crate) fn notify_blind_access_policy_changed(&self) {
         self.blind_access_rev_tx
             .send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.notify_service_handlers_access_revoked();
+    }
+
+    /// Subscribes to live access-policy, token-revocation, and device-retirement notifications.
+    pub fn subscribe_blind_access_rev(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.blind_access_rev_tx.subscribe()
     }
 
     // ==================== Admission Verification & Client Credentials ====================
 
-    /// Verifies a caller's [`BlindAdmissionCredentialV1`] against custodian access policy,
-    /// same-account active device state, and sealed Access Token registry.
-    pub(crate) fn verify_blind_admission(
+    /// Verifies a caller's [`BlindAdmissionCredentialV1`] against an explicit caller-supplied
+    /// [`BlindCustodianAccessPolicy`] and [`BlindAccessTokenScope`] (decoupled from the custodian's
+    /// own policy so pluggable services like Blind Push Agents enforce independent policies).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "policy-injected blind admission checks bind caller, target, digest, policy, and scope"
+    )]
+    pub fn verify_blind_admission_with_policy(
         &self,
         credential: &BlindAdmissionCredentialV1,
         caller_endpoint: EndpointId,
         remote_ip: Option<IpAddr>,
         target_32b: [u8; 32],
         payload_digest_32b: [u8; 32],
+        access_policy: BlindCustodianAccessPolicy,
+        required_scope: BlindAccessTokenScope,
     ) -> Result<VerifiedBlindCaller, BlindAdmissionError> {
-        let access_policy = self.blind_custodian_access_policy();
+        if !self.is_local_device_unlocked_and_active() {
+            return Err(BlindAdmissionError::Unauthorized);
+        }
         match credential {
             BlindAdmissionCredentialV1::Public => {
                 if access_policy == BlindCustodianAccessPolicy::WhitelistOnly {
@@ -1971,7 +2058,7 @@ impl FabricNode {
                     .ok()
                     .and_then(|st| st.access_tokens.get(&proof.token_id).cloned())
                     .ok_or(BlindAdmissionError::Unauthorized)?;
-                if !is_access_token_active(&record) {
+                if !is_access_token_active(&record) || !record.scope.allows(required_scope) {
                     return Err(BlindAdmissionError::Unauthorized);
                 }
                 let expected_tag = compute_blind_access_token_tag(
@@ -1987,9 +2074,63 @@ impl FabricNode {
                 Ok(VerifiedBlindCaller::AccessToken {
                     token_id: record.token_id,
                     quota_bytes: record.quota_bytes,
+                    scope: record.scope,
                 })
             }
         }
+    }
+
+    /// Re-validates an already-admitted [`VerifiedBlindCaller`] against an explicit caller-supplied
+    /// [`BlindCustodianAccessPolicy`] and [`BlindAccessTokenScope`] (e.g. after token revocation or
+    /// device retirement).
+    pub fn is_verified_blind_caller_authorized_with_policy(
+        &self,
+        caller: VerifiedBlindCaller,
+        access_policy: BlindCustodianAccessPolicy,
+        required_scope: BlindAccessTokenScope,
+    ) -> bool {
+        if !self.is_local_device_unlocked_and_active() {
+            return false;
+        }
+        let Ok(st) = self.drop.lock() else {
+            return false;
+        };
+        match caller {
+            VerifiedBlindCaller::Public { .. } => {
+                access_policy != BlindCustodianAccessPolicy::WhitelistOnly
+            }
+            VerifiedBlindCaller::AccountDevice(device_ref) => {
+                self.node.local_user_opt() == Some(device_ref.user)
+                    && self.node.is_device_active(device_ref).unwrap_or(false)
+            }
+            VerifiedBlindCaller::AccessToken { token_id, .. } => st
+                .access_tokens
+                .get(&token_id)
+                .is_some_and(|rec| is_access_token_active(rec) && rec.scope.allows(required_scope)),
+        }
+    }
+
+    /// Verifies a caller's [`BlindAdmissionCredentialV1`] against custodian access policy,
+    /// same-account active device state, and sealed Access Token registry for `required_scope`.
+    pub(crate) fn verify_blind_admission_for_scope(
+        &self,
+        credential: &BlindAdmissionCredentialV1,
+        caller_endpoint: EndpointId,
+        remote_ip: Option<IpAddr>,
+        target_32b: [u8; 32],
+        payload_digest_32b: [u8; 32],
+        required_scope: BlindAccessTokenScope,
+    ) -> Result<VerifiedBlindCaller, BlindAdmissionError> {
+        let access_policy = self.blind_custodian_access_policy();
+        self.verify_blind_admission_with_policy(
+            credential,
+            caller_endpoint,
+            remote_ip,
+            target_32b,
+            payload_digest_32b,
+            access_policy,
+            required_scope,
+        )
     }
 
     /// Checks an already-admitted caller's live authorization under an already-held `drop` lock.
@@ -1997,6 +2138,7 @@ impl FabricNode {
         node: &LocalNode,
         st: &super::DropSubsystemState,
         caller: VerifiedBlindCaller,
+        required_scope: BlindAccessTokenScope,
     ) -> bool {
         let access_policy = st
             .custodian
@@ -2013,14 +2155,15 @@ impl FabricNode {
             VerifiedBlindCaller::AccessToken { token_id, .. } => st
                 .access_tokens
                 .get(&token_id)
-                .is_some_and(is_access_token_active),
+                .is_some_and(|rec| is_access_token_active(rec) && rec.scope.allows(required_scope)),
         }
     }
 
     /// Re-validates an already-admitted caller's live authorization and reloads live token quota.
-    pub(crate) fn refresh_verified_blind_caller(
+    pub(crate) fn refresh_verified_blind_caller_for_scope(
         &self,
         caller: VerifiedBlindCaller,
+        required_scope: BlindAccessTokenScope,
     ) -> Option<VerifiedBlindCaller> {
         let st = self.drop.lock().ok()?;
         let access_policy = st
@@ -2037,18 +2180,26 @@ impl FabricNode {
             .then_some(caller),
             VerifiedBlindCaller::AccessToken { token_id, .. } => {
                 let rec = st.access_tokens.get(&token_id)?;
-                is_access_token_active(rec).then_some(VerifiedBlindCaller::AccessToken {
-                    token_id,
-                    quota_bytes: rec.quota_bytes,
-                })
+                (is_access_token_active(rec) && rec.scope.allows(required_scope)).then_some(
+                    VerifiedBlindCaller::AccessToken {
+                        token_id,
+                        quota_bytes: rec.quota_bytes,
+                        scope: rec.scope,
+                    },
+                )
             }
         }
     }
 
     /// Re-validates an already-admitted live subscriber's authorization after access policy,
     /// token revocation, or device retirement events.
-    pub(crate) fn is_blind_caller_still_authorized(&self, caller: VerifiedBlindCaller) -> bool {
-        self.refresh_verified_blind_caller(caller).is_some()
+    pub(crate) fn is_blind_caller_still_authorized_for_scope(
+        &self,
+        caller: VerifiedBlindCaller,
+        required_scope: BlindAccessTokenScope,
+    ) -> bool {
+        self.refresh_verified_blind_caller_for_scope(caller, required_scope)
+            .is_some()
     }
 
     fn is_known_same_account_custodian(&self, custodian: EndpointId) -> bool {
@@ -2071,27 +2222,22 @@ impl FabricNode {
     }
 
     /// Selects and constructs the appropriate [`BlindAdmissionCredentialV1`] for talking to
-    /// `custodian`: configured `AccessToken` first, else `AccountDevice` for verified same-account
-    /// endpoints, else `Public` (never leaking local identity to third-party custodians).
-    pub(crate) fn build_blind_admission_credential(
+    /// `target`: `explicit_token` first, else configured dedicated `AccessToken`, else
+    /// `AccountDevice` for verified same-account endpoints, else `Public` (never leaking local
+    /// identity to third-party targets).
+    pub fn build_blind_admission_credential_for_target(
         &self,
-        custodian: EndpointId,
+        target: EndpointId,
         target_32b: [u8; 32],
         payload_digest_32b: [u8; 32],
+        explicit_token: Option<&BlindAccessTokenPair>,
     ) -> (BlindAdmissionCredentialV1, bool) {
         let caller_endpoint = self.endpoint_id();
-        let dedicated_token = self.drop.lock().ok().and_then(|st| {
-            st.client_routing
-                .dedicated_nodes
-                .iter()
-                .find(|n| n.endpoint == custodian)
-                .and_then(|n| n.token.clone())
-        });
-        if let Some(token) = dedicated_token {
+        if let Some(token) = explicit_token {
             let proof = BlindAccessTokenProofV1::compute(
                 token.token_id,
                 &token.token_secret,
-                custodian,
+                target,
                 caller_endpoint,
                 target_32b,
                 payload_digest_32b,
@@ -2101,12 +2247,33 @@ impl FabricNode {
                 true,
             );
         }
-        if self.is_known_same_account_custodian(custodian)
+        let dedicated_token = self.drop.lock().ok().and_then(|st| {
+            st.client_routing
+                .dedicated_nodes
+                .iter()
+                .find(|n| n.endpoint == target)
+                .and_then(|n| n.token.clone())
+        });
+        if let Some(token) = dedicated_token {
+            let proof = BlindAccessTokenProofV1::compute(
+                token.token_id,
+                &token.token_secret,
+                target,
+                caller_endpoint,
+                target_32b,
+                payload_digest_32b,
+            );
+            return (
+                BlindAdmissionCredentialV1::AccessToken(Box::new(proof)),
+                true,
+            );
+        }
+        if self.is_known_same_account_custodian(target)
             && let Ok(local_dev) = self.node.local_device()
         {
             let proof = BlindAccountDeviceProofV1::sign(
                 &local_dev,
-                custodian,
+                target,
                 caller_endpoint,
                 target_32b,
                 payload_digest_32b,
@@ -2117,6 +2284,20 @@ impl FabricNode {
             );
         }
         (BlindAdmissionCredentialV1::Public, false)
+    }
+
+    pub(crate) fn build_blind_admission_credential(
+        &self,
+        custodian: EndpointId,
+        target_32b: [u8; 32],
+        payload_digest_32b: [u8; 32],
+    ) -> (BlindAdmissionCredentialV1, bool) {
+        self.build_blind_admission_credential_for_target(
+            custodian,
+            target_32b,
+            payload_digest_32b,
+            None,
+        )
     }
 
     pub(crate) fn has_privileged_credential_for(&self, custodian: EndpointId) -> bool {
@@ -2263,12 +2444,13 @@ impl FabricNode {
         let blind_chunk_key = envelope.blind_chunk_key;
         let incoming_worm_digest = envelope.worm_digest();
         let op_digest = blind_op_digest_chunk_put(incoming_worm_digest);
-        let mut caller = match self.verify_blind_admission(
+        let mut caller = match self.verify_blind_admission_for_scope(
             &req.credential,
             peer_endpoint,
             remote_ip,
             *blind_chunk_key.as_bytes(),
             op_digest,
+            BlindAccessTokenScope::FullCustodian,
         ) {
             Ok(c) => c,
             Err(BlindAdmissionError::Unauthorized) => return Ok(BlindChunkPutResp::Unauthorized),
@@ -2287,7 +2469,9 @@ impl FabricNode {
         if !self.is_local_device_unlocked_and_active() {
             return Ok(BlindChunkPutResp::Rejected);
         }
-        let Some(refreshed) = self.refresh_verified_blind_caller(caller) else {
+        let Some(refreshed) = self
+            .refresh_verified_blind_caller_for_scope(caller, BlindAccessTokenScope::FullCustodian)
+        else {
             return Ok(BlindChunkPutResp::Unauthorized);
         };
         caller = refreshed;
@@ -2296,7 +2480,9 @@ impl FabricNode {
         if !self.is_local_device_unlocked_and_active() {
             return Ok(BlindChunkPutResp::Rejected);
         }
-        let Some(refreshed) = self.refresh_verified_blind_caller(caller) else {
+        let Some(refreshed) = self
+            .refresh_verified_blind_caller_for_scope(caller, BlindAccessTokenScope::FullCustodian)
+        else {
             return Ok(BlindChunkPutResp::Unauthorized);
         };
         caller = refreshed;
@@ -2490,7 +2676,13 @@ impl FabricNode {
                 BlindDropCustodianMode::Draining => return Ok(BlindChunkPutResp::Draining),
                 BlindDropCustodianMode::Active => {}
             }
-            if self.refresh_verified_blind_caller(caller).is_none() {
+            if self
+                .refresh_verified_blind_caller_for_scope(
+                    caller,
+                    BlindAccessTokenScope::FullCustodian,
+                )
+                .is_none()
+            {
                 return Ok(BlindChunkPutResp::Unauthorized);
             }
             let del_ops = expired_blind_chunk_delete_ops(&evictions);
@@ -2514,7 +2706,13 @@ impl FabricNode {
                 BlindDropCustodianMode::Draining => return Ok(BlindChunkPutResp::Draining),
                 BlindDropCustodianMode::Active => {}
             }
-            if self.refresh_verified_blind_caller(caller).is_none() {
+            if self
+                .refresh_verified_blind_caller_for_scope(
+                    caller,
+                    BlindAccessTokenScope::FullCustodian,
+                )
+                .is_none()
+            {
                 return Ok(BlindChunkPutResp::Unauthorized);
             }
         }
@@ -2618,12 +2816,13 @@ impl FabricNode {
         }
 
         let op_digest = blind_op_digest_chunk_get(req.blind_chunk_key);
-        let caller = match self.verify_blind_admission(
+        let caller = match self.verify_blind_admission_for_scope(
             &req.credential,
             peer_endpoint,
             remote_ip,
             *req.blind_chunk_key.as_bytes(),
             op_digest,
+            BlindAccessTokenScope::FullCustodian,
         ) {
             Ok(c) => c,
             Err(BlindAdmissionError::Unauthorized) => return Ok(BlindChunkGetResp::Unauthorized),
@@ -2657,7 +2856,10 @@ impl FabricNode {
         {
             return Ok(BlindChunkGetResp::Rejected);
         }
-        if !self.is_blind_caller_still_authorized(caller) {
+        if !self.is_blind_caller_still_authorized_for_scope(
+            caller,
+            BlindAccessTokenScope::FullCustodian,
+        ) {
             return Ok(BlindChunkGetResp::Unauthorized);
         }
         let Ok(envelope) = BlindChunkEnvelopeV1::from_canonical_bytes(&raw) else {

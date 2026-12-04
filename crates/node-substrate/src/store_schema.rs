@@ -134,6 +134,7 @@ pub(crate) const META_KEY_PHYSICAL_BLOB_BYTES: &[u8] = b"physical_blob_bytes_v1"
 const AAD_SEALED_DEVICE: &[u8] = b"spacekernel/substrate/sealed-device/v1";
 const AAD_SEALED_ROOT: &[u8] = b"spacekernel/substrate/sealed-root/v1";
 const AAD_SEALED_LOCAL_KV: &[u8] = b"spacekernel/substrate/local-kv/v1";
+const AAD_SEALED_SERVICE_KV: &[u8] = b"spacekernel/substrate/service-kv/v1";
 const AAD_PHASE_SECRET: &[u8] = b"spacekernel/substrate/phase-secret/v1";
 const AAD_OBJECT_HEAD: &[u8] = b"spacekernel/substrate/object-head/v1";
 const AAD_OBJECT_ACTIVE_REFS: &[u8] = b"spacekernel/substrate/object-active-refs/v1";
@@ -690,6 +691,15 @@ pub(crate) fn local_kv_aad(store_id: &[u8; 32], key: &[u8]) -> [u8; 32] {
     let mut h = Vec::with_capacity(AAD_SEALED_LOCAL_KV.len() + 32 + key.len());
     h.extend_from_slice(AAD_SEALED_LOCAL_KV);
     h.extend_from_slice(store_id);
+    h.extend_from_slice(key);
+    *derive_content_hash(&h).as_bytes()
+}
+
+pub(crate) fn service_kv_aad(store_id: &[u8; 32], bucket: u8, key: &[u8]) -> [u8; 32] {
+    let mut h = Vec::with_capacity(AAD_SEALED_SERVICE_KV.len() + 33 + key.len());
+    h.extend_from_slice(AAD_SEALED_SERVICE_KV);
+    h.extend_from_slice(store_id);
+    h.push(bucket);
     h.extend_from_slice(key);
     *derive_content_hash(&h).as_bytes()
 }

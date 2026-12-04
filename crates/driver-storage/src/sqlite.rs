@@ -36,6 +36,7 @@ fn ns_parts(ns: KvNamespace) -> (u8, u8) {
         KvNamespace::Kernel(b) => (0, b),
         KvNamespace::Fabric(b) => (1, b),
         KvNamespace::TransportSecret => (2, 0),
+        KvNamespace::Service(b) => (3, b),
     }
 }
 
@@ -1586,5 +1587,229 @@ mod tests {
         assert_eq!(clamped.entries()[0].0, vec![0xAA, 11]);
         assert_eq!(clamped.entries()[11].0, vec![0xAA, 0]);
         assert!(clamped.next_cursor().is_none());
+    }
+
+    #[tokio::test]
+    async fn service_namespace_round_trip_scan_delete_range_isolation_and_purge() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "spacekernel-sqlite-service-ns-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        {
+            let store = SqliteRawStore::open(&dir).expect("open disk sqlite");
+            let shared_key = b"shared-key".to_vec();
+            store
+                .commit_batch(vec![
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Kernel(0),
+                        key: shared_key.clone(),
+                        value: Bytes::from_static(b"kernel-0"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Fabric(42),
+                        key: shared_key.clone(),
+                        value: Bytes::from_static(b"fabric-42"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::TransportSecret,
+                        key: shared_key.clone(),
+                        value: Bytes::from_static(b"transport"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Service(0),
+                        key: shared_key.clone(),
+                        value: Bytes::from_static(b"service-0"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Service(42),
+                        key: shared_key.clone(),
+                        value: Bytes::from_static(b"service-42"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Service(42),
+                        key: b"item/01".to_vec(),
+                        value: Bytes::from_static(b"v1"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Service(42),
+                        key: b"item/02".to_vec(),
+                        value: Bytes::from_static(b"v2"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Service(42),
+                        key: b"item/03".to_vec(),
+                        value: Bytes::from_static(b"v3"),
+                    },
+                    KvWriteOp::Put {
+                        ns: KvNamespace::Service(255),
+                        key: b"tail".to_vec(),
+                        value: Bytes::from_static(b"service-255"),
+                    },
+                ])
+                .await
+                .expect("commit");
+            store.flush_durable().await.expect("flush");
+
+            // Forward and backward prefix scans stay scoped to Service(42).
+            let fwd = store
+                .scan_range(
+                    KvNamespace::Service(42),
+                    KeyRange {
+                        prefix: b"item/".to_vec(),
+                    },
+                    None,
+                    NonZeroU32::new(2).expect("nz"),
+                )
+                .await
+                .expect("fwd p1");
+            assert_eq!(fwd.entries().len(), 2);
+            assert_eq!(fwd.entries()[0].0, b"item/01");
+            assert_eq!(fwd.entries()[1].0, b"item/02");
+
+            let fwd2 = store
+                .scan_range(
+                    KvNamespace::Service(42),
+                    KeyRange {
+                        prefix: b"item/".to_vec(),
+                    },
+                    fwd.next_cursor().cloned(),
+                    NonZeroU32::new(2).expect("nz"),
+                )
+                .await
+                .expect("fwd p2");
+            assert_eq!(fwd2.entries().len(), 1);
+            assert_eq!(fwd2.entries()[0].0, b"item/03");
+            assert!(fwd2.next_cursor().is_none());
+
+            let bwd = store
+                .scan_range_dir(
+                    KvNamespace::Service(42),
+                    KeyRange {
+                        prefix: b"item/".to_vec(),
+                    },
+                    ScanDirection::Backward,
+                    None,
+                    NonZeroU32::new(10).expect("nz"),
+                )
+                .await
+                .expect("bwd");
+            let bwd_keys: Vec<Vec<u8>> = bwd.entries().iter().map(|(k, _)| k.clone()).collect();
+            assert_eq!(
+                bwd_keys,
+                vec![
+                    b"item/03".to_vec(),
+                    b"item/02".to_vec(),
+                    b"item/01".to_vec()
+                ]
+            );
+
+            // Range delete inside Service(42) removes only [item/01..=item/02].
+            let deleted = store
+                .delete_range(
+                    KvNamespace::Service(42),
+                    b"item/01".to_vec(),
+                    b"item/02".to_vec(),
+                )
+                .await
+                .expect("delete_range");
+            assert_eq!(deleted, 2);
+            store.flush_durable().await.expect("flush after delete");
+        }
+
+        // Reopen and verify durable Service rows and full isolation from Kernel/Fabric/TransportSecret.
+        {
+            let reopened = SqliteRawStore::open(&dir).expect("reopen disk sqlite");
+            assert_eq!(
+                reopened
+                    .get(KvNamespace::Kernel(0), b"shared-key")
+                    .await
+                    .expect("kernel"),
+                Some(Bytes::from_static(b"kernel-0"))
+            );
+            assert_eq!(
+                reopened
+                    .get(KvNamespace::Fabric(42), b"shared-key")
+                    .await
+                    .expect("fabric"),
+                Some(Bytes::from_static(b"fabric-42"))
+            );
+            assert_eq!(
+                reopened
+                    .get(KvNamespace::TransportSecret, b"shared-key")
+                    .await
+                    .expect("transport"),
+                Some(Bytes::from_static(b"transport"))
+            );
+            assert_eq!(
+                reopened
+                    .get(KvNamespace::Service(0), b"shared-key")
+                    .await
+                    .expect("service 0"),
+                Some(Bytes::from_static(b"service-0"))
+            );
+            assert_eq!(
+                reopened
+                    .get(KvNamespace::Service(42), b"shared-key")
+                    .await
+                    .expect("service 42"),
+                Some(Bytes::from_static(b"service-42"))
+            );
+            assert!(
+                reopened
+                    .get(KvNamespace::Service(42), b"item/01")
+                    .await
+                    .expect("deleted item 01")
+                    .is_none()
+            );
+            assert_eq!(
+                reopened
+                    .get(KvNamespace::Service(42), b"item/03")
+                    .await
+                    .expect("surviving item 03"),
+                Some(Bytes::from_static(b"v3"))
+            );
+            assert_eq!(
+                reopened
+                    .get(KvNamespace::Service(255), b"tail")
+                    .await
+                    .expect("service 255"),
+                Some(Bytes::from_static(b"service-255"))
+            );
+        }
+
+        // Account purge removes the SQLite database including all Service namespace rows.
+        let dir_str = dir.to_string_lossy().into_owned();
+        crate::destroy_namespace(&dir_str)
+            .await
+            .expect("destroy account storage namespace");
+        assert!(
+            !dir.exists(),
+            "destroy_namespace must remove account directory containing Service rows"
+        );
+
+        // Re-opening at the purged path yields a completely empty Service namespace.
+        let fresh = SqliteRawStore::open(&dir).expect("reopen fresh after purge");
+        assert!(
+            fresh
+                .get(KvNamespace::Service(42), b"shared-key")
+                .await
+                .expect("fresh service 42")
+                .is_none()
+        );
+        assert!(
+            fresh
+                .get(KvNamespace::Service(255), b"tail")
+                .await
+                .expect("fresh service 255")
+                .is_none()
+        );
+        drop(fresh);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

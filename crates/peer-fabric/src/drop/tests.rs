@@ -155,7 +155,7 @@ async fn live_seq_gap_recovery_does_not_deadlock_on_drop_recv_gate() {
     bob_fab.register_drop_bucket_domain(bucket, domain);
 
     let mut events = bob_fab.watch();
-    let res = tokio::time::timeout(
+    let res = Box::pin(tokio::time::timeout(
         Duration::from_secs(5),
         bob_fab.handle_inbound_drop_item_counted(
             custodian,
@@ -165,7 +165,7 @@ async fn live_seq_gap_recovery_does_not_deadlock_on_drop_recv_gate() {
             DropEnvelopeV1::DomainRecord(rec2),
             true,
         ),
-    )
+    ))
     .await
     .expect("MUST NOT deadlock on drop_recv_gate during live seq gap fallback Sync");
     let _ = res.expect("handle_inbound_drop_item_counted succeeds");
@@ -209,26 +209,51 @@ async fn live_seq_gap_recovery_does_not_deadlock_on_drop_recv_gate() {
 
 #[test]
 fn push_to_subscribers_evicts_lagged_subscriber_across_all_subscribed_buckets() {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
     use tokio::sync::mpsc;
 
     use crate::drop::custodian::CustodianState;
-    use crate::drop::{DropBucketId, DropStreamFrame};
+    use crate::drop::{
+        BlindCipherEnvelopeV1, BlindMailboxKeys, BlindPayloadV1, DropBucketId, DropSubDeliveryMode,
+    };
+    use node_substrate::RecordId;
 
     let mut custodian = CustodianState::default();
-    let b1 = DropBucketId::from_bytes([0x11; 32]);
+    let mb = BlindMailboxKeys::from_seeds([0x11; 32], [0x22; 32], [0x33; 32]);
+    let b1 = mb.mailbox_id;
     let b2 = DropBucketId::from_bytes([0x22; 32]);
     let b3 = DropBucketId::from_bytes([0x33; 32]);
-    let buckets: BTreeSet<DropBucketId> = [b1, b2, b3].into_iter().collect();
+    let buckets: BTreeMap<DropBucketId, DropSubDeliveryMode> = [
+        (b1, DropSubDeliveryMode::Full),
+        (b2, DropSubDeliveryMode::Full),
+        (b3, DropSubDeliveryMode::NotifyOnly),
+    ]
+    .into_iter()
+    .collect();
+    let env = BlindCipherEnvelopeV1::seal(&mb, &BlindPayloadV1::NotifyHint(vec![0xAA; 16]), 1)
+        .expect("seal test envelope");
 
     let (tx, _rx) = mpsc::channel(1);
     let _sub_id = custodian.register_subscriber(&buckets, tx);
     assert_eq!(custodian.subscribers.len(), 3);
 
     // Fill the 1-slot channel on `b1`, then push one more frame to trigger `Full`.
-    custodian.push_to_subscribers(b1, DropStreamFrame::Unauthorized);
+    custodian.push_to_subscribers(
+        b1,
+        NonZeroU64::new(1).expect("nz"),
+        RecordId::from_bytes([0x41; 32]),
+        64,
+        &env,
+    );
     assert_eq!(custodian.subscribers.len(), 3);
-    custodian.push_to_subscribers(b1, DropStreamFrame::Unauthorized);
+    custodian.push_to_subscribers(
+        b1,
+        NonZeroU64::new(2).expect("nz"),
+        RecordId::from_bytes([0x42; 32]),
+        64,
+        &env,
+    );
 
     // Lagged subscriber MUST be unregistered across ALL subscribed buckets (`b1`, `b2`, `b3`).
     assert!(

@@ -6,8 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use node_substrate::{
     AccessDomainId, BlobChunkId, DecodeError, Decoder, DeviceIdentity, DeviceRef, Ed25519PublicKey,
-    Ed25519Signature, Encoder, EndpointId, ObjectId, RecordId, SchemaVersion, UserId, WireValue,
-    domain_separated_hash, verify_ed25519,
+    Ed25519Signature, Encoder, EndpointId, ObjectId, RecordId, SchemaVersion, SigningKeyPair,
+    UserId, WireValue, domain_separated_hash, verify_ed25519,
 };
 use zeroize::Zeroizing;
 
@@ -597,6 +597,92 @@ impl WireValue for BlindDropSubChallenge {
     }
 }
 
+/// Per-bucket delivery mode negotiated on `BlindDrop::Subscribe` and signed into
+/// [`BlindMailboxSubAuth`] so delivery preferences cannot be tampered with in transit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DropSubDeliveryMode {
+    /// Full ciphertext delivery (default member sync behavior).
+    #[default]
+    Full,
+    /// Notification metadata only (`DropStreamFrame::Notify` with `pin_id` and `byte_len`);
+    /// skips historical ciphertext replay on `Fresh` cursor and avoids cloning envelopes on push.
+    NotifyOnly,
+    /// Inline envelopes with canonical length `<= limit` as `DropStreamFrame::Item`,
+    /// automatically degrading larger envelopes to `DropStreamFrame::Notify`.
+    /// Capped at `MAX_DROP_ENVELOPE_BYTES`.
+    InlineUpTo(u32),
+}
+
+impl DropSubDeliveryMode {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MAX_DROP_ENVELOPE_BYTES (4 MiB) is statically verified to fit within u32"
+    )]
+    pub const MAX_INLINE_BYTES: u32 = {
+        assert!(MAX_DROP_ENVELOPE_BYTES <= u32::MAX as usize);
+        MAX_DROP_ENVELOPE_BYTES as u32
+    };
+
+    pub const fn is_valid(self) -> bool {
+        match self {
+            Self::Full | Self::NotifyOnly => true,
+            Self::InlineUpTo(limit) => limit <= Self::MAX_INLINE_BYTES,
+        }
+    }
+
+    pub const fn clamped(self) -> Self {
+        match self {
+            Self::Full => Self::Full,
+            Self::NotifyOnly => Self::NotifyOnly,
+            Self::InlineUpTo(limit) => {
+                if limit > Self::MAX_INLINE_BYTES {
+                    Self::InlineUpTo(Self::MAX_INLINE_BYTES)
+                } else {
+                    Self::InlineUpTo(limit)
+                }
+            }
+        }
+    }
+}
+
+impl WireValue for DropSubDeliveryMode {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Full => {
+                encoder.array(1);
+                encoder.unsigned(0);
+            }
+            Self::NotifyOnly => {
+                encoder.array(1);
+                encoder.unsigned(1);
+            }
+            Self::InlineUpTo(limit) => {
+                encoder.array(2);
+                encoder.unsigned(2);
+                encoder.unsigned(u64::from(*limit));
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(2)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 1) => Ok(Self::Full),
+            (1, 1) => Ok(Self::NotifyOnly),
+            (2, 2) => {
+                let limit =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                if limit > Self::MAX_INLINE_BYTES {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::InlineUpTo(limit))
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
 /// Self-certifying read capability proof for one mailbox on `BlindDrop::Subscribe`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlindMailboxSubAuth {
@@ -604,65 +690,153 @@ pub struct BlindMailboxSubAuth {
     pub write_vk: Ed25519PublicKey,
     pub read_vk: Ed25519PublicKey,
     pub cursor: DropCursorState,
+    pub delivery_mode: DropSubDeliveryMode,
+    pub start_at_tail: bool,
     pub read_sig: Ed25519Signature,
 }
 
 impl BlindMailboxSubAuth {
     fn signable_bytes(
+        custodian: EndpointId,
         nonce: [u8; 32],
         mailbox_id: DropBucketId,
         write_vk: Ed25519PublicKey,
         read_vk: Ed25519PublicKey,
+        delivery_mode: DropSubDeliveryMode,
+        start_at_tail: bool,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(5);
+        enc.array(8);
         SchemaVersion.encode(&mut enc);
+        custodian.encode(&mut enc);
         enc.bytes(&nonce);
         mailbox_id.encode(&mut enc);
         write_vk.encode(&mut enc);
         read_vk.encode(&mut enc);
+        delivery_mode.encode(&mut enc);
+        enc.boolean(start_at_tail);
         enc.into_bytes()
     }
 
-    pub fn sign(keys: &BlindMailboxKeys, nonce: [u8; 32], cursor: DropCursorState) -> Option<Self> {
-        let read_sk = keys.read_sk.as_ref()?;
-        let msg = Self::signable_bytes(nonce, keys.mailbox_id, keys.write_vk, keys.read_vk);
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "binds all self-certifying subscribe challenge fields into one signature"
+    )]
+    pub(super) fn sign_with_read_key(
+        mailbox_id: DropBucketId,
+        write_vk: Ed25519PublicKey,
+        read_vk: Ed25519PublicKey,
+        read_sk: &SigningKeyPair,
+        custodian: EndpointId,
+        nonce: [u8; 32],
+        cursor: DropCursorState,
+        delivery_mode: DropSubDeliveryMode,
+        start_at_tail: bool,
+    ) -> Self {
+        let mode = delivery_mode.clamped();
+        let msg = Self::signable_bytes(
+            custodian,
+            nonce,
+            mailbox_id,
+            write_vk,
+            read_vk,
+            mode,
+            start_at_tail,
+        );
         let read_sig = read_sk.sign(PURPOSE_BLIND_SUB_AUTH, &msg);
-        Some(Self {
-            mailbox_id: keys.mailbox_id,
-            write_vk: keys.write_vk,
-            read_vk: keys.read_vk,
+        Self {
+            mailbox_id,
+            write_vk,
+            read_vk,
             cursor,
+            delivery_mode: mode,
+            start_at_tail,
             read_sig,
-        })
+        }
     }
 
-    pub fn verify(&self, nonce: [u8; 32]) -> bool {
+    pub fn sign_with_mode(
+        keys: &BlindMailboxKeys,
+        custodian: EndpointId,
+        nonce: [u8; 32],
+        cursor: DropCursorState,
+        delivery_mode: DropSubDeliveryMode,
+        start_at_tail: bool,
+    ) -> Option<Self> {
+        let read_sk = keys.read_sk.as_ref()?;
+        if !delivery_mode.is_valid() {
+            return None;
+        }
+        Some(Self::sign_with_read_key(
+            keys.mailbox_id,
+            keys.write_vk,
+            keys.read_vk,
+            read_sk,
+            custodian,
+            nonce,
+            cursor,
+            delivery_mode,
+            start_at_tail,
+        ))
+    }
+
+    pub fn sign(
+        keys: &BlindMailboxKeys,
+        custodian: EndpointId,
+        nonce: [u8; 32],
+        cursor: DropCursorState,
+    ) -> Option<Self> {
+        Self::sign_with_mode(
+            keys,
+            custodian,
+            nonce,
+            cursor,
+            DropSubDeliveryMode::Full,
+            false,
+        )
+    }
+
+    pub fn verify(&self, custodian: EndpointId, nonce: [u8; 32]) -> bool {
+        if !self.delivery_mode.is_valid() {
+            return false;
+        }
         if derive_blind_mailbox_id(self.write_vk, self.read_vk) != self.mailbox_id {
             return false;
         }
-        let msg = Self::signable_bytes(nonce, self.mailbox_id, self.write_vk, self.read_vk);
+        let msg = Self::signable_bytes(
+            custodian,
+            nonce,
+            self.mailbox_id,
+            self.write_vk,
+            self.read_vk,
+            self.delivery_mode,
+            self.start_at_tail,
+        );
         verify_ed25519(&self.read_vk, PURPOSE_BLIND_SUB_AUTH, &msg, &self.read_sig).is_ok()
     }
 }
 
 impl WireValue for BlindMailboxSubAuth {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(5);
+        encoder.array(7);
         self.mailbox_id.encode(encoder);
         self.write_vk.encode(encoder);
         self.read_vk.encode(encoder);
         self.cursor.encode(encoder);
+        self.delivery_mode.encode(encoder);
+        encoder.boolean(self.start_at_tail);
         self.read_sig.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(5)?;
+        decoder.array(7)?;
         Ok(Self {
             mailbox_id: DropBucketId::decode(decoder)?,
             write_vk: Ed25519PublicKey::decode(decoder)?,
             read_vk: Ed25519PublicKey::decode(decoder)?,
             cursor: DropCursorState::decode(decoder)?,
+            delivery_mode: DropSubDeliveryMode::decode(decoder)?,
+            start_at_tail: decoder.boolean()?,
             read_sig: Ed25519Signature::decode(decoder)?,
         })
     }
@@ -865,20 +1039,26 @@ impl WireValue for DropCursorState {
 pub struct DropSubscribeCursor {
     pub bucket: DropBucketId,
     pub cursor: DropCursorState,
+    pub delivery_mode: DropSubDeliveryMode,
+    pub start_at_tail: bool,
 }
 
 impl WireValue for DropSubscribeCursor {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
+        encoder.array(4);
         self.bucket.encode(encoder);
         self.cursor.encode(encoder);
+        self.delivery_mode.encode(encoder);
+        encoder.boolean(self.start_at_tail);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
+        decoder.array(4)?;
         Ok(Self {
             bucket: DropBucketId::decode(decoder)?,
             cursor: DropCursorState::decode(decoder)?,
+            delivery_mode: DropSubDeliveryMode::decode(decoder)?,
+            start_at_tail: decoder.boolean()?,
         })
     }
 }
@@ -984,6 +1164,12 @@ pub enum DropStreamFrame {
         envelope: Box<BlindCipherEnvelopeV1>,
     },
     Unauthorized,
+    Notify {
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+        pin_id: RecordId,
+        byte_len: u32,
+    },
 }
 
 impl WireValue for DropStreamFrame {
@@ -1019,11 +1205,25 @@ impl WireValue for DropStreamFrame {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(2);
             }
+            Self::Notify {
+                bucket,
+                seq,
+                pin_id,
+                byte_len,
+            } => {
+                encoder.array(6);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                bucket.encode(encoder);
+                encoder.unsigned(seq.get());
+                pin_id.encode(encoder);
+                encoder.unsigned(u64::from(*byte_len));
+            }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(5)?;
+        let len = decoder.bounded_array_len_max(6)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
@@ -1046,6 +1246,22 @@ impl WireValue for DropStreamFrame {
                 envelope: Box::new(BlindCipherEnvelopeV1::decode(decoder)?),
             }),
             (2, 2) => Ok(Self::Unauthorized),
+            (3, 6) => {
+                let bucket = DropBucketId::decode(decoder)?;
+                let seq = NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?;
+                let pin_id = RecordId::decode(decoder)?;
+                let byte_len =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                if byte_len > DropSubDeliveryMode::MAX_INLINE_BYTES {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::Notify {
+                    bucket,
+                    seq,
+                    pin_id,
+                    byte_len,
+                })
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }

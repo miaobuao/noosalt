@@ -41,7 +41,7 @@ pub use hal::{
     is_non_public_ipv4, is_non_public_ipv6, normalize_ip, storage_gate_error_to_hal,
 };
 pub use lifecycle::{LocalNode, NodeError, NodeLifecycleStatus};
-pub use local_kv::{FabricKv, FabricKvOp};
+pub use local_kv::{FabricKv, FabricKvOp, ServiceKv, ServiceKvOp};
 pub use queries::{
     AdmittedObjectRecord, AdmittedObjectRecordPage, BlobSyncMode, DomainReconcileStore,
     DomainRosterPage, DomainSyncSummary, EAGER_INLINE_BLOB_MAX_BYTES, HeadKeyDistKind,
@@ -112,6 +112,21 @@ pub use replica_kernel::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) fn sealed_seed_aad(ns: KvNamespace, key: &[u8]) -> Vec<u8> {
+    let (ns_kind, ns_bucket) = match ns {
+        KvNamespace::Kernel(b) => (0u8, b),
+        KvNamespace::Fabric(b) => (1u8, b),
+        KvNamespace::TransportSecret => (2u8, 0u8),
+        KvNamespace::Service(b) => (3u8, b),
+    };
+    let mut aad = Vec::with_capacity(30 + key.len());
+    aad.extend_from_slice(b"spacekernel/sealed-seed/v1:");
+    aad.push(ns_kind);
+    aad.push(ns_bucket);
+    aad.extend_from_slice(key);
+    aad
+}
+
 /// Loads an AEAD-sealed 32-byte seed from `(ns, key)` under the OS `KeyPort` master key,
 /// or generates and seals a fresh 32-byte seed if absent (never stores endpoint keys in plaintext).
 /// AAD binds `(ns_kind, ns_bucket, key)` so ciphertexts cannot be transplanted across namespaces.
@@ -124,16 +139,7 @@ pub async fn load_or_create_sealed_seed_32(
 ) -> Result<Zeroizing<[u8; 32]>, HalError> {
     let master_key = key_port.load_or_create_master_key().await?;
     let sym_key = SymmetricKey::from_bytes(*master_key);
-    let (ns_kind, ns_bucket) = match ns {
-        KvNamespace::Kernel(b) => (0u8, b),
-        KvNamespace::Fabric(b) => (1u8, b),
-        KvNamespace::TransportSecret => (2u8, 0u8),
-    };
-    let mut aad = Vec::with_capacity(30 + key.len());
-    aad.extend_from_slice(b"spacekernel/sealed-seed/v1:");
-    aad.push(ns_kind);
-    aad.push(ns_bucket);
-    aad.extend_from_slice(key);
+    let aad = sealed_seed_aad(ns, key);
     if let Some(bytes) = store.get(ns, key).await? {
         let boxed = AeadBox::from_canonical_bytes(&bytes)
             .map_err(|_| HalError::Corrupt("corrupt sealed 32-byte seed".into()))?;

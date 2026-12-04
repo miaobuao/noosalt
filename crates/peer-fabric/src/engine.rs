@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::net::IpAddr;
 use std::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
@@ -17,11 +18,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::{
-    AccessDomainId, AlpnId, BlobChunkId, ContentHash, DeviceRef, DomainControlId,
-    DomainReconcileStore, Ed25519Signature, EndpointId, FabricKvOp, GcStepOutcome, HalError,
-    KernelError, LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason, NodeError, ObjectId,
-    RawConnection, RecordId, STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId,
-    TopicScope, WireValue, encode_storage_version, evaluate_storage_gate,
+    AccessDomainId, AlpnId, BlobChunkId, ContentHash, DecodeError, DeviceRef, DomainControlId,
+    DomainReconcileStore, Ed25519Signature, EndpointId, EnvPort, FabricKvOp, GcStepOutcome,
+    HalError, KernelError, LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason, NodeError,
+    ObjectId, RawConnection, RecordId, STORAGE_VERSION_V1, StorageGateAction, SymmetricKey,
+    TopicId, TopicScope, WireValue, encode_storage_version, evaluate_storage_gate,
     storage_gate_error_to_hal,
 };
 use tokio::sync::{
@@ -35,7 +36,7 @@ use crate::drop::{
     BlindDropCustodianMode, BlindDropStreamKind, BlindDropSubControlCmd, DropBucketId,
     DropSubsystemState,
 };
-use crate::facade::FabricEvent;
+use crate::facade::{FabricEvent, FabricFuture};
 use crate::hot_cold::{
     DEFAULT_HOT_DOMAIN_LIMIT, HotColdDomainState, MAX_CONCURRENT_COLD_PATROLS,
     load_domain_activity_from_kv,
@@ -44,7 +45,7 @@ pub use crate::obligations::SyncObligationEntry;
 use crate::wire::{
     CeremonyKindV1, ConnectionPreambleV1, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
     PeerLinkServerHandshake, PeerQueryTargetV1, ProtocolMismatch, SPACEKERNEL_ALPN,
-    SessionHandshakeAckV1, StreamOpenHeaderV1, VerifiedFabricPeerLink,
+    ServiceChannelName, SessionHandshakeAckV1, StreamOpenHeaderV1, VerifiedFabricPeerLink,
 };
 
 /// Exclusive `FabricKv` bucket partition IDs (prevents numeric collisions across subsystems).
@@ -941,6 +942,251 @@ impl Default for FabricRuntimeState {
     }
 }
 
+/// Hard ceiling on per-frame payload size enforced for any pluggable `NodeServiceHandler` (256 KiB).
+pub const MAX_SERVICE_FRAME_BYTES_CEILING: usize = 256 * 1024;
+
+/// Inbound concurrency pool chosen by a pluggable [`NodeServiceHandler`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceInboundPool {
+    ControlRpc,
+    LongStream,
+}
+
+pub(crate) async fn wait_watch_change<T: Copy>(
+    rx: &mut watch::Receiver<T>,
+    pred: impl Fn(T) -> bool,
+) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "channel closure or predicate match both signal wait completion"
+    )]
+    let _ = rx.wait_for(|v| pred(*v)).await;
+}
+
+/// Bounded framed stream context passed to [`NodeServiceHandler::handle_stream`] on
+/// `ConnectionPreambleV1::Service(name)` under the single `SPACEKERNEL_ALPN`.
+pub struct ServiceStreamContext {
+    peer_endpoint: EndpointId,
+    remote_ip: Option<IpAddr>,
+    stream: Box<dyn node_substrate::ByteStream>,
+    max_frame_bytes: usize,
+    env: Arc<dyn EnvPort>,
+    shutdown_rx: watch::Receiver<u64>,
+    start_shutdown_gen: u64,
+}
+
+impl ServiceStreamContext {
+    pub const fn peer_endpoint(&self) -> EndpointId {
+        self.peer_endpoint
+    }
+
+    pub const fn remote_ip(&self) -> Option<IpAddr> {
+        self.remote_ip
+    }
+
+    pub const fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
+    }
+
+    pub fn env(&self) -> &Arc<dyn EnvPort> {
+        &self.env
+    }
+
+    pub fn shutdown_rx(&self) -> watch::Receiver<u64> {
+        self.shutdown_rx.clone()
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        *self.shutdown_rx.borrow() != self.start_shutdown_gen
+    }
+
+    pub async fn recv_frame_timed_ms(&self, timeout_ms: u64) -> Result<Option<Bytes>, FabricError> {
+        if self.is_shutdown() {
+            return Err(FabricError::Transport("service stream cancelled".into()));
+        }
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        let start_gen = self.start_shutdown_gen;
+        let map_hal = |err: HalError| match err {
+            HalError::Corrupt(_) => {
+                FabricError::Rejected(KernelError::Decode(DecodeError::LimitExceeded))
+            }
+            other => FabricError::Transport(other.to_string()),
+        };
+        let received = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_change(&mut shutdown_rx, |g| g != start_gen) => {
+                        return Err(FabricError::Transport("service stream cancelled".into()));
+                    }
+                    res = tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        self.stream.recv_frame_bounded(self.max_frame_bytes),
+                    ) => {
+                        match res {
+                            Ok(inner) => inner.map_err(map_hal)?,
+                            Err(_) => {
+                                return Err(FabricError::Transport(
+                                    "service stream recv timed out".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_change(&mut shutdown_rx, |g| g != start_gen) => {
+                        return Err(FabricError::Transport("service stream cancelled".into()));
+                    }
+                    res = self.stream.recv_frame_bounded(self.max_frame_bytes) => {
+                        res.map_err(map_hal)?
+                    }
+                    () = self.env.sleep_ms(timeout_ms) => {
+                        return Err(FabricError::Transport(
+                            "service stream recv timed out".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        if let Some(ref frame) = received
+            && frame.len() > self.max_frame_bytes
+        {
+            return Err(FabricError::Rejected(KernelError::Decode(
+                DecodeError::LimitExceeded,
+            )));
+        }
+        Ok(received)
+    }
+
+    pub async fn recv_frame(&self) -> Result<Option<Bytes>, FabricError> {
+        self.recv_frame_timed_ms(STREAM_IO_TIMEOUT_MS).await
+    }
+
+    pub async fn send_frame_timed_ms(
+        &self,
+        frame: Bytes,
+        timeout_ms: u64,
+    ) -> Result<(), FabricError> {
+        if frame.len() > self.max_frame_bytes {
+            return Err(FabricError::Rejected(KernelError::Decode(
+                DecodeError::LimitExceeded,
+            )));
+        }
+        if self.is_shutdown() {
+            return Err(FabricError::Transport("service stream cancelled".into()));
+        }
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        let start_gen = self.start_shutdown_gen;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            tokio::select! {
+                biased;
+                _ = wait_watch_change(&mut shutdown_rx, |g| g != start_gen) => {
+                    Err(FabricError::Transport("service stream cancelled".into()))
+                }
+                res = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    self.stream.send_frame(frame),
+                ) => {
+                    match res {
+                        Ok(inner) => inner.map_err(|e| FabricError::Transport(e.to_string())),
+                        Err(_) => Err(FabricError::Transport("service stream send timed out".into())),
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            tokio::select! {
+                biased;
+                _ = wait_watch_change(&mut shutdown_rx, |g| g != start_gen) => {
+                    Err(FabricError::Transport("service stream cancelled".into()))
+                }
+                res = self.stream.send_frame(frame) => {
+                    res.map_err(|e| FabricError::Transport(e.to_string()))
+                }
+                () = self.env.sleep_ms(timeout_ms) => {
+                    Err(FabricError::Transport("service stream send timed out".into()))
+                }
+            }
+        }
+    }
+
+    pub async fn send_frame(&self, frame: Bytes) -> Result<(), FabricError> {
+        self.send_frame_timed_ms(frame, STREAM_IO_TIMEOUT_MS).await
+    }
+
+    /// Waits briefly for the remote peer to finish reading our final response frame and close its
+    /// stream before closing locally (bounded by `CEREMONY_DRAIN_TIMEOUT_MS` and shutdown watch).
+    pub async fn drain_and_close(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort peer close drain before service stream close"
+        )]
+        let _ = self.recv_frame_timed_ms(CEREMONY_DRAIN_TIMEOUT_MS).await;
+        self.stream.close().await;
+    }
+
+    pub async fn close(&self) {
+        self.stream.close().await;
+    }
+}
+
+/// Pluggable node service handler dispatched via `ConnectionPreambleV1::Service(name)` under the
+/// single `SPACEKERNEL_ALPN`. Registered via `Weak` + [`ServiceRegistrationGuard`] to prevent
+/// reference cycles with [`FabricNode`].
+pub trait NodeServiceHandler: Send + Sync {
+    fn inbound_pool(&self) -> ServiceInboundPool;
+    fn max_frame_bytes(&self) -> usize;
+    fn handle_stream(&self, ctx: ServiceStreamContext) -> FabricFuture<'_, ()>;
+    fn on_lock(&self) {}
+    fn on_unlock(&self) {}
+    fn on_access_revoked(&self) {}
+}
+
+struct RegisteredServiceEntry {
+    id: u64,
+    handler: Weak<dyn NodeServiceHandler>,
+}
+
+#[derive(Default)]
+struct ServiceHandlerRegistry {
+    next_id: u64,
+    handlers: BTreeMap<ServiceChannelName, RegisteredServiceEntry>,
+}
+
+/// RAII guard unregistering a [`NodeServiceHandler`] from [`FabricNode`] when dropped.
+pub struct ServiceRegistrationGuard {
+    fabric: Weak<FabricNode>,
+    name: ServiceChannelName,
+    registration_id: u64,
+}
+
+impl ServiceRegistrationGuard {
+    pub fn name(&self) -> &ServiceChannelName {
+        &self.name
+    }
+}
+
+impl Drop for ServiceRegistrationGuard {
+    fn drop(&mut self) {
+        if let Some(fabric) = self.fabric.upgrade()
+            && let Ok(mut reg) = fabric.service_handlers.lock()
+            && reg
+                .handlers
+                .get(&self.name)
+                .is_some_and(|e| e.id == self.registration_id)
+        {
+            reg.handlers.remove(&self.name);
+        }
+    }
+}
+
 /// RAII guard cancelling all live sessions, streams, and spawned stream child tasks when
 /// `run_stream_accept_loop` is aborted.
 pub(crate) struct AcceptLoopShutdownGuard {
@@ -948,6 +1194,8 @@ pub(crate) struct AcceptLoopShutdownGuard {
     stream_cancellations: Arc<Mutex<StreamCancellationRegistry>>,
     #[cfg(not(target_arch = "wasm32"))]
     stream_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    service_stream_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl Drop for AcceptLoopShutdownGuard {
@@ -956,6 +1204,12 @@ impl Drop for AcceptLoopShutdownGuard {
             .send_modify(|g| *g = g.wrapping_add(1));
         if let Ok(reg) = self.stream_cancellations.lock() {
             reg.cancel_all();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut list) = self.service_stream_aborts.lock() {
+            for h in list.drain(..) {
+                h.abort();
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Ok(mut list) = self.stream_task_aborts.lock() {
@@ -992,12 +1246,15 @@ pub struct FabricNode {
     pub(crate) drop: Mutex<DropSubsystemState>,
     pub(crate) ceremonies: Mutex<CeremonyRuntimeState>,
     pub(crate) direct_listeners: Arc<Mutex<DirectStreamRegistry>>,
+    service_handlers: Mutex<ServiceHandlerRegistry>,
     pub(crate) stream_cancellations: Arc<Mutex<StreamCancellationRegistry>>,
     pub(crate) session_shutdown_tx: watch::Sender<u64>,
     pub(crate) blind_drop_mode_tx: watch::Sender<BlindDropCustodianMode>,
     pub(crate) blind_access_rev_tx: watch::Sender<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     stream_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    service_stream_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     #[cfg(not(target_arch = "wasm32"))]
     mesh_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     pub(crate) peer_offer_notify: Arc<Notify>,
@@ -1185,12 +1442,15 @@ impl FabricNode {
             )),
             ceremonies: Mutex::new(CeremonyRuntimeState::default()),
             direct_listeners: Arc::new(Mutex::new(DirectStreamRegistry::default())),
+            service_handlers: Mutex::new(ServiceHandlerRegistry::default()),
             stream_cancellations: Arc::new(Mutex::new(StreamCancellationRegistry::default())),
             session_shutdown_tx,
             blind_drop_mode_tx,
             blind_access_rev_tx,
             #[cfg(not(target_arch = "wasm32"))]
             stream_task_aborts: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(not(target_arch = "wasm32"))]
+            service_stream_aborts: Arc::new(Mutex::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
             mesh_task_aborts: Arc::new(Mutex::new(Vec::new())),
             peer_offer_notify: Arc::new(Notify::new()),
@@ -1379,6 +1639,8 @@ impl FabricNode {
             stream_cancellations: Arc::clone(&self.stream_cancellations),
             #[cfg(not(target_arch = "wasm32"))]
             stream_task_aborts: Arc::clone(&self.stream_task_aborts),
+            #[cfg(not(target_arch = "wasm32"))]
+            service_stream_aborts: Arc::clone(&self.service_stream_aborts),
         }
     }
 
@@ -1397,6 +1659,176 @@ impl FabricNode {
             }
             list.push(handle);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn register_service_stream_task(&self, handle: tokio::task::AbortHandle) {
+        if let Ok(mut list) = self.service_stream_aborts.lock() {
+            if list.len() >= 64 {
+                list.retain(|h| !h.is_finished());
+            }
+            list.push(handle);
+        }
+    }
+
+    pub(crate) fn abort_service_stream_tasks(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut list) = self.service_stream_aborts.lock() {
+            for h in list.drain(..) {
+                h.abort();
+            }
+        }
+    }
+
+    /// Registers a pluggable [`NodeServiceHandler`] for `ConnectionPreambleV1::Service(name)`.
+    /// Stores only a `Weak` reference and returns an RAII [`ServiceRegistrationGuard`] that
+    /// unregisters `name` on drop (preventing reference cycles with [`FabricNode`]).
+    pub fn register_service_handler(
+        &self,
+        name: ServiceChannelName,
+        handler: Weak<dyn NodeServiceHandler>,
+    ) -> Result<ServiceRegistrationGuard, FabricError> {
+        if handler.strong_count() == 0 {
+            return Err(FabricError::Transport(
+                "cannot register already-dropped service handler".into(),
+            ));
+        }
+        let mut reg = self.service_handlers.lock().map_err(|_| {
+            FabricError::Node(NodeError::Hal(HalError::Store(
+                "service handler registry lock poisoned".into(),
+            )))
+        })?;
+        reg.handlers.retain(|_, e| e.handler.strong_count() > 0);
+        if reg.handlers.contains_key(&name) {
+            return Err(FabricError::Transport(format!(
+                "service handler already registered for channel '{name}'"
+            )));
+        }
+        reg.next_id = reg.next_id.saturating_add(1);
+        let registration_id = reg.next_id;
+        reg.handlers.insert(
+            name.clone(),
+            RegisteredServiceEntry {
+                id: registration_id,
+                handler,
+            },
+        );
+        Ok(ServiceRegistrationGuard {
+            fabric: self.self_weak.clone(),
+            name,
+            registration_id,
+        })
+    }
+
+    fn lookup_service_handler(
+        &self,
+        name: &ServiceChannelName,
+    ) -> Option<Arc<dyn NodeServiceHandler>> {
+        let mut reg = self.service_handlers.lock().ok()?;
+        let upgraded = reg.handlers.get(name).and_then(|e| e.handler.upgrade());
+        if upgraded.is_none() {
+            reg.handlers.remove(name);
+        }
+        upgraded
+    }
+
+    fn snapshot_service_handlers(&self) -> Vec<Arc<dyn NodeServiceHandler>> {
+        let Ok(mut reg) = self.service_handlers.lock() else {
+            return Vec::new();
+        };
+        let mut live = Vec::with_capacity(reg.handlers.len());
+        reg.handlers
+            .retain(|_, entry| match entry.handler.upgrade() {
+                Some(arc) => {
+                    live.push(arc);
+                    true
+                }
+                None => false,
+            });
+        live
+    }
+
+    pub(crate) fn notify_service_handlers_lock(&self) {
+        for handler in self.snapshot_service_handlers() {
+            handler.on_lock();
+        }
+    }
+
+    pub(crate) fn notify_service_handlers_unlock(&self) {
+        for handler in self.snapshot_service_handlers() {
+            handler.on_unlock();
+        }
+    }
+
+    pub(crate) fn notify_service_handlers_access_revoked(&self) {
+        for handler in self.snapshot_service_handlers() {
+            handler.on_access_revoked();
+        }
+    }
+
+    /// Opens an outbound single-ALPN `ConnectionPreambleV1::Service(name)` stream on Stream #0.
+    ///
+    /// Dials explicit service endpoints independently of blind-custodian `dedicated_only` routing
+    /// policy (higher-layer service components enforce their own endpoint selection policy).
+    /// Fails closed when the local node is locked or retired, including if lock races during connect.
+    pub async fn open_service_stream(
+        &self,
+        peer: EndpointId,
+        name: &ServiceChannelName,
+    ) -> Result<(Arc<dyn RawConnection>, Box<dyn node_substrate::ByteStream>), FabricError> {
+        let start_gen = *self.session_shutdown_tx.borrow();
+        if !self.is_local_device_unlocked_and_active() {
+            return Err(FabricError::Unauthorized);
+        }
+        let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN)
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let conn = self
+            .node
+            .raw_net()
+            .connect(peer, alpn)
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        if !self.is_local_device_unlocked_and_active()
+            || *self.session_shutdown_tx.borrow() != start_gen
+        {
+            conn.close().await;
+            return Err(FabricError::Unauthorized);
+        }
+        let stream = match conn.open_bi().await {
+            Ok(s) => s,
+            Err(e) => {
+                conn.close().await;
+                return Err(FabricError::Transport(e.to_string()));
+            }
+        };
+        if !self.is_local_device_unlocked_and_active()
+            || *self.session_shutdown_tx.borrow() != start_gen
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(FabricError::Unauthorized);
+        }
+        let preamble = ConnectionPreambleV1::Service(name.clone());
+        if let Err(e) = self
+            .send_frame_timed_ms(
+                stream.as_ref(),
+                Bytes::from(preamble.to_canonical_bytes()),
+                PREAMBLE_TIMEOUT_MS,
+            )
+            .await
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(e);
+        }
+        if !self.is_local_device_unlocked_and_active()
+            || *self.session_shutdown_tx.borrow() != start_gen
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(FabricError::Unauthorized);
+        }
+        Ok((conn, stream))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1759,6 +2191,7 @@ impl FabricNode {
     /// Drop subscriptions, clears listeners & peer_caps, closes all sessions, and disconnects all
     /// transport peers.
     pub(crate) async fn teardown_all_sessions(&self) {
+        self.abort_service_stream_tasks();
         if let Ok(reg) = self.stream_cancellations.lock() {
             reg.cancel_all();
         }
@@ -2081,6 +2514,75 @@ impl FabricNode {
                 };
                 conn.close().await;
                 res.map(|()| None)
+            }
+            ConnectionPreambleV1::Service(name) => {
+                drop(preauth_permit);
+                if !self.is_local_device_unlocked_and_active() {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                }
+                let Some(handler) = self.lookup_service_handler(&name) else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                let pool = match handler.inbound_pool() {
+                    ServiceInboundPool::ControlRpc => InboundPoolKind::ControlRpc,
+                    ServiceInboundPool::LongStream => InboundPoolKind::LongStream,
+                };
+                let Some((_permit, _peer_guard)) =
+                    self.try_acquire_inbound_pool(pool, peer_endpoint)
+                else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                let max_frame_bytes = handler
+                    .max_frame_bytes()
+                    .clamp(1, MAX_SERVICE_FRAME_BYTES_CEILING);
+                let mut shutdown_rx = self.session_shutdown_tx.subscribe();
+                let start_shutdown_gen = *shutdown_rx.borrow();
+                let ctx = ServiceStreamContext {
+                    peer_endpoint,
+                    remote_ip: conn.remote_ip(),
+                    stream: stream0,
+                    max_frame_bytes,
+                    env: self.node.env(),
+                    shutdown_rx: shutdown_rx.clone(),
+                    start_shutdown_gen,
+                };
+                if !self.is_local_device_unlocked_and_active() {
+                    ctx.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let handle = tokio::spawn(async move {
+                        handler.handle_stream(ctx).await;
+                    });
+                    let abort_handle = handle.abort_handle();
+                    self.register_service_stream_task(abort_handle.clone());
+                    let mut handle = AbortOnDropHandle::new(handle);
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_change(&mut shutdown_rx, |g| g != start_shutdown_gen) => {
+                            abort_handle.abort();
+                        }
+                        _ = &mut handle => {}
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_change(&mut shutdown_rx, |g| g != start_shutdown_gen) => {}
+                        () = handler.handle_stream(ctx) => {}
+                    }
+                }
+                conn.close().await;
+                Ok(None)
             }
             ConnectionPreambleV1::Session(client_auth) => {
                 // Identity & version oracle protection: fail closed SILENTLY (0 response bytes)

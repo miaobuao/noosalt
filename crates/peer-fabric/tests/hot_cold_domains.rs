@@ -1212,8 +1212,13 @@ async fn incremental_blind_sub_add_remove_zero_reconnect_and_auth_enforcement() 
         .expect("some challenge");
     let challenge =
         BlindDropSubChallenge::from_canonical_bytes(&ch_bytes).expect("decode challenge");
-    let valid_d1_auth =
-        BlindMailboxSubAuth::sign(&d1_mb, challenge.nonce, DropCursorState::Fresh).expect("sign");
+    let valid_d1_auth = BlindMailboxSubAuth::sign(
+        &d1_mb,
+        custodian.endpoint,
+        challenge.nonce,
+        DropCursorState::Fresh,
+    )
+    .expect("sign");
     let init_req = BlindDropSubReq {
         subscriptions: vec![valid_d1_auth],
         credential: BlindAdmissionCredentialV1::Public,
@@ -1238,12 +1243,19 @@ async fn incremental_blind_sub_add_remove_zero_reconnect_and_auth_enforcement() 
     // Craft AddBuckets for D3 signed with WRONG challenge nonce -> MUST be rejected fail-closed!
     let mut wrong_nonce = challenge.nonce;
     wrong_nonce[0] ^= 0xFF;
-    let forged_auth =
-        BlindMailboxSubAuth::sign(&d3_mb, wrong_nonce, DropCursorState::Fresh).expect("sign");
+    let forged_auth = BlindMailboxSubAuth::sign(
+        &d3_mb,
+        custodian.endpoint,
+        wrong_nonce,
+        DropCursorState::Fresh,
+    )
+    .expect("sign");
     let forged_ctrl = BlindDropSubControlFrame::AddBuckets {
         subscriptions: vec![DropSubscribeCursor {
             bucket: d3_mb.mailbox_id,
             cursor: DropCursorState::Fresh,
+            delivery_mode: peer_fabric::DropSubDeliveryMode::Full,
+            start_at_tail: false,
         }],
         auths: vec![forged_auth],
     };
@@ -1653,7 +1665,8 @@ async fn incremental_blind_sub_edge_cases_empty_close_cap_duplicate_off_and_toke
             let subs: Vec<BlindMailboxSubAuth> = initial_mbs
                 .iter()
                 .map(|mb| {
-                    BlindMailboxSubAuth::sign(mb, chal.nonce, DropCursorState::Fresh).expect("sign")
+                    BlindMailboxSubAuth::sign(mb, cust_ep, chal.nonce, DropCursorState::Fresh)
+                        .expect("sign")
                 })
                 .collect();
             stream
@@ -1707,16 +1720,21 @@ async fn incremental_blind_sub_edge_cases_empty_close_cap_duplicate_off_and_toke
     {
         let (conn, stream, nonce) = open_raw_sub(vec![mb_a.clone()]).await;
         let auth_b =
-            BlindMailboxSubAuth::sign(&mb_b, nonce, DropCursorState::Fresh).expect("sign b");
+            BlindMailboxSubAuth::sign(&mb_b, custodian.endpoint, nonce, DropCursorState::Fresh)
+                .expect("sign b");
         let dup_add = BlindDropSubControlFrame::AddBuckets {
             subscriptions: vec![
                 DropSubscribeCursor {
                     bucket: mb_b.mailbox_id,
                     cursor: DropCursorState::Fresh,
+                    delivery_mode: peer_fabric::DropSubDeliveryMode::Full,
+                    start_at_tail: false,
                 },
                 DropSubscribeCursor {
                     bucket: mb_b.mailbox_id,
                     cursor: DropCursorState::Fresh,
+                    delivery_mode: peer_fabric::DropSubDeliveryMode::Full,
+                    start_at_tail: false,
                 },
             ],
             auths: vec![auth_b, auth_b],
@@ -1752,9 +1770,13 @@ async fn incremental_blind_sub_edge_cases_empty_close_cap_duplicate_off_and_toke
             subscriptions.push(DropSubscribeCursor {
                 bucket: mb.mailbox_id,
                 cursor: DropCursorState::Fresh,
+                delivery_mode: peer_fabric::DropSubDeliveryMode::Full,
+                start_at_tail: false,
             });
-            auths
-                .push(BlindMailboxSubAuth::sign(&mb, nonce, DropCursorState::Fresh).expect("sign"));
+            auths.push(
+                BlindMailboxSubAuth::sign(&mb, custodian.endpoint, nonce, DropCursorState::Fresh)
+                    .expect("sign"),
+            );
         }
         let over_cap = BlindDropSubControlFrame::AddBuckets {
             subscriptions,
@@ -1788,11 +1810,14 @@ async fn incremental_blind_sub_edge_cases_empty_close_cap_duplicate_off_and_toke
             .fabric
             .set_blind_drop_custodian_mode(BlindDropCustodianMode::Off);
         let auth_b =
-            BlindMailboxSubAuth::sign(&mb_b, nonce, DropCursorState::Fresh).expect("sign b");
+            BlindMailboxSubAuth::sign(&mb_b, custodian.endpoint, nonce, DropCursorState::Fresh)
+                .expect("sign b");
         let add_b = BlindDropSubControlFrame::AddBuckets {
             subscriptions: vec![DropSubscribeCursor {
                 bucket: mb_b.mailbox_id,
                 cursor: DropCursorState::Fresh,
+                delivery_mode: peer_fabric::DropSubDeliveryMode::Full,
+                start_at_tail: false,
             }],
             auths: vec![auth_b],
         };

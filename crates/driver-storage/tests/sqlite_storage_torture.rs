@@ -111,6 +111,9 @@ fn sqlite_vs_in_memory_raw_store_differential_fuzz_with_reopens() {
                 KvNamespace::Kernel(2),
                 KvNamespace::Fabric(0),
                 KvNamespace::Fabric(7),
+                KvNamespace::TransportSecret,
+                KvNamespace::Service(0),
+                KvNamespace::Service(255),
             ];
             let key_pool: Vec<Vec<u8>> = vec![
                 vec![],

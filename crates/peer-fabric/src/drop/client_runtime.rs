@@ -1,39 +1,512 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::{
-    AccessDomainId, AlpnId, DomainControlId, DomainControlOp, DomainControlRecordV1,
-    DomainTopology, Ed25519PublicKey, EndpointId, FabricKvOp, NodeError, RawConnection, Role,
-    SignedRecordV1, UserId, WireValue, derive_content_hash,
+    AccessDomainId, AlpnId, DecodeError, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainTopology, Ed25519PublicKey, EndpointId, FabricKvOp, KernelError, NodeError,
+    RawConnection, RecordId, Role, SignedRecordV1, SpaceId, SymmetricKey, UserId, WireValue,
+    derive_content_hash,
 };
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
+use super::custodian_runtime::drop_stream_frame_to_external_event;
 use super::{
-    BlindCipherEnvelopeV1, BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind,
-    BlindDropSubChallenge, BlindDropSubControlFrame, BlindDropSubReq, BlindMailboxKeys,
-    BlindMailboxSubAuth, BlindPayloadV1, DEFAULT_BLIND_POW_DIFFICULTY_BITS,
-    DHT_DEFAULT_REPLICATION_K, DROP_MAINTENANCE_INTERVAL_MS, DropBucketId, DropBucketRange,
-    DropBucketWatermark, DropCursorState, DropEnvelopeV1, DropPendingEntry, DropPutDecision,
-    DropStreamFrame, DropSubscribeCursor, DropUserEnvelopeV1, MAX_CLIENT_BLIND_POW_BITS,
-    MAX_PENDING_DEP_QUEUE, UserDropPayloadV1, blind_op_digest_drop_put, blind_op_digest_subscribe,
-    derive_domain_blind_mailbox, derive_user_blind_mailbox, drop_cursor_kv_key,
-    solve_first_write_pow, verify_drop_put_ack, verify_first_write_pow,
+    BlindAccessTokenPair, BlindCipherEnvelopeV1, BlindDropPutReq, BlindDropPutResp,
+    BlindDropStreamKind, BlindDropSubChallenge, BlindDropSubControlFrame, BlindDropSubReq,
+    BlindMailboxKeys, BlindMailboxSubAuth, BlindPayloadV1, DEFAULT_BLIND_POW_DIFFICULTY_BITS,
+    DHT_DEFAULT_REPLICATION_K, DROP_MAINTENANCE_INTERVAL_MS, DelegatedMailboxWatch, DropBucketId,
+    DropBucketRange, DropBucketWatermark, DropCursorState, DropEnvelopeV1, DropPendingEntry,
+    DropPutDecision, DropStreamFrame, DropSubDeliveryMode, DropSubscribeCursor, DropUserEnvelopeV1,
+    MAX_BLIND_NOTIFY_HINT_BYTES, MAX_CLIENT_BLIND_POW_BITS, MAX_DROP_SUB_CONTROL_FRAME_BYTES,
+    MAX_PENDING_DEP_QUEUE, SUBSCRIBER_CHANNEL_CAPACITY, UserDropPayloadV1,
+    blind_op_digest_drop_put, blind_op_digest_subscribe, derive_domain_blind_mailbox,
+    derive_domain_notify_watch, derive_notify_blind_mailbox, derive_user_blind_mailbox,
+    derive_user_inbox_watch, drop_cursor_kv_key, solve_first_write_pow, verify_drop_put_ack,
+    verify_first_write_pow,
 };
-use crate::engine::{ActiveDropSubscription, FabricBucket, PREAMBLE_TIMEOUT_MS};
+use crate::engine::{ActiveDropSubscription, FabricBucket, PREAMBLE_TIMEOUT_MS, wait_watch_change};
 use crate::wire::{ConnectionPreambleV1, DropTtlMs, SPACEKERNEL_ALPN, StorageClass};
 
 const MAX_POW_CACHE_ENTRIES: usize = 2_048;
 const MAX_DEPOSITED_TRACKING_ENTRIES: usize = 8_192;
 const DROP_SUB_CONTROL_CHANNEL_CAPACITY: usize = 32;
 const MAX_RECENTLY_REMOVED_BUCKETS: usize = 512;
+const MAX_ADD_BUCKETS_PER_CONTROL_FRAME: usize = 200;
 const COLD_PATROL_ITEM_READ_TIMEOUT_MS: u64 = 2_000;
 /// Hard wall/monotonic total time budget for a single one-shot cold-domain BlindDrop pull.
 pub const COLD_PATROL_PULL_TOTAL_TIMEOUT_MS: u64 = 10_000;
 /// Hard per-pull item ceiling for a single one-shot cold-domain BlindDrop pull.
 pub const MAX_COLD_PATROL_ITEMS_PER_PULL: usize = 256;
+
+/// Event emitted by a co-located local custodian observer or a remote external blind observer
+/// stream (never mutates `FabricBucket::DropCursors`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExternalBlindDropEvent {
+    pub custodian: EndpointId,
+    pub custodian_boot_epoch: NonZeroU64,
+    pub bucket: DropBucketId,
+    pub seq: NonZeroU64,
+    pub pin_id: RecordId,
+    pub byte_len: u32,
+    pub envelope: Option<BlindCipherEnvelopeV1>,
+}
+
+/// Read-only notification watch bundle derived for one active local domain.
+/// Mute policy and Personal-Space filtering are strictly owned by higher-layer components.
+#[derive(Clone)]
+pub struct DomainNotifyWatchEntry {
+    pub domain: AccessDomainId,
+    pub parent_domain: AccessDomainId,
+    pub is_personal: bool,
+    pub activity_tick: u64,
+    pub notify_watch: DelegatedMailboxWatch,
+    pub notify_aead_key: SymmetricKey,
+    pub user_inbox_watch: Option<DelegatedMailboxWatch>,
+}
+
+impl fmt::Debug for DomainNotifyWatchEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainNotifyWatchEntry")
+            .field("domain", &self.domain)
+            .field("parent_domain", &self.parent_domain)
+            .field("is_personal", &self.is_personal)
+            .field("activity_tick", &self.activity_tick)
+            .field("notify_watch", &self.notify_watch)
+            .field("notify_aead_key", &"[REDACTED]")
+            .field("user_inbox_watch", &self.user_inbox_watch)
+            .finish()
+    }
+}
+
+/// Type alias for one observer watch specification: `(watch, cursor, delivery_mode, start_at_tail)`.
+pub type ExternalBlindWatchSpec = (
+    DelegatedMailboxWatch,
+    DropCursorState,
+    DropSubDeliveryMode,
+    bool,
+);
+
+#[derive(Clone, Copy, Debug)]
+struct ExternalTrackedBucket {
+    write_vk: Ed25519PublicKey,
+    read_vk: Ed25519PublicKey,
+    delivery_mode: DropSubDeliveryMode,
+    /// Widest delivery mode still permitted for legitimate in-flight `Item` frames sent by the
+    /// custodian before it processed and acknowledged pending `AddBuckets` updates.
+    pre_ack_mode: Option<DropSubDeliveryMode>,
+    /// Number of in-flight `AddBuckets` control frames sent for this bucket awaiting their
+    /// corresponding custodian `Hello` watermark acknowledgment.
+    pending_acks: usize,
+}
+
+const fn widest_delivery_mode(
+    a: DropSubDeliveryMode,
+    b: DropSubDeliveryMode,
+) -> DropSubDeliveryMode {
+    match (a, b) {
+        (DropSubDeliveryMode::Full, _) | (_, DropSubDeliveryMode::Full) => {
+            DropSubDeliveryMode::Full
+        }
+        (DropSubDeliveryMode::InlineUpTo(x), DropSubDeliveryMode::InlineUpTo(y)) => {
+            if x >= y {
+                DropSubDeliveryMode::InlineUpTo(x)
+            } else {
+                DropSubDeliveryMode::InlineUpTo(y)
+            }
+        }
+        (DropSubDeliveryMode::InlineUpTo(x), DropSubDeliveryMode::NotifyOnly)
+        | (DropSubDeliveryMode::NotifyOnly, DropSubDeliveryMode::InlineUpTo(x)) => {
+            DropSubDeliveryMode::InlineUpTo(x)
+        }
+        (DropSubDeliveryMode::NotifyOnly, DropSubDeliveryMode::NotifyOnly) => {
+            DropSubDeliveryMode::NotifyOnly
+        }
+    }
+}
+
+fn delivery_mode_allows_item(mode: DropSubDeliveryMode, canon_len: usize) -> bool {
+    match mode {
+        DropSubDeliveryMode::Full => true,
+        DropSubDeliveryMode::NotifyOnly => false,
+        DropSubDeliveryMode::InlineUpTo(limit) => {
+            usize::try_from(limit).is_ok_and(|lim| canon_len <= lim)
+        }
+    }
+}
+
+pub(super) fn enforce_external_event_delivery_mode(
+    ev: &mut ExternalBlindDropEvent,
+    mode: DropSubDeliveryMode,
+) {
+    let drop_envelope = match mode {
+        DropSubDeliveryMode::Full => false,
+        DropSubDeliveryMode::NotifyOnly => true,
+        DropSubDeliveryMode::InlineUpTo(limit) => ev.byte_len > limit,
+    };
+    if drop_envelope {
+        ev.envelope = None;
+    }
+}
+
+enum ExternalShardCmd {
+    AddOrUpdate {
+        watches: Vec<ExternalBlindWatchSpec>,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::engine::FabricError>>,
+    },
+    Remove {
+        buckets: Vec<DropBucketId>,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::engine::FabricError>>,
+    },
+}
+
+struct ExternalObserverShard {
+    buckets: BTreeSet<DropBucketId>,
+    alive: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<ExternalShardCmd>,
+    _handle: AbortOnDropHandle<()>,
+}
+
+/// Control handle for a remote external blind observer (supports incremental updates and automatic
+/// sharding across multiple streams when watching `> MAX_DROP_BUCKETS_PER_STREAM` buckets).
+pub struct ExternalBlindObserverControl {
+    fabric: Weak<crate::engine::FabricNode>,
+    custodian: EndpointId,
+    custodian_boot_epoch: NonZeroU64,
+    start_shutdown_gen: u64,
+    credential_override: Option<BlindAccessTokenPair>,
+    allow_public_dht_dial: bool,
+    event_tx: mpsc::WeakSender<ExternalBlindDropEvent>,
+    shards: Arc<AsyncMutex<Vec<ExternalObserverShard>>>,
+}
+
+impl ExternalBlindObserverControl {
+    pub const fn custodian(&self) -> EndpointId {
+        self.custodian
+    }
+
+    pub const fn custodian_boot_epoch(&self) -> NonZeroU64 {
+        self.custodian_boot_epoch
+    }
+
+    pub async fn shard_count(&self) -> usize {
+        let shards = self.shards.lock().await;
+        shards
+            .iter()
+            .filter(|s| s.alive.load(Ordering::Acquire))
+            .count()
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        self.shard_count().await > 0
+    }
+
+    /// Incrementally adds new watches or updates existing buckets' [`DropSubDeliveryMode`]
+    /// in-place, automatically opening additional shard streams if total watched buckets exceed
+    /// `MAX_DROP_BUCKETS_PER_STREAM`.
+    ///
+    /// Fails closed if the local node is locked/shut down OR if any existing shard holding
+    /// surviving buckets died so callers never silently lose subscription coverage.
+    pub async fn add_or_update_buckets(
+        &self,
+        watches: Vec<ExternalBlindWatchSpec>,
+    ) -> Result<(), crate::engine::FabricError> {
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Err(crate::engine::FabricError::Transport(
+                "fabric node dropped".into(),
+            ));
+        };
+        if !fabric.is_local_device_unlocked_and_active()
+            || *fabric.session_shutdown_tx.borrow() != self.start_shutdown_gen
+        {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let mut deduped: BTreeMap<DropBucketId, ExternalBlindWatchSpec> = BTreeMap::new();
+        for spec in watches {
+            if !spec.0.verify_self_certifying() {
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            if !spec.2.is_valid() {
+                return Err(KernelError::Decode(DecodeError::InvalidValue).into());
+            }
+            deduped.insert(spec.0.mailbox_id(), spec);
+        }
+        if deduped.is_empty() {
+            return Ok(());
+        }
+
+        let mut shards = self.shards.lock().await;
+        let mut lost_surviving_buckets = false;
+        shards.retain(|s| {
+            let alive = s.alive.load(Ordering::Acquire);
+            if !alive && !s.buckets.is_empty() {
+                lost_surviving_buckets = true;
+            }
+            alive
+        });
+        if lost_surviving_buckets {
+            return Err(crate::engine::FabricError::Transport(
+                "external blind observer shard failed; surviving bucket coverage lost".into(),
+            ));
+        }
+
+        let mut updates_per_shard: BTreeMap<usize, Vec<ExternalBlindWatchSpec>> = BTreeMap::new();
+        let mut brand_new: Vec<ExternalBlindWatchSpec> = Vec::new();
+        for (bucket, spec) in deduped {
+            if let Some((idx, _)) = shards
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.buckets.contains(&bucket))
+            {
+                updates_per_shard.entry(idx).or_default().push(spec);
+            } else {
+                brand_new.push(spec);
+            }
+        }
+
+        // Pack brand-new watches into existing shards with remaining capacity first.
+        let mut remaining_new = Vec::new();
+        let mut new_iter = brand_new.into_iter();
+        for (idx, shard) in shards.iter().enumerate() {
+            let cap_left =
+                crate::wire::MAX_DROP_BUCKETS_PER_STREAM.saturating_sub(shard.buckets.len());
+            for _ in 0..cap_left {
+                let Some(spec) = new_iter.next() else {
+                    break;
+                };
+                updates_per_shard.entry(idx).or_default().push(spec);
+            }
+        }
+        remaining_new.extend(new_iter);
+
+        // Apply incremental AddBuckets updates on existing shards.
+        let mut failed_shards = Vec::new();
+        for (idx, batch) in updates_per_shard {
+            if !fabric.is_local_device_unlocked_and_active()
+                || *fabric.session_shutdown_tx.borrow() != self.start_shutdown_gen
+            {
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            let added_ids: Vec<DropBucketId> = batch.iter().map(|s| s.0.mailbox_id()).collect();
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let sent = fabric
+                .await_drop_sub_control_timeout(shards[idx].cmd_tx.send(
+                    ExternalShardCmd::AddOrUpdate {
+                        watches: batch.clone(),
+                        reply: reply_tx,
+                    },
+                ))
+                .await;
+            let applied = match sent {
+                Ok(Ok(())) => matches!(
+                    fabric.await_drop_sub_control_timeout(reply_rx).await,
+                    Ok(Ok(Ok(())))
+                ),
+                _ => false,
+            };
+            if applied {
+                for id in added_ids {
+                    shards[idx].buckets.insert(id);
+                }
+            } else {
+                let batch_set: BTreeSet<DropBucketId> = added_ids.into_iter().collect();
+                if shards[idx].buckets.iter().any(|b| !batch_set.contains(b)) {
+                    lost_surviving_buckets = true;
+                }
+                failed_shards.push(idx);
+                remaining_new.extend(batch);
+            }
+        }
+        let upgraded_event_tx = self.event_tx.upgrade();
+        for idx in failed_shards.into_iter().rev() {
+            drop(shards.remove(idx));
+        }
+
+        if lost_surviving_buckets {
+            return Err(crate::engine::FabricError::Transport(
+                "external blind observer shard failed; surviving bucket coverage lost".into(),
+            ));
+        }
+
+        // Open fresh shard stream(s) for any overflow beyond `MAX_DROP_BUCKETS_PER_STREAM`.
+        if !remaining_new.is_empty() {
+            if !fabric.is_local_device_unlocked_and_active()
+                || *fabric.session_shutdown_tx.borrow() != self.start_shutdown_gen
+            {
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            let Some(event_tx) = upgraded_event_tx else {
+                return Err(crate::engine::FabricError::Transport(
+                    "external blind observer closed".into(),
+                ));
+            };
+            let mut offset = 0usize;
+            while offset < remaining_new.len() {
+                let end =
+                    (offset + crate::wire::MAX_DROP_BUCKETS_PER_STREAM).min(remaining_new.len());
+                let chunk = remaining_new[offset..end].to_vec();
+                offset = end;
+                let (shard, _epoch, _watermarks) = fabric
+                    .open_external_observer_shard(
+                        self.custodian,
+                        chunk,
+                        self.credential_override.as_ref(),
+                        self.allow_public_dht_dial,
+                        self.start_shutdown_gen,
+                        event_tx.clone(),
+                    )
+                    .await?;
+                shards.push(shard);
+            }
+        }
+        Ok(())
+    }
+
+    /// Incrementally removes `buckets` from their owning shard streams, dropping any shard whose
+    /// active bucket set becomes empty. Surfaces an error if a shard holding other surviving
+    /// buckets died so callers never silently lose coverage.
+    pub async fn remove_buckets(
+        &self,
+        buckets: Vec<DropBucketId>,
+    ) -> Result<(), crate::engine::FabricError> {
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Err(crate::engine::FabricError::Transport(
+                "fabric node dropped".into(),
+            ));
+        };
+        if !fabric.is_local_device_unlocked_and_active()
+            || *fabric.session_shutdown_tx.borrow() != self.start_shutdown_gen
+        {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let target_set: BTreeSet<DropBucketId> = buckets.into_iter().collect();
+        let mut shards = self.shards.lock().await;
+        let mut lost_surviving_buckets = false;
+        shards.retain(|s| {
+            let alive = s.alive.load(Ordering::Acquire);
+            if !alive && s.buckets.iter().any(|b| !target_set.contains(b)) {
+                lost_surviving_buckets = true;
+            }
+            alive
+        });
+
+        let mut drop_indices = Vec::new();
+        for (idx, shard) in shards.iter_mut().enumerate() {
+            let owned: Vec<DropBucketId> = shard
+                .buckets
+                .iter()
+                .copied()
+                .filter(|b| target_set.contains(b))
+                .collect();
+            if owned.is_empty() {
+                continue;
+            }
+            if owned.len() == shard.buckets.len() {
+                drop_indices.push(idx);
+                continue;
+            }
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let sent = fabric
+                .await_drop_sub_control_timeout(shard.cmd_tx.send(ExternalShardCmd::Remove {
+                    buckets: owned.clone(),
+                    reply: reply_tx,
+                }))
+                .await;
+            let ok = match sent {
+                Ok(Ok(())) => matches!(
+                    fabric.await_drop_sub_control_timeout(reply_rx).await,
+                    Ok(Ok(Ok(())))
+                ),
+                _ => false,
+            };
+            if ok {
+                for id in owned {
+                    shard.buckets.remove(&id);
+                }
+            } else {
+                lost_surviving_buckets = true;
+                drop_indices.push(idx);
+            }
+        }
+        for idx in drop_indices.into_iter().rev() {
+            drop(shards.remove(idx));
+        }
+        if lost_surviving_buckets {
+            return Err(crate::engine::FabricError::Transport(
+                "external blind observer shard failed; surviving bucket coverage lost".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Active handle for a remote external blind observer (zero mutations to `FabricBucket::DropCursors`).
+pub struct ExternalBlindObserverHandle {
+    event_rx: mpsc::Receiver<ExternalBlindDropEvent>,
+    initial_watermarks: Vec<DropBucketWatermark>,
+    control: ExternalBlindObserverControl,
+}
+
+impl ExternalBlindObserverHandle {
+    pub const fn custodian(&self) -> EndpointId {
+        self.control.custodian()
+    }
+
+    pub const fn custodian_boot_epoch(&self) -> NonZeroU64 {
+        self.control.custodian_boot_epoch()
+    }
+
+    pub fn initial_watermarks(&self) -> &[DropBucketWatermark] {
+        &self.initial_watermarks
+    }
+
+    pub async fn shard_count(&self) -> usize {
+        self.control.shard_count().await
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        self.control.is_alive().await
+    }
+
+    pub async fn recv(&mut self) -> Option<ExternalBlindDropEvent> {
+        self.event_rx.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<ExternalBlindDropEvent, mpsc::error::TryRecvError> {
+        self.event_rx.try_recv()
+    }
+
+    pub async fn add_or_update_buckets(
+        &self,
+        watches: Vec<ExternalBlindWatchSpec>,
+    ) -> Result<(), crate::engine::FabricError> {
+        self.control.add_or_update_buckets(watches).await
+    }
+
+    pub async fn remove_buckets(
+        &self,
+        buckets: Vec<DropBucketId>,
+    ) -> Result<(), crate::engine::FabricError> {
+        self.control.remove_buckets(buckets).await
+    }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        mpsc::Receiver<ExternalBlindDropEvent>,
+        ExternalBlindObserverControl,
+    ) {
+        (self.event_rx, self.control)
+    }
+}
 
 /// Control command dispatched to a live `BlindDrop::Subscribe` reader task to incrementally
 /// add or remove mailbox buckets over the existing stream without reconnecting.
@@ -108,9 +581,23 @@ impl crate::engine::FabricNode {
         (Arc<dyn RawConnection>, Box<dyn node_substrate::ByteStream>),
         crate::engine::FabricError,
     > {
+        self.open_blind_drop_stream_with_policy(custodian, kind, false)
+            .await
+    }
+
+    pub(crate) async fn open_blind_drop_stream_with_policy(
+        &self,
+        custodian: EndpointId,
+        kind: BlindDropStreamKind,
+        bypass_personal_dedicated_only: bool,
+    ) -> Result<
+        (Arc<dyn RawConnection>, Box<dyn node_substrate::ByteStream>),
+        crate::engine::FabricError,
+    > {
         // Structural fail-closed boundary: in dedicated-only mode, reject all DHT probes and any
-        // outbound blind stream targeting an endpoint outside `client_routing.dedicated_nodes`.
-        {
+        // outbound blind stream targeting an endpoint outside `client_routing.dedicated_nodes`
+        // unless explicitly bypassed for independent external observer duties.
+        if !bypass_personal_dedicated_only {
             let st = self
                 .drop
                 .lock()
@@ -350,6 +837,815 @@ impl crate::engine::FabricNode {
         .await
     }
 
+    /// Deposits a compact opaque notification hint payload (`1..=MAX_BLIND_NOTIFY_HINT_BYTES`)
+    /// into `(domain, recipient)`'s per-recipient notification mailbox on one explicit `custodian`.
+    /// Requires the local user to hold a write-capable role in `domain` and `recipient` to be an
+    /// active member of `domain`.
+    pub async fn drop_put_notify_hint(
+        &self,
+        custodian: EndpointId,
+        domain: AccessDomainId,
+        recipient: UserId,
+        sealed_hint_bytes: Vec<u8>,
+        ttl_ms: DropTtlMs,
+    ) -> Result<DropPutDecision, crate::engine::FabricError> {
+        if sealed_hint_bytes.is_empty() {
+            return Err(KernelError::Decode(DecodeError::InvalidValue).into());
+        }
+        if sealed_hint_bytes.len() > MAX_BLIND_NOTIFY_HINT_BYTES {
+            return Err(KernelError::Decode(DecodeError::LimitExceeded).into());
+        }
+        if !self.is_local_device_unlocked_and_active() {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        if self.is_domain_barrier_active(domain)? {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let local_user = self.node.local_device()?.user_id();
+        if !self
+            .node
+            .effective_role(domain, local_user)?
+            .is_some_and(Role::can_edit)
+            || self.node.effective_role(domain, recipient)?.is_none()
+        {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let dom = self
+            .node
+            .domain_state(domain)?
+            .ok_or(KernelError::UnknownDomain)?;
+        let phase_secret = self
+            .node
+            .domain_phase_secret(domain, dom.head())?
+            .ok_or(KernelError::MissingPhaseSecret)?;
+        let notify_keys = derive_notify_blind_mailbox(domain, &phase_secret, recipient);
+        self.drop_put_blind(
+            custodian,
+            &notify_keys,
+            BlindPayloadV1::NotifyHint(sealed_hint_bytes),
+            ttl_ms,
+        )
+        .await
+    }
+
+    /// Deposits a compact opaque notification hint payload (`1..=MAX_BLIND_NOTIFY_HINT_BYTES`)
+    /// into `(domain, recipient)`'s per-recipient notification mailbox across up to
+    /// `DHT_DEFAULT_REPLICATION_K` discovered BlindDrop custodians. Returns the number of
+    /// custodians that accepted the hint.
+    pub async fn deposit_notify_hint_blind(
+        &self,
+        domain: AccessDomainId,
+        recipient: UserId,
+        sealed_hint_bytes: Vec<u8>,
+        ttl_ms: DropTtlMs,
+    ) -> Result<usize, crate::engine::FabricError> {
+        if sealed_hint_bytes.is_empty() {
+            return Err(KernelError::Decode(DecodeError::InvalidValue).into());
+        }
+        if sealed_hint_bytes.len() > MAX_BLIND_NOTIFY_HINT_BYTES {
+            return Err(KernelError::Decode(DecodeError::LimitExceeded).into());
+        }
+        if !self.is_local_device_unlocked_and_active() {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        if self.is_domain_barrier_active(domain)? {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let local_user = self.node.local_device()?.user_id();
+        if !self
+            .node
+            .effective_role(domain, local_user)?
+            .is_some_and(Role::can_edit)
+            || self.node.effective_role(domain, recipient)?.is_none()
+        {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let dom = self
+            .node
+            .domain_state(domain)?
+            .ok_or(KernelError::UnknownDomain)?;
+        let phase_secret = self
+            .node
+            .domain_phase_secret(domain, dom.head())?
+            .ok_or(KernelError::MissingPhaseSecret)?;
+        let notify_keys = derive_notify_blind_mailbox(domain, &phase_secret, recipient);
+        let custodians = self
+            .discover_blind_drop_custodians_async(notify_keys.mailbox_id, DHT_DEFAULT_REPLICATION_K)
+            .await;
+        let mut accepted = 0usize;
+        for custodian in custodians {
+            if matches!(
+                self.drop_put_blind(
+                    custodian,
+                    &notify_keys,
+                    BlindPayloadV1::NotifyHint(sealed_hint_bytes.clone()),
+                    ttl_ms,
+                )
+                .await,
+                Ok(DropPutDecision::Accepted { .. })
+            ) {
+                accepted = accepted.saturating_add(1);
+            }
+        }
+        Ok(accepted)
+    }
+
+    /// Read-only enumeration of all active local domains' notification watch bundles
+    /// `(domain, parent_domain, is_personal, activity_tick, notify_watch, notify_aead_key,
+    /// user_inbox_watch)`, sorted by `(Reverse(activity_tick), domain)`.
+    /// Mute policy and Personal-Space exclusion remain strictly outside `peer-fabric`.
+    pub fn list_active_domain_notify_watches(
+        &self,
+    ) -> Result<Vec<DomainNotifyWatchEntry>, crate::engine::FabricError> {
+        let local_dev = self.node.local_device()?;
+        if !self.node.is_device_active(local_dev.device_ref())? {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let local_user = local_dev.user_id();
+        let personal_root_domain = SpaceId::personal(local_user).default_domain();
+        let activity_ticks = self
+            .state
+            .lock()
+            .map(|st| st.hot_cold.activity_ticks.clone())
+            .unwrap_or_default();
+
+        let mut entries = Vec::new();
+        for domain in self.node.list_domains()? {
+            if self.is_domain_barrier_active(domain).unwrap_or(true) {
+                continue;
+            }
+            let Some(dom_state) = self.node.domain_state(domain)? else {
+                continue;
+            };
+            if self.node.effective_role(domain, local_user)?.is_none() {
+                continue;
+            }
+            let Some(dom_secret) = self.node.domain_phase_secret(domain, dom_state.head())? else {
+                continue;
+            };
+            let parent_domain = match dom_state.genesis().topology {
+                DomainTopology::Root => domain,
+                DomainTopology::ManagedChild { parent_domain, .. } => parent_domain,
+            };
+            let (notify_watch, notify_aead_key) =
+                derive_domain_notify_watch(domain, &dom_secret, local_user);
+            let user_inbox_watch = if let Some(parent_state) =
+                self.node.domain_state(parent_domain)?
+                && self
+                    .node
+                    .effective_role(parent_domain, local_user)?
+                    .is_some()
+                && let Some(parent_secret) = self
+                    .node
+                    .domain_phase_secret(parent_domain, parent_state.head())?
+            {
+                Some(derive_user_inbox_watch(
+                    parent_domain,
+                    &parent_secret,
+                    local_user,
+                ))
+            } else {
+                None
+            };
+            let activity_tick = activity_ticks.get(&domain).copied().unwrap_or(0);
+            let is_personal = parent_domain == personal_root_domain;
+            entries.push(DomainNotifyWatchEntry {
+                domain,
+                parent_domain,
+                is_personal,
+                activity_tick,
+                notify_watch,
+                notify_aead_key,
+                user_inbox_watch,
+            });
+        }
+        entries.sort_by_key(|e| (Reverse(e.activity_tick), e.domain));
+        Ok(entries)
+    }
+
+    /// Opens an external remote blind observer subscription on `custodian` using opaque
+    /// [`DelegatedMailboxWatch`] capabilities.
+    ///
+    /// Isolation guarantees:
+    /// - NEVER reads or writes `FabricBucket::DropCursors`.
+    /// - When `allow_public_dht_dial == true`, NOT blocked by the host's personal
+    ///   `client_routing.dedicated_only` setting.
+    /// - Automatically shards `> MAX_DROP_BUCKETS_PER_STREAM` watches across multiple streams
+    ///   fanning into one [`ExternalBlindDropEvent`] receiver, and supports incremental
+    ///   [`ExternalBlindObserverHandle::add_or_update_buckets`] / `remove_buckets`.
+    pub async fn open_external_blind_observer_stream(
+        self: &Arc<Self>,
+        custodian: EndpointId,
+        watches: Vec<ExternalBlindWatchSpec>,
+        credential_override: Option<BlindAccessTokenPair>,
+        allow_public_dht_dial: bool,
+    ) -> Result<ExternalBlindObserverHandle, crate::engine::FabricError> {
+        let start_shutdown_gen = *self.session_shutdown_tx.borrow();
+        if !self.is_local_device_unlocked_and_active() {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let mut deduped: BTreeMap<DropBucketId, ExternalBlindWatchSpec> = BTreeMap::new();
+        for spec in watches {
+            if !spec.0.verify_self_certifying() {
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            if !spec.2.is_valid() {
+                return Err(KernelError::Decode(DecodeError::InvalidValue).into());
+            }
+            deduped.insert(spec.0.mailbox_id(), spec);
+        }
+        if deduped.is_empty() {
+            return Err(KernelError::Decode(DecodeError::InvalidValue).into());
+        }
+
+        let ordered: Vec<ExternalBlindWatchSpec> = deduped.into_values().collect();
+        let (event_tx, event_rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);
+        let mut shards = Vec::new();
+        let mut initial_watermarks = Vec::new();
+        let mut first_boot_epoch: Option<NonZeroU64> = None;
+
+        let mut offset = 0usize;
+        while offset < ordered.len() {
+            if !self.is_local_device_unlocked_and_active()
+                || *self.session_shutdown_tx.borrow() != start_shutdown_gen
+            {
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            let end = (offset + crate::wire::MAX_DROP_BUCKETS_PER_STREAM).min(ordered.len());
+            let chunk = ordered[offset..end].to_vec();
+            offset = end;
+            let (shard, boot_epoch, watermarks) = self
+                .open_external_observer_shard(
+                    custodian,
+                    chunk,
+                    credential_override.as_ref(),
+                    allow_public_dht_dial,
+                    start_shutdown_gen,
+                    event_tx.clone(),
+                )
+                .await?;
+            if first_boot_epoch.is_none() {
+                first_boot_epoch = Some(boot_epoch);
+            }
+            initial_watermarks.extend(watermarks);
+            shards.push(shard);
+        }
+
+        if !self.is_local_device_unlocked_and_active()
+            || *self.session_shutdown_tx.borrow() != start_shutdown_gen
+        {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+
+        let custodian_boot_epoch =
+            first_boot_epoch.ok_or(crate::engine::FabricError::Unauthorized)?;
+        let weak_event_tx = event_tx.downgrade();
+        drop(event_tx);
+        let control = ExternalBlindObserverControl {
+            fabric: Arc::downgrade(self),
+            custodian,
+            custodian_boot_epoch,
+            start_shutdown_gen,
+            credential_override,
+            allow_public_dht_dial,
+            event_tx: weak_event_tx,
+            shards: Arc::new(AsyncMutex::new(shards)),
+        };
+        Ok(ExternalBlindObserverHandle {
+            event_rx,
+            initial_watermarks,
+            control,
+        })
+    }
+
+    async fn open_external_observer_shard(
+        self: &Arc<Self>,
+        custodian: EndpointId,
+        watches: Vec<ExternalBlindWatchSpec>,
+        credential_override: Option<&BlindAccessTokenPair>,
+        allow_public_dht_dial: bool,
+        start_shutdown_gen: u64,
+        event_tx: mpsc::Sender<ExternalBlindDropEvent>,
+    ) -> Result<
+        (ExternalObserverShard, NonZeroU64, Vec<DropBucketWatermark>),
+        crate::engine::FabricError,
+    > {
+        let mut shutdown_rx = self.session_shutdown_tx.subscribe();
+        if !self.is_local_device_unlocked_and_active()
+            || *shutdown_rx.borrow() != start_shutdown_gen
+        {
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        if watches.is_empty() || watches.len() > crate::wire::MAX_DROP_BUCKETS_PER_STREAM {
+            return Err(KernelError::Decode(DecodeError::InvalidValue).into());
+        }
+        let (conn, stream) = self
+            .open_blind_drop_stream_with_policy(
+                custodian,
+                BlindDropStreamKind::Subscribe,
+                allow_public_dht_dial,
+            )
+            .await?;
+        if !self.is_local_device_unlocked_and_active()
+            || *self.session_shutdown_tx.borrow() != start_shutdown_gen
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+
+        let challenge_bytes = match self
+            .recv_frame_timed_ms(stream.as_ref(), PREAMBLE_TIMEOUT_MS)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "external blind observer closed before challenge".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(err);
+            }
+        };
+        if !self.is_local_device_unlocked_and_active()
+            || *self.session_shutdown_tx.borrow() != start_shutdown_gen
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        if let Ok(DropStreamFrame::Unauthorized) =
+            DropStreamFrame::from_canonical_bytes(&challenge_bytes)
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let challenge = match BlindDropSubChallenge::from_canonical_bytes(&challenge_bytes) {
+            Ok(c) => c,
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(KernelError::from(err).into());
+            }
+        };
+        let challenge_nonce = challenge.nonce;
+
+        let mut subscribed_set = BTreeSet::new();
+        let mut tracked_buckets: BTreeMap<DropBucketId, ExternalTrackedBucket> = BTreeMap::new();
+        let mut subscriptions = Vec::with_capacity(watches.len());
+        for (watch, cursor, delivery_mode, start_at_tail) in &watches {
+            let mode = delivery_mode.clamped();
+            subscribed_set.insert(watch.mailbox_id());
+            tracked_buckets.insert(
+                watch.mailbox_id(),
+                ExternalTrackedBucket {
+                    write_vk: watch.write_vk(),
+                    read_vk: watch.read_vk(),
+                    delivery_mode: mode,
+                    pre_ack_mode: None,
+                    pending_acks: 0,
+                },
+            );
+            subscriptions.push(watch.sign_subscribe_challenge(
+                custodian,
+                challenge_nonce,
+                *cursor,
+                mode,
+                *start_at_tail,
+            ));
+        }
+
+        let op_digest = blind_op_digest_subscribe(&subscriptions);
+        let (credential, _) = self.build_blind_admission_credential_for_target(
+            custodian,
+            challenge_nonce,
+            op_digest,
+            credential_override,
+        );
+        let req = BlindDropSubReq {
+            subscriptions,
+            credential,
+        };
+        if let Err(err) = self
+            .send_frame_timed_ms(
+                stream.as_ref(),
+                Bytes::from(req.to_canonical_bytes()),
+                PREAMBLE_TIMEOUT_MS,
+            )
+            .await
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(err);
+        }
+
+        let hello_bytes = match self.recv_frame_timed(stream.as_ref()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "external blind observer closed before hello".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(err);
+            }
+        };
+        if !self.is_local_device_unlocked_and_active()
+            || *self.session_shutdown_tx.borrow() != start_shutdown_gen
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(crate::engine::FabricError::Unauthorized);
+        }
+        let hello = match DropStreamFrame::from_canonical_bytes(&hello_bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                stream.close().await;
+                conn.close().await;
+                return Err(KernelError::from(err).into());
+            }
+        };
+        let (mut custodian_boot_epoch, watermarks) = match hello {
+            DropStreamFrame::Hello {
+                custodian_boot_epoch,
+                watermarks,
+            } => (custodian_boot_epoch, watermarks),
+            DropStreamFrame::Unauthorized => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
+            DropStreamFrame::Item { .. } | DropStreamFrame::Notify { .. } => {
+                stream.close().await;
+                conn.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "unexpected frame before external observer hello".into(),
+                ));
+            }
+        };
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_task = Arc::clone(&alive);
+        let fabric_weak = Arc::downgrade(self);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(DROP_SUB_CONTROL_CHANNEL_CAPACITY);
+
+        let handle = AbortOnDropHandle::new(spawn(async move {
+            let mut recently_removed: BTreeSet<DropBucketId> = BTreeSet::new();
+            let mut pending_event: Option<ExternalBlindDropEvent> = None;
+            let mut cmd_open = true;
+            let mut recv_fut = stream.recv_frame();
+            loop {
+                let Some(fabric) = fabric_weak.upgrade() else {
+                    break;
+                };
+                if !fabric.is_local_device_unlocked_and_active()
+                    || *shutdown_rx.borrow() != start_shutdown_gen
+                {
+                    break;
+                }
+                drop(fabric);
+                let has_pending = pending_event.is_some();
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_change(&mut shutdown_rx, |g| g != start_shutdown_gen) => {
+                        break;
+                    }
+                    maybe_cmd = cmd_rx.recv(), if cmd_open => {
+                        let Some(cmd) = maybe_cmd else {
+                            cmd_open = false;
+                            continue;
+                        };
+                        let Some(fabric) = fabric_weak.upgrade() else {
+                            break;
+                        };
+                        if !fabric.is_local_device_unlocked_and_active()
+                            || *shutdown_rx.borrow() != start_shutdown_gen
+                        {
+                            break;
+                        }
+                        match cmd {
+                            ExternalShardCmd::AddOrUpdate { watches, reply } => {
+                                let new_count = watches
+                                    .iter()
+                                    .filter(|(w, _, _, _)| !tracked_buckets.contains_key(&w.mailbox_id()))
+                                    .count();
+                                if watches.is_empty()
+                                    || tracked_buckets.len().saturating_add(new_count)
+                                        > crate::wire::MAX_DROP_BUCKETS_PER_STREAM
+                                {
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "caller may have timed out waiting for shard update reply"
+                                    )]
+                                    let _ = reply.send(Err(crate::engine::FabricError::Unauthorized));
+                                    continue;
+                                }
+                                // Chunk AddBuckets frames strictly under MAX_DROP_SUB_CONTROL_FRAME_BYTES
+                                // so adding up to 512 Anchored watches never exceeds the 128 KiB wire cap.
+                                let mut send_err: Option<crate::engine::FabricError> = None;
+                                let mut offset = 0usize;
+                                while offset < watches.len() {
+                                    if !fabric.is_local_device_unlocked_and_active()
+                                        || *shutdown_rx.borrow() != start_shutdown_gen
+                                    {
+                                        send_err = Some(crate::engine::FabricError::Unauthorized);
+                                        break;
+                                    }
+                                    let mut chunk_len = (watches.len() - offset)
+                                        .min(MAX_ADD_BUCKETS_PER_CONTROL_FRAME);
+                                    let (encoded_frame, applied_entries) = loop {
+                                        let slice = &watches[offset..offset + chunk_len];
+                                        let mut subscriptions = Vec::with_capacity(slice.len());
+                                        let mut auths = Vec::with_capacity(slice.len());
+                                        let mut meta_entries = Vec::with_capacity(slice.len());
+                                        for (watch, cursor, delivery_mode, start_at_tail) in slice {
+                                            let bucket = watch.mailbox_id();
+                                            let mode = delivery_mode.clamped();
+                                            let (pre_ack_mode, pending_acks) =
+                                                if let Some(prev) = tracked_buckets.get(&bucket) {
+                                                    let prev_allowed = prev
+                                                        .pre_ack_mode
+                                                        .unwrap_or(prev.delivery_mode);
+                                                    let widest =
+                                                        widest_delivery_mode(prev_allowed, mode);
+                                                    (
+                                                        Some(widest),
+                                                        prev.pending_acks.saturating_add(1),
+                                                    )
+                                                } else {
+                                                    (Some(mode), 1)
+                                                };
+                                            meta_entries.push((
+                                                bucket,
+                                                ExternalTrackedBucket {
+                                                    write_vk: watch.write_vk(),
+                                                    read_vk: watch.read_vk(),
+                                                    delivery_mode: mode,
+                                                    pre_ack_mode,
+                                                    pending_acks,
+                                                },
+                                            ));
+                                            subscriptions.push(DropSubscribeCursor {
+                                                bucket,
+                                                cursor: *cursor,
+                                                delivery_mode: mode,
+                                                start_at_tail: *start_at_tail,
+                                            });
+                                            auths.push(watch.sign_subscribe_challenge(
+                                                custodian,
+                                                challenge_nonce,
+                                                *cursor,
+                                                mode,
+                                                *start_at_tail,
+                                            ));
+                                        }
+                                        let ctrl = BlindDropSubControlFrame::AddBuckets {
+                                            subscriptions,
+                                            auths,
+                                        };
+                                        let raw_bytes = ctrl.to_canonical_bytes();
+                                        if raw_bytes.len() <= MAX_DROP_SUB_CONTROL_FRAME_BYTES
+                                            || chunk_len == 1
+                                        {
+                                            break (raw_bytes, meta_entries);
+                                        }
+                                        chunk_len /= 2;
+                                    };
+                                    if encoded_frame.len() > MAX_DROP_SUB_CONTROL_FRAME_BYTES {
+                                        send_err = Some(
+                                            KernelError::Decode(DecodeError::LimitExceeded).into(),
+                                        );
+                                        break;
+                                    }
+                                    match fabric
+                                        .send_frame_timed(
+                                            stream.as_ref(),
+                                            Bytes::from(encoded_frame),
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            for (id, tracked) in applied_entries {
+                                                recently_removed.remove(&id);
+                                                tracked_buckets.insert(id, tracked);
+                                                if let Some(ev) = pending_event.as_mut()
+                                                    && ev.bucket == id
+                                                {
+                                                    enforce_external_event_delivery_mode(
+                                                        ev,
+                                                        tracked.delivery_mode,
+                                                    );
+                                                }
+                                            }
+                                            offset += chunk_len;
+                                        }
+                                        Err(err) => {
+                                            send_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(err) = send_err {
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "caller may have timed out waiting for shard update reply"
+                                    )]
+                                    let _ = reply.send(Err(err));
+                                    break;
+                                }
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "caller may have timed out waiting for shard update reply"
+                                )]
+                                let _ = reply.send(Ok(()));
+                            }
+                            ExternalShardCmd::Remove { buckets, reply } => {
+                                let to_remove: Vec<DropBucketId> = buckets
+                                    .into_iter()
+                                    .filter(|b| tracked_buckets.contains_key(b))
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                                if to_remove.is_empty() {
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "caller may have timed out waiting for shard remove reply"
+                                    )]
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
+                                let ctrl = BlindDropSubControlFrame::RemoveBuckets {
+                                    buckets: to_remove.clone(),
+                                };
+                                match fabric
+                                    .send_frame_timed(
+                                        stream.as_ref(),
+                                        Bytes::from(ctrl.to_canonical_bytes()),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        if recently_removed.len() >= MAX_RECENTLY_REMOVED_BUCKETS {
+                                            recently_removed.clear();
+                                        }
+                                        for id in to_remove {
+                                            tracked_buckets.remove(&id);
+                                            recently_removed.insert(id);
+                                        }
+                                        if pending_event.as_ref().is_some_and(|ev| {
+                                            !tracked_buckets.contains_key(&ev.bucket)
+                                        }) {
+                                            pending_event = None;
+                                        }
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "caller may have timed out waiting for shard remove reply"
+                                        )]
+                                        let _ = reply.send(Ok(()));
+                                        if tracked_buckets.is_empty() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "caller may have timed out waiting for shard remove reply"
+                                        )]
+                                        let _ = reply.send(Err(err));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    permit_res = event_tx.reserve(), if has_pending => {
+                        let Ok(permit) = permit_res else {
+                            break;
+                        };
+                        if let Some(ev) = pending_event.take()
+                            && tracked_buckets.contains_key(&ev.bucket)
+                        {
+                            permit.send(ev);
+                        }
+                    }
+                    recv_res = &mut recv_fut, if !has_pending => {
+                        let Ok(Some(bytes)) = recv_res else {
+                            break;
+                        };
+                        match DropStreamFrame::from_canonical_bytes(&bytes) {
+                            Ok(DropStreamFrame::Hello {
+                                custodian_boot_epoch: next_epoch,
+                                watermarks,
+                            }) => {
+                                custodian_boot_epoch = next_epoch;
+                                let mut acked_buckets: BTreeSet<DropBucketId> = BTreeSet::new();
+                                for wm in watermarks {
+                                    if acked_buckets.insert(wm.bucket)
+                                        && let Some(tracked) = tracked_buckets.get_mut(&wm.bucket)
+                                        && tracked.pending_acks > 0
+                                    {
+                                        tracked.pending_acks -= 1;
+                                        if tracked.pending_acks == 0 {
+                                            tracked.pre_ack_mode = None;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(DropStreamFrame::Item {
+                                bucket,
+                                seq,
+                                envelope,
+                            }) => {
+                                let Some(&tracked) = tracked_buckets.get(&bucket) else {
+                                    if !recently_removed.contains(&bucket) {
+                                        break;
+                                    }
+                                    recv_fut = stream.recv_frame();
+                                    continue;
+                                };
+                                // Fail closed against Byzantine custodians forging envelopes,
+                                // substituting mailbox keys, or violating requested delivery mode.
+                                if envelope.mailbox_id != bucket
+                                    || envelope.write_vk != tracked.write_vk
+                                    || envelope.read_vk != tracked.read_vk
+                                    || !envelope.verify_self_certifying()
+                                {
+                                    break;
+                                }
+                                let canon_len = envelope.to_canonical_bytes().len();
+                                let allowed_mode = if tracked.pending_acks > 0 {
+                                    tracked.pre_ack_mode.unwrap_or(tracked.delivery_mode)
+                                } else {
+                                    tracked.delivery_mode
+                                };
+                                if !delivery_mode_allows_item(allowed_mode, canon_len) {
+                                    break;
+                                }
+                                if let Some(mut ev) = drop_stream_frame_to_external_event(
+                                    custodian,
+                                    custodian_boot_epoch,
+                                    DropStreamFrame::Item {
+                                        bucket,
+                                        seq,
+                                        envelope,
+                                    },
+                                ) {
+                                    enforce_external_event_delivery_mode(
+                                        &mut ev,
+                                        tracked.delivery_mode,
+                                    );
+                                    pending_event = Some(ev);
+                                }
+                            }
+                            Ok(frame @ DropStreamFrame::Notify { bucket, .. }) => {
+                                if tracked_buckets.contains_key(&bucket) {
+                                    if let Some(ev) = drop_stream_frame_to_external_event(
+                                        custodian,
+                                        custodian_boot_epoch,
+                                        frame,
+                                    ) {
+                                        pending_event = Some(ev);
+                                    }
+                                } else if !recently_removed.contains(&bucket) {
+                                    break;
+                                }
+                            }
+                            Ok(DropStreamFrame::Unauthorized) | Err(_) => {
+                                break;
+                            }
+                        }
+                        recv_fut = stream.recv_frame();
+                    }
+                }
+            }
+            drop(recv_fut);
+            stream.close().await;
+            conn.close().await;
+            alive_task.store(false, Ordering::Release);
+        }));
+
+        Ok((
+            ExternalObserverShard {
+                buckets: subscribed_set,
+                alive,
+                cmd_tx,
+                _handle: handle,
+            },
+            custodian_boot_epoch,
+            watermarks,
+        ))
+    }
+
     /// Seals and sends a sharded RFC 9180 HPKE `drop-user` payload to `recipient` using
     /// `parent_domain`'s current phase secret.
     pub async fn send_user_drop_hpke(
@@ -542,7 +1838,9 @@ impl crate::engine::FabricNode {
                     .get(&(custodian, bucket))
                     .copied()
                     .unwrap_or_default();
-                if let Some(auth) = BlindMailboxSubAuth::sign(keys, challenge.nonce, cursor) {
+                if let Some(auth) =
+                    BlindMailboxSubAuth::sign(keys, custodian, challenge.nonce, cursor)
+                {
                     list.push(auth);
                 } else {
                     ok = false;
@@ -639,7 +1937,7 @@ impl crate::engine::FabricNode {
                 conn.close().await;
                 return Err(crate::engine::FabricError::Unauthorized);
             }
-            DropStreamFrame::Item { .. } => {
+            DropStreamFrame::Item { .. } | DropStreamFrame::Notify { .. } => {
                 stream.close().await;
                 conn.close().await;
                 return Err(crate::engine::FabricError::Transport(
@@ -809,7 +2107,9 @@ impl crate::engine::FabricNode {
                     .get(&(custodian, bucket))
                     .copied()
                     .unwrap_or_default();
-                if let Some(auth) = BlindMailboxSubAuth::sign(keys, challenge_nonce, cursor) {
+                if let Some(auth) =
+                    BlindMailboxSubAuth::sign(keys, custodian, challenge_nonce, cursor)
+                {
                     list.push(auth);
                 } else {
                     ok = false;
@@ -892,7 +2192,7 @@ impl crate::engine::FabricNode {
                 conn.close().await;
                 return Err(crate::engine::FabricError::Unauthorized);
             }
-            DropStreamFrame::Item { .. } => {
+            DropStreamFrame::Item { .. } | DropStreamFrame::Notify { .. } => {
                 stream.close().await;
                 conn.close().await;
                 return Err(crate::engine::FabricError::Transport(
@@ -984,12 +2284,15 @@ impl crate::engine::FabricNode {
                                                     .unwrap_or_default();
                                                 if let Some(auth) = BlindMailboxSubAuth::sign(
                                                     keys,
+                                                    custodian,
                                                     challenge_nonce,
                                                     cursor,
                                                 ) {
                                                     subs.push(DropSubscribeCursor {
                                                         bucket: keys.mailbox_id,
                                                         cursor,
+                                                        delivery_mode: DropSubDeliveryMode::Full,
+                                                        start_at_tail: false,
                                                     });
                                                     auths.push(auth);
                                                 } else {
@@ -1172,7 +2475,8 @@ impl crate::engine::FabricNode {
                                     break;
                                 }
                             }
-                            Ok(DropStreamFrame::Unauthorized) | Err(_) => {
+                            Ok(DropStreamFrame::Unauthorized | DropStreamFrame::Notify { .. })
+                            | Err(_) => {
                                 break;
                             }
                         }
@@ -1262,6 +2566,29 @@ impl crate::engine::FabricNode {
                     *admission,
                 )
                 .await?;
+                Ok(BTreeSet::new())
+            }
+            BlindPayloadV1::NotifyHint(_) => {
+                let _recv_gate = self.drop_recv_gate.lock().await;
+                let prev = self.drop_cursor(custodian, bucket).unwrap_or_default();
+                if prev.boot_epoch() == Some(custodian_boot_epoch) && seq.get() <= prev.last_seq() {
+                    return Ok(BTreeSet::new());
+                }
+                let next_cursor = DropCursorState::Anchored {
+                    custodian_boot_epoch,
+                    last_seq: seq.get(),
+                };
+                self.node
+                    .fabric_kv()
+                    .commit(vec![FabricKvOp::Put {
+                        bucket: FabricBucket::DropCursors as u8,
+                        key: drop_cursor_kv_key(custodian, bucket),
+                        value: Bytes::from(next_cursor.to_canonical_bytes()),
+                    }])
+                    .await?;
+                if let Ok(mut st) = self.drop.lock() {
+                    st.cursors.insert((custodian, bucket), next_cursor);
+                }
                 Ok(BTreeSet::new())
             }
         }

@@ -29,29 +29,37 @@ mod wire;
 use std::num::NonZeroU32;
 
 pub use bucket::{
-    BlindMailboxKeys, DropBucketId, compute_blind_pow_hash, derive_blind_mailbox_id,
-    derive_domain_blind_mailbox, derive_domain_drop_bucket, derive_invite_claim_mailbox_reader,
-    derive_invite_claim_mailbox_writer, derive_user_blind_mailbox, derive_user_drop_bucket,
+    BlindMailboxKeys, DelegatedMailboxWatch, DelegatedMailboxWatchWire, DropBucketId,
+    compute_blind_pow_hash, derive_blind_mailbox_id, derive_domain_blind_mailbox,
+    derive_domain_drop_bucket, derive_domain_notify_watch, derive_invite_claim_mailbox_reader,
+    derive_invite_claim_mailbox_writer, derive_notify_blind_mailbox, derive_notify_drop_bucket,
+    derive_user_blind_mailbox, derive_user_drop_bucket, derive_user_inbox_watch,
     solve_first_write_pow, verify_first_write_pow,
 };
 pub use chunks::{
     ADAPTIVE_POW_WINDOW_MS, AdaptivePowController, BlindAccessTokenInfo, BlindAccessTokenRecord,
-    BlindChunkEnvelopeV1, BlindChunkKey, BlindChunkKeys, BlindChunkOwner, BlindChunkPutDecision,
-    BlindChunkStoredMeta, IssuedBlindAccessToken, compute_blind_chunk_pow_hash,
+    BlindAccessTokenScope, BlindAdmissionError, BlindChunkEnvelopeV1, BlindChunkKey,
+    BlindChunkKeys, BlindChunkOwner, BlindChunkPutDecision, BlindChunkStoredMeta,
+    IssuedBlindAccessToken, VerifiedBlindCaller, compute_blind_chunk_pow_hash,
     derive_blind_chunk_key, derive_blind_chunk_keys, derive_blind_chunk_pin_id,
     solve_blind_chunk_pow, verify_blind_chunk_pow,
 };
 pub(crate) use chunks::{
-    BlindAdmissionError, BlindChunkStore, MAX_CONCURRENT_BLIND_CHUNK_UPLOADS, VerifiedBlindCaller,
-    blind_op_digest_drop_put, blind_op_digest_subscribe,
+    BlindChunkStore, MAX_CONCURRENT_BLIND_CHUNK_UPLOADS, blind_op_digest_drop_put,
+    blind_op_digest_subscribe,
 };
 pub(crate) use client_runtime::BlindDropSubControlCmd;
-pub use client_runtime::{COLD_PATROL_PULL_TOTAL_TIMEOUT_MS, MAX_COLD_PATROL_ITEMS_PER_PULL};
+pub use client_runtime::{
+    COLD_PATROL_PULL_TOTAL_TIMEOUT_MS, DomainNotifyWatchEntry, ExternalBlindDropEvent,
+    ExternalBlindObserverControl, ExternalBlindObserverHandle, ExternalBlindWatchSpec,
+    MAX_COLD_PATROL_ITEMS_PER_PULL,
+};
 pub use custodian::{DropPutDecision, verify_drop_put_ack};
 pub(crate) use custodian::{
     DropSubsystemState, decode_seq_u64, drop_cursor_kv_key, drop_item_kv_key, drop_seq_kv_key,
     encode_seq_u64, expired_item_delete_ops,
 };
+pub use custodian_runtime::{LocalObserverControl, LocalObserverHandle};
 pub(crate) use dht::DhtSubsystemState;
 pub use dht::{
     BlindDhtNodeCardV1, ClientDhtCache, DEFAULT_DHT_ID_POW_BITS, DHT_ALPHA,
@@ -76,13 +84,15 @@ pub use wire::{
     BlindDropPutReq, BlindDropPutResp, BlindDropStreamKind, BlindDropSubChallenge,
     BlindDropSubControlFrame, BlindDropSubReq, BlindMailboxSubAuth, CustodianCoverage,
     DedicatedBlindNodeConfig, DropBucketRange, DropBucketWatermark, DropCursorState,
-    DropPendingEntry, DropQuotaPolicy, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
-    OfflineDeliveryObligation, OfflineDeliveryState, blind_admission_message,
+    DropPendingEntry, DropQuotaPolicy, DropStoredMeta, DropStreamFrame, DropSubDeliveryMode,
+    DropSubscribeCursor, OfflineDeliveryObligation, OfflineDeliveryState, blind_admission_message,
     compute_blind_access_token_tag,
 };
 
 /// Hard cap for a single blind Drop envelope.
 pub const MAX_DROP_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap for a single opaque notification hint payload inside `BlindPayloadV1::NotifyHint`.
+pub const MAX_BLIND_NOTIFY_HINT_BYTES: usize = 1024;
 /// Hard cap for a single client -> custodian incremental `BlindDropSubControlFrame`.
 pub const MAX_DROP_SUB_CONTROL_FRAME_BYTES: usize = 128 * 1024;
 /// Hard cap for a single outer blind-encrypted file chunk ciphertext (fits any valid `CipherObjectV1` + outer tag).
@@ -166,6 +176,9 @@ const PURPOSE_BLIND_DOMAIN_AEAD: &[u8] = b"spacekernel/blind-domain-aead/v1";
 const PURPOSE_BLIND_USER_WRITE: &[u8] = b"spacekernel/blind-user-write/v1";
 const PURPOSE_BLIND_USER_READ: &[u8] = b"spacekernel/blind-user-read/v1";
 const PURPOSE_BLIND_USER_AEAD: &[u8] = b"spacekernel/blind-user-aead/v1";
+pub const PURPOSE_BLIND_NOTIFY_WRITE: &[u8] = b"spacekernel/blind-notify-write/v1";
+pub const PURPOSE_BLIND_NOTIFY_READ: &[u8] = b"spacekernel/blind-notify-read/v1";
+pub const PURPOSE_BLIND_NOTIFY_AEAD: &[u8] = b"spacekernel/blind-notify-aead/v1";
 const PURPOSE_BLIND_INVITE_CLAIM_WRITE: &[u8] = b"spacekernel/blind-invite-claim-write/v1";
 const PURPOSE_BLIND_INVITE_CLAIM_AEAD: &[u8] = b"spacekernel/blind-invite-claim-aead/v1";
 const PURPOSE_BLIND_ENVELOPE_AAD: &[u8] = b"spacekernel/blind-envelope-aad/v1";

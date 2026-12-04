@@ -42,7 +42,9 @@ const fn next_kv_namespace(ns: KvNamespace) -> Option<KvNamespace> {
         KvNamespace::Kernel(_) => Some(KvNamespace::Fabric(0)),
         KvNamespace::Fabric(b) if b < u8::MAX => Some(KvNamespace::Fabric(b + 1)),
         KvNamespace::Fabric(_) => Some(KvNamespace::TransportSecret),
-        KvNamespace::TransportSecret => None,
+        KvNamespace::TransportSecret => Some(KvNamespace::Service(0)),
+        KvNamespace::Service(b) if b < u8::MAX => Some(KvNamespace::Service(b + 1)),
+        KvNamespace::Service(_) => None,
     }
 }
 
@@ -109,6 +111,35 @@ impl ByteStream for ChannelByteStream {
                 *rx_guard = None;
             }
             Ok(item)
+        })
+    }
+
+    fn recv_frame_bounded(
+        &self,
+        max_bytes: usize,
+    ) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        Box::pin(async move {
+            let mut rx_guard = self.rx.lock().await;
+            let Some(rx) = rx_guard.as_mut() else {
+                return Ok(None);
+            };
+            let item = rx.recv().await;
+            match item {
+                None => {
+                    *rx_guard = None;
+                    Ok(None)
+                }
+                Some(frame) if frame.len() > max_bytes => {
+                    if let Some(mut closed_rx) = rx_guard.take() {
+                        closed_rx.close();
+                    }
+                    Err(HalError::Corrupt(format!(
+                        "frame length {} exceeds limit {max_bytes}",
+                        frame.len()
+                    )))
+                }
+                Some(frame) => Ok(Some(frame)),
+            }
         })
     }
 

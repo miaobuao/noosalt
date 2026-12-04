@@ -88,6 +88,28 @@ impl AlpnId {
 pub trait ByteStream: Send + Sync {
     fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>>;
     fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>>;
+
+    /// Reads the next length-delimited frame while enforcing an explicit upper bound of
+    /// `max_bytes`. Transport implementations that read length prefixes prior to allocation may
+    /// override this method to reject oversize frames before allocating the payload.
+    fn recv_frame_bounded(
+        &self,
+        max_bytes: usize,
+    ) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        Box::pin(async move {
+            let received = self.recv_frame().await?;
+            if let Some(ref frame) = received
+                && frame.len() > max_bytes
+            {
+                return Err(HalError::Corrupt(format!(
+                    "frame length {} exceeds limit {max_bytes}",
+                    frame.len()
+                )));
+            }
+            Ok(received)
+        })
+    }
+
     fn close(&self) -> HalFuture<'_, ()>;
 }
 
@@ -177,11 +199,14 @@ pub trait RawNetPort: Send + Sync {
 /// - `Fabric(u8)` is owned exclusively by `peer-fabric` (`FabricBucket`).
 /// - `TransportSecret` is isolated for sealed transport endpoint seeds so bootstrap code can
 ///   never collide with `Kernel` or `Fabric` buckets.
+/// - `Service(u8)` is owned exclusively by pluggable node service components (`ServiceKv`),
+///   isolated from both `Kernel` and `Fabric` namespaces.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum KvNamespace {
     Kernel(u8),
     Fabric(u8),
     TransportSecret,
+    Service(u8),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

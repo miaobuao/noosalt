@@ -11,10 +11,11 @@ use node_substrate::{
 use zeroize::Zeroizing;
 
 use super::{
-    BlindMailboxKeys, DropBucketId, MAX_DEK_SLOT_CIPHERTEXT_BYTES, MAX_DROP_ENVELOPE_BYTES,
-    MAX_USER_DROP_DEVICE_SLOTS, PURPOSE_BLIND_ENVELOPE_AAD, PURPOSE_BLIND_ENVELOPE_NONCE,
-    PURPOSE_BLIND_ENVELOPE_SIG, PURPOSE_DROP_USER_BODY_AAD, PURPOSE_DROP_USER_SIG,
-    PURPOSE_DROP_USER_SLOT_AAD, PURPOSE_DROP_USER_SLOT_INFO, derive_blind_mailbox_id,
+    BlindMailboxKeys, DropBucketId, MAX_BLIND_NOTIFY_HINT_BYTES, MAX_DEK_SLOT_CIPHERTEXT_BYTES,
+    MAX_DROP_ENVELOPE_BYTES, MAX_USER_DROP_DEVICE_SLOTS, PURPOSE_BLIND_ENVELOPE_AAD,
+    PURPOSE_BLIND_ENVELOPE_NONCE, PURPOSE_BLIND_ENVELOPE_SIG, PURPOSE_DROP_USER_BODY_AAD,
+    PURPOSE_DROP_USER_SIG, PURPOSE_DROP_USER_SLOT_AAD, PURPOSE_DROP_USER_SLOT_INFO,
+    derive_blind_mailbox_id,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -675,6 +676,9 @@ pub enum BlindPayloadV1 {
     DropEnvelope(Box<DropEnvelopeV1>),
     InviteClaim(Box<OfflineInviteClaimV1>),
     InviteAdmission(Box<OfflineInviteAdmissionV1>),
+    /// Compact opaque notification hint payload (`1..=MAX_BLIND_NOTIFY_HINT_BYTES`) deposited
+    /// into a per-recipient notification mailbox.
+    NotifyHint(Vec<u8>),
 }
 
 impl WireValue for BlindPayloadV1 {
@@ -694,6 +698,10 @@ impl WireValue for BlindPayloadV1 {
                 encoder.unsigned(2);
                 adm.encode(encoder);
             }
+            Self::NotifyHint(bytes) => {
+                encoder.unsigned(3);
+                encoder.bytes(bytes);
+            }
         }
     }
 
@@ -710,6 +718,13 @@ impl WireValue for BlindPayloadV1 {
             2 => Ok(Self::InviteAdmission(Box::new(
                 OfflineInviteAdmissionV1::decode(decoder)?,
             ))),
+            3 => {
+                let bytes = decoder.bounded_bytes(MAX_BLIND_NOTIFY_HINT_BYTES)?;
+                if bytes.is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::NotifyHint(bytes))
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -732,7 +747,7 @@ pub struct BlindCipherEnvelopeV1 {
 }
 
 impl BlindCipherEnvelopeV1 {
-    fn aead_aad(
+    pub fn aead_aad(
         mailbox_id: DropBucketId,
         write_vk: Ed25519PublicKey,
         read_vk: Ed25519PublicKey,
@@ -745,6 +760,34 @@ impl BlindCipherEnvelopeV1 {
                 read_vk.as_bytes(),
             ],
         )
+    }
+
+    /// Decrypts a stripped outer [`AeadBox`] into a compact `NotifyHint` payload under the narrow
+    /// symmetric `notify_aead_key` and precomputed `(mailbox_id, write_vk, read_vk)` AAD.
+    ///
+    /// Security boundary:
+    /// - Authenticity is provided symmetrically by XChaCha20-Poly1305 under `notify_aead_key`
+    ///   (derived exclusively for `(domain, phase_secret, recipient)` notification hints) rather
+    ///   than asymmetric `write_sig` verification.
+    /// - Rejects any decrypted payload variant other than [`BlindPayloadV1::NotifyHint`] so
+    ///   non-hint envelopes (`DropEnvelope`, `InviteClaim`, `InviteAdmission`) can never bypass
+    ///   full [`Self::open`] signature verification.
+    pub fn open_notify_hint_ciphertext_with_key(
+        mailbox_id: DropBucketId,
+        write_vk: Ed25519PublicKey,
+        read_vk: Ed25519PublicKey,
+        notify_aead_key: &SymmetricKey,
+        ciphertext: &AeadBox,
+    ) -> Result<Vec<u8>, CoreError> {
+        if derive_blind_mailbox_id(write_vk, read_vk) != mailbox_id {
+            return Err(CoreError::InvalidSignature);
+        }
+        let aad = Self::aead_aad(mailbox_id, write_vk, read_vk);
+        let plain = aead_decrypt(notify_aead_key, ciphertext, &aad)?;
+        match BlindPayloadV1::from_canonical_bytes(&plain) {
+            Ok(BlindPayloadV1::NotifyHint(bytes)) => Ok(bytes),
+            Ok(_) | Err(_) => Err(CoreError::AeadDecryptFailed),
+        }
     }
 
     fn signable_bytes(
@@ -770,6 +813,14 @@ impl BlindCipherEnvelopeV1 {
         payload: &BlindPayloadV1,
         pow_nonce: u64,
     ) -> Result<Self, CoreError> {
+        if let BlindPayloadV1::NotifyHint(bytes) = payload {
+            if bytes.is_empty() {
+                return Err(CoreError::Decode(DecodeError::InvalidValue));
+            }
+            if bytes.len() > MAX_BLIND_NOTIFY_HINT_BYTES {
+                return Err(CoreError::Decode(DecodeError::LimitExceeded));
+            }
+        }
         let write_sk = keys
             .write_sk
             .as_ref()
