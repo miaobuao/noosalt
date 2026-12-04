@@ -43,7 +43,12 @@ const TINY_PNG_BYTES = Buffer.from(
   "base64",
 );
 
-function tryGenerateMoovEndMp4(outPath) {
+/**
+ * Generates a >4 MiB moov-at-end MP4 encoded strictly with royalty-free VP9 + Opus codecs
+ * supported by stock Chromium MSE (zero reliance on proprietary H.264/AAC builds).
+ * Throws hard on failure so the MSE streaming test can never silently skip.
+ */
+function generateRoyaltyFreeMoovEndMp4(outPath) {
   try {
     execFileSync(
       "ffmpeg",
@@ -58,44 +63,48 @@ function tryGenerateMoovEndMp4(outPath) {
         "-i",
         "sine=frequency=440:duration=10",
         "-c:v",
-        "libx264",
-        "-profile:v",
-        "baseline",
-        "-level",
-        "3.0",
-        "-pix_fmt",
-        "yuv420p",
-        "-g",
-        "30",
-        "-keyint_min",
-        "30",
+        "libvpx-vp9",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "8",
         "-b:v",
-        "5200k",
+        "4500k",
         "-minrate",
-        "5000k",
+        "4000k",
         "-maxrate",
         "5500k",
-        "-bufsize",
-        "1000k",
+        "-g",
+        "30",
         "-c:a",
-        "aac",
+        "libopus",
         "-b:a",
         "128k",
         outPath,
       ],
-      { stdio: "ignore", timeout: 30_000 },
+      { stdio: "pipe", timeout: 30_000 },
     );
-    const bytes = fs.readFileSync(outPath);
-    if (bytes.length > 4 * 1024 * 1024) {
-      return bytes;
-    }
-  } catch {
-    // ffmpeg unavailable on host — skip MP4 generation while still running audio + gallery E2E.
+  } catch (err) {
+    const stderr = err?.stderr ? String(err.stderr).slice(-800) : String(err?.message || err);
+    throw new Error(
+      `Failed to generate royalty-free VP9+Opus MP4 fixture via ffmpeg (refusing to skip MSE test): ${stderr}`,
+    );
   }
-  return null;
+  const bytes = fs.readFileSync(outPath);
+  assert(
+    bytes.length > 4 * 1024 * 1024,
+    `Expected >4 MiB MP4 fixture to force MSE streaming path, got ${bytes.length} bytes`,
+  );
+  const moovOffset = bytes.indexOf(Buffer.from("moov"));
+  const mdatOffset = bytes.indexOf(Buffer.from("mdat"));
+  assert(
+    moovOffset > mdatOffset && mdatOffset >= 0,
+    `Expected moov-at-end MP4 fixture (moov=${moovOffset}, mdat=${mdatOffset})`,
+  );
+  return bytes;
 }
 
-test("Media Viewer streams moov-at-end MP4 via MSE inside opaque sandbox, plays audio, and navigates folder gallery", async ({
+test("Media Viewer streams royalty-free moov-at-end VP9+Opus MP4 via MSE inside opaque sandbox, plays audio, and navigates folder gallery", async ({
   page,
 }) => {
   const baseUrl = getBaseUrl();
@@ -104,6 +113,44 @@ test("Media Viewer streams moov-at-end MP4 via MSE inside opaque sandbox, plays 
   page.on("pageerror", (err) => pageErrors.push(err.message || String(err)));
   page.on("console", (msg) => {
     if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  // Instrument MediaSource + SourceBuffer.appendBuffer in every frame (including opaque srcdoc
+  // Media Viewer iframes) so the test proves genuine MSE execution rather than Blob fallback.
+  await page.addInitScript(() => {
+    const stats = { created: 0, sourceBuffers: [], appendCount: 0, appendedBytes: 0 };
+    globalThis.__mseStreamStats = stats;
+
+    const patchCtor = (name) => {
+      const Orig = globalThis[name];
+      if (typeof Orig !== "function") return;
+      const Wrapped = function WrappedMediaSource(...args) {
+        stats.created += 1;
+        return new Orig(...args);
+      };
+      Wrapped.prototype = Orig.prototype;
+      Object.setPrototypeOf(Wrapped, Orig);
+      if (typeof Orig.prototype?.addSourceBuffer === "function") {
+        const origAdd = Orig.prototype.addSourceBuffer;
+        Orig.prototype.addSourceBuffer = function patchedAddSourceBuffer(mime) {
+          stats.sourceBuffers.push(String(mime));
+          const sb = origAdd.call(this, mime);
+          if (sb && typeof sb.appendBuffer === "function") {
+            const origAppend = sb.appendBuffer;
+            sb.appendBuffer = function patchedAppendBuffer(data) {
+              stats.appendCount += 1;
+              stats.appendedBytes += data?.byteLength ?? 0;
+              return origAppend.call(this, data);
+            };
+          }
+          return sb;
+        };
+      }
+      globalThis[name] = Wrapped;
+    };
+
+    patchCtor("MediaSource");
+    patchCtor("ManagedMediaSource");
   });
 
   await bootApp(page, `${baseUrl}/?profile=pw-media-streaming`);
@@ -138,94 +185,106 @@ test("Media Viewer streams moov-at-end MP4 via MSE inside opaque sandbox, plays 
     );
   }
 
-  // 1. Stream >4 MiB moov-at-end MP4 via mp4box + MediaSource when ffmpeg & H.264 MSE are available.
-  const hasH264Mse = await page.evaluate(
+  // 1. Stream >4 MiB moov-at-end royalty-free VP9+Opus MP4 via mp4box + MediaSource (MUST execute).
+  const hasRoyaltyFreeMse = await page.evaluate(
     () =>
       typeof MediaSource === "function" &&
-      MediaSource.isTypeSupported('video/mp4; codecs="avc1.42c01e"') &&
-      MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'),
+      MediaSource.isTypeSupported('video/mp4; codecs="vp09.00.21.08.01.02.02.02.00"') &&
+      MediaSource.isTypeSupported('audio/mp4; codecs="Opus"'),
   );
+  assert.equal(
+    hasRoyaltyFreeMse,
+    true,
+    "Stock Chromium must support royalty-free VP9 + Opus MSE streaming",
+  );
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sk-pw-media-"));
-  let expectedMediaCount = 3;
+  const expectedMediaCount = 4;
   try {
-    const mp4Bytes = hasH264Mse ? tryGenerateMoovEndMp4(path.join(tmpDir, "moov-end.mp4")) : null;
-    if (mp4Bytes) {
-      expectedMediaCount = 4;
-      const mp4FsPath = `/spaces/${spaceHex}/data/moov-end.mp4`;
-      const sess = await filesFrame.evaluate(
-        async ({ p, total }) =>
-          await window.spacekernel.fs.beginWrite(p, { expectedTotalSize: total }),
-        { p: mp4FsPath, total: mp4Bytes.length },
+    const mp4Bytes = generateRoyaltyFreeMoovEndMp4(path.join(tmpDir, "moov-end-vp9-opus.mp4"));
+    const mp4FsPath = `/spaces/${spaceHex}/data/moov-end-vp9-opus.mp4`;
+    const sess = await filesFrame.evaluate(
+      async ({ p, total }) =>
+        await window.spacekernel.fs.beginWrite(p, { expectedTotalSize: total }),
+      { p: mp4FsPath, total: mp4Bytes.length },
+    );
+    const CHUNK = 1024 * 1024;
+    for (let off = 0; off < mp4Bytes.length; off += CHUNK) {
+      const b64 = mp4Bytes.subarray(off, Math.min(mp4Bytes.length, off + CHUNK)).toString("base64");
+      await filesFrame.evaluate(
+        async ({ sid, offset, dataB64 }) => {
+          const bin = atob(dataB64);
+          const u8 = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+          await window.spacekernel.fs.writeChunk(sid, offset, u8);
+        },
+        { sid: sess.sessionId, offset: off, dataB64: b64 },
       );
-      const CHUNK = 1024 * 1024;
-      for (let off = 0; off < mp4Bytes.length; off += CHUNK) {
-        const b64 = mp4Bytes.subarray(off, Math.min(mp4Bytes.length, off + CHUNK)).toString("base64");
-        await filesFrame.evaluate(
-          async ({ sid, offset, dataB64 }) => {
-            const bin = atob(dataB64);
-            const u8 = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-            await window.spacekernel.fs.writeChunk(sid, offset, u8);
-          },
-          { sid: sess.sessionId, offset: off, dataB64: b64 },
-        );
-      }
-      await filesFrame.evaluate(async (sid) => {
-        await window.spacekernel.fs.commitWrite(sid);
-      }, sess.sessionId);
-
-      await filesFrame.evaluate(async (p) => {
-        await window.spacekernel.sys.open(p, { action: "view" });
-      }, mp4FsPath);
-
-      const mvIframe = page.locator('iframe[data-app-id="sys.media-viewer"]').last();
-      await waitForSurfaceSettled(mvIframe, 20_000);
-      assert.equal(await mvIframe.getAttribute("sandbox"), "allow-scripts");
-
-      const mvFrame = page.frameLocator('iframe[data-app-id="sys.media-viewer"]').last();
-      const videoLoc = mvFrame.locator('[data-testid="mv-video"]');
-      await videoLoc.waitFor({ state: "visible", timeout: 20_000 });
-
-      const videoResult = await videoLoc.evaluate(async (el) => {
-        const deadline = Date.now() + 20_000;
-        while (Date.now() < deadline) {
-          if (el.readyState >= 2 && el.videoWidth > 0 && Number.isFinite(el.duration) && el.duration > 5) {
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 100));
-        }
-        el.muted = true;
-        await Promise.race([
-          el.play().catch(() => {}),
-          new Promise((r) => setTimeout(r, 2000)),
-        ]);
-        await new Promise((r) => setTimeout(r, 400));
-        const playedTime = el.currentTime;
-
-        el.currentTime = 6.0;
-        const seekDeadline = Date.now() + 10_000;
-        while (Date.now() < seekDeadline) {
-          if (!el.seeking && el.readyState >= 2 && el.currentTime >= 5.5) break;
-          await new Promise((r) => setTimeout(r, 100));
-        }
-        return {
-          src: el.src,
-          videoWidth: el.videoWidth,
-          videoHeight: el.videoHeight,
-          duration: el.duration,
-          readyState: el.readyState,
-          playedTime,
-          afterSeekTime: el.currentTime,
-          error: el.error ? el.error.message : null,
-        };
-      });
-      assert.equal(videoResult.error, null, `Video error: ${videoResult.error}`);
-      assert.equal(videoResult.videoWidth, 640);
-      assert.equal(videoResult.videoHeight, 360);
-      assert(videoResult.duration >= 9.0, `Expected >=9s duration, got ${videoResult.duration}`);
-      assert(videoResult.src.startsWith("blob:"));
-      assert(videoResult.afterSeekTime >= 5.5, `Expected seek >=5.5s, got ${videoResult.afterSeekTime}`);
     }
+    await filesFrame.evaluate(async (sid) => {
+      await window.spacekernel.fs.commitWrite(sid);
+    }, sess.sessionId);
+
+    await filesFrame.evaluate(async (p) => {
+      await window.spacekernel.sys.open(p, { action: "view" });
+    }, mp4FsPath);
+
+    const mvIframe = page.locator('iframe[data-app-id="sys.media-viewer"]').last();
+    await waitForSurfaceSettled(mvIframe, 20_000);
+    assert.equal(await mvIframe.getAttribute("sandbox"), "allow-scripts");
+
+    const mvFrame = page.frameLocator('iframe[data-app-id="sys.media-viewer"]').last();
+    const videoLoc = mvFrame.locator('[data-testid="mv-video"]');
+    await videoLoc.waitFor({ state: "visible", timeout: 20_000 });
+
+    const videoResult = await videoLoc.evaluate(async (el) => {
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline) {
+        if (el.readyState >= 2 && el.videoWidth > 0 && Number.isFinite(el.duration) && el.duration > 5) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      el.muted = true;
+      await Promise.race([
+        el.play().catch(() => {}),
+        new Promise((r) => setTimeout(r, 2000)),
+      ]);
+      await new Promise((r) => setTimeout(r, 400));
+      const playedTime = el.currentTime;
+
+      el.currentTime = 6.0;
+      const seekDeadline = Date.now() + 10_000;
+      while (Date.now() < seekDeadline) {
+        if (!el.seeking && el.readyState >= 2 && el.currentTime >= 5.5) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return {
+        src: el.src,
+        videoWidth: el.videoWidth,
+        videoHeight: el.videoHeight,
+        duration: el.duration,
+        readyState: el.readyState,
+        playedTime,
+        afterSeekTime: el.currentTime,
+        error: el.error ? el.error.message : null,
+        mseStats: globalThis.__mseStreamStats ?? null,
+      };
+    });
+    assert.equal(videoResult.error, null, `Video error: ${videoResult.error}`);
+    assert.equal(videoResult.videoWidth, 640);
+    assert.equal(videoResult.videoHeight, 360);
+    assert(videoResult.duration >= 9.0, `Expected >=9s duration, got ${videoResult.duration}`);
+    assert(videoResult.src.startsWith("blob:"));
+    assert(videoResult.afterSeekTime >= 5.5, `Expected seek >=5.5s, got ${videoResult.afterSeekTime}`);
+    assert(
+      videoResult.mseStats &&
+        videoResult.mseStats.created >= 1 &&
+        videoResult.mseStats.sourceBuffers.length >= 1 &&
+        videoResult.mseStats.appendCount >= 2 &&
+        videoResult.mseStats.appendedBytes > 0,
+      `Expected genuine MediaSource MSE streaming execution (not Blob fallback), got: ${JSON.stringify(videoResult.mseStats)}`,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

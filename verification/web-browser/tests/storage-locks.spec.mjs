@@ -46,60 +46,167 @@ test("multi-tab Web Locks contention & recovery", async ({ context }) => {
   );
 });
 
-test("cross-tab IndexedDB versionchange & blocked", async ({ context }) => {
+test("production host-wasm IndexedDB versionchange, blocked, and durable reopen", async ({
+  context,
+}) => {
   const baseUrl = getBaseUrl();
-  const blankUrl = `${baseUrl}/__test_blank.html`;
-  const tab1 = await context.newPage();
-  const tab2 = await context.newPage();
-  await tab1.goto(blankUrl);
-  await tab2.goto(blankUrl);
 
-  const dbName = "spacekernel-keyhost-v1:pw-real-blocked";
-  await tab1.evaluate(
-    (name) =>
+  // Phase 1: Boot real production host-wasm, persist actual Space data, and verify that
+  // WasmIdbRawStore closes its live IDBDatabase handle cleanly upon a cross-tab versionchange
+  // (so an external deleteDatabase completes instead of deadlocking forever).
+  const liveProfileUrl = `${baseUrl}/?profile=pw-idb-live`;
+  const liveTab = await context.newPage();
+  await bootApp(liveTab, liveProfileUrl);
+  await createIdentity(liveTab);
+  await createSpaceAndSaveFile(liveTab, "Live VC Space", "live.txt", "before-versionchange");
+
+  const liveDbs = await liveTab.evaluate(() => indexedDB.databases());
+  const liveRawstore = liveDbs.find(
+    (d) => typeof d.name === "string" && d.name.startsWith("spacekernel-rawstore:"),
+  );
+  const liveRegistry = liveDbs.find(
+    (d) => typeof d.name === "string" && d.name === "spacekernel-registry:web-pw-idb-live",
+  );
+  assert(
+    liveRawstore?.name,
+    `Expected production host-wasm rawstore IndexedDB, got: ${JSON.stringify(liveDbs)}`,
+  );
+  assert(
+    liveRegistry?.name,
+    `Expected production host-wasm registry IndexedDB, got: ${JSON.stringify(liveDbs)}`,
+  );
+
+  const helperTab = await context.newPage();
+  await bootApp(helperTab, `${baseUrl}/?profile=pw-idb-helper`);
+
+  const deleteOutcome = await helperTab.evaluate(
+    (dbName) =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open(name, 1);
-        req.onupgradeneeded = () => {
-          if (!req.result.objectStoreNames.contains("s")) {
-            req.result.createObjectStore("s");
-          }
+        let sawBlocked = false;
+        const timer = setTimeout(
+          () => reject(new Error("deleteDatabase hung waiting on live host-wasm")),
+          10000,
+        );
+        const req = indexedDB.deleteDatabase(dbName);
+        req.onblocked = () => {
+          sawBlocked = true;
         };
         req.onsuccess = () => {
-          window.__heldDb = req.result;
-          window.__versionChangeSeen = false;
-          window.__heldDb.onversionchange = () => {
-            window.__versionChangeSeen = true;
+          clearTimeout(timer);
+          resolve({ deleted: true, sawBlocked });
+        };
+        req.onerror = () => {
+          clearTimeout(timer);
+          reject(req.error || new Error("deleteDatabase failed"));
+        };
+      }),
+    liveRawstore.name,
+  );
+  assert.equal(
+    deleteOutcome.deleted,
+    true,
+    "Production WasmIdbRawStore must close its handle on versionchange so deleteDatabase completes",
+  );
+  await liveTab.close();
+  await sleep(200);
+
+  // Phase 2: Exercise genuine IDB versionchange + blocked contention against a real production
+  // host-wasm workspace database, release & roll back the pending upgrade, and verify production
+  // host-wasm cleanly reopens and reads back committed workspace data.
+  const beforeReopenNames = new Set(
+    (await helperTab.evaluate(() => indexedDB.databases())).map((d) => d.name),
+  );
+  const reopenProfileUrl = `${baseUrl}/?profile=pw-idb-reopen`;
+  const writerTab = await context.newPage();
+  await bootApp(writerTab, reopenProfileUrl);
+  await createIdentity(writerTab);
+  await createSpaceAndSaveFile(
+    writerTab,
+    "Reopen Space",
+    "reopen.txt",
+    "durable-across-idb-blocked-reopen",
+  );
+
+  const afterReopenDbs = await writerTab.evaluate(() => indexedDB.databases());
+  const reopenRawstore = afterReopenDbs.find(
+    (d) =>
+      typeof d.name === "string" &&
+      d.name.startsWith("spacekernel-rawstore:") &&
+      !beforeReopenNames.has(d.name),
+  );
+  assert(
+    reopenRawstore?.name,
+    `Expected production rawstore DB for reopen profile, got: ${JSON.stringify(afterReopenDbs)}`,
+  );
+  const originalVersion = Number(reopenRawstore.version || 1);
+
+  await writerTab.close();
+  await sleep(250);
+
+  // Hold the real production rawstore DB open in helperTab while blockerTab requests a higher
+  // version (aborted inside onupgradeneeded so schema version & data stay untouched).
+  await helperTab.evaluate(
+    ({ dbName, version }) =>
+      new Promise((resolve, reject) => {
+        const req = indexedDB.open(dbName, version);
+        req.onsuccess = () => {
+          window.__heldProdDb = req.result;
+          window.__prodVersionChangeSeen = false;
+          window.__heldProdDb.onversionchange = () => {
+            window.__prodVersionChangeSeen = true;
           };
           resolve();
         };
         req.onerror = () => reject(req.error);
       }),
-    dbName,
+    { dbName: reopenRawstore.name, version: originalVersion },
   );
 
-  await tab2.evaluate((name) => {
-    window.__deleteBlocked = false;
-    window.__deleteDone = false;
-    const req = indexedDB.deleteDatabase(name);
-    req.onblocked = () => {
-      window.__deleteBlocked = true;
-    };
-    req.onsuccess = () => {
-      window.__deleteDone = true;
-    };
-    req.onerror = () => {
-      window.__deleteErr = String(req.error);
-    };
-  }, dbName);
-
-  await tab2.waitForFunction(() => window.__deleteBlocked === true, { timeout: 10000 });
-  const vcSeen = await tab1.evaluate(() => window.__versionChangeSeen === true);
-  const stillWaiting = await tab2.evaluate(
-    () => window.__deleteDone === false && !window.__deleteErr,
+  const blockerTab = await context.newPage();
+  await bootApp(blockerTab, `${baseUrl}/?profile=pw-idb-blocker`);
+  await blockerTab.evaluate(
+    ({ dbName, nextVersion }) => {
+      window.__prodUpgradeBlocked = false;
+      window.__prodUpgradeAborted = false;
+      const req = indexedDB.open(dbName, nextVersion);
+      req.onblocked = () => {
+        window.__prodUpgradeBlocked = true;
+      };
+      req.onupgradeneeded = () => {
+        req.transaction.abort();
+      };
+      req.onerror = () => {
+        window.__prodUpgradeAborted = req.error?.name === "AbortError";
+      };
+    },
+    { dbName: reopenRawstore.name, nextVersion: originalVersion + 1 },
   );
-  assert(vcSeen, "Tab 1 must receive genuine IDB versionchange");
-  assert(stillWaiting, "Tab 2 deleteDatabase must remain blocked until Tab 1 closes db");
 
-  await tab1.evaluate(() => window.__heldDb.close());
-  await tab2.waitForFunction(() => window.__deleteDone === true, { timeout: 10000 });
+  await blockerTab.waitForFunction(() => window.__prodUpgradeBlocked === true, { timeout: 10000 });
+  assert.equal(
+    await helperTab.evaluate(() => window.__prodVersionChangeSeen === true),
+    true,
+    "Holder of production rawstore DB must receive genuine IDB versionchange",
+  );
+
+  // Start reopening real production host-wasm while the blocked upgrade sits in the IDB queue,
+  // then release the holder so host-wasm unblocks cleanly and loads persisted workspace data.
+  const reopenTab = await context.newPage();
+  const reopenBootPromise = bootApp(reopenTab, reopenProfileUrl);
+  await sleep(250);
+  await helperTab.evaluate(() => {
+    window.__heldProdDb?.close();
+    window.__heldProdDb = null;
+  });
+
+  await blockerTab.waitForFunction(() => window.__prodUpgradeAborted === true, { timeout: 10000 });
+  await reopenBootPromise;
+  await waitForWorkbenchReady(reopenTab, 25000);
+
+  const editorFrame = await openSpaceAndFile(reopenTab, "Reopen Space", "reopen.txt");
+  const content = await readCodeEditor(editorFrame);
+  assert(
+    content.includes("durable-across-idb-blocked-reopen"),
+    `Expected persisted app storage after versionchange/blocked/reopen, got: ${JSON.stringify(content)}`,
+  );
 });

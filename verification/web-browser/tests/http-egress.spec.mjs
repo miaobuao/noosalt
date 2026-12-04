@@ -86,7 +86,7 @@ test("Web HTTP egress guards (same-origin, octal IPv4, credentials omit, redirec
 
     // Set a cookie on 127.0.0.1 to prove fetch uses credentials: 'omit'.
     await page.evaluate(() => {
-      document.cookie = "noosalt_host_cookie=must_not_leak; path=/";
+      document.cookie = "host_cookie=must_not_leak; path=/";
     });
 
     // Launch the built-in Agent via Workbench Dock (holds sys.net@1:http).

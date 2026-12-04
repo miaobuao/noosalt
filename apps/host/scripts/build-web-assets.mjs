@@ -302,13 +302,34 @@ self.addEventListener('fetch', (event) => {
   writeFileSync(path.join(distDir, "sw.js"), swSource, "utf8");
 }
 
+function discoverCoreSysAppPrefixes(sysAppsDir) {
+  const prefixes = ["/sys-apps/sdk/"];
+  const appsDir = path.join(sysAppsDir, "apps");
+  if (!existsSync(appsDir)) {
+    throw new Error(
+      `Missing built-in apps directory at ${appsDir}; run 'mise run build-sys-apps' first.`,
+    );
+  }
+  for (const entry of readdirSync(appsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const pkgPath = path.join(appsDir, entry.name, "package.json");
+    if (!existsSync(pkgPath)) continue;
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const units = Array.isArray(pkg?.spaceApp?.units) ? pkg.spaceApp.units : [];
+    const isLayerApp =
+      pkg?.spaceApp?.role === "layer" ||
+      units.some((unit) => unit && typeof unit === "object" && unit.role === "layer");
+    if (isLayerApp) {
+      prefixes.push(`/sys-apps/apps/${entry.name}/`);
+    }
+  }
+  return prefixes.sort();
+}
+
 function main() {
   const iconsOnly = process.argv.includes("--icons-only");
-  const skipIcons = process.argv.includes("--skip-icons");
-  if (!skipIcons) {
-    generateIcons();
-  }
   if (iconsOnly) {
+    generateIcons();
     console.log("Generated host PWA and desktop icons.");
     return;
   }
@@ -448,10 +469,13 @@ function main() {
   };
   writeFileSync(path.join(distDir, "version.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
-  // 7. Emit split PWA Service Worker: compact atomic core shell precache +
-  //    on-demand runtime caching for lazy /sys-apps/* and space_shell_wasm chunks.
+  // 7. Emit split PWA Service Worker: compact atomic core shell precache (derived from
+  //    sys-apps manifest `role: "layer"` metadata plus shared SDK assets) and on-demand
+  //    runtime caching for lazy windowed /sys-apps/* and space_shell_wasm chunks.
+  const coreSysAppPrefixes = discoverCoreSysAppPrefixes(distSysAppsDir);
   const isLazyRuntimeUrl = (u) =>
-    (u.startsWith("/sys-apps/") && !u.startsWith("/sys-apps/workbench/")) ||
+    (u.startsWith("/sys-apps/") &&
+      !coreSysAppPrefixes.some((prefix) => u.startsWith(prefix))) ||
     u.startsWith("/pkg/space_shell_wasm");
   const allCacheable = Array.from(new Set(["/", "/version.json", ...allUrls])).sort();
   const corePrecacheUrls = allCacheable.filter((u) => !isLazyRuntimeUrl(u));

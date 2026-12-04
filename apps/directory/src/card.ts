@@ -162,6 +162,21 @@ async function verifyEd25519Raw(
   return false;
 }
 
+function isAllZeroBytes(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export async function verifyVolunteerCardCbor(
   cborBytes: Uint8Array,
 ): Promise<{ ok: true; card: VerifiedVolunteerCard } | { ok: false; reason: string }> {
@@ -207,6 +222,9 @@ export async function verifyVolunteerCardCbor(
       if (addr.length === 0) {
         return { ok: false, reason: "empty_addr" };
       }
+      if (hasControlChars(addr)) {
+        return { ok: false, reason: "invalid_addr" };
+      }
       addrs.push(addr);
     }
     volunteerVk = dec.fixedBytes(32);
@@ -215,6 +233,13 @@ export async function verifyVolunteerCardCbor(
     dec.ensureFinished();
   } catch {
     return { ok: false, reason: "malformed_cbor" };
+  }
+
+  if (isAllZeroBytes(endpoint)) {
+    return { ok: false, reason: "invalid_endpoint" };
+  }
+  if (isAllZeroBytes(volunteerVk)) {
+    return { ok: false, reason: "invalid_volunteer_vk" };
   }
 
   if (storageClass === STORAGE_CLASS_EPHEMERAL) {

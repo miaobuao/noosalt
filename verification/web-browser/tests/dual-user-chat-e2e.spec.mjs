@@ -18,7 +18,7 @@ import {
 } from "../helpers.mjs";
 import { resolveChromiumExecutable } from "../static-server.mjs";
 
-test.skip(process.env.NOOSALT_SKIP_RELAY_E2E === "1", "NOOSALT_SKIP_RELAY_E2E=1");
+test.skip(process.env.SKIP_RELAY_E2E === "1", "SKIP_RELAY_E2E=1");
 
 function buildTestPng(width, height) {
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);

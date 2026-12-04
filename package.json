@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint -c .oxlintrc.json --deny-warnings apps/builtin apps/directory/src apps/host/src packages",
+    "lint": "oxlint -c .oxlintrc.json --deny-warnings apps/builtin apps/directory/src apps/host/src apps/host/scripts packages tool verification",
     "build": "node -e \"import('node:fs').then(fs => fs.rmSync('crates/sys-apps/dist', { recursive: true, force: true }))\" && pnpm -r --if-present --workspace-concurrency=4 run build",
     "test": "node --test \"apps/builtin/*/tests/**/*.test.mjs\" \"apps/directory/tests/**/*.test.mjs\" \"apps/host/src/**/*.test.mjs\" \"packages/*/tests/**/*.test.mjs\""
   },

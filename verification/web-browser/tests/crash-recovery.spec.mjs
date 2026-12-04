@@ -29,7 +29,7 @@ function findPidsByCmdline(needle) {
 test("Chromium SIGKILL crash & cold IndexedDB/KEK recovery", async () => {
   const baseUrl = getBaseUrl();
   const executablePath = resolveChromiumExecutable(chromium);
-  const userDataDir = fs.mkdtempSync("/tmp/noosalt-pw-crash-");
+  const userDataDir = fs.mkdtempSync("/tmp/pw-crash-recovery-");
   const profileUrl = `${baseUrl}/?profile=pw-crash`;
   let ctx1 = null;
   let ctx2 = null;

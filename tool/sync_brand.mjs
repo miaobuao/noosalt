@@ -211,7 +211,7 @@ export function syncBrand({
     if (Number.isInteger(buildNumber) && buildNumber >= 1) {
       json.bundle = json.bundle ?? {};
       json.bundle.android = {
-        ...(json.bundle.android ?? {}),
+        ...json.bundle.android,
         versionCode: buildNumber,
       };
     }

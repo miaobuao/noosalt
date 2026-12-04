@@ -95,14 +95,27 @@ export function canonicalSubnetPrefix(rawIp: string | null | undefined): string 
   return "unknown";
 }
 
+export const MIN_SUBNET_HMAC_SALT_CHARS = 16;
+
+export function requireSubnetHmacSalt(salt: string | undefined | null): string {
+  const trimmed = (salt ?? "").trim();
+  if (trimmed.length < MIN_SUBNET_HMAC_SALT_CHARS) {
+    throw new Error(
+      `SUBNET_HMAC_SALT must be configured with at least ${MIN_SUBNET_HMAC_SALT_CHARS} characters`,
+    );
+  }
+  return trimmed;
+}
+
 export async function computeSubnetHash(
   rawIp: string | null | undefined,
   salt: string,
 ): Promise<string> {
+  const validatedSalt = requireSubnetHmacSalt(salt);
   const prefix = canonicalSubnetPrefix(rawIp);
   const key = await crypto.subtle.importKey(
     "raw",
-    encoder.encode(salt || "volunteer-directory-default-salt-v1"),
+    encoder.encode(validatedSalt),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],

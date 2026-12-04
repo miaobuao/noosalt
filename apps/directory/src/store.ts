@@ -1,10 +1,24 @@
 // D1 storage operations for the equal-peer BlindDrop volunteer directory.
-// Optimized strictly for Cloudflare Workers Free Tier quotas:
-// - 1 single UPSERT row write per accepted heartbeat (deduping rapid identical pings with 0 writes).
-// - Subnet-capped active volunteer ranking in 1 SQL window query.
+// Optimized for Cloudflare Workers Free Tier quotas while resisting Sybil eclipse,
+// endpoint pre-squatting, concurrent TOCTOU quota bypass, and write amplification:
+// - 1 atomic conditional SQL UPSERT per accepted heartbeat (enforcing subnet quotas across
+//   ALL modes, bidirectional key pinning, monotonic sequence numbers, and refresh rate limits).
+// - Time-windowed rotating stratified snapshot sampling keyed by the server's secret salt so
+//   self-asserted Sybils can never permanently eclipse honest volunteers.
 // - Cron-driven stale row cleanup keeping database size < 1 MiB.
 
-import { MODE_ACTIVE, type VerifiedVolunteerCard } from "./card.ts";
+import { domainSeparatedHash } from "./blake3.ts";
+import {
+  MODE_ACTIVE,
+  MODE_DRAINING,
+  MODE_OFF,
+  bytesToHex,
+  type VerifiedVolunteerCard,
+} from "./card.ts";
+import { requireSubnetHmacSalt } from "./subnet.ts";
+
+const textEncoder = new TextEncoder();
+const PURPOSE_SNAPSHOT_ROTATION = textEncoder.encode("spacekernel/directory-snapshot-rotation/v1");
 
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -25,16 +39,18 @@ export interface DirectoryConfig {
   snapshotLimit: number;
   snapshotCacheSeconds: number;
   minRefreshWriteIntervalMs: number;
+  rotationWindowMs: number;
 }
 
 export const DEFAULT_DIRECTORY_CONFIG: DirectoryConfig = {
   activeTtlMs: 3 * 60 * 60 * 1000, // 3 hours (4x a 45-minute heartbeat interval)
   staleRetentionMs: 24 * 60 * 60 * 1000, // 24 hours tombstone / key-pin horizon
   subnetMaxPerSnapshot: 2, // Anti-Sybil: at most 2 volunteers per /24 or /48 subnet in snapshot
-  subnetMaxActiveEndpoints: 8, // Anti-Sybil: hard cap on distinct active endpoints per subnet
+  subnetMaxActiveEndpoints: 8, // Anti-Sybil: hard cap on distinct endpoints per subnet across all modes
   snapshotLimit: 64,
   snapshotCacheSeconds: 300, // 5 min Edge CDN cache
-  minRefreshWriteIntervalMs: 10 * 60 * 1000, // Avoid wasting D1 writes on rapid identical retries
+  minRefreshWriteIntervalMs: 10 * 60 * 1000, // Avoid wasting D1 writes on rapid retries / seq spam
+  rotationWindowMs: 60 * 60 * 1000, // 1 hour deterministic stratified rotation window
 };
 
 interface ExistingVolunteerRow {
@@ -51,8 +67,13 @@ export type HeartbeatIngestOutcome =
   | { ok: true; status: 200; action: "upserted" | "deduped" }
   | {
       ok: false;
-      status: 403 | 409 | 429;
-      reason: "pinned_key_mismatch" | "stale_sequence" | "subnet_quota_exceeded";
+      status: 403 | 404 | 409 | 429;
+      reason:
+        | "pinned_key_mismatch"
+        | "unknown_endpoint"
+        | "stale_sequence"
+        | "subnet_quota_exceeded"
+        | "rate_limited";
     };
 
 export async function ingestHeartbeat(
@@ -62,23 +83,142 @@ export async function ingestHeartbeat(
   nowMs: number,
   config: DirectoryConfig,
 ): Promise<HeartbeatIngestOutcome> {
-  const existing = await db
-    .prepare(
-      "SELECT endpoint_hex, volunteer_vk_hex, mode, seq, first_seen_ms, last_seen_ms, heartbeat_count FROM volunteers WHERE endpoint_hex = ?1",
-    )
-    .bind(card.endpointHex)
-    .first<ExistingVolunteerRow>();
+  const staleCutoff = nowMs - config.staleRetentionMs;
+  const activeCutoff = nowMs - config.activeTtlMs;
+  const refreshCutoff = nowMs - config.minRefreshWriteIntervalMs;
+  const seqStr = card.seq.toString();
 
-  const isExistingFresh =
-    existing !== null && nowMs - existing.last_seen_ms <= config.staleRetentionMs;
+  // Single atomic conditional UPSERT prevents TOCTOU races on:
+  // 1. Unknown/expired non-active (MODE_OFF / MODE_DRAINING) pre-squatting and D1 row flooding.
+  // 2. Bidirectional 1:1 pinning between `endpoint_hex` and `volunteer_vk_hex`.
+  // 3. Per-subnet endpoint quota across ALL modes (active + draining + off tombstones).
+  // 4. Exact unsigned-integer sequence monotonicity and per-endpoint refresh rate limiting.
+  const upsertRes = await db
+    .prepare(
+      `INSERT INTO volunteers (
+         endpoint_hex, volunteer_vk_hex, storage_class, mode, seq,
+         card_cbor_hex, subnet_hash, first_seen_ms, last_seen_ms, heartbeat_count
+       )
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1
+       WHERE
+         (?4 = ?13 OR EXISTS (
+           SELECT 1 FROM volunteers v
+           WHERE v.endpoint_hex = ?1 AND v.last_seen_ms >= ?9
+         ))
+         AND NOT EXISTS (
+           SELECT 1 FROM volunteers v
+           WHERE v.volunteer_vk_hex = ?2
+             AND v.endpoint_hex != ?1
+             AND v.last_seen_ms >= ?9
+         )
+         AND (
+           SELECT COUNT(*) FROM volunteers v
+           WHERE v.subnet_hash = ?7
+             AND v.last_seen_ms >= ?9
+             AND v.endpoint_hex != ?1
+         ) < ?12
+       ON CONFLICT(endpoint_hex) DO UPDATE SET
+         volunteer_vk_hex = excluded.volunteer_vk_hex,
+         storage_class = excluded.storage_class,
+         mode = excluded.mode,
+         seq = excluded.seq,
+         card_cbor_hex = excluded.card_cbor_hex,
+         subnet_hash = excluded.subnet_hash,
+         first_seen_ms = CASE
+           WHEN volunteers.last_seen_ms >= ?9
+            AND volunteers.volunteer_vk_hex = excluded.volunteer_vk_hex
+            AND volunteers.mode = ?13
+            AND excluded.mode = ?13
+            AND volunteers.last_seen_ms >= ?10
+           THEN volunteers.first_seen_ms
+           ELSE excluded.first_seen_ms
+         END,
+         last_seen_ms = excluded.last_seen_ms,
+         heartbeat_count = CASE
+           WHEN volunteers.last_seen_ms >= ?9
+            AND volunteers.volunteer_vk_hex = excluded.volunteer_vk_hex
+            AND volunteers.mode = ?13
+            AND excluded.mode = ?13
+            AND volunteers.last_seen_ms >= ?10
+           THEN volunteers.heartbeat_count + 1
+           ELSE 1
+         END
+       WHERE
+         volunteers.last_seen_ms < ?9
+         OR (
+           volunteers.volunteer_vk_hex = excluded.volunteer_vk_hex
+           AND (
+             LENGTH(excluded.seq) > LENGTH(volunteers.seq)
+             OR (LENGTH(excluded.seq) = LENGTH(volunteers.seq) AND excluded.seq >= volunteers.seq)
+           )
+           AND (
+             volunteers.last_seen_ms <= ?11
+             OR (volunteers.mode = ?13 AND excluded.mode IN (?14, ?15))
+             OR (volunteers.mode = ?14 AND excluded.mode = ?15)
+           )
+         )`,
+    )
+    .bind(
+      card.endpointHex,
+      card.volunteerVkHex,
+      card.storageClass,
+      card.mode,
+      seqStr,
+      card.cardCborHex,
+      subnetHash,
+      nowMs,
+      staleCutoff,
+      activeCutoff,
+      refreshCutoff,
+      config.subnetMaxActiveEndpoints,
+      MODE_ACTIVE,
+      MODE_DRAINING,
+      MODE_OFF,
+    )
+    .run();
+
+  if ((upsertRes.meta?.changes ?? 0) > 0) {
+    return { ok: true, status: 200, action: "upserted" };
+  }
+
+  // Zero rows written — classify the exact rejection or dedupe reason with read-only lookups.
+  const [existing, vkOwner, subnetCountRow] = await Promise.all([
+    db
+      .prepare(
+        "SELECT endpoint_hex, volunteer_vk_hex, mode, seq, first_seen_ms, last_seen_ms, heartbeat_count FROM volunteers WHERE endpoint_hex = ?1",
+      )
+      .bind(card.endpointHex)
+      .first<ExistingVolunteerRow>(),
+    db
+      .prepare(
+        "SELECT endpoint_hex FROM volunteers WHERE volunteer_vk_hex = ?1 AND endpoint_hex != ?2 AND last_seen_ms >= ?3 LIMIT 1",
+      )
+      .bind(card.volunteerVkHex, card.endpointHex, staleCutoff)
+      .first<{ endpoint_hex: string }>(),
+    db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM volunteers WHERE subnet_hash = ?1 AND last_seen_ms >= ?2 AND endpoint_hex != ?3",
+      )
+      .bind(subnetHash, staleCutoff, card.endpointHex)
+      .first<{ cnt: number }>(),
+  ]);
+
+  const subnetCount = subnetCountRow?.cnt ?? 0;
+  const isExistingFresh = existing !== null && existing.last_seen_ms >= staleCutoff;
 
   if (existing !== null && isExistingFresh) {
     if (existing.volunteer_vk_hex !== card.volunteerVkHex) {
       return { ok: false, status: 403, reason: "pinned_key_mismatch" };
     }
+    if (vkOwner !== null) {
+      return { ok: false, status: 403, reason: "pinned_key_mismatch" };
+    }
     const existingSeq = BigInt(existing.seq);
     if (card.seq < existingSeq) {
       return { ok: false, status: 409, reason: "stale_sequence" };
+    }
+    if (subnetCount >= config.subnetMaxActiveEndpoints) {
+      return { ok: false, status: 429, reason: "subnet_quota_exceeded" };
     }
     if (
       card.seq === existingSeq &&
@@ -87,70 +227,19 @@ export async function ingestHeartbeat(
     ) {
       return { ok: true, status: 200, action: "deduped" };
     }
+    return { ok: false, status: 429, reason: "rate_limited" };
   }
 
-  const becomingNewActive =
-    card.mode === MODE_ACTIVE &&
-    (existing === null ||
-      existing.mode !== MODE_ACTIVE ||
-      nowMs - existing.last_seen_ms > config.activeTtlMs);
-
-  if (becomingNewActive) {
-    const activeCutoff = nowMs - config.activeTtlMs;
-    const countRow = await db
-      .prepare(
-        "SELECT COUNT(*) AS cnt FROM volunteers WHERE subnet_hash = ?1 AND mode = ?2 AND last_seen_ms >= ?3 AND endpoint_hex != ?4",
-      )
-      .bind(subnetHash, MODE_ACTIVE, activeCutoff, card.endpointHex)
-      .first<{ cnt: number }>();
-    if ((countRow?.cnt ?? 0) >= config.subnetMaxActiveEndpoints) {
-      return { ok: false, status: 429, reason: "subnet_quota_exceeded" };
-    }
+  if (vkOwner !== null) {
+    return { ok: false, status: 403, reason: "pinned_key_mismatch" };
   }
-
-  const keepStreak =
-    existing !== null &&
-    isExistingFresh &&
-    existing.volunteer_vk_hex === card.volunteerVkHex &&
-    existing.mode === MODE_ACTIVE &&
-    card.mode === MODE_ACTIVE &&
-    nowMs - existing.last_seen_ms <= config.activeTtlMs;
-
-  const firstSeenMs = keepStreak ? existing.first_seen_ms : nowMs;
-  const heartbeatCount = keepStreak ? existing.heartbeat_count + 1 : 1;
-
-  await db
-    .prepare(
-      `INSERT INTO volunteers (
-         endpoint_hex, volunteer_vk_hex, storage_class, mode, seq,
-         card_cbor_hex, subnet_hash, first_seen_ms, last_seen_ms, heartbeat_count
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-       ON CONFLICT(endpoint_hex) DO UPDATE SET
-         volunteer_vk_hex = excluded.volunteer_vk_hex,
-         storage_class = excluded.storage_class,
-         mode = excluded.mode,
-         seq = excluded.seq,
-         card_cbor_hex = excluded.card_cbor_hex,
-         subnet_hash = excluded.subnet_hash,
-         first_seen_ms = excluded.first_seen_ms,
-         last_seen_ms = excluded.last_seen_ms,
-         heartbeat_count = excluded.heartbeat_count`,
-    )
-    .bind(
-      card.endpointHex,
-      card.volunteerVkHex,
-      card.storageClass,
-      card.mode,
-      card.seq.toString(),
-      card.cardCborHex,
-      subnetHash,
-      firstSeenMs,
-      nowMs,
-      heartbeatCount,
-    )
-    .run();
-
-  return { ok: true, status: 200, action: "upserted" };
+  if (subnetCount >= config.subnetMaxActiveEndpoints) {
+    return { ok: false, status: 429, reason: "subnet_quota_exceeded" };
+  }
+  if (card.mode !== MODE_ACTIVE) {
+    return { ok: false, status: 404, reason: "unknown_endpoint" };
+  }
+  return { ok: false, status: 429, reason: "subnet_quota_exceeded" };
 }
 
 export const MAX_SNAPSHOT_RELAYS = 32;
@@ -192,13 +281,44 @@ export interface VolunteerSnapshotDocument {
   volunteers: VolunteerSnapshotItem[];
 }
 
-interface SnapshotRow {
+interface SnapshotCandidateRow {
+  endpoint_hex: string;
+  subnet_hash: string;
+  storage_class: number;
   card_cbor_hex: string;
   first_seen_ms: number;
+  last_seen_ms: number;
 }
 
 interface RelayRow {
   url: string;
+}
+
+function u64BeBytes(value: bigint): Uint8Array {
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigUint64(0, value, false);
+  return buf;
+}
+
+function computeUptimeTier(uptimeMs: number): number {
+  if (uptimeMs >= 24 * 60 * 60 * 1000) return 3;
+  if (uptimeMs >= 6 * 60 * 60 * 1000) return 2;
+  if (uptimeMs >= 60 * 60 * 1000) return 1;
+  return 0;
+}
+
+function computeRotationKeyHex(
+  saltBytes: Uint8Array,
+  windowBytes: Uint8Array,
+  endpointHex: string,
+): string {
+  return bytesToHex(
+    domainSeparatedHash(PURPOSE_SNAPSHOT_ROTATION, [
+      saltBytes,
+      windowBytes,
+      textEncoder.encode(endpointHex),
+    ]),
+  );
 }
 
 export async function listActiveRelays(db: D1DatabaseLike): Promise<string[]> {
@@ -225,37 +345,142 @@ export async function buildVolunteerSnapshot(
   db: D1DatabaseLike,
   nowMs: number,
   config: DirectoryConfig,
+  rotationSalt: string,
 ): Promise<VolunteerSnapshotDocument> {
+  const validatedSalt = requireSubnetHmacSalt(rotationSalt);
+  const saltBytes = textEncoder.encode(validatedSalt);
+  const windowIndex = BigInt(Math.max(0, Math.floor(nowMs / config.rotationWindowMs)));
+  const windowBytes = u64BeBytes(windowIndex);
+  const pivotHex = bytesToHex(
+    domainSeparatedHash(PURPOSE_SNAPSHOT_ROTATION, [saltBytes, windowBytes]),
+  );
+
   const cutoffMs = nowMs - config.activeTtlMs;
-  const [res, relays] = await Promise.all([
+  const poolLimit = Math.max(config.snapshotLimit * 8, 512);
+
+  // Pull two bounded subnet-capped pools in parallel:
+  // 1. Established uptime pool (favors continuous uptime diversity without trusting self-asserted storage_class).
+  // 2. Rotating ring pool scanned from a secret-keyed per-window pivot (prevents large Sybil pools from
+  //    eclipsing honest newcomers even at the SQL query boundary).
+  const [uptimePool, rotatingPool, relays] = await Promise.all([
     db
       .prepare(
         `WITH ranked AS (
            SELECT
-             card_cbor_hex,
+             endpoint_hex,
+             subnet_hash,
              storage_class,
+             card_cbor_hex,
              first_seen_ms,
              last_seen_ms,
-             endpoint_hex,
              ROW_NUMBER() OVER (
                PARTITION BY subnet_hash
-               ORDER BY storage_class DESC, first_seen_ms ASC, last_seen_ms DESC, endpoint_hex ASC
+               ORDER BY first_seen_ms ASC, CASE WHEN endpoint_hex >= ?3 THEN 0 ELSE 1 END, endpoint_hex ASC
              ) AS subnet_rank
            FROM volunteers
            WHERE mode = ?1 AND last_seen_ms >= ?2
          )
-         SELECT card_cbor_hex, first_seen_ms
+         SELECT endpoint_hex, subnet_hash, storage_class, card_cbor_hex, first_seen_ms, last_seen_ms
          FROM ranked
-         WHERE subnet_rank <= ?3
-         ORDER BY storage_class DESC, first_seen_ms ASC, last_seen_ms DESC, endpoint_hex ASC
-         LIMIT ?4`,
+         WHERE subnet_rank <= ?4
+         ORDER BY first_seen_ms ASC, CASE WHEN endpoint_hex >= ?3 THEN 0 ELSE 1 END, endpoint_hex ASC
+         LIMIT ?5`,
       )
-      .bind(MODE_ACTIVE, cutoffMs, config.subnetMaxPerSnapshot, config.snapshotLimit)
-      .all<SnapshotRow>(),
+      .bind(MODE_ACTIVE, cutoffMs, pivotHex, config.subnetMaxPerSnapshot, poolLimit)
+      .all<SnapshotCandidateRow>(),
+    db
+      .prepare(
+        `WITH ranked AS (
+           SELECT
+             endpoint_hex,
+             subnet_hash,
+             storage_class,
+             card_cbor_hex,
+             first_seen_ms,
+             last_seen_ms,
+             ROW_NUMBER() OVER (
+               PARTITION BY subnet_hash
+               ORDER BY CASE WHEN endpoint_hex >= ?3 THEN 0 ELSE 1 END, endpoint_hex ASC
+             ) AS subnet_rank
+           FROM volunteers
+           WHERE mode = ?1 AND last_seen_ms >= ?2
+         )
+         SELECT endpoint_hex, subnet_hash, storage_class, card_cbor_hex, first_seen_ms, last_seen_ms
+         FROM ranked
+         WHERE subnet_rank <= ?4
+         ORDER BY CASE WHEN endpoint_hex >= ?3 THEN 0 ELSE 1 END, endpoint_hex ASC
+         LIMIT ?5`,
+      )
+      .bind(MODE_ACTIVE, cutoffMs, pivotHex, config.subnetMaxPerSnapshot, poolLimit)
+      .all<SnapshotCandidateRow>(),
     listActiveRelays(db),
   ]);
 
-  const volunteers: VolunteerSnapshotItem[] = res.results.map((row) => ({
+  // Deduplicate candidates across both pools and score each with deterministic keyed rotation hash.
+  const mergedByEndpoint = new Map<
+    string,
+    SnapshotCandidateRow & { uptimeTier: number; rotationKey: string }
+  >();
+  for (const row of [...uptimePool.results, ...rotatingPool.results]) {
+    if (mergedByEndpoint.has(row.endpoint_hex)) continue;
+    const uptimeMs = Math.max(0, nowMs - row.first_seen_ms);
+    mergedByEndpoint.set(row.endpoint_hex, {
+      ...row,
+      uptimeTier: computeUptimeTier(uptimeMs),
+      rotationKey: computeRotationKeyHex(saltBytes, windowBytes, row.endpoint_hex),
+    });
+  }
+
+  // Enforce strict per-subnet cap using (uptimeTier DESC, rotationKey ASC) so ties within a subnet
+  // rotate across time windows rather than letting early Sybils monopolize a subnet forever.
+  const bySubnet = new Map<
+    string,
+    Array<SnapshotCandidateRow & { uptimeTier: number; rotationKey: string }>
+  >();
+  for (const item of mergedByEndpoint.values()) {
+    const list = bySubnet.get(item.subnet_hash) ?? [];
+    list.push(item);
+    bySubnet.set(item.subnet_hash, list);
+  }
+
+  const eligible: Array<SnapshotCandidateRow & { uptimeTier: number; rotationKey: string }> = [];
+  for (const group of bySubnet.values()) {
+    group.sort(
+      (a, b) => b.uptimeTier - a.uptimeTier || a.rotationKey.localeCompare(b.rotationKey),
+    );
+    for (let i = 0; i < Math.min(group.length, config.subnetMaxPerSnapshot); i += 1) {
+      eligible.push(group[i]!);
+    }
+  }
+
+  // Stratified selection across two equal strata:
+  // - Uptime diversity stratum (up to floor(limit / 2) slots): ranked by coarse uptime tier + keyed rotation hash.
+  // - Exploration stratum (remaining slots, at least ceil(limit / 2)): ranked purely by keyed rotation hash,
+  //   completely independent of self-asserted `storage_class` and `first_seen_ms`.
+  const limit = config.snapshotLimit;
+  const anchorQuota = Math.floor(limit / 2);
+  const pickedEndpoints = new Set<string>();
+  const selected: Array<SnapshotCandidateRow & { uptimeTier: number; rotationKey: string }> = [];
+
+  const anchorSorted = eligible
+    .slice()
+    .sort((a, b) => b.uptimeTier - a.uptimeTier || a.rotationKey.localeCompare(b.rotationKey));
+  for (const cand of anchorSorted) {
+    if (selected.length >= anchorQuota) break;
+    selected.push(cand);
+    pickedEndpoints.add(cand.endpoint_hex);
+  }
+
+  const rotatingSorted = eligible
+    .filter((cand) => !pickedEndpoints.has(cand.endpoint_hex))
+    .sort((a, b) => a.rotationKey.localeCompare(b.rotationKey));
+  for (const cand of rotatingSorted) {
+    if (selected.length >= limit) break;
+    selected.push(cand);
+    pickedEndpoints.add(cand.endpoint_hex);
+  }
+
+  const volunteers: VolunteerSnapshotItem[] = selected.map((row) => ({
     cardCborHex: row.card_cbor_hex,
     uptimeSec: Math.max(0, Math.floor((nowMs - row.first_seen_ms) / 1000)),
   }));

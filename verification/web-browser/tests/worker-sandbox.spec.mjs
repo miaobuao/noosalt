@@ -204,8 +204,8 @@ test("Web opaque srcdoc bootstrap + prelude DedicatedWorker isolates origin, blo
                     ctrlPort.onmessage = (cev) => {
                       if (cev.data && cev.data.type === "spacekernel:worker-terminated") {
                         const elapsedMs = performance.now() - t0;
-                        try { ctrlPort.close(); } catch (_) {}
-                        try { rpcPort.close(); } catch (_) {}
+                        try { ctrlPort.close(); } catch {}
+                        try { rpcPort.close(); } catch {}
                         iframe.srcdoc = "";
                         iframe.remove();
                         resTerm(elapsedMs);

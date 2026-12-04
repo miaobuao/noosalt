@@ -1,13 +1,48 @@
-id: no-web-sandbox-same-origin
+id: no-web-sandbox-same-origin-ts
 language: TypeScript
 severity: error
-message: Web opaque srcdoc stage and worker sandbox builders must never add allow-same-origin.
+message: Web host code must never add allow-same-origin to iframe sandbox attributes; only explicit native loopback origins may use it.
 files:
-  - apps/host/src/stage/webSandbox.ts
-  - apps/host/src/stage/workerSandbox.ts
+  - apps/host/src/**/*.ts
 rule:
-  any:
-    - kind: string
-      regex: allow-same-origin
-    - kind: template_string
-      regex: allow-same-origin
+  all:
+    - any:
+        - kind: string
+          regex: allow-same-origin
+        - kind: template_string
+          regex: allow-same-origin
+    - not:
+        inside:
+          kind: function_declaration
+          stopBy: end
+          all:
+            - has:
+                field: name
+                regex: ^runDesktopIsolationSelftest$
+            - has:
+                kind: string
+                regex: host_spawn_selftest_origin
+                stopBy: end
+---
+id: no-web-sandbox-same-origin-tsx
+language: Tsx
+severity: error
+message: Web host TSX components must never add allow-same-origin to Web sandbox attributes; only explicit native loopback branches may use it.
+files:
+  - apps/host/src/**/*.tsx
+rule:
+  all:
+    - any:
+        - kind: string
+          regex: allow-same-origin
+        - kind: template_string
+          regex: allow-same-origin
+    - not:
+        inside:
+          kind: else_clause
+          stopBy: end
+          inside:
+            kind: if_statement
+            has:
+              field: condition
+              regex: 'args\.mode\s*===\s*"web"'
