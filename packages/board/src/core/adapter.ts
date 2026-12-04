@@ -1,5 +1,5 @@
 import type {
-  BoardCrdtDelta,
+  BoardCrdtDeltaInput,
   BoardCrdtState,
   BoardPresencePacket,
 } from "./model.ts";
@@ -20,10 +20,11 @@ export interface BoardSyncAdapter {
   readonly canWrite: boolean;
   readonly selfAuthorId: string;
   getState(): BoardCrdtState;
+  nextHlc?(): number;
   subscribeState(fn: (state: BoardCrdtState) => void): () => void;
   subscribePresence(fn: (event: BoardRemotePresenceEvent) => void): () => void;
   subscribeError?(fn: (error: Error | null) => void): () => void;
-  applyDelta(delta: BoardCrdtDelta): Promise<void>;
+  applyDelta(delta: BoardCrdtDeltaInput): Promise<void>;
   publishPresence(packet: BoardPresencePacket): void;
   refresh(): Promise<void>;
   dispose(): void;

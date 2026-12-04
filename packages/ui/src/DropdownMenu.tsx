@@ -1,6 +1,7 @@
 import { splitProps, type ComponentProps } from "solid-js";
 import * as KobalteDropdownMenu from "@kobalte/core/dropdown-menu";
 import { cn } from "./cn";
+import { useDialogPortalMount } from "./dialogPortalContext";
 
 export { KobalteDropdownMenu as DropdownMenu };
 
@@ -9,11 +10,12 @@ export const NsDropdownMenuTrigger = KobalteDropdownMenu.Trigger;
 
 export function NsDropdownMenuContent(props: ComponentProps<typeof KobalteDropdownMenu.Content>) {
   const [local, rest] = splitProps(props, ["class", "children"]);
+  const portalMount = useDialogPortalMount();
   return (
-    <KobalteDropdownMenu.Portal>
+    <KobalteDropdownMenu.Portal mount={portalMount()}>
       <KobalteDropdownMenu.Content
         class={cn(
-          "ns-anim-popover z-960 min-w-[min(11.25rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] max-h-[min(26.25rem,calc(100dvh-1.5rem))] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-1 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
+          "ns-anim-popover z-[var(--ui-z-menu,960)] min-w-[min(11.25rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] max-h-[min(26.25rem,calc(100dvh-1.5rem))] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-1 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
           local.class,
         )}
         {...rest}

@@ -4,6 +4,7 @@ import {
   boardCrdtCodec,
   computeBoardBounds,
   computeObjectBounds,
+  createBoardHlcClock,
   decodeBoardPresence,
   encodeBoardPresence,
   getActiveBoardObjects,
@@ -13,6 +14,7 @@ import {
   sanitizeBoardObject,
   simplifyStrokePoints,
 } from "../src/core/model.ts";
+import { getCachedObjectBounds, renderBoardCanvas } from "../src/core/renderer.ts";
 import {
   createMemoryBoardAdapter,
   createMemoryBoardHub,
@@ -529,6 +531,273 @@ test("createSpaceKernelBoardAdapter surfaces open/write persistence failures ins
     /quota exceeded|unavailable/i,
   );
   assert.ok(errors.some((e) => e instanceof Error), "expected adapter to emit persistence error");
+  assert.equal(
+    getActiveBoardObjects(adapter.getState()).length,
+    0,
+    "failed applyDelta must roll back optimistic pending delta",
+  );
   off?.();
   adapter.dispose();
+});
+
+test("real HLC observes future-skewed remote timestamps so local deletes/edits strictly advance past them", async () => {
+  let fakeNow = 1_000;
+  const clock = createBoardHlcClock(() => fakeNow);
+  assert.equal(clock.tick(), 1_000);
+  assert.equal(clock.tick(), 1_001);
+
+  // Remote peer has a clock 10 minutes ahead
+  const remoteFutureHlc = 601_000;
+  clock.observe(remoteFutureHlc);
+  assert.equal(clock.current(), 601_000);
+  assert.equal(clock.tick(), 601_001);
+
+  // End-to-end through MemoryBoardHub: Alice creates with a clock 10 minutes ahead of Date.now(),
+  // Bob deletes without specifying an explicit hlc -> Bob's adapter HLC advances past Alice's!
+  const hub = createMemoryBoardHub();
+  const alice = createMemoryBoardAdapter({ selfAuthorId: "alice", canWrite: true, hub });
+  const bob = createMemoryBoardAdapter({ selfAuthorId: "bob", canWrite: true, hub });
+  const farFutureHlc = Date.now() + 600_000;
+  await alice.applyDelta({
+    kind: "upsert",
+    object: {
+      kind: "sticker",
+      id: "stk_future",
+      token: { kind: "unicode", value: "🚀" },
+      x: 10,
+      y: 20,
+      scale: 1,
+      rotation: 0,
+    },
+    zIndex: 1,
+    hlc: farFutureHlc,
+  });
+  assert.equal(getActiveBoardObjects(bob.getState()).length, 1);
+
+  // Bob deletes using adapter-managed HLC (no explicit hlc passed)
+  await bob.applyDelta({ kind: "delete", objectId: "stk_future" });
+  assert.equal(getActiveBoardObjects(bob.getState()).length, 0);
+  assert.equal(getActiveBoardObjects(alice.getState()).length, 0);
+  assert.ok(bob.getState().objects.stk_future.hlc > farFutureHlc);
+
+  alice.dispose();
+  bob.dispose();
+});
+
+test("createSpaceKernelBoardAdapter keeps in-flight strokes across refresh() and never leaks fake local_ recordHex hashes", async () => {
+  const files = new Map();
+  const logs = new Map();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let seq = 0;
+  let pauseNextRead = false;
+  let releaseRead = null;
+  let readStartedResolve = null;
+  const readStarted = new Promise((resolve) => {
+    readStartedResolve = resolve;
+  });
+  const readPaused = new Promise((resolve) => {
+    releaseRead = resolve;
+  });
+
+  const fs = {
+    async mkdir() {},
+    async stat(path) {
+      const data = files.get(path);
+      if (!data) {
+        const err = new Error(`NotFound: ${path}`);
+        err.code = "NotFound";
+        throw err;
+      }
+      return { path, size: data.byteLength, kind: "File", versionHex: "v1" };
+    },
+    async readText(path) {
+      const data = files.get(path);
+      if (!data) {
+        const err = new Error(`NotFound: ${path}`);
+        err.code = "NotFound";
+        throw err;
+      }
+      return decoder.decode(data);
+    },
+    versions: {
+      async writeCas(path, content) {
+        files.set(
+          path,
+          typeof content === "string" ? encoder.encode(content) : new Uint8Array(content),
+        );
+        return "v2";
+      },
+    },
+    log: {
+      async create(path) {
+        if (!logs.has(path)) logs.set(path, []);
+      },
+      async append(path, content) {
+        if (!logs.has(path)) logs.set(path, []);
+        const id = String(++seq).padStart(64, "a");
+        const body = typeof content === "string" ? encoder.encode(content) : new Uint8Array(content);
+        const ev = {
+          subkeyOwnerHex: "aa".repeat(32),
+          subkeyNonceHex: String(seq).padStart(32, "0"),
+          subkeyIdHex: id,
+          authorUserHex: "aa".repeat(32),
+          latestCausalHeight: seq,
+          latestRecordHex: id,
+          activeRecordHexes: [id],
+          body,
+          redacted: false,
+          hasConflict: false,
+        };
+        logs.get(path).push(ev);
+        return ev;
+      },
+      async read(path) {
+        if (pauseNextRead) {
+          pauseNextRead = false;
+          readStartedResolve?.();
+          await readPaused;
+        }
+        return { events: logs.get(path) ?? [], nextCursor: null };
+      },
+    },
+  };
+
+  const adapter = createSpaceKernelBoardAdapter({
+    fs,
+    bundleDir: "/data/boards/in-flight",
+    channel: "board.inflight",
+    selfUserHex: "aa".repeat(32),
+    canWrite: true,
+  });
+
+  await adapter.refresh();
+
+  // Start a refresh() that pauses mid-read, then draw a stroke while refresh is in-flight!
+  pauseNextRead = true;
+  const refreshPromise = adapter.refresh();
+  await readStarted;
+
+  const writePromise = adapter.applyDelta({
+    kind: "upsert",
+    object: {
+      kind: "stroke",
+      id: "str_inflight",
+      brush: "pen",
+      color: "#2563eb",
+      size: 5,
+      opacity: 1,
+      points: [
+        [0, 0, 0.5],
+        [50, 25, 0.7],
+      ],
+    },
+    zIndex: 1,
+  });
+
+  assert.equal(getActiveBoardObjects(adapter.getState()).length, 1);
+
+  // Release refresh() BEFORE writePromise persists: refresh returns empty persisted state,
+  // but pendingLocalDeltas MUST keep the in-flight stroke visible without clobbering!
+  releaseRead();
+  await refreshPromise;
+  assert.equal(
+    getActiveBoardObjects(adapter.getState()).length,
+    1,
+    "refresh() must NOT clobber in-flight optimistic strokes",
+  );
+
+  // Now complete persistence and verify real hex hash replaced transient pending overlay
+  await writePromise;
+  const rec = adapter.getState().objects.str_inflight;
+  assert.ok(rec);
+  assert.match(rec.recordHex, /^[0-9a-f]{64}$/, "persisted recordHex must be a real hex hash, never local_*");
+  assert.equal(rec.payloadRecordHex, rec.recordHex);
+  adapter.dispose();
+});
+
+test("renderBoardCanvas caches Path2D stroke geometry and object bounds across frames", () => {
+  const OriginalPath2D = globalThis.Path2D;
+  let pathConstructCount = 0;
+  class MockPath2D {
+    constructor() {
+      pathConstructCount += 1;
+    }
+    moveTo() {}
+    lineTo() {}
+    quadraticCurveTo() {}
+    arc() {}
+    closePath() {}
+  }
+  globalThis.Path2D = MockPath2D;
+
+  try {
+    const stroke = {
+      kind: "stroke",
+      id: "str_cached",
+      brush: "pen",
+      color: "#2563eb",
+      size: 5,
+      opacity: 1,
+      points: [
+        [0, 0, 0.5],
+        [20, 10, 0.7],
+        [45, 30, 0.6],
+      ],
+    };
+    const fillPaths = [];
+    const mockCtx = {
+      save() {},
+      restore() {},
+      setTransform() {},
+      scale() {},
+      translate() {},
+      fillRect() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      stroke() {},
+      fill(p) {
+        if (p) fillPaths.push(p);
+      },
+      strokeRect() {},
+      setLineDash() {},
+    };
+
+    const opts = {
+      width: 400,
+      height: 300,
+      dpr: 1,
+      viewport: { x: -50, y: -50, zoom: 1 },
+      background: "plain",
+      isDark: false,
+      objects: [stroke],
+    };
+
+    const b1 = getCachedObjectBounds(stroke);
+    const b2 = getCachedObjectBounds(stroke);
+    assert.equal(b1, b2, "cached bounds object reference should be reused");
+
+    renderBoardCanvas(mockCtx, opts);
+    const constructedAfterFirstFrame = pathConstructCount;
+    assert.ok(constructedAfterFirstFrame >= 1);
+
+    // Rendering 5 more frames with the same committed stroke must NOT rebuild Path2D!
+    for (let i = 0; i < 5; i += 1) {
+      renderBoardCanvas(mockCtx, opts);
+    }
+    assert.equal(
+      pathConstructCount,
+      constructedAfterFirstFrame,
+      "subsequent frames must reuse cached Path2D without re-tessellating",
+    );
+    assert.ok(fillPaths.length >= 6);
+  } finally {
+    if (OriginalPath2D === undefined) {
+      delete globalThis.Path2D;
+    } else {
+      globalThis.Path2D = OriginalPath2D;
+    }
+  }
 });

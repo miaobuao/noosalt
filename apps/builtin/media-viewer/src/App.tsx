@@ -656,7 +656,7 @@ export function App() {
 
   onMount(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.ctrlKey || e.metaKey) return;
       const targetEl = e.target as HTMLElement | null;
       if (
         targetEl &&
@@ -668,6 +668,17 @@ export function App() {
         return;
       }
       const s = state();
+      if (e.altKey) {
+        if (
+          (s.kind === "video" || s.kind === "audio") &&
+          (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+          gallery().length > 1
+        ) {
+          e.preventDefault();
+          stepGallery(e.key === "ArrowLeft" ? -1 : 1);
+        }
+        return;
+      }
       if (s.kind === "video" || s.kind === "audio") {
         const mediaEl = document.querySelector<HTMLMediaElement>(
           ".mv-stage video, .mv-stage audio",
@@ -684,11 +695,6 @@ export function App() {
           return;
         }
         if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-          if (e.altKey && gallery().length > 1) {
-            e.preventDefault();
-            stepGallery(e.key === "ArrowLeft" ? -1 : 1);
-            return;
-          }
           if (mediaEl && targetEl !== mediaEl) {
             e.preventDefault();
             const delta = e.key === "ArrowLeft" ? -5 : 5;

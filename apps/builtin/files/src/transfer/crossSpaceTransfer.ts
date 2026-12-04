@@ -1,8 +1,11 @@
 import {
+  copyFsStream,
   isSpaceKernelError,
   type CallOptions,
   type SpaceStatusSummary,
   type FsBeginWriteOptions,
+  type FsCopyStreamOptions,
+  type FsCopyStreamResult,
   type FsDirEntry,
   type FsFileTip,
   type FsMountInfo,
@@ -81,6 +84,11 @@ export interface TransferFsAdapter {
   ): Promise<FsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<string | null>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
+  copyStream?(
+    srcPath: string,
+    dstPath: string,
+    opts?: FsCopyStreamOptions,
+  ): Promise<FsCopyStreamResult>;
   rename(from: string, to: string, opts?: CallOptions): Promise<void>;
   remove(path: string, opts?: CallOptions): Promise<void>;
   versions?: {
@@ -105,7 +113,6 @@ export interface TransferParams {
   onProgress?: (progress: TransferProgress) => void;
 }
 
-const DEFAULT_CHUNK_BYTES = 1024 * 1024;
 const VOLUME_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})\/data(?:(\/.*))?$/;
 const SPACE_ROOT_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/(data|\.meta)(?:(\/.*))?)?$/;
 const SPACE_MOUNT_HEX_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/data)?$/;
@@ -255,12 +262,6 @@ function baseName(fullPath: string): string {
   return idx < 0 ? trimmed : trimmed.slice(idx + 1);
 }
 
-function resolveChunkSize(hint: number, max: number): number {
-  const safeMax = Number.isFinite(max) && max >= 1 ? Math.floor(max) : DEFAULT_CHUNK_BYTES;
-  const safeHint = Number.isFinite(hint) && hint >= 1 ? Math.floor(hint) : DEFAULT_CHUNK_BYTES;
-  return Math.max(1, Math.min(safeHint, safeMax));
-}
-
 function checkAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     const err = new Error("Transfer cancelled");
@@ -279,41 +280,24 @@ export async function streamCopyFile(
   checkAborted(signal);
   const st = await fs.stat(sourcePath, { signal });
   const totalSize = typeof st.size === "number" ? st.size : 0;
-  const handleId = await fs.open(sourcePath, { writable: false, signal });
-  let sessionId: string | null = null;
-  let committed = false;
-
   try {
-    checkAborted(signal);
-    const session = await fs.beginWrite(destPath, { totalSize, signal });
-    sessionId = session.sessionId;
-    const chunkSize = resolveChunkSize(session.chunkBytesHint, session.maxChunkBytes);
-
-    let offset = 0;
-    while (true) {
-      checkAborted(signal);
-      const chunk = await fs.readRange(handleId, offset, chunkSize, { signal });
-      if (chunk.data.byteLength > 0) {
-        await fs.writeChunk(session.sessionId, offset, chunk.data, { signal });
-        offset += chunk.data.byteLength;
-        onBytes?.(offset);
-      }
-      if (chunk.eof || chunk.data.byteLength === 0) {
-        break;
-      }
-    }
-
-    checkAborted(signal);
-    await fs.commitWrite(session.sessionId, { signal });
-    committed = true;
-    return offset;
+    const res = await copyFsStream(fs, sourcePath, destPath, {
+      totalSize,
+      signal,
+      onProgress: onBytes
+        ? (copied) => {
+            if (copied > 0) onBytes(copied);
+          }
+        : undefined,
+    });
+    return res.bytesCopied;
   } catch (err) {
-    if (sessionId && !committed) {
-      await fs.abortWrite(sessionId).catch(() => {});
+    if (signal?.aborted || isSpaceKernelError(err, "Cancelled")) {
+      const abortErr = new Error("Transfer cancelled");
+      abortErr.name = "AbortError";
+      throw abortErr;
     }
     throw err;
-  } finally {
-    await fs.close(handleId).catch(() => {});
   }
 }
 

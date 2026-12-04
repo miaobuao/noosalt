@@ -4,7 +4,10 @@ import type {
 } from "../core/adapter.ts";
 import {
   boardCrdtCodec,
+  createBoardHlcClock,
+  resolveBoardDeltaHlc,
   type BoardCrdtDelta,
+  type BoardCrdtDeltaInput,
   type BoardCrdtState,
   type BoardPresencePacket,
 } from "../core/model.ts";
@@ -72,6 +75,8 @@ export function createMemoryBoardAdapter(
   const hub = options.hub;
 
   let state: BoardCrdtState = options.initialState ?? boardCrdtCodec.createInitialState();
+  const hlcClock = createBoardHlcClock();
+  hlcClock.observeState(state);
   let localSeq = 0;
   let disposed = false;
 
@@ -85,6 +90,7 @@ export function createMemoryBoardAdapter(
   let unregisterHub: (() => void) | null = null;
   if (hub) {
     for (const item of hub.getHistory()) {
+      hlcClock.observe(item.delta.hlc);
       state = boardCrdtCodec.applyDelta(state, item.delta, {
         recordHex: item.recordHex,
         authorUserHex: item.authorId,
@@ -94,6 +100,7 @@ export function createMemoryBoardAdapter(
       authorId: selfAuthorId,
       receiveDelta(delta, recordHex, authorId) {
         if (disposed) return;
+        hlcClock.observe(delta.hlc);
         state = boardCrdtCodec.applyDelta(state, delta, {
           recordHex,
           authorUserHex: authorId,
@@ -111,6 +118,7 @@ export function createMemoryBoardAdapter(
     canWrite,
     selfAuthorId,
     getState: () => state,
+    nextHlc: () => hlcClock.tick(),
     subscribeState(fn) {
       stateListeners.add(fn);
       return () => {
@@ -123,13 +131,14 @@ export function createMemoryBoardAdapter(
         presenceListeners.delete(fn);
       };
     },
-    async applyDelta(delta) {
+    async applyDelta(input: BoardCrdtDeltaInput) {
       if (!canWrite || disposed) return;
+      const delta = resolveBoardDeltaHlc(input, hlcClock);
       if (hub) {
         hub.broadcastDelta(delta, selfAuthorId);
         return;
       }
-      const recordHex = `mem_${String(++localSeq).padStart(16, "0")}`;
+      const recordHex = String(++localSeq).padStart(64, "0");
       state = boardCrdtCodec.applyDelta(state, delta, {
         recordHex,
         authorUserHex: selfAuthorId,

@@ -7,13 +7,192 @@ export type MermaidRenderResult =
 const MAX_MERMAID_SOURCE_CHARS = 64_000;
 const MAX_CACHE_ENTRIES = 96;
 const SVG_NS = "http://www.w3.org/2000/svg";
-const FORBIDDEN_SVG_TAGS = new Set([
-  "script",
-  "iframe",
-  "object",
-  "embed",
-  "foreignobject",
+
+/**
+ * Strict SVG element allowlist for rendered Mermaid diagrams.
+ * Blocks `<style>`, SMIL animations (`<animate>`, `<animateMotion>`, `<animateTransform>`, `<set>`),
+ * `<script>`, `<foreignObject>`, `<a>`, `<iframe>`, `<object>`, `<embed>`, and all HTML elements.
+ */
+const ALLOWED_SVG_TAGS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "symbol",
+  "marker",
+  "clippath",
+  "mask",
+  "pattern",
+  "title",
+  "desc",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "text",
+  "tspan",
+  "textpath",
+  "use",
+  "image",
+  "lineargradient",
+  "radialgradient",
+  "stop",
+  "filter",
+  "fegaussianblur",
+  "feoffset",
+  "feblend",
+  "fecolormatrix",
+  "fedropshadow",
+  "femerge",
+  "femergenode",
+  "feflood",
+  "fecomposite",
+  "feimage",
 ]);
+
+/** Elements permitted to carry a local `#id` fragment `href` / `xlink:href`. */
+const FRAGMENT_HREF_TAGS = new Set([
+  "use",
+  "image",
+  "feimage",
+  "textpath",
+  "lineargradient",
+  "radialgradient",
+  "pattern",
+]);
+
+const ALLOWED_SVG_ATTRS = new Set([
+  "id",
+  "class",
+  "role",
+  "aria-label",
+  "aria-labelledby",
+  "aria-describedby",
+  "aria-hidden",
+  "aria-roledescription",
+  "xmlns",
+  "xmlns:xlink",
+  "xml:space",
+  "viewbox",
+  "preserveaspectratio",
+  "width",
+  "height",
+  "x",
+  "y",
+  "x1",
+  "y1",
+  "x2",
+  "y2",
+  "cx",
+  "cy",
+  "r",
+  "rx",
+  "ry",
+  "dx",
+  "dy",
+  "d",
+  "points",
+  "transform",
+  "transform-origin",
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "stroke",
+  "stroke-width",
+  "stroke-opacity",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-miterlimit",
+  "opacity",
+  "color",
+  "visibility",
+  "display",
+  "overflow",
+  "clip-path",
+  "clip-rule",
+  "mask",
+  "filter",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "font-variant",
+  "text-anchor",
+  "dominant-baseline",
+  "alignment-baseline",
+  "letter-spacing",
+  "word-spacing",
+  "text-decoration",
+  "direction",
+  "textlength",
+  "lengthadjust",
+  "markerwidth",
+  "markerheight",
+  "markerunits",
+  "refx",
+  "refy",
+  "orient",
+  "patternunits",
+  "patterncontentunits",
+  "patterntransform",
+  "gradientunits",
+  "gradienttransform",
+  "spreadmethod",
+  "offset",
+  "stop-color",
+  "stop-opacity",
+  "fx",
+  "fy",
+  "fr",
+  "stddeviation",
+  "result",
+  "in",
+  "in2",
+  "mode",
+  "values",
+  "type",
+  "flood-color",
+  "flood-opacity",
+  "operator",
+  "k1",
+  "k2",
+  "k3",
+  "k4",
+  "filterunits",
+  "primitiveunits",
+  "focusable",
+  "vector-effect",
+  "paint-order",
+  "shape-rendering",
+  "text-rendering",
+  "style",
+  "href",
+  "xlink:href",
+]);
+
+const URL_REFERENCE_ATTRS = new Set([
+  "fill",
+  "stroke",
+  "clip-path",
+  "mask",
+  "filter",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+]);
+
+const SAFE_DATA_ATTR_RE = /^data-[a-z0-9-]+$/;
+const FRAGMENT_ID_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const LOCAL_URL_FUNC_RE = /^url\(\s*['"]?#[A-Za-z_][A-Za-z0-9_.:-]*['"]?\s*\)$/i;
+const UNSAFE_STYLE_RE =
+  /(?:url\s*\(|@import|expression\s*\(|-moz-binding|behavior\s*:|javascript\s*:)/i;
 
 let enginePromise: Promise<PeleModule> | null = null;
 const svgCache = new Map<string, string>();
@@ -84,7 +263,7 @@ export async function renderMermaidSvg(
   }
 }
 
-function isAllowedSvgHref(value: string): boolean {
+function stripControlAndSpaces(value: string): string {
   let clean = "";
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -92,30 +271,75 @@ function isAllowedSvgHref(value: string): boolean {
       clean += value[i];
     }
   }
-  const lower = clean.toLowerCase();
-  if (!lower || lower.startsWith("#")) return true;
-  return lower.startsWith("https://") || lower.startsWith("http://");
+  return clean;
 }
 
-function sanitizeSvgTree(root: Element): void {
-  const stack: Element[] = [root];
+function isAllowedFragmentHref(tagName: string, value: string): boolean {
+  if (!FRAGMENT_HREF_TAGS.has(tagName)) return false;
+  const clean = stripControlAndSpaces(value);
+  return FRAGMENT_ID_RE.test(clean);
+}
+
+function isSafeSvgStyle(value: string): boolean {
+  // Strip CSS comments and control characters before checking for unsafe functions.
+  const withoutComments = value.replace(/\/\*[\s\S]*?\*\//g, "");
+  return !UNSAFE_STYLE_RE.test(withoutComments);
+}
+
+function isSafeUrlReferenceAttr(value: string): boolean {
+  const trimmed = value.trim();
+  if (!/url\s*\(/i.test(trimmed)) return true;
+  return LOCAL_URL_FUNC_RE.test(trimmed);
+}
+
+export interface SanitizableSvgElement {
+  localName: string;
+  namespaceURI: string | null;
+  attributes: Iterable<{ name: string; value: string }>;
+  children: Iterable<SanitizableSvgElement>;
+  removeAttribute(name: string): void;
+  remove(): void;
+}
+
+/**
+ * Enforces the strict SVG element and attribute allowlist on a parsed SVG DOM tree.
+ */
+export function sanitizeSvgTree(root: SanitizableSvgElement): void {
+  const stack: SanitizableSvgElement[] = [root];
   while (stack.length > 0) {
     const el = stack.pop()!;
+    const tag = el.localName.toLowerCase();
     for (const attr of Array.from(el.attributes)) {
       const name = attr.name.toLowerCase();
       if (name.startsWith("on")) {
         el.removeAttribute(attr.name);
         continue;
       }
-      if (
-        (name === "href" || name === "xlink:href") &&
-        !isAllowedSvgHref(attr.value)
-      ) {
+      const allowed = ALLOWED_SVG_ATTRS.has(name) || SAFE_DATA_ATTR_RE.test(name);
+      if (!allowed) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === "href" || name === "xlink:href") {
+        if (!isAllowedFragmentHref(tag, attr.value)) {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+      if (name === "style") {
+        if (!isSafeSvgStyle(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+      if (URL_REFERENCE_ATTRS.has(name) && !isSafeUrlReferenceAttr(attr.value)) {
         el.removeAttribute(attr.name);
       }
     }
     for (const child of Array.from(el.children)) {
-      if (FORBIDDEN_SVG_TAGS.has(child.localName.toLowerCase())) {
+      const childTag = child.localName.toLowerCase();
+      const validNs = child.namespaceURI === null || child.namespaceURI === SVG_NS;
+      if (!validNs || !ALLOWED_SVG_TAGS.has(childTag)) {
         child.remove();
       } else {
         stack.push(child);
@@ -126,7 +350,7 @@ function sanitizeSvgTree(root: Element): void {
 
 /**
  * Parses an SVG string via `DOMParser` (never `innerHTML`), verifies and
- * sanitizes the SVG DOM tree, and imports it into `targetDoc`.
+ * sanitizes the SVG DOM tree against the strict allowlist, and imports it into `targetDoc`.
  */
 export function parseSafeMermaidSvgElement(
   svgMarkup: string,

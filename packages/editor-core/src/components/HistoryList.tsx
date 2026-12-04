@@ -1,13 +1,10 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import type { FileVersion } from "@spacekernel/sdk";
+import { copyTextToClipboard, shortHex, type FileVersion } from "@spacekernel/sdk";
 import { collapseUnchangedDiff, computeLineDiff } from "../diff";
 import { formatByteSize } from "../document";
 
-function shortHex(hexStr: string, head = 6, tail = 4): string {
-  const s = String(hexStr || "");
-  if (s.length <= head + tail + 3) return s;
-  return `${s.slice(0, head)}…${s.slice(-tail)}`;
-}
+const MAX_VERSION_CACHE_ENTRIES = 24;
+const MAX_VERSION_CACHE_CHARS = 4 * 1024 * 1024;
 
 export interface HistoryListDict {
   noHistory: string;
@@ -66,14 +63,48 @@ export function HistoryList(props: HistoryListProps) {
   const [restoreError, setRestoreError] = createSignal<string | null>(null);
 
   const versionCache = new Map<string, string>();
+  let versionCacheChars = 0;
   let loadSeq = 0;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function getCachedVersion(versionHex: string): string | undefined {
+    const cached = versionCache.get(versionHex);
+    if (cached === undefined) return undefined;
+    // Refresh LRU recency order.
+    versionCache.delete(versionHex);
+    versionCache.set(versionHex, cached);
+    return cached;
+  }
+
+  function deleteCachedVersion(versionHex: string) {
+    const existing = versionCache.get(versionHex);
+    if (existing === undefined) return;
+    versionCache.delete(versionHex);
+    versionCacheChars = Math.max(0, versionCacheChars - existing.length);
+  }
+
+  function setCachedVersion(versionHex: string, text: string) {
+    deleteCachedVersion(versionHex);
+    if (text.length > MAX_VERSION_CACHE_CHARS) return;
+    while (
+      versionCache.size >= MAX_VERSION_CACHE_ENTRIES ||
+      (versionCache.size > 0 && versionCacheChars + text.length > MAX_VERSION_CACHE_CHARS)
+    ) {
+      const oldest = versionCache.keys().next().value;
+      if (oldest === undefined) break;
+      deleteCachedVersion(oldest);
+    }
+    versionCache.set(versionHex, text);
+    versionCacheChars += text.length;
+  }
 
   onCleanup(() => {
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
     }
+    versionCache.clear();
+    versionCacheChars = 0;
   });
 
   const ordered = createMemo(() => props.versions.slice().reverse());
@@ -99,7 +130,7 @@ export function HistoryList(props: HistoryListProps) {
     setConfirmRestore(false);
     setRestoreError(null);
 
-    const cached = versionCache.get(versionHex);
+    const cached = getCachedVersion(versionHex);
     if (cached !== undefined) {
       setLoadState({ kind: "ready", versionHex, text: cached });
       return;
@@ -110,7 +141,7 @@ export function HistoryList(props: HistoryListProps) {
     try {
       const text = await props.onLoadVersion(versionHex);
       if (seq !== loadSeq) return;
-      versionCache.set(versionHex, text);
+      setCachedVersion(versionHex, text);
       setLoadState({ kind: "ready", versionHex, text });
     } catch (err) {
       if (seq !== loadSeq) return;
@@ -128,7 +159,7 @@ export function HistoryList(props: HistoryListProps) {
     const visible = props.visible;
     const validHexes = new Set(list.map((v) => v.versionHex));
     for (const key of Array.from(versionCache.keys())) {
-      if (!validHexes.has(key)) versionCache.delete(key);
+      if (!validHexes.has(key)) deleteCachedVersion(key);
     }
 
     if (!visible || !interactive() || list.length === 0) {
@@ -147,6 +178,7 @@ export function HistoryList(props: HistoryListProps) {
   });
 
   const diffResult = createMemo(() => {
+    if (!props.visible) return null;
     const st = loadState();
     if (st.kind !== "ready") return null;
     const current = props.currentText ?? "";
@@ -161,17 +193,14 @@ export function HistoryList(props: HistoryListProps) {
 
   async function copyVersionHex(hex: string) {
     if (!hex) return;
-    try {
-      await navigator.clipboard.writeText(hex);
-      setCopiedHex(hex);
-      if (copyTimer !== null) clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => {
-        copyTimer = null;
-        setCopiedHex(null);
-      }, 1400);
-    } catch {
-      // Clipboard may be unavailable inside restricted sandbox contexts.
-    }
+    const copied = await copyTextToClipboard(hex);
+    if (!copied) return;
+    setCopiedHex(hex);
+    if (copyTimer !== null) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copyTimer = null;
+      setCopiedHex(null);
+    }, 1400);
   }
 
   async function handleConfirmRestore() {
@@ -209,7 +238,7 @@ export function HistoryList(props: HistoryListProps) {
           ? "ns-anim-view flex min-h-0 flex-1 flex-col overflow-hidden"
           : "hidden"
       }
-      id="historyView"
+      data-testid="history-view"
     >
       <Show
         when={ordered().length > 0}

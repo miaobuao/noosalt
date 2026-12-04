@@ -3,6 +3,7 @@ import {
   shortAuthorLabel,
   stickerDisplayLabel,
   type BoardBackground,
+  type BoardBounds,
   type BoardObject,
   type BoardPoint,
   type BoardStickerObject,
@@ -262,12 +263,338 @@ function drawSmoothPolylineStroke(
   ctx.stroke();
 }
 
+interface CachedBoundsEntry {
+  pointCount: number;
+  lastX: number;
+  lastY: number;
+  size: number;
+  bounds: BoardBounds;
+}
+
+type CachedStrokeGeometry =
+  | {
+      kind: "pen";
+      pointCount: number;
+      lastX: number;
+      lastY: number;
+      size: number;
+      body: Path2D;
+      caps?: Path2D;
+    }
+  | {
+      kind: "calligraphy";
+      pointCount: number;
+      lastX: number;
+      lastY: number;
+      size: number;
+      mode: "fill" | "stroke";
+      lineWidth?: number;
+      path: Path2D;
+    }
+  | {
+      kind: "polyline";
+      brush: "highlighter" | "marker";
+      pointCount: number;
+      lastX: number;
+      lastY: number;
+      size: number;
+      mode: "fill" | "stroke";
+      lineWidth: number;
+      cap: CanvasLineCap;
+      path: Path2D;
+    };
+
+const objectBoundsCache = new WeakMap<BoardObject, CachedBoundsEntry>();
+const strokePathCache = new WeakMap<BoardStrokeObject, CachedStrokeGeometry>();
+
+function strokeSignature(stroke: BoardStrokeObject): {
+  pointCount: number;
+  lastX: number;
+  lastY: number;
+  size: number;
+} {
+  const count = stroke.points.length;
+  const last = count > 0 ? stroke.points[count - 1]! : undefined;
+  return {
+    pointCount: count,
+    lastX: last ? last[0] : 0,
+    lastY: last ? last[1] : 0,
+    size: stroke.size,
+  };
+}
+
+export function getCachedObjectBounds(obj: BoardObject): BoardBounds {
+  const existing = objectBoundsCache.get(obj);
+  if (obj.kind === "stroke") {
+    const sig = strokeSignature(obj);
+    if (
+      existing &&
+      existing.pointCount === sig.pointCount &&
+      existing.lastX === sig.lastX &&
+      existing.lastY === sig.lastY &&
+      existing.size === sig.size
+    ) {
+      return existing.bounds;
+    }
+    const bounds = computeObjectBounds(obj);
+    objectBoundsCache.set(obj, { ...sig, bounds });
+    return bounds;
+  }
+  if (existing) return existing.bounds;
+  const bounds = computeObjectBounds(obj);
+  objectBoundsCache.set(obj, { pointCount: 0, lastX: 0, lastY: 0, size: 0, bounds });
+  return bounds;
+}
+
+function buildPenStrokePath(stroke: BoardStrokeObject): {
+  body: Path2D;
+  caps?: Path2D;
+} {
+  const pts = stroke.points;
+  const body = new Path2D();
+  if (pts.length === 1) {
+    const [x, y, p] = pts[0]!;
+    const r = Math.max(0.9, stroke.size * (0.42 + p * 0.48));
+    body.arc(x, y, r, 0, Math.PI * 2);
+    return { body };
+  }
+
+  const leftEdge: Array<[number, number]> = [];
+  const rightEdge: Array<[number, number]> = [];
+  let smoothedR = stroke.size * 0.5;
+
+  for (let i = 0; i < pts.length; i += 1) {
+    const curr = pts[i]!;
+    const prev = pts[Math.max(0, i - 1)]!;
+    const next = pts[Math.min(pts.length - 1, i + 1)]!;
+    const tx = next[0] - prev[0];
+    const ty = next[1] - prev[1];
+    const len = Math.hypot(tx, ty) || 1;
+    const nx = -ty / len;
+    const ny = tx / len;
+
+    const segDist = Math.hypot(curr[0] - prev[0], curr[1] - prev[1]);
+    const velocityFactor = Math.max(0.55, Math.min(1.12, 1.08 - segDist * 0.012));
+    const taperStart = i < 3 ? 0.55 + (i / 3) * 0.45 : 1;
+    const taperEnd =
+      i > pts.length - 4 ? 0.45 + ((pts.length - 1 - i) / 3) * 0.55 : 1;
+    const targetR =
+      stroke.size * 0.5 * (0.55 + curr[2] * 0.72) * velocityFactor * Math.min(taperStart, taperEnd);
+    smoothedR = smoothedR * 0.55 + targetR * 0.45;
+    const r = Math.max(0.6, smoothedR);
+
+    leftEdge.push([curr[0] + nx * r, curr[1] + ny * r]);
+    rightEdge.push([curr[0] - nx * r, curr[1] - ny * r]);
+  }
+
+  body.moveTo(leftEdge[0]![0], leftEdge[0]![1]);
+  for (let i = 1; i < leftEdge.length; i += 1) {
+    const prev = leftEdge[i - 1]!;
+    const curr = leftEdge[i]!;
+    body.quadraticCurveTo(prev[0], prev[1], (prev[0] + curr[0]) * 0.5, (prev[1] + curr[1]) * 0.5);
+  }
+  const lastLeft = leftEdge[leftEdge.length - 1]!;
+  body.lineTo(lastLeft[0], lastLeft[1]);
+
+  const lastRight = rightEdge[rightEdge.length - 1]!;
+  body.lineTo(lastRight[0], lastRight[1]);
+  for (let i = rightEdge.length - 2; i >= 0; i -= 1) {
+    const next = rightEdge[i + 1]!;
+    const curr = rightEdge[i]!;
+    body.quadraticCurveTo(next[0], next[1], (next[0] + curr[0]) * 0.5, (next[1] + curr[1]) * 0.5);
+  }
+  body.closePath();
+
+  const firstPt = pts[0]!;
+  const lastPt = pts[pts.length - 1]!;
+  const caps = new Path2D();
+  caps.arc(firstPt[0], firstPt[1], Math.max(0.6, stroke.size * 0.28), 0, Math.PI * 2);
+  caps.moveTo(lastPt[0] + Math.max(0.6, stroke.size * 0.22), lastPt[1]);
+  caps.arc(lastPt[0], lastPt[1], Math.max(0.6, stroke.size * 0.22), 0, Math.PI * 2);
+  return { body, caps };
+}
+
+function buildCalligraphyPath(stroke: BoardStrokeObject): {
+  mode: "fill" | "stroke";
+  lineWidth?: number;
+  path: Path2D;
+} {
+  const pts = stroke.points;
+  const angle = -Math.PI * 0.21;
+  const halfNib = Math.max(1.5, stroke.size * 0.85);
+  const dx = Math.cos(angle) * halfNib;
+  const dy = Math.sin(angle) * halfNib;
+  const path = new Path2D();
+
+  if (pts.length === 1) {
+    const [x, y] = pts[0]!;
+    path.moveTo(x - dx, y - dy);
+    path.lineTo(x + dx, y + dy);
+    return { mode: "stroke", lineWidth: Math.max(1.2, stroke.size * 0.28), path };
+  }
+
+  for (let i = 1; i < pts.length; i += 1) {
+    const [ax, ay, ap] = pts[i - 1]!;
+    const [bx, by, bp] = pts[i]!;
+    const scaleA = 0.72 + ap * 0.5;
+    const scaleB = 0.72 + bp * 0.5;
+    const x0 = ax - dx * scaleA;
+    const y0 = ay - dy * scaleA;
+    const x1 = ax + dx * scaleA;
+    const y1 = ay + dy * scaleA;
+    const x2 = bx + dx * scaleB;
+    const y2 = by + dy * scaleB;
+    const x3 = bx - dx * scaleB;
+    const y3 = by - dy * scaleB;
+    // Normalize winding so overlapping quads never cancel under nonzero fill rule.
+    const cross = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (cross >= 0) {
+      path.moveTo(x0, y0);
+      path.lineTo(x1, y1);
+      path.lineTo(x2, y2);
+      path.lineTo(x3, y3);
+    } else {
+      path.moveTo(x0, y0);
+      path.lineTo(x3, y3);
+      path.lineTo(x2, y2);
+      path.lineTo(x1, y1);
+    }
+    path.closePath();
+  }
+  return { mode: "fill", path };
+}
+
+function buildPolylinePath(
+  pts: readonly BoardPoint[],
+  lineWidth: number,
+): { mode: "fill" | "stroke"; path: Path2D } {
+  const path = new Path2D();
+  if (pts.length === 1) {
+    const [x, y] = pts[0]!;
+    path.arc(x, y, lineWidth * 0.5, 0, Math.PI * 2);
+    return { mode: "fill", path };
+  }
+  path.moveTo(pts[0]![0], pts[0]![1]);
+  if (pts.length === 2) {
+    path.lineTo(pts[1]![0], pts[1]![1]);
+  } else {
+    for (let i = 1; i < pts.length - 1; i += 1) {
+      const curr = pts[i]!;
+      const next = pts[i + 1]!;
+      path.quadraticCurveTo(
+        curr[0],
+        curr[1],
+        (curr[0] + next[0]) * 0.5,
+        (curr[1] + next[1]) * 0.5,
+      );
+    }
+    const last = pts[pts.length - 1]!;
+    path.lineTo(last[0], last[1]);
+  }
+  return { mode: "stroke", path };
+}
+
+function getCachedStrokeGeometry(stroke: BoardStrokeObject): CachedStrokeGeometry | null {
+  if (typeof Path2D === "undefined" || stroke.points.length === 0) return null;
+  const sig = strokeSignature(stroke);
+  const existing = strokePathCache.get(stroke);
+  if (
+    existing &&
+    existing.pointCount === sig.pointCount &&
+    existing.lastX === sig.lastX &&
+    existing.lastY === sig.lastY &&
+    existing.size === sig.size
+  ) {
+    if (
+      (stroke.brush === "pen" && existing.kind === "pen") ||
+      (stroke.brush === "calligraphy" && existing.kind === "calligraphy") ||
+      ((stroke.brush === "highlighter" || stroke.brush === "marker") &&
+        existing.kind === "polyline" &&
+        existing.brush === stroke.brush)
+    ) {
+      return existing;
+    }
+  }
+
+  let built: CachedStrokeGeometry;
+  if (stroke.brush === "pen") {
+    const pen = buildPenStrokePath(stroke);
+    built = { kind: "pen", ...sig, body: pen.body, caps: pen.caps };
+  } else if (stroke.brush === "calligraphy") {
+    const cal = buildCalligraphyPath(stroke);
+    built = {
+      kind: "calligraphy",
+      ...sig,
+      mode: cal.mode,
+      lineWidth: cal.lineWidth,
+      path: cal.path,
+    };
+  } else if (stroke.brush === "highlighter") {
+    const lineWidth = Math.max(8, stroke.size * 2.4);
+    const poly = buildPolylinePath(stroke.points, lineWidth);
+    built = {
+      kind: "polyline",
+      brush: "highlighter",
+      ...sig,
+      mode: poly.mode,
+      lineWidth,
+      cap: "square",
+      path: poly.path,
+    };
+  } else {
+    const lineWidth = Math.max(1.5, stroke.size * 1.15);
+    const poly = buildPolylinePath(stroke.points, lineWidth);
+    built = {
+      kind: "polyline",
+      brush: "marker",
+      ...sig,
+      mode: poly.mode,
+      lineWidth,
+      cap: "round",
+      path: poly.path,
+    };
+  }
+
+  strokePathCache.set(stroke, built);
+  return built;
+}
+
 function drawStrokeObject(
   ctx: CanvasRenderingContext2D,
   stroke: BoardStrokeObject,
 ) {
   ctx.save();
   ctx.globalAlpha = stroke.opacity;
+  const cached = getCachedStrokeGeometry(stroke);
+  if (cached) {
+    if (cached.kind === "pen") {
+      ctx.fillStyle = stroke.color;
+      ctx.fill(cached.body);
+      if (cached.caps) ctx.fill(cached.caps);
+    } else if (cached.kind === "calligraphy") {
+      if (cached.mode === "stroke") {
+        ctx.strokeStyle = stroke.color;
+        ctx.lineWidth = cached.lineWidth ?? Math.max(1.2, stroke.size * 0.28);
+        ctx.lineCap = "round";
+        ctx.stroke(cached.path);
+      } else {
+        ctx.fillStyle = stroke.color;
+        ctx.fill(cached.path);
+      }
+    } else if (cached.mode === "fill") {
+      ctx.fillStyle = stroke.color;
+      ctx.fill(cached.path);
+    } else {
+      ctx.strokeStyle = stroke.color;
+      ctx.lineWidth = cached.lineWidth;
+      ctx.lineCap = cached.cap;
+      ctx.lineJoin = "round";
+      ctx.stroke(cached.path);
+    }
+    ctx.restore();
+    return;
+  }
+
   if (stroke.brush === "pen") {
     drawTaperedPenStroke(ctx, stroke);
   } else if (stroke.brush === "calligraphy") {
@@ -338,7 +665,7 @@ function drawSelectionBox(
   obj: BoardObject,
   zoom: number,
 ) {
-  const b = computeObjectBounds(obj);
+  const b = getCachedObjectBounds(obj);
   ctx.save();
   ctx.strokeStyle = "#2563eb";
   ctx.lineWidth = Math.max(1.2, 1.6 / zoom);
@@ -411,7 +738,7 @@ export function renderBoardCanvas(
 
   let selectedObj: BoardObject | null = null;
   for (const obj of objects) {
-    const b = computeObjectBounds(obj);
+    const b = getCachedObjectBounds(obj);
     if (
       b.maxX < viewMinX ||
       b.minX > viewMaxX ||

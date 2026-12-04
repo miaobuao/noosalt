@@ -4,8 +4,7 @@
  *
  * Scripts execute inside an isolated dedicated Web Worker thread via `workerSandbox.ts`:
  * - Zero DOM, window, parent, FS, LLM proxy, network, storage, or timer access
- * - Closed-IIFE bridge + prototype lockdown (preserving override-mistake setters)
- * - Balanced syntax pre-check preventing wrapper escape
+ * - Separate bootstrap and user module/Blob compilation units + prototype lockdown
  * - Preemptive `worker.terminate()` on `timeout_ms` or `AbortSignal`
  * - Nested `await tools.<name>(args)` routed through the EXACT same tool pipeline
  *   and user approval gate (`beforeNestedToolCall`) as direct tool calls
@@ -16,14 +15,12 @@ import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { obj, str } from "@earendil-works/pi-schema";
 import { rankSearchableTools } from "../../../runtime/toolSearch.ts";
 import {
-  createSealedWorkerScript,
+  createSealedWorkerBundle,
   spawnWorkerSandbox,
+  type SealedWorkerBundle,
   type WorkerFactory,
 } from "../../../runtime/workerSandbox.ts";
-import { validateJsSyntaxBalance } from "../../../utils/syntaxBalance.ts";
 import { sliceHead, sliceTail } from "../../../utils/truncate.ts";
-
-export const validateCodemodeSyntaxBalance = validateJsSyntaxBalance;
 
 export const CODEMODE_TOOL_NAME = "codemode";
 export const CODEMODE_OPTIONS_PREFIX = "// @options:";
@@ -325,12 +322,12 @@ export function createCodemodeDescription(
 
 /* ---------------- Sealed Browser Web Worker Sandbox ---------------- */
 
-function buildCodemodeWorkerScript(
+function buildCodemodeWorkerBundle(
   userCode: string,
   toolsMeta: Array<{ name: string; jsName: string; description: string }>,
   globalsMeta: Array<{ name: string; spread: boolean }>,
   storeSnapshot: Record<string, unknown>,
-): string {
+): SealedWorkerBundle {
   const storeEntries: Record<string, string> = {};
   for (const [k, v] of Object.entries(storeSnapshot)) {
     try {
@@ -549,7 +546,7 @@ function buildCodemodeWorkerScript(
   };
 `;
 
-  return createSealedWorkerScript({
+  return createSealedWorkerBundle({
     userSource: userCode,
     blockTimers: true,
     config: {
@@ -558,8 +555,10 @@ function buildCodemodeWorkerScript(
       store: storeEntries,
     },
     runtimeBody,
-    userWrapper: (src) =>
-      `async function (tools, console, text, exit, store, load, ALL_TOOLS) {\n${src}\n}`,
+    userWrapper: {
+      async: true,
+      params: ["tools", "console", "text", "exit", "store", "load", "ALL_TOOLS"],
+    },
   });
 }
 
@@ -593,25 +592,12 @@ export function createWorkerCodemodeExecutor(
       throw new Error("Web Worker sandbox is unavailable in this environment.");
     }
 
-    let workerSource: string;
-    try {
-      workerSource = buildCodemodeWorkerScript(
-        code,
-        tools.map((t) => ({ name: t.name, jsName: t.jsName, description: t.description })),
-        globals.map((g) => ({ name: g.name, spread: Boolean(g.spread) })),
-        store,
-      );
-    } catch (err) {
-      return {
-        ok: false,
-        output: [],
-        error: {
-          kind: "script",
-          name: err instanceof Error ? err.name : "SyntaxError",
-          message: err instanceof Error ? err.message : String(err),
-        },
-      };
-    }
+    const workerBundle = buildCodemodeWorkerBundle(
+      code,
+      tools.map((t) => ({ name: t.name, jsName: t.jsName, description: t.description })),
+      globals.map((g) => ({ name: g.name, spread: Boolean(g.spread) })),
+      store,
+    );
 
     if (signal?.aborted) {
       return {
@@ -626,7 +612,7 @@ export function createWorkerCodemodeExecutor(
     const output: CodemodeOutputItem[] = [];
 
     const sandbox = spawnWorkerSandbox({
-      source: workerSource,
+      source: workerBundle,
       workerFactory,
       timeoutMs,
       signal,
@@ -747,7 +733,7 @@ export function createWorkerCodemodeExecutor(
             output,
             error: {
               kind: "script",
-              name: "SyntaxError",
+              name: info.name || "SyntaxError",
               message: info.event?.message || info.message || "Script syntax or runtime error",
             },
           });

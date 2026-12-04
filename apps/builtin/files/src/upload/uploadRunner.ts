@@ -1,8 +1,11 @@
 import {
+  copyFsStream,
   isSpaceKernelError,
   spacekernel,
   type CallOptions,
   type FsBeginWriteOptions,
+  type FsCopyStreamOptions,
+  type FsCopyStreamResult,
   type FsDirEntry,
   type FsReadChunk,
   type FsStat,
@@ -128,6 +131,11 @@ export interface UploadFsAdapter {
   ): Promise<FsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<string | null>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
+  copyStream?(
+    srcPath: string,
+    dstPath: string,
+    opts?: FsCopyStreamOptions,
+  ): Promise<FsCopyStreamResult>;
 }
 
 const MAX_WALK_DEPTH = 32;
@@ -311,58 +319,28 @@ async function streamUploadItem(
     throw createAbortError();
   }
   if (item.kind === "fs") {
-    if (!fs.open || !fs.readRange || !fs.close) {
+    if (
+      typeof fs.copyStream !== "function" &&
+      (!fs.open || !fs.readRange || !fs.close)
+    ) {
       throw new Error("streaming FS read adapter is required for FS source copy");
     }
-    let expectedSize = uploadSourceSize(item);
-    const readHandle = await fs.open(item.sourcePath, { writable: false, signal });
-    let sessionId: string | null = null;
-    let committed = false;
-    try {
-      const session = await fs.beginWrite(destPath, {
+    const expectedSize = uploadSourceSize(item);
+    const res = await copyFsStream(
+      fs as Parameters<typeof copyFsStream>[0],
+      item.sourcePath,
+      destPath,
+      {
         totalSize: expectedSize,
         signal,
-      });
-      sessionId = session.sessionId;
-      const chunkSize = resolveUploadChunkSize(
-        session.chunkBytesHint,
-        session.maxChunkBytes,
-      );
-      let offset = 0;
-      while (true) {
-        if (signal.aborted) {
-          throw createAbortError();
-        }
-        const chunk = await fs.readRange(readHandle, offset, chunkSize, { signal });
-        if (typeof chunk.totalSize === "number" && chunk.totalSize > expectedSize) {
-          expectedSize = chunk.totalSize;
-        }
-        if (chunk.data.byteLength > 0) {
-          if (signal.aborted) {
-            throw createAbortError();
+        onProgress: (copied, total) => {
+          if (copied > 0) {
+            onChunkProgress(copied, Math.max(total ?? expectedSize, copied));
           }
-          await fs.writeChunk(session.sessionId, offset, chunk.data, { signal });
-          offset += chunk.data.byteLength;
-          onChunkProgress(offset, Math.max(expectedSize, offset));
-        }
-        if (chunk.eof || chunk.data.byteLength === 0) {
-          break;
-        }
-      }
-      if (signal.aborted) {
-        throw createAbortError();
-      }
-      await fs.commitWrite(session.sessionId, { signal });
-      committed = true;
-      return offset;
-    } catch (err) {
-      if (sessionId !== null && !committed) {
-        await fs.abortWrite(sessionId).catch(() => {});
-      }
-      throw err;
-    } finally {
-      await fs.close(readHandle).catch(() => {});
-    }
+        },
+      },
+    );
+    return res.bytesCopied;
   }
 
   const totalSize = uploadSourceSize(item);

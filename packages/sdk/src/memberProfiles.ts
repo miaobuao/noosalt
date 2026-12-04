@@ -38,7 +38,6 @@ export function memberAliasesPath(personalSpaceHex: string): string {
 }
 
 const PROFILE_LOG_PAGE_LIMIT = 200;
-const MAX_PROFILE_LOG_PAGES = 100;
 const AVATAR_BOUNDS = AVATAR_SAFE_IMAGE_BOUNDS;
 const VALID_AVATAR_MIMES = new Set([
   "image/png",
@@ -229,56 +228,52 @@ function compareRankDesc(
   return 0;
 }
 
-/**
- * Pure arrival-order-independent reducer for `/.meta/members/profiles` AppendLog events.
- * Enforces strict `authorUserHex === subkeyOwnerHex` binding and ranks concurrent subkeys
- * strictly by `(profileRev DESC, latestCausalHeight DESC, latestRecordHex DESC)` without wall-clock LWW.
- */
-export function reduceProfileEvents(
-  events: Iterable<FsLogEvent>,
-): Map<string, ResolvedSpaceMemberProfile> {
-  const perAuthor = new Map<string, ResolvedSpaceMemberProfile[]>();
-  for (const ev of events) {
-    if (!ev || ev.redacted) continue;
-    const authorHex = String(ev.authorUserHex || "").trim().toLowerCase();
-    const ownerHex = String(ev.subkeyOwnerHex || "").trim().toLowerCase();
-    if (authorHex.length !== 64 || authorHex !== ownerHex) continue;
-    const rawBody = ev.body;
-    if (!rawBody || rawBody.byteLength === 0) continue;
+function parseProfileCandidate(ev: FsLogEvent): {
+  authorHex: string;
+  candidate: ResolvedSpaceMemberProfile;
+} | null {
+  if (!ev || ev.redacted) return null;
+  const authorHex = String(ev.authorUserHex || "").trim().toLowerCase();
+  const ownerHex = String(ev.subkeyOwnerHex || "").trim().toLowerCase();
+  if (authorHex.length !== 64 || authorHex !== ownerHex) return null;
+  const rawBody = ev.body;
+  if (!rawBody || rawBody.byteLength === 0) return null;
 
-    let parsed: Record<string, unknown>;
-    try {
-      const json = JSON.parse(textDecoder.decode(rawBody));
-      if (!json || typeof json !== "object" || Array.isArray(json)) continue;
-      parsed = json as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+  let parsed: Record<string, unknown>;
+  try {
+    const json = JSON.parse(textDecoder.decode(rawBody));
+    if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+    parsed = json as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 
-    if (parsed.schema_version !== 1) continue;
+  if (parsed.schema_version !== 1) return null;
 
-    let displayName: string | null;
-    try {
-      displayName = normalizeMemberName(
-        typeof parsed.display_name === "string"
-          ? parsed.display_name
-          : typeof parsed.displayName === "string"
-            ? parsed.displayName
-            : null,
-      );
-    } catch {
-      continue;
-    }
+  let displayName: string | null;
+  try {
+    displayName = normalizeMemberName(
+      typeof parsed.display_name === "string"
+        ? parsed.display_name
+        : typeof parsed.displayName === "string"
+          ? parsed.displayName
+          : null,
+    );
+  } catch {
+    return null;
+  }
 
-    const avatarMeta = validateAvatarMeta(parsed.avatar);
-    const profileRevRaw = Number(parsed.profile_rev ?? parsed.profileRev ?? 0);
-    const profileRev =
-      Number.isFinite(profileRevRaw) && profileRevRaw >= 0 ? Math.floor(profileRevRaw) : 0;
-    const updatedAtRaw = Number(parsed.updated_at_ms ?? parsed.updatedAtMs ?? 0);
-    const updatedAtMs =
-      Number.isFinite(updatedAtRaw) && updatedAtRaw >= 0 ? Math.floor(updatedAtRaw) : 0;
+  const avatarMeta = validateAvatarMeta(parsed.avatar);
+  const profileRevRaw = Number(parsed.profile_rev ?? parsed.profileRev ?? 0);
+  const profileRev =
+    Number.isFinite(profileRevRaw) && profileRevRaw >= 0 ? Math.floor(profileRevRaw) : 0;
+  const updatedAtRaw = Number(parsed.updated_at_ms ?? parsed.updatedAtMs ?? 0);
+  const updatedAtMs =
+    Number.isFinite(updatedAtRaw) && updatedAtRaw >= 0 ? Math.floor(updatedAtRaw) : 0;
 
-    const candidate: ResolvedSpaceMemberProfile = {
+  return {
+    authorHex,
+    candidate: {
       entry: {
         profileRev,
         displayName,
@@ -294,31 +289,73 @@ export function reduceProfileEvents(
         ? ev.activeRecordHexes.map((x) => String(x))
         : [],
       redundantSubkeys: [],
-    };
-    const bucket = perAuthor.get(authorHex);
-    if (bucket) {
-      bucket.push(candidate);
-    } else {
-      perAuthor.set(authorHex, [candidate]);
-    }
-  }
+    },
+  };
+}
 
-  const out = new Map<string, ResolvedSpaceMemberProfile>();
-  for (const [authorHex, candidates] of perAuthor.entries()) {
-    candidates.sort(compareRankDesc);
-    const winner = candidates[0];
-    if (!winner) continue;
-    for (let i = 1; i < candidates.length; i++) {
-      const loser = candidates[i]!;
-      if (loser.activeRecordHexes.length > 0) {
-        winner.redundantSubkeys.push({
-          subkeyOwnerHex: loser.subkeyOwnerHex,
-          subkeyNonceHex: loser.subkeyNonceHex,
-          activeRecordHexes: loser.activeRecordHexes,
-        });
-      }
+function addRedundantSubkey(
+  target: ResolvedSpaceMemberProfile,
+  loser: {
+    subkeyOwnerHex: string;
+    subkeyNonceHex: string;
+    activeRecordHexes: string[];
+  },
+): void {
+  if (loser.activeRecordHexes.length === 0) return;
+  if (
+    loser.subkeyOwnerHex === target.subkeyOwnerHex &&
+    loser.subkeyNonceHex === target.subkeyNonceHex
+  ) {
+    return;
+  }
+  const alreadyPresent = target.redundantSubkeys.some(
+    (s) =>
+      s.subkeyOwnerHex === loser.subkeyOwnerHex &&
+      s.subkeyNonceHex === loser.subkeyNonceHex,
+  );
+  if (!alreadyPresent) {
+    target.redundantSubkeys.push({
+      subkeyOwnerHex: loser.subkeyOwnerHex,
+      subkeyNonceHex: loser.subkeyNonceHex,
+      activeRecordHexes: loser.activeRecordHexes,
+    });
+  }
+}
+
+function mergeProfileEventIntoMap(
+  out: Map<string, ResolvedSpaceMemberProfile>,
+  ev: FsLogEvent,
+): void {
+  const parsed = parseProfileCandidate(ev);
+  if (!parsed) return;
+  const { authorHex, candidate } = parsed;
+  const existing = out.get(authorHex);
+  if (!existing) {
+    out.set(authorHex, candidate);
+    return;
+  }
+  if (compareRankDesc(candidate, existing) < 0) {
+    for (const r of existing.redundantSubkeys) {
+      addRedundantSubkey(candidate, r);
     }
-    out.set(authorHex, winner);
+    addRedundantSubkey(candidate, existing);
+    out.set(authorHex, candidate);
+  } else {
+    addRedundantSubkey(existing, candidate);
+  }
+}
+
+/**
+ * Pure arrival-order-independent reducer for `/.meta/members/profiles` AppendLog events.
+ * Enforces strict `authorUserHex === subkeyOwnerHex` binding and ranks concurrent subkeys
+ * strictly by `(profileRev DESC, latestCausalHeight DESC, latestRecordHex DESC)` without wall-clock LWW.
+ */
+export function reduceProfileEvents(
+  events: Iterable<FsLogEvent>,
+): Map<string, ResolvedSpaceMemberProfile> {
+  const out = new Map<string, ResolvedSpaceMemberProfile>();
+  for (const ev of events) {
+    mergeProfileEventIntoMap(out, ev);
   }
   return out;
 }
@@ -436,22 +473,30 @@ export async function readSpaceProfilesFromFs(
 ): Promise<Map<string, ResolvedSpaceMemberProfile>> {
   const base = membersBasePath.replace(/\/+$/, "");
   const logPath = `${base}/profiles`;
-  const allEvents: FsLogEvent[] = [];
+  const reduced = new Map<string, ResolvedSpaceMemberProfile>();
   let cursor: string | undefined;
-  for (let pageIdx = 0; pageIdx < MAX_PROFILE_LOG_PAGES; pageIdx++) {
+  const seenCursors = new Set<string>();
+  while (true) {
+    if (opts?.signal?.aborted) {
+      break;
+    }
     try {
       const page = await fs.log.read(logPath, {
         cursor,
         limit: PROFILE_LOG_PAGE_LIMIT,
-        direction: "Forward",
+        direction: "Backward",
         signal: opts?.signal,
       });
       if (Array.isArray(page.events)) {
         for (const ev of page.events) {
-          allEvents.push(normalizeLogEventFromWire(ev));
+          mergeProfileEventIntoMap(reduced, normalizeLogEventFromWire(ev));
         }
       }
       if (page.nextCursor) {
+        if (seenCursors.has(page.nextCursor)) {
+          break;
+        }
+        seenCursors.add(page.nextCursor);
         cursor = page.nextCursor;
       } else {
         break;
@@ -463,7 +508,7 @@ export async function readSpaceProfilesFromFs(
       throw err;
     }
   }
-  return reduceProfileEvents(allEvents);
+  return reduced;
 }
 
 async function writeAuthorAvatarBlob(

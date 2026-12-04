@@ -69,7 +69,10 @@ import {
   streamReadAttachmentBytes,
   streamSaveAttachment,
   streamUploadAttachment,
+  streamUploadDraftAttachment,
 } from "../src/chatTransfer.ts";
+import { createOnDemandAvatarHydrator } from "../src/avatarHydrator.ts";
+import { classifyChatFsWatchEvent } from "../src/chatWatch.ts";
 import {
   audioMimeTypeForName,
   downsamplePcm,
@@ -89,10 +92,13 @@ import {
   conversationDraftKey,
   deleteComposerDraft,
   deleteFailedDraft,
+  draftAttachmentName,
   failedDraftMatchesConversation,
   hasDraftContent,
   loadAllPersistedDrafts,
   normalizeDraftAttachments,
+  readPersistedDraftAttachment,
+  readPersistedDraftAttachmentBytes,
   saveComposerDraft,
   saveFailedDraft,
   withDraftAttachments,
@@ -645,10 +651,27 @@ test("draftStore isolates per-conversation drafts across DM and channel and surv
   );
   await saveComposerDraft(fs, channelId, { text: "public hello", attachment: { kind: "none" } }, 10);
 
-  const reloaded = await loadAllPersistedDrafts(fs);
+  let bootReadBytesCalls = 0;
+  const origReadBytes = fs.readBytes.bind(fs);
+  const trackingFs = {
+    ...fs,
+    async readBytes(path) {
+      bootReadBytesCalls += 1;
+      return origReadBytes(path);
+    },
+  };
+  const reloaded = await loadAllPersistedDrafts(trackingFs);
+  assert.equal(bootReadBytesCalls, 0);
   assert.equal(reloaded.composerByConv[dmId]?.text, "top secret dm text");
-  assert.equal(reloaded.composerByConv[dmId]?.attachment.kind, "ready");
-  assert.deepEqual(reloaded.composerByConv[dmId]?.attachment.file.bytes, privateBytes);
+  assert.equal(reloaded.composerByConv[dmId]?.attachment.kind, "persisted");
+  assert.equal(reloaded.composerByConv[dmId]?.attachment.ref.name, "confidential.bin");
+  assert.equal(reloaded.composerByConv[dmId]?.attachment.ref.size, privateBytes.byteLength);
+  const materialized = await readPersistedDraftAttachment(
+    fs,
+    reloaded.composerByConv[dmId].attachment,
+  );
+  assert.equal(materialized.kind, "ready");
+  assert.deepEqual(materialized.file.bytes, privateBytes);
   assert.equal(reloaded.composerByConv[channelId]?.text, "public hello");
   assert.equal(hasDraftContent(reloaded.composerByConv[dmId]), true);
   assert.equal(hasDraftContent({ text: "   ", attachment: { kind: "none" } }), false);
@@ -705,7 +728,7 @@ test("draftStore persists failed outgoing drafts with attachments, reconciles in
     2,
   );
   const failedChunkKey = Array.from(baseFs.files.keys()).find(
-    (k) => k.includes("/f_") && k.includes(".part.0"),
+    (k) => k.includes(".part.0"),
   );
   assert.ok(failedChunkKey);
   baseFs.files.delete(failedChunkKey);
@@ -2658,18 +2681,30 @@ test("multi-attachment draftStore queue and streamUploadAttachment progress + Ab
   assert.deepEqual(restored.replyTo, replyTo);
   const restoredAtts = normalizeDraftAttachments(restored);
   assert.equal(restoredAtts.length, 3);
-  assert.deepEqual(Array.from(restoredAtts[0].file.bytes), [1, 2, 3, 4, 5]);
-  assert.deepEqual(Array.from(restoredAtts[1].file.bytes), [10, 20, 30, 40, 50, 60]);
-  assert.deepEqual(Array.from(restoredAtts[2].file.bytes), [7, 8, 9]);
+  assert.equal(restoredAtts[0].kind, "persisted");
+  assert.equal(restoredAtts[1].kind, "persisted");
+  assert.equal(restoredAtts[2].kind, "persisted");
+  assert.deepEqual(
+    Array.from(await readPersistedDraftAttachmentBytes(fs, restoredAtts[0].ref)),
+    [1, 2, 3, 4, 5],
+  );
+  assert.deepEqual(
+    Array.from(await readPersistedDraftAttachmentBytes(fs, restoredAtts[1].ref)),
+    [10, 20, 30, 40, 50, 60],
+  );
+  assert.deepEqual(
+    Array.from(await readPersistedDraftAttachmentBytes(fs, restoredAtts[2].ref)),
+    [7, 8, 9],
+  );
 
-  // Removing middle attachment cleans up its obsolete chunk files on save
+  // Removing middle attachment cleans up its obsolete chunk files on save without rewriting survivors
   const shrunk = withDraftAttachments(restored, [restoredAtts[0], restoredAtts[2]]);
   await saveComposerDraft(fs, convId, shrunk, 4);
   const reloadedShrunk = await loadAllPersistedDrafts(fs);
   const shrunkAtts = normalizeDraftAttachments(reloadedShrunk.composerByConv[convId]);
   assert.equal(shrunkAtts.length, 2);
   assert.deepEqual(
-    shrunkAtts.map((a) => a.file.name),
+    shrunkAtts.map((a) => draftAttachmentName(a)),
     ["a.png", "c.txt"],
   );
 
@@ -2794,4 +2829,296 @@ test("draftStore isolates composer drafts and failed outgoing drafts across Spac
   assert.equal(reloaded.failedDrafts[0]?.domainHex, spaceA.parentSpaceHex);
   assert.equal(failedDraftMatchesConversation(reloaded.failedDrafts[0], spaceA), true);
   assert.equal(failedDraftMatchesConversation(reloaded.failedDrafts[0], spaceB), false);
+});
+
+test("classifyChatFsWatchEvent routes paths incrementally without reloading members on chat writes", () => {
+  const spHex = "a".repeat(64);
+  const channelsRoot = `/spaces/${spHex}/data/Chats`;
+  const conversations = [
+    {
+      conversationId: "channel:general",
+      kind: "SpaceChannel",
+      rootPath: `${channelsRoot}/general`,
+    },
+    {
+      conversationId: "priv:1234",
+      kind: "Dm",
+      rootPath: "/domains/1234",
+    },
+  ];
+  const ctx = { activeSpaceHex: spHex, channelsRoot, conversations };
+
+  // Lagged watch triggers full refresh
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `${channelsRoot}/general/messages`, lagged: true }, ctx),
+    { kind: "full_refresh" },
+  );
+  // Member profile update refreshes ONLY members
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `/spaces/${spHex}/.meta/members/profiles`, lagged: false }, ctx),
+    { kind: "refresh_members", spaceHex: spHex },
+  );
+  // Message, reaction, receipt, meta, attachment, and board events route narrowly
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `${channelsRoot}/general/messages`, lagged: false }, ctx),
+    { kind: "refresh_conversation_messages", conversationId: "channel:general" },
+  );
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `${channelsRoot}/general/reactions/log`, lagged: false }, ctx),
+    { kind: "refresh_conversation_reactions", conversationId: "channel:general" },
+  );
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: "/domains/1234/receipts/alice.json", lagged: false }, ctx),
+    { kind: "refresh_conversation_receipts", conversationId: "priv:1234" },
+  );
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `${channelsRoot}/general/meta.json`, lagged: false }, ctx),
+    { kind: "refresh_conversation_meta", conversationId: "channel:general" },
+  );
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `${channelsRoot}/general/attachments/m1_pic.png`, lagged: false }, ctx),
+    { kind: "bump_attachments", conversationId: "channel:general" },
+  );
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `${channelsRoot}/general/boards/brd_42/deltas`, lagged: false }, ctx),
+    { kind: "bump_board", conversationId: "channel:general", boardId: "brd_42" },
+  );
+  // Unknown channel directory triggers conversation-list refresh (still no member reload)
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `${channelsRoot}/random/meta.json`, lagged: false }, ctx),
+    { kind: "refresh_conversations" },
+  );
+  // Unrelated path is ignored
+  assert.deepEqual(
+    classifyChatFsWatchEvent({ path: `/spaces/${spHex}/data/Notes/todo.md`, lagged: false }, ctx),
+    { kind: "ignore" },
+  );
+});
+
+test("createOnDemandAvatarHydrator skips eager 10k-member loads, deduplicates on-demand loads, and invalidates changed digests", async () => {
+  const spHex = "b".repeat(64);
+  const loadCalls = [];
+  const pendingResolvers = new Map();
+  const cachedUrls = new Map();
+  const loader = {
+    peek(path, digest) {
+      return cachedUrls.get(`${path}:${digest}`) ?? null;
+    },
+    load(req) {
+      loadCalls.push(`${req.expectedUserHex}:${req.avatar.digest}`);
+      return new Promise((resolve) => {
+        pendingResolvers.set(`${req.expectedUserHex}:${req.avatar.digest}`, (url) => {
+          if (url) cachedUrls.set(`${req.path}:${req.avatar.digest}`, url);
+          resolve(url);
+        });
+      });
+    },
+  };
+
+  const published = {};
+  const hydrator = createOnDemandAvatarHydrator({
+    loader,
+    maxCachedEntries: 32,
+    onChange(updates) {
+      for (const [k, v] of Object.entries(updates)) {
+        if (v === null) delete published[k];
+        else published[k] = v;
+      }
+    },
+  });
+
+  // Indexing 10,000 members with avatars must issue ZERO loader.load calls
+  const hugeMembers = Array.from({ length: 10_000 }, (_, i) => ({
+    userHex: i.toString(16).padStart(64, "0"),
+    role: "Editor",
+    avatar: {
+      fileName: `av_${i}.png`,
+      digest: `dg_${i}`,
+      mimeType: "image/png",
+      sizeBytes: 128,
+    },
+  }));
+  hydrator.indexMembers(spHex, hugeMembers);
+  assert.equal(loadCalls.length, 0);
+
+  // Requesting 1 visible user triggers exactly 1 deduplicated load
+  const targetHex = hugeMembers[42].userHex;
+  assert.equal(hydrator.request(spHex, targetHex), null);
+  assert.equal(hydrator.request(spHex, targetHex), null);
+  assert.deepEqual(loadCalls, [`${targetHex}:dg_42`]);
+
+  pendingResolvers.get(`${targetHex}:dg_42`)("blob:avatar-42-v1");
+  await Promise.resolve();
+  assert.equal(published[`${spHex}:${targetHex}`], "blob:avatar-42-v1");
+  assert.equal(hydrator.request(spHex, targetHex), "blob:avatar-42-v1");
+
+  // Updating digest for member 42 revalidates ONLY member 42 (not the other 9,999 members)
+  hugeMembers[42] = {
+    ...hugeMembers[42],
+    avatar: {
+      fileName: "av_42_v2.png",
+      digest: "dg_42_v2",
+      mimeType: "image/png",
+      sizeBytes: 256,
+    },
+  };
+  hydrator.indexMembers(spHex, hugeMembers);
+  assert.deepEqual(loadCalls, [`${targetHex}:dg_42`, `${targetHex}:dg_42_v2`]);
+  pendingResolvers.get(`${targetHex}:dg_42_v2`)("blob:avatar-42-v2");
+  await Promise.resolve();
+  assert.equal(published[`${spHex}:${targetHex}`], "blob:avatar-42-v2");
+  hydrator.dispose();
+});
+
+test("SpaceChannel conversations do not clone Space memberHexes into every channel", async () => {
+  const fs = createMemoryChatFs();
+  const spHex = "c".repeat(64);
+  const members = Array.from({ length: 500 }, (_, i) => ({
+    userHex: i.toString(16).padStart(64, "0"),
+    role: "Editor",
+  }));
+  const domainsConn = {
+    async call(method) {
+      if (method === "listChildren") return { domains: [] };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+
+  const created = await createSpaceChannel({
+    fs,
+    spaceHex: spHex,
+    rawTitle: "engineering",
+    members,
+  });
+  assert.deepEqual(created.participantUserHexes, []);
+
+  const listed = await listAllConversations({
+    fs,
+    domainsConn,
+    spaceHex: spHex,
+    canWriteSpace: true,
+    members,
+  });
+  const channels = listed.filter((c) => c.kind === "SpaceChannel");
+  assert.equal(channels.length, 2);
+  for (const ch of channels) {
+    assert.deepEqual(ch.participantUserHexes, []);
+  }
+});
+
+test("draftStore reuses persisted attachment chunks across typing, send intent, failed updates, and lazy streaming upload without triple-writing", async () => {
+  const baseFs = createMemoryChatFs();
+  let writeBytesCalls = 0;
+  let readBytesCalls = 0;
+  const fs = {
+    ...baseFs,
+    async writeBytes(path, bytes) {
+      writeBytesCalls += 1;
+      return baseFs.writeBytes(path, bytes);
+    },
+    async readBytes(path) {
+      readBytesCalls += 1;
+      return baseFs.readBytes(path);
+    },
+  };
+
+  const convKey = "sp1:channel:general";
+  const payload = new Uint8Array(10);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = 100 + i;
+  const file = { name: "clip.bin", bytes: payload };
+
+  // 1) Initial attach writes chunks ONCE (chunkBytes = 4 -> 3 chunks)
+  await saveComposerDraft(
+    fs,
+    convKey,
+    { text: "h", attachment: { kind: "ready", file } },
+    4,
+  );
+  assert.equal(writeBytesCalls, 3);
+
+  // 2) Typing additional characters updates only JSON metadata (0 extra chunk writes!)
+  await saveComposerDraft(
+    fs,
+    convKey,
+    { text: "hello world", attachment: { kind: "ready", file } },
+    4,
+  );
+  assert.equal(writeBytesCalls, 3);
+
+  // 3) commitOutgoingSendIntent transitions d_ -> f_ reusing the EXACT SAME shared chunks (0 extra chunk writes!)
+  await commitOutgoingSendIntent(
+    fs,
+    {
+      domainHex: "sp1",
+      conversationId: "channel:general",
+      clientMessageId: "m_single_write",
+      body: "hello world",
+      attachment: { kind: "ready", file },
+      errorMessage: "",
+    },
+    4,
+  );
+  assert.equal(writeBytesCalls, 3);
+
+  // 4) Updating failed draft errorMessage reuses chunks again (0 extra chunk writes!)
+  await saveFailedDraft(
+    fs,
+    {
+      domainHex: "sp1",
+      conversationId: "channel:general",
+      clientMessageId: "m_single_write",
+      body: "hello world",
+      attachment: { kind: "ready", file },
+      errorMessage: "network timeout",
+    },
+    4,
+  );
+  assert.equal(writeBytesCalls, 3);
+
+  // 5) Boot reload reads ZERO attachment bytes into JS RAM and returns a lazy persisted ref
+  readBytesCalls = 0;
+  const booted = await loadAllPersistedDrafts(fs);
+  assert.equal(readBytesCalls, 0);
+  assert.equal(booted.failedDrafts.length, 1);
+  const lazyAtt = booted.failedDrafts[0].attachment;
+  assert.equal(lazyAtt.kind, "persisted");
+  assert.equal(lazyAtt.ref.name, "clip.bin");
+  assert.equal(lazyAtt.ref.size, 10);
+
+  // 6) Streaming upload from lazy persisted ref writes directly to conversation attachments/
+  const uploadedChunks = [];
+  const uploadFs = {
+    readBytes: fs.readBytes,
+    async mkdir() {},
+    async beginWrite() {
+      return { sessionId: "s1", maxChunkBytes: 4, chunkBytesHint: 4 };
+    },
+    async writeChunk(_sid, offset, data) {
+      uploadedChunks.push({ offset, bytes: Array.from(data) });
+      return { sessionId: "s1", receivedBytes: offset + data.byteLength };
+    },
+    async commitWrite() {
+      return "v1";
+    },
+    async abortWrite() {},
+  };
+  const uploadedRef = await streamUploadDraftAttachment(
+    uploadFs,
+    "/data/Chats/general",
+    "m_single_write",
+    lazyAtt,
+  );
+  assert.equal(uploadedRef.size, 10);
+  assert.deepEqual(
+    uploadedChunks.flatMap((c) => c.bytes),
+    Array.from(payload),
+  );
+  assert.equal(writeBytesCalls, 3);
+
+  // 7) Deleting the failed draft garbage-collects all shared attachment chunks cleanly
+  await deleteFailedDraft(fs, "m_single_write");
+  assert.equal(
+    Array.from(baseFs.files.keys()).some((k) => k.includes(".part.")),
+    false,
+  );
 });

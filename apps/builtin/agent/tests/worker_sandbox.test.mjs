@@ -31,8 +31,9 @@ import { threadToolsPlugin } from "../src/plugins/tools/threadToolsPlugin.ts";
 import { discoverAllSkills, formatSkillsContextXml } from "../src/plugins/features/skills/skillLoader.ts";
 import { formatWorkspaceInstructionsSection } from "../src/context/workspaceContext.ts";
 import {
-  createSealedWorkerScript,
+  createSealedWorkerBundle,
   defaultBlobWorkerFactory,
+  isSealedWorkerBundle,
   spawnWorkerSandbox,
 } from "../src/runtime/workerSandbox.ts";
 
@@ -42,9 +43,11 @@ function createVmWorkerFactory({ omitAddEventListener = false } = {}) {
     terminated: 0,
     cleanedUp: 0,
     errors: [],
+    sandboxes: [],
   };
 
-  const workerFactory = (workerSource) => {
+  const workerFactory = (workerBundle) => {
+    assert.ok(isSealedWorkerBundle(workerBundle), "workerFactory expects a SealedWorkerBundle");
     stats.spawned += 1;
     let terminated = false;
     let cleanedUp = false;
@@ -141,10 +144,19 @@ function createVmWorkerFactory({ omitAddEventListener = false } = {}) {
     };
 
     const ctx = vm.createContext(sandbox);
+    stats.sandboxes.push(sandbox);
     queueMicrotask(() => {
       if (terminated) return;
       try {
-        vm.runInContext(workerSource, ctx);
+        // Compilation Unit #1: trusted bootstrap & lockdown (zero untrusted user code)
+        const runBoot = vm.runInContext(workerBundle.bootstrapSource, ctx);
+        if (terminated) return;
+        // Compilation Unit #2: isolated user entrypoint compiled separately after lockdown
+        const userEntry = vm.runInContext(workerBundle.userScriptSource, ctx);
+        if (terminated) return;
+        if (typeof runBoot === "function") {
+          runBoot(userEntry);
+        }
       } catch (err) {
         if (!terminated) {
           const message = err instanceof Error ? err.message : String(err);
@@ -245,19 +257,9 @@ function createMinimalPluginEnv(initialFiles = []) {
 }
 
 test("workerSandbox: bidirectional RPC, events, lockdown, addEventListener & onmessage fallback", async () => {
-  assert.throws(
-    () =>
-      createSealedWorkerScript({
-        userSource: "}); globalThis.pwned = true; (() => {",
-        blockTimers: true,
-        runtimeBody: "",
-      }),
-    /Unexpected '\}'/i,
-  );
-
   for (const omitAddEventListener of [false, true]) {
     const vmBridge = createVmWorkerFactory({ omitAddEventListener });
-    const source = createSealedWorkerScript({
+    const source = createSealedWorkerBundle({
       userSource: `
         const blocked = {
           fetch: typeof globalThis.fetch === "undefined",
@@ -369,7 +371,7 @@ test("workerSandbox: bidirectional RPC, events, lockdown, addEventListener & onm
 
 test("workerSandbox: overall timeout, AbortSignal termination, and defaultBlobWorkerFactory cleanup", async () => {
   const vmBridge = createVmWorkerFactory();
-  const hangSource = createSealedWorkerScript({
+  const hangSource = createSealedWorkerBundle({
     userSource: "return 1;",
     blockTimers: false,
     runtimeBody: `
@@ -418,13 +420,17 @@ test("workerSandbox: overall timeout, AbortSignal termination, and defaultBlobWo
   assert.equal(preErrors.length, 1);
   assert.equal(preErrors[0].kind, "aborted");
 
-  // 3) defaultBlobWorkerFactory creates Blob URL, cleans up idempotently, and cleans up if Worker() throws
+  // 3) defaultBlobWorkerFactory creates two separate module Blob URLs, sends load_user_module,
+  //    cleans up idempotently, and cleans up both URLs if Worker() throws
   const prevBlob = globalThis.Blob;
   const prevWorker = globalThis.Worker;
   const prevCreate = URL.createObjectURL;
   const prevRevoke = URL.revokeObjectURL;
   const revoked = [];
   const createdBlobs = [];
+  const workerCtorArgs = [];
+  const postedToWorker = [];
+  let blobSeq = 0;
   let throwOnWorker = false;
   globalThis.Blob = class MockBlob {
     constructor(parts, opts) {
@@ -433,29 +439,49 @@ test("workerSandbox: overall timeout, AbortSignal termination, and defaultBlobWo
       createdBlobs.push(this);
     }
   };
-  URL.createObjectURL = () => "blob:mock-1";
+  URL.createObjectURL = () => `blob:mock-${++blobSeq}`;
   URL.revokeObjectURL = (u) => revoked.push(u);
   globalThis.Worker = class MockWorker {
-    constructor(url) {
+    constructor(url, options) {
+      workerCtorArgs.push({ url, options });
       if (throwOnWorker) throw new Error("CSP blocked");
       this.url = url;
       this.onmessage = null;
       this.onerror = null;
     }
-    postMessage() {}
+    postMessage(msg) {
+      postedToWorker.push(msg);
+    }
     terminate() {}
   };
   try {
-    const built = defaultBlobWorkerFactory("/* worker */");
-    assert.equal(createdBlobs.length, 1);
+    const bundle = createSealedWorkerBundle({
+      userSource: "return 42;",
+      blockTimers: true,
+      runtimeBody: "",
+    });
+    const built = defaultBlobWorkerFactory(bundle);
+    assert.equal(createdBlobs.length, 2);
     assert.equal(createdBlobs[0].type, "text/javascript");
+    assert.equal(createdBlobs[1].type, "text/javascript");
+    assert.equal(createdBlobs[0].text.includes("return 42;"), false);
+    assert.equal(createdBlobs[1].text.includes("export default async function"), true);
+    assert.deepEqual(workerCtorArgs[0], {
+      url: "blob:mock-1",
+      options: { type: "module" },
+    });
+    assert.deepEqual(postedToWorker[0], {
+      __wsb: 1,
+      kind: "load_user_module",
+      url: "blob:mock-2",
+    });
     built.cleanupUrl?.();
     built.cleanupUrl?.();
-    assert.deepEqual(revoked, ["blob:mock-1"]);
+    assert.deepEqual(revoked, ["blob:mock-1", "blob:mock-2"]);
 
     throwOnWorker = true;
-    assert.throws(() => defaultBlobWorkerFactory("/* fail */"), /CSP blocked/);
-    assert.deepEqual(revoked, ["blob:mock-1", "blob:mock-1"]);
+    assert.throws(() => defaultBlobWorkerFactory(bundle), /CSP blocked/);
+    assert.deepEqual(revoked, ["blob:mock-1", "blob:mock-2", "blob:mock-3", "blob:mock-4"]);
   } finally {
     globalThis.Blob = prevBlob;
     globalThis.Worker = prevWorker;
@@ -810,7 +836,7 @@ test("workerSandbox: ignores malformed __wsb wire frames without crashing or cor
     rawWorker = built.worker;
     return built;
   };
-  const source = createSealedWorkerScript({
+  const source = createSealedWorkerBundle({
     userSource: "return 1;",
     blockTimers: true,
     runtimeBody: `
@@ -847,24 +873,145 @@ test("workerSandbox: ignores malformed __wsb wire frames without crashing or cor
   sandbox.dispose("done");
 });
 
-test("agent security hardening: lexer line terminators, HTML comments, AbortSignal.timeout, MCP readOnlyHint, sensitive persistence writes, skill precedence, and subagent thread isolation", async () => {
-  // 1) Unicode/CR line terminators in single-line comments and Annex B HTML comments cannot escape syntax balance
-  for (const malicious of [
-    "// comment\r}); globalThis.pwn = 1; (() => {",
-    "// comment\u2028}); globalThis.pwn = 1; (() => {",
-    "// comment\u2029}); globalThis.pwn = 1; (() => {",
-    "<!-- comment\n}); globalThis.pwn = 1; (() => {",
-    "--> trailing",
-  ]) {
-    assert.throws(
-      () =>
-        createSealedWorkerScript({
-          userSource: malicious,
-          blockTimers: true,
-          runtimeBody: "",
-        }),
-      SyntaxError,
-    );
+test("agent security hardening: isolated module/Blob separation blocks parser-differential escapes, sensitive persistence writes, skill precedence, and subagent thread isolation", async () => {
+  // 1) Adversarial parser-differential & wrapper-breakout payloads cannot escape into
+  //    privileged bootstrap scope because user code is compiled in a separate module/Blob unit.
+  const breakoutPayloads = [
+    // Classic regex-vs-division parser-differential payload (`++` before `/`)
+    "a++ / 1; }); globalThis.pwned = true; (async function () { //",
+    "let a = 1; a++ / 1; }); globalThis.pwned = true; (async function () { //",
+    "}); globalThis.pwned = true; (() => {",
+    "// comment\r}); globalThis.pwned = true; (() => {",
+    "// comment\u2028}); globalThis.pwned = true; (() => {",
+    "// comment\u2029}); globalThis.pwned = true; (() => {",
+    "<!-- comment\n}); globalThis.pwned = true; (() => {",
+    "--> comment\n}); globalThis.pwned = true; (() => {",
+  ];
+
+  for (const malicious of breakoutPayloads) {
+    const bundle = createSealedWorkerBundle({
+      userSource: malicious,
+      blockTimers: true,
+      runtimeBody: "",
+    });
+    // Untrusted user source is never concatenated into the privileged bootstrap compilation unit.
+    assert.equal(bundle.bootstrapSource.includes(malicious), false);
+    assert.equal(bundle.bootstrapSource.includes("pwned"), false);
+
+    const vmBridge = createVmWorkerFactory();
+    const executor = createWorkerCodemodeExecutor(vmBridge.workerFactory);
+    const res = await executor({
+      code: malicious,
+      tools: [],
+      globals: [],
+      store: {},
+      timeoutMs: 2000,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error.kind, "script");
+    assert.equal(vmBridge.stats.sandboxes[0]?.pwned, undefined);
+  }
+
+  // Even a syntactically valid function-closing payload inside Compilation Unit #2 cannot
+  // observe ANY privileged bootstrap binding or blocked global.
+  {
+    const vmBridge = createVmWorkerFactory();
+    const executor = createWorkerCodemodeExecutor(vmBridge.workerFactory);
+    const res = await executor({
+      code: `
+        return globalThis.__probe;
+      }
+      globalThis.__probe = {
+        origPost: typeof __origPostMessage,
+        post: typeof __post,
+        callHost: typeof callHost,
+        onHostCall: typeof onHostCall,
+        emit: typeof emit,
+        onEvent: typeof onEvent,
+        boot: typeof __boot,
+        config: typeof __config,
+        pending: typeof __pendingRpc,
+        fetch: typeof fetch,
+        postMessage: typeof postMessage,
+        setTimeout: typeof setTimeout,
+      };
+      function __tail() {
+      `,
+      tools: [],
+      globals: [],
+      store: {},
+      timeoutMs: 2000,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.value, {
+      origPost: "undefined",
+      post: "undefined",
+      callHost: "undefined",
+      onHostCall: "undefined",
+      emit: "undefined",
+      onEvent: "undefined",
+      boot: "undefined",
+      config: "undefined",
+      pending: "undefined",
+      fetch: "undefined",
+      postMessage: "undefined",
+      setTimeout: "undefined",
+    });
+  }
+
+  // Legitimate regex after control-flow parens and division after postfix ++ both work cleanly.
+  {
+    const vmBridge = createVmWorkerFactory();
+    const executor = createWorkerCodemodeExecutor(vmBridge.workerFactory);
+    const res = await executor({
+      code: `
+        let a = 10;
+        const div = a++ / 2;
+        let matched = false;
+        if (div === 5) matched = /foo\\/bar/.test("foo/bar");
+        return { div, a, matched };
+      `,
+      tools: [],
+      globals: [],
+      store: {},
+      timeoutMs: 2000,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.value, { div: 5, a: 11, matched: true });
+  }
+
+  // module_error frames from browser dynamic import() failures propagate cleanly to onError.
+  {
+    let rawWorker = null;
+    const vmBridge = createVmWorkerFactory();
+    const bundle = createSealedWorkerBundle({
+      userSource: "return 1;",
+      blockTimers: true,
+      runtimeBody: "",
+    });
+    const sandbox = spawnWorkerSandbox({
+      source: bundle,
+      workerFactory: (b) => {
+        const built = vmBridge.workerFactory(b);
+        rawWorker = built.worker;
+        return built;
+      },
+      label: "ModuleErrorTest",
+    });
+    const errs = [];
+    sandbox.onError((info) => errs.push(info));
+    rawWorker.onmessage?.({
+      data: {
+        __wsb: 1,
+        kind: "module_error",
+        name: "SyntaxError",
+        message: "Unexpected token ')'",
+      },
+    });
+    assert.equal(errs.length, 1);
+    assert.equal(errs[0].kind, "error");
+    assert.equal(errs[0].name, "SyntaxError");
+    assert.match(errs[0].message, /Unexpected token/);
   }
 
   // 2) Sensitive persistence writes (/data/extensions/*, /data/skills/*) always require explicit confirmation

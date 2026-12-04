@@ -1,23 +1,36 @@
 import type {
   KernelContract,
   SpaceKernelApi,
-  SpaceKernelErrorCode,
   FsMountMode,
 } from "./types.ts";
 
 export type * from "./types.ts";
 export * from "./errors.ts";
+export * from "./helpers.ts";
 export * from "./localizedText.ts";
 export * from "./memberDisplay.ts";
 export * from "./pathUtil.ts";
 export * from "./transferables.ts";
 export * from "./versionedJson.ts";
+export * from "./syncedJsonStore.ts";
 export * from "./prefs.ts";
 export * from "./crdtBundle.ts";
 export * from "./hostAssets.ts";
 export * from "./avatarLoader.ts";
 export * from "./memberProfiles.ts";
 export * from "./spaceMeta.ts";
+export {
+  SPACEKERNEL_FRAME_MIME,
+  createRuntimeCore,
+  createWorkerSpaceKernelApi,
+  decodeBinaryRpcFrame,
+  encodeBinaryRpcFrame,
+  extractRequestBinaryParam,
+  type NativeBootConfig,
+  type RuntimeCoreHandle,
+  type RuntimeCoreOptions,
+  type RuntimeWebSocketLike,
+} from "./runtimeCore.ts";
 
 export const CONTRACT_SURFACE_WM = "sys.surface.wm@1" as const;
 export const CONTRACT_SURFACE_FILES = "sys.surface.files@1" as const;
@@ -83,34 +96,6 @@ export const CAP_FS_MOUNT_SPACE_META_RO = "fs:mount:ro:/.meta/space" as const;
 export const CAP_FS_MOUNT_SPACE_META_RW = "fs:mount:rw:/.meta/space" as const;
 export const CAP_FS_MOUNT_MEMBERS_RW = "fs:mount:rw:/.meta/members" as const;
 export const CAP_FS_MOUNT_MEMBERS_RO = "fs:mount:ro:/.meta/members" as const;
-
-export class SpaceKernelError extends Error {
-  readonly code: SpaceKernelErrorCode;
-
-  constructor(code: SpaceKernelErrorCode, message: string) {
-    super(message);
-    this.name = "SpaceKernelError";
-    this.code = code;
-  }
-
-  static override [Symbol.hasInstance](instance: unknown): boolean {
-    return (
-      typeof instance === "object" &&
-      instance !== null &&
-      instance instanceof Error &&
-      instance.name === "SpaceKernelError" &&
-      typeof (instance as { code?: unknown }).code === "string"
-    );
-  }
-}
-
-export function isSpaceKernelError(
-  err: unknown,
-  code?: SpaceKernelErrorCode,
-): err is SpaceKernelError {
-  if (!(err instanceof SpaceKernelError)) return false;
-  return code === undefined || err.code === code;
-}
 
 export function getSpaceKernel(): SpaceKernelApi {
   const api = (globalThis as unknown as { spacekernel?: SpaceKernelApi }).spacekernel;

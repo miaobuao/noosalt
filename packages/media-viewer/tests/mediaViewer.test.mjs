@@ -11,6 +11,7 @@ import {
   computeBubbleImageBox,
   computeRgbaHistogram,
   computeViewerZoomPlan,
+  createSlideUrlCache,
   extensionForImageMime,
   extractMotionPhotoVideo,
   formatAspectRatioLabel,
@@ -594,6 +595,7 @@ test("attachStreamingMedia uses Native 206 URL fast-path, Web small Blob, and fa
     });
     assert.equal(audioSession.mode, "blob");
     assert.equal(audioEl.src, "blob:test-audio-1");
+    assert.equal(audioSession.bytes, undefined, "blob mode should not retain a duplicate JS heap copy");
     assert.deepEqual(closedHandles, [42, 7]);
     audioSession.dispose();
     assert.deepEqual(revoked, ["blob:test-audio-1"]);
@@ -625,4 +627,265 @@ test("attachStreamingMedia uses Native 206 URL fast-path, Web small Blob, and fa
     (err) => err instanceof StreamingMediaError && err.code === "STREAM_UNSUPPORTED",
   );
   assert.deepEqual(closedHandles, [42, 7, 99]);
+});
+
+test("attachStreamingMedia multi-chunk Blob path builds Blob directly from parts (no duplicate merge)", async () => {
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  let capturedBlob = null;
+  URL.createObjectURL = (blob) => {
+    capturedBlob = blob;
+    return "blob:multi-chunk";
+  };
+  URL.revokeObjectURL = () => {};
+
+  const full = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  try {
+    const mediaEl = {
+      src: "",
+      srcObject: null,
+      pause() {},
+      removeAttribute() {
+        this.src = "";
+      },
+      load() {},
+    };
+    const session = await attachStreamingMedia({
+      fs: {
+        open: async () => 11,
+        readRange: async (_id, offset, _len) => {
+          const slice = full.subarray(offset, Math.min(full.byteLength, offset + 4));
+          return {
+            data: slice,
+            totalSize: full.byteLength,
+            eof: offset + slice.byteLength >= full.byteLength,
+          };
+        },
+        close: async () => {},
+      },
+      path: "/open/h/audio.wav",
+      mime: "audio/wav",
+      mediaEl,
+    });
+    assert.equal(session.mode, "blob");
+    assert.equal(session.bytes, undefined);
+    assert.ok(capturedBlob instanceof Blob);
+    assert.equal(capturedBlob.type, "audio/wav");
+    assert.deepEqual(new Uint8Array(await capturedBlob.arrayBuffer()), full);
+    session.dispose();
+  } finally {
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+});
+
+test("attachDirectMseStream preserves prefix for backward seeks and handles seeking after QuotaExceededError", async () => {
+  const prevMS = globalThis.MediaSource;
+  const prevManaged = globalThis.ManagedMediaSource;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => "blob:mse-direct";
+  URL.revokeObjectURL = () => {};
+
+  const removedRanges = [];
+  let appendCalls = 0;
+  let throwQuotaOnAppend = false;
+
+  class FakeSourceBuffer extends EventTarget {
+    updating = false;
+    _ranges = [];
+    _streamTime = 0;
+    get buffered() {
+      const r = this._ranges;
+      return {
+        length: r.length,
+        start: (i) => r[i][0],
+        end: (i) => r[i][1],
+      };
+    }
+    appendBuffer() {
+      if (throwQuotaOnAppend) {
+        throwQuotaOnAppend = false;
+        throw new DOMException("quota exceeded", "QuotaExceededError");
+      }
+      appendCalls += 1;
+      const segStart = this._streamTime;
+      const segEnd = segStart + 15;
+      this._streamTime = segEnd;
+      if (this._ranges.length === 0) {
+        this._ranges = [[segStart, segEnd]];
+      } else {
+        this._ranges = [[this._ranges[0][0], segEnd]];
+      }
+      queueMicrotask(() => this.dispatchEvent(new Event("updateend")));
+    }
+    remove(start, end) {
+      removedRanges.push([start, end]);
+      if (this._ranges.length > 0) {
+        const curEnd = this._ranges[0][1];
+        this._ranges = end >= curEnd ? [] : [[end, curEnd]];
+      }
+      queueMicrotask(() => this.dispatchEvent(new Event("updateend")));
+    }
+    abort() {
+      this._streamTime = 0;
+    }
+  }
+
+  let activeSb = null;
+  class FakeMediaSource extends EventTarget {
+    static isTypeSupported() {
+      return true;
+    }
+    readyState = "open";
+    addSourceBuffer() {
+      activeSb = new FakeSourceBuffer();
+      return activeSb;
+    }
+    endOfStream() {
+      this.readyState = "ended";
+    }
+  }
+
+  globalThis.MediaSource = FakeMediaSource;
+  delete globalThis.ManagedMediaSource;
+
+  try {
+    const mediaEl = new EventTarget();
+    Object.assign(mediaEl, {
+      src: "",
+      srcObject: null,
+      readyState: 2,
+      currentTime: 0,
+      pause() {},
+      removeAttribute() {
+        this.src = "";
+      },
+      load() {},
+    });
+    Object.defineProperty(mediaEl, "buffered", {
+      get() {
+        return activeSb ? activeSb.buffered : { length: 0, start: () => 0, end: () => 0 };
+      },
+    });
+
+    const readOffsets = [];
+    const totalSize = 4 * 1024 * 1024;
+    const chunkPayload = new Uint8Array(64);
+    chunkPayload.set([0x49, 0x44, 0x33], 0); // ID3 mp3
+
+    const session = await attachStreamingMedia({
+      fs: {
+        open: async () => 55,
+        readRange: async (_id, offset) => {
+          readOffsets.push(offset);
+          return {
+            data: chunkPayload,
+            totalSize,
+            eof: false,
+          };
+        },
+        close: async () => {},
+      },
+      path: "/open/h/podcast.mp3",
+      mime: "audio/mpeg",
+      mediaEl,
+      mseThresholdBytes: 0,
+    });
+
+    assert.equal(session.mode, "mse-direct");
+    await new Promise((r) => setTimeout(r, 25));
+    // Playback advances to 45s (past 30s): normal direct MSE must NOT evict behind 0!
+    mediaEl.currentTime = 45;
+    mediaEl.dispatchEvent(new Event("timeupdate"));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(removedRanges.length, 0, "normal direct MSE must keep prefix for backward seeks");
+
+    // Simulate QuotaExceededError on next append -> evicts trailing buffer behind currentTime
+    throwQuotaOnAppend = true;
+    mediaEl.currentTime = 90;
+    mediaEl.dispatchEvent(new Event("timeupdate"));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(removedRanges.length >= 1, "QuotaExceededError should trigger trailing eviction");
+
+    // Now seek backward into evicted [0, 88) region -> seeking handler must rewind and re-stream!
+    const appendsBeforeRewind = appendCalls;
+    mediaEl.currentTime = 2;
+    mediaEl.dispatchEvent(new Event("seeking"));
+    await new Promise((r) => setTimeout(r, 35));
+    assert.ok(appendCalls > appendsBeforeRewind, "seeking into evicted region must rewind and append");
+    assert.equal(activeSb.buffered.start(0), 0, "rewound stream must re-buffer from t=0");
+
+    session.dispose();
+  } finally {
+    if (prevMS === undefined) delete globalThis.MediaSource;
+    else globalThis.MediaSource = prevMS;
+    if (prevManaged !== undefined) globalThis.ManagedMediaSource = prevManaged;
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  }
+});
+
+test("createSlideUrlCache enforces sliding-window LRU eviction and protects active neighbors", () => {
+  const revoked = [];
+  const evicted = [];
+  const cache = createSlideUrlCache({
+    maxEntries: 4,
+    protectedRadius: 1,
+    revokeUrl: (url) => revoked.push(url),
+    onEvict: (idx) => evicted.push(idx),
+  });
+
+  // Load slides 0..5 as user navigates forward to index 5
+  for (let i = 0; i <= 5; i++) {
+    cache.set(i, { src: `blob:img-${i}`, motionVideoUrl: `blob:mov-${i}` }, i);
+  }
+  assert.equal(cache.size, 4);
+  assert.deepEqual(evicted, [0, 1]);
+  assert.deepEqual(revoked, ["blob:img-0", "blob:mov-0", "blob:img-1", "blob:mov-1"]);
+  assert.equal(cache.has(0), false);
+  assert.equal(cache.has(1), false);
+  assert.equal(cache.has(4), true);
+  assert.equal(cache.has(5), true);
+
+  // Touch slide 2 so slide 3 becomes the LRU candidate
+  cache.touch(2, 5);
+  cache.set(6, { src: "blob:img-6" }, 6);
+  assert.equal(cache.has(3), false);
+  assert.equal(cache.has(2), true);
+  assert.equal(cache.has(5), true);
+  assert.equal(cache.has(6), true);
+
+  cache.clear();
+  assert.equal(cache.size, 0);
+  assert.ok(revoked.includes("blob:img-6"));
+});
+
+test("extractMotionPhotoVideo avoids full-buffer scan on large plain JPEG/WebP and supports WebP trailers", () => {
+  // Large 12 MiB plain JPEG ending with EOI (0xff 0xd9) rejects in O(1) without full scan.
+  const largePlainJpeg = new Uint8Array(12 * 1024 * 1024);
+  largePlainJpeg[0] = 0xff;
+  largePlainJpeg[1] = 0xd8;
+  largePlainJpeg[largePlainJpeg.length - 2] = 0xff;
+  largePlainJpeg[largePlainJpeg.length - 1] = 0xd9;
+  const t0 = performance.now();
+  assert.equal(extractMotionPhotoVideo(largePlainJpeg), null);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 200, `expected O(1) EOI fast-reject, took ${elapsedMs.toFixed(1)}ms`);
+
+  // WebP with exact RIFF size (>= 128 total bytes with MP4) and appended MP4 is detected via RIFF trailer offset.
+  const webpHead = makeWebpVp8x(800, 600);
+  const webp = concatBytes(webpHead, new Uint8Array(64));
+  new DataView(webp.buffer).setUint32(4, webp.byteLength - 8, true);
+  const mp4 = makeMinimalMp4("isom");
+  const webpMotion = concatBytes(webp, mp4);
+  const extracted = extractMotionPhotoVideo(webpMotion);
+  assert.ok(extracted);
+  assert.equal(extracted.offset, webp.byteLength);
+
+  // Plain WebP with no trailer rejects in O(1) via RIFF size.
+  const plainLargeWebp = new Uint8Array(1024);
+  plainLargeWebp.set(webp, 0);
+  new DataView(plainLargeWebp.buffer).setUint32(4, plainLargeWebp.byteLength - 8, true);
+  assert.equal(extractMotionPhotoVideo(plainLargeWebp), null);
 });

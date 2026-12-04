@@ -29,6 +29,12 @@ import {
 export interface CausalFrontierV1 {
   schema_version: 1;
   coveredRecordHexes: string[];
+  /**
+   * Deprecated legacy field preserved only for reading older snapshots.
+   * Never used to skip earlier log entries because `AppendLog` is ordered by
+   * `(origin_causal_height, origin_record_id)`, where late offline peers can
+   * synchronize lower-causal-height deltas behind any 1D cursor.
+   */
   watermarkCursor?: string | null;
   coveredCount?: number;
   updatedAtMs: number;
@@ -44,7 +50,11 @@ export interface CrdtCodec<TState, TDelta, TSnapshot = TState> {
   createInitialState(): TState;
   encodeDelta(delta: TDelta): Uint8Array;
   decodeDelta(bytes: Uint8Array): TDelta;
-  applyDelta(state: TState, delta: TDelta, meta: { recordHex: string; authorUserHex: string }): TState;
+  applyDelta(
+    state: TState,
+    delta: TDelta,
+    meta: { recordHex: string; authorUserHex: string },
+  ): TState;
   exportSnapshot(state: TState): TSnapshot;
   importSnapshot(snapshot: unknown): TState;
 }
@@ -74,7 +84,10 @@ export interface CrdtBundleHandle<TState, TDelta> {
   getCoveredRecordHexes(): string[];
   getPendingOpsSinceSnapshot(): number;
   refresh(opts?: CallOptions): Promise<TState>;
-  applyDelta(delta: TDelta, opts?: CallOptions): Promise<{ state: TState; event: FsLogEvent }>;
+  applyDelta(
+    delta: TDelta,
+    opts?: CallOptions,
+  ): Promise<{ state: TState; event: FsLogEvent }>;
   compact(opts?: CallOptions): Promise<CausalFrontierV1>;
   publishPresence(payload: Uint8Array | string, opts?: CallOptions): Promise<void>;
   onEphemeralDelta(fn: (delta: TDelta, raw: PubsubServiceEvent) => void): () => void;
@@ -101,12 +114,13 @@ function normalizeDir(dir: string): string {
 }
 
 const SNAPSHOT_KNOWN_KEYS = new Set(["frontier", "snapshot"]);
-const MAX_FRONTIER_RECORD_HEXES = 4096;
 
 function parseSnapshotEnvelope(rawText: string): {
   envelope: CrdtSnapshotEnvelopeV1<unknown>;
   unknownFields: Record<string, unknown>;
+  isTruncatedLegacyFrontier: boolean;
 } {
+  let isTruncatedLegacyFrontier = false;
   const parsed = parseVersionedJson(rawText, {
     documentName: "crdt snapshot",
     knownKeys: SNAPSHOT_KNOWN_KEYS,
@@ -121,26 +135,27 @@ function parseSnapshotEnvelope(rawText: string): {
       ) {
         throw new Error("Invalid CRDT snapshot frontier");
       }
-      const coveredRecordHexes = frontier.coveredRecordHexes
-        .filter((recHex): recHex is string => typeof recHex === "string" && recHex.length > 0)
-        .sort(compareCodeUnits);
-      const watermarkCursor =
-        typeof frontier.watermarkCursor === "string" && frontier.watermarkCursor.length > 0
-          ? frontier.watermarkCursor
-          : null;
+      const deduped = new Set<string>();
+      for (const recHex of frontier.coveredRecordHexes) {
+        if (typeof recHex === "string" && recHex.length > 0) {
+          deduped.add(recHex);
+        }
+      }
+      const coveredRecordHexes = Array.from(deduped).sort(compareCodeUnits);
       const coveredCount =
         typeof frontier.coveredCount === "number" &&
         Number.isInteger(frontier.coveredCount) &&
         frontier.coveredCount >= coveredRecordHexes.length
           ? frontier.coveredCount
           : coveredRecordHexes.length;
+      if (coveredCount > coveredRecordHexes.length) {
+        isTruncatedLegacyFrontier = true;
+      }
       return {
         schema_version: 1 as const,
         frontier: {
           schema_version: 1 as const,
           coveredRecordHexes,
-          ...(watermarkCursor ? { watermarkCursor } : {}),
-          ...(coveredCount > coveredRecordHexes.length ? { coveredCount } : {}),
           updatedAtMs: frontier.updatedAtMs,
         },
         snapshot: raw.snapshot,
@@ -150,24 +165,24 @@ function parseSnapshotEnvelope(rawText: string): {
   return {
     envelope: parsed.data,
     unknownFields: parsed.unknownFields,
+    isTruncatedLegacyFrontier,
   };
 }
 
-const MAX_LOG_REPLAY_PAGES = 1024;
+const MAX_LOG_REPLAY_PAGES = 4096;
+const LOG_REPLAY_PAGE_SIZE = 200;
 
-async function readLogEventsFromCursor(
+async function readAllLogEventsFromGenesis(
   fs: Pick<CrdtBundleFs, "log">,
   opsPath: string,
-  startCursor: string | null,
   opts?: CallOptions,
-): Promise<{ events: FsLogEvent[]; lastPageCursor: string | null }> {
+): Promise<FsLogEvent[]> {
   const all: FsLogEvent[] = [];
-  let cursor: string | null = startCursor;
-  let lastPageCursor: string | null = startCursor;
+  let cursor: string | null = null;
   for (let page = 0; page < MAX_LOG_REPLAY_PAGES; page += 1) {
     const res = await fs.log.read(opsPath, {
       cursor,
-      limit: 200,
+      limit: LOG_REPLAY_PAGE_SIZE,
       direction: "Forward",
       signal: opts?.signal,
     });
@@ -175,9 +190,11 @@ async function readLogEventsFromCursor(
       all.push(ev);
     }
     if (!res.nextCursor) {
-      return { events: all, lastPageCursor };
+      return all;
     }
-    lastPageCursor = res.nextCursor;
+    if (res.nextCursor === cursor) {
+      throw new Error("CRDT AppendLog pagination stalled on repeating cursor");
+    }
     cursor = res.nextCursor;
   }
   throw new Error(
@@ -210,8 +227,6 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
   let snapshotVersionHex: string | null = null;
   let snapshotUnknownFields: Record<string, unknown> = {};
   let snapshotBlockedErr: unknown = null;
-  let snapshotWatermarkCursor: string | null = null;
-  let totalCoveredCount = 0;
   const appliedRecords = new Set<string>();
   let pendingSinceSnapshot = 0;
   let opQueue: Promise<unknown> = Promise.resolve();
@@ -230,8 +245,6 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     const nextSnapshotCovered = new Set<string>();
     let nextVersionHex: string | null = null;
     let nextUnknownFields: Record<string, unknown> = {};
-    let nextWatermarkCursor: string | null = null;
-    let nextBaseCoveredCount = 0;
 
     let rawText: string | null = null;
     let st: Awaited<ReturnType<CrdtBundleFs["stat"]>> | null = null;
@@ -243,7 +256,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
         rawText = null;
         snapshotBlockedErr = null;
       } else {
-        // Non-NotFound I/O error MUST NOT be treated as missing snapshot (would risk overwriting!).
+        // Non-NotFound I/O error MUST NOT be treated as missing snapshot (would risk overwriting).
         snapshotBlockedErr = err;
         throw err;
       }
@@ -251,20 +264,22 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
 
     if (rawText !== null && rawText.trim().length > 0) {
       try {
-        const { envelope, unknownFields } = parseSnapshotEnvelope(rawText);
-        nextState = codec.importSnapshot(envelope.snapshot);
-        for (const recHex of envelope.frontier.coveredRecordHexes) {
-          nextSnapshotCovered.add(recHex);
-        }
+        const { envelope, unknownFields, isTruncatedLegacyFrontier } =
+          parseSnapshotEnvelope(rawText);
         nextVersionHex = st?.kind === "File" ? (st.versionHex ?? null) : null;
         nextUnknownFields = unknownFields;
-        nextWatermarkCursor = envelope.frontier.watermarkCursor ?? null;
-        nextBaseCoveredCount =
-          envelope.frontier.coveredCount ?? envelope.frontier.coveredRecordHexes.length;
         snapshotBlockedErr = null;
+        if (!isTruncatedLegacyFrontier) {
+          nextState = codec.importSnapshot(envelope.snapshot);
+          for (const recHex of envelope.frontier.coveredRecordHexes) {
+            nextSnapshotCovered.add(recHex);
+          }
+        }
+        // If a legacy snapshot had a truncated frontier, rebuild losslessly from genesis
+        // while retaining `nextVersionHex` so the next `compact()` heals it via CAS.
       } catch (err) {
         if (isVersionTooNewError(err)) {
-          // Latch write block so compact() NEVER overwrites a v2 snapshot with expectedVersionHex=null!
+          // Latch write block so compact() NEVER overwrites a newer schema snapshot.
           snapshotBlockedErr = err;
           throw err;
         }
@@ -274,12 +289,10 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
       }
     }
 
-    const { events, lastPageCursor } = await readLogEventsFromCursor(
-      fs,
-      opsPath,
-      nextWatermarkCursor,
-      opts,
-    );
+    // Always scan from genesis so late offline deltas authored at lower causal heights
+    // are never skipped behind a 1D cursor. Exact `nextApplied` membership deduplicates
+    // all records already folded into the snapshot with zero dropped or duplicated deltas.
+    const events = await readAllLogEventsFromGenesis(fs, opsPath, opts);
     const nextApplied = new Set<string>(nextSnapshotCovered);
     let tailCount = 0;
 
@@ -304,8 +317,6 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     state = nextState;
     snapshotVersionHex = nextVersionHex;
     snapshotUnknownFields = nextUnknownFields;
-    snapshotWatermarkCursor = lastPageCursor;
-    totalCoveredCount = Math.max(nextBaseCoveredCount + tailCount, nextApplied.size);
     appliedRecords.clear();
     for (const r of nextApplied) appliedRecords.add(r);
     pendingSinceSnapshot = tailCount;
@@ -320,18 +331,12 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     if (snapshotBlockedErr !== null) {
       throw snapshotBlockedErr;
     }
-    const sortedCovered = Array.from(appliedRecords).sort(compareCodeUnits);
-    const compactedCovered =
-      sortedCovered.length > MAX_FRONTIER_RECORD_HEXES && snapshotWatermarkCursor
-        ? sortedCovered.slice(sortedCovered.length - MAX_FRONTIER_RECORD_HEXES)
-        : sortedCovered;
+    // Store the exact complete set of covered record hashes (never truncate random BLAKE3 hashes
+    // and never emit a 1D watermark cursor that would skip lower-causal-height offline deltas).
+    const exactCovered = Array.from(appliedRecords).sort(compareCodeUnits);
     const frontier: CausalFrontierV1 = {
       schema_version: 1,
-      coveredRecordHexes: compactedCovered,
-      ...(snapshotWatermarkCursor ? { watermarkCursor: snapshotWatermarkCursor } : {}),
-      ...(totalCoveredCount > compactedCovered.length
-        ? { coveredCount: totalCoveredCount }
-        : {}),
+      coveredRecordHexes: exactCovered,
       updatedAtMs: Date.now(),
     };
     const serialized = serializeVersionedJson(
@@ -432,7 +437,8 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     compact: (opts) => enqueue(() => compactUnlocked(opts)),
     async publishPresence(payload, opts) {
       if (!pubsub) return;
-      const bytes = typeof payload === "string" ? textEncoder.encode(payload) : payload.slice();
+      const bytes =
+        typeof payload === "string" ? textEncoder.encode(payload) : payload.slice();
       await pubsub.call(
         "publish",
         { channel, mode: "read", path: opsPath, payload: bytes },

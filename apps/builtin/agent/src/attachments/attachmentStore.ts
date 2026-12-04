@@ -648,6 +648,7 @@ export async function stageAttachmentToFs(
     id?: string;
     origin?: AttachmentOrigin;
     decoder?: RasterImageDecoder;
+    homeRoot?: string | null;
   },
 ): Promise<StagedAttachment> {
   const detectedMime = detectImageMimeFromBytes(opts.bytes);
@@ -677,9 +678,11 @@ export async function stageAttachmentToFs(
   const safeName = convertedToWebp
     ? replaceImageExtensionForMime(opts.name, finalMime)
     : sanitizeAttachmentFilename(opts.name);
-  const rootDir = opts.storageMode === "home" ? "/data/attachments" : "/var/attachments";
-  const dir = attachmentsDirForSession(opts.storageMode, opts.sessionId);
-  for (const folder of [rootDir, dir]) {
+  const dir = attachmentsDirForSession(opts.storageMode, opts.sessionId, opts.homeRoot);
+  const lastSlash = dir.lastIndexOf("/");
+  const rootDir = lastSlash > 0 ? dir.slice(0, lastSlash) : dir;
+  const folders = rootDir === dir ? [dir] : [rootDir, dir];
+  for (const folder of folders) {
     try {
       await fs.mkdir(folder);
     } catch {

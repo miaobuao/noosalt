@@ -447,12 +447,10 @@ export function App() {
       });
       if (!Array.isArray(picked) || picked.length === 0) return;
       const first = picked[0];
-      if (!first || !first.displayName) return;
-      const bytes = await api.fs.readBytes(first.path);
-      const updated = await api.host.setAssetBytes(
+      if (!first || !first.path) return;
+      const updated = await api.host.commitAssetFromFs(
         SLOT_WORKBENCH_BACKDROP,
-        first.displayName,
-        bytes,
+        first.path,
       );
       setBackdropAsset(updated.asset);
     } catch (err) {

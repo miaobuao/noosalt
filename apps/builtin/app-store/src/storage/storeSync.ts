@@ -1,18 +1,19 @@
 import {
   compareCodeUnits,
+  copyFsStream,
+  createSyncedJsonStore,
   isNotFoundFsError,
   isSpaceKernelError,
   isVersionTooNewError,
-  mergeUnknownJsonFields,
-  parseVersionedJson,
   parseVersionedJsonObject,
   personalConfigPath,
-  serializeVersionedJson,
   type BindingEntry,
   type BindingMatchKind,
   type CallOptions,
   type PackageSummary,
   type FsBeginWriteOptions,
+  type FsCopyStreamOptions,
+  type FsCopyStreamResult,
   type FsDirEntry,
   type FsFileTip,
   type FsMkdirOptions,
@@ -149,6 +150,11 @@ export interface PublishFsAdapter {
   ): Promise<FsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<unknown>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
+  copyStream?(
+    srcPath: string,
+    dstPath: string,
+    opts?: FsCopyStreamOptions,
+  ): Promise<FsCopyStreamResult>;
 }
 
 function hasErrorCode(err: unknown, code: "NotFound" | "AlreadyExists"): boolean {
@@ -626,89 +632,25 @@ export interface LoadStoreSyncResult {
   reconciled: boolean;
 }
 
-async function readAndMergeStoreSyncTips(
-  fs: StoreSyncFsAdapter,
-  personalSpaceHex: string,
-  opts?: CallOptions,
-): Promise<{
-  doc: StoreSyncDocument;
-  tips: FsFileTip[];
-  path: string;
-  unknownFields: Record<string, unknown>;
-}> {
-  const path = storeSyncPath(personalSpaceHex);
-  let tips: FsFileTip[];
-  try {
-    tips = await fs.versions.tips(path, opts);
-  } catch (err) {
-    if (isNotFoundFsError(err) || hasErrorCode(err, "NotFound")) {
-      return { doc: emptyStoreSyncDocument(), tips: [], path, unknownFields: {} };
-    }
-    throw err;
-  }
-  if (!tips || tips.length === 0) {
-    return { doc: emptyStoreSyncDocument(), tips: [], path, unknownFields: {} };
-  }
-
-  const orderedTips = [...tips].sort((a, b) =>
-    compareCodeUnits(a.versionHex, b.versionHex),
-  );
-  const docs: StoreSyncDocument[] = [];
-  const unknownSources: Array<Record<string, unknown>> = [];
-  for (const tip of orderedTips) {
-    const rawText = await fs.versions.readText(path, tip.versionHex, opts);
-    try {
-      const env = parseVersionedJson(rawText, {
-        documentName: "store sync",
-        knownKeys: STORE_SYNC_KNOWN_KEYS,
-        validate: validateStoreSyncObject,
-      });
-      docs.push(env.data);
-      unknownSources.push(env.unknownFields);
-    } catch (err) {
-      if (isVersionTooNewError(err)) {
-        throw err;
-      }
-      // Ignore syntactically corrupt tip payloads while preserving valid sibling tips.
-    }
-  }
-
-  return {
-    doc: mergeStoreSyncDocuments(docs),
-    tips,
-    path,
-    unknownFields: mergeUnknownJsonFields(unknownSources),
-  };
-}
+const storeSyncJsonStore = createSyncedJsonStore<StoreSyncDocument>({
+  documentName: "store sync",
+  knownKeys: STORE_SYNC_KNOWN_KEYS,
+  empty: emptyStoreSyncDocument,
+  validate: validateStoreSyncObject,
+  merge: mergeStoreSyncDocuments,
+  pretty: true,
+  skipCorruptTips: true,
+  reconcileBestEffort: false,
+});
 
 export async function loadAndReconcileStoreSync(
   fs: StoreSyncFsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadStoreSyncResult> {
-  const { doc: merged, tips, path, unknownFields } = await readAndMergeStoreSyncTips(
-    fs,
-    personalSpaceHex,
-    opts,
-  );
-  if (tips.length > 1) {
-    const parentHexes = tips.map((t) => t.versionHex);
-    const mergedHex = await fs.versions.merge(
-      path,
-      parentHexes,
-      serializeVersionedJson(
-        merged as unknown as Record<string, unknown>,
-        unknownFields,
-        true,
-      ),
-      opts,
-    );
-    const nextTips = mergedHex
-      ? [{ ...tips[0]!, versionHex: mergedHex }]
-      : tips;
-    return { doc: merged, tips: nextTips, reconciled: true };
-  }
-  return { doc: merged, tips, reconciled: false };
+  const path = storeSyncPath(personalSpaceHex);
+  const res = await storeSyncJsonStore.load(fs, path, opts);
+  return { doc: res.doc, tips: res.tips, reconciled: res.reconciled };
 }
 
 export async function mutateStoreSyncDocument(
@@ -717,28 +659,9 @@ export async function mutateStoreSyncDocument(
   mutator: (current: StoreSyncDocument) => StoreSyncDocument,
   opts?: CallOptions,
 ): Promise<StoreSyncDocument> {
-  const { doc: current, tips, path, unknownFields } = await readAndMergeStoreSyncTips(
-    fs,
-    personalSpaceHex,
-    opts,
-  );
-  const next = mutator(current);
-  const serialized = serializeVersionedJson(
-    next as unknown as Record<string, unknown>,
-    unknownFields,
-    true,
-  );
-  if (tips.length > 0) {
-    await fs.versions.merge(
-      path,
-      tips.map((t) => t.versionHex),
-      serialized,
-      opts,
-    );
-  } else {
-    await fs.writeText(path, serialized, opts);
-  }
-  return next;
+  const path = storeSyncPath(personalSpaceHex);
+  const res = await storeSyncJsonStore.mutate(fs, path, mutator, opts);
+  return res.doc;
 }
 
 export interface PublishPackageResult {
@@ -821,56 +744,30 @@ export async function publishPackageBetweenSpaces(
     dstFile: string,
     sizeHint: number,
   ): Promise<void> {
-    if (sizeHint > 0 && bytesCopied + sizeHint > maxTotalBytes) {
+    const remainingBudget = maxTotalBytes - bytesCopied;
+    if (sizeHint > 0 && sizeHint > remainingBudget) {
       throw new PublishPackageError(
         "size_limit_exceeded",
         "package total size limit exceeded",
       );
     }
-    const handleId = await fs.open(srcFile, {
-      writable: false,
-      signal: opts?.signal,
-    });
-    let sessionId: string | null = null;
-    let committed = false;
     try {
-      const session = await fs.beginWrite(dstFile, {
+      const res = await copyFsStream(fs, srcFile, dstFile, {
         totalSize: sizeHint,
+        chunkBytes: STREAM_CHUNK_BYTES,
+        maxBytes: Math.max(0, remainingBudget),
         signal: opts?.signal,
       });
-      sessionId = session.sessionId;
-      const hint =
-        session.chunkBytesHint > 0 ? session.chunkBytesHint : STREAM_CHUNK_BYTES;
-      const max =
-        session.maxChunkBytes > 0 ? session.maxChunkBytes : STREAM_CHUNK_BYTES;
-      const chunkSize = Math.max(1, Math.min(hint, max));
-
-      let offset = 0;
-      for (;;) {
-        const chunk = await fs.readRange(handleId, offset, chunkSize, opts);
-        if (chunk.data.byteLength > 0) {
-          if (bytesCopied + chunk.data.byteLength > maxTotalBytes) {
-            throw new PublishPackageError(
-              "size_limit_exceeded",
-              "package total size limit exceeded",
-            );
-          }
-          await fs.writeChunk(session.sessionId, offset, chunk.data, opts);
-          offset += chunk.data.byteLength;
-          bytesCopied += chunk.data.byteLength;
-        }
-        if (chunk.eof || chunk.data.byteLength === 0) {
-          break;
-        }
-      }
-      await fs.commitWrite(session.sessionId, opts);
-      committed = true;
+      bytesCopied += res.bytesCopied;
       filesCopied += 1;
-    } finally {
-      if (sessionId && !committed) {
-        await fs.abortWrite(sessionId, opts).catch(() => {});
+    } catch (err) {
+      if (isSpaceKernelError(err, "QuotaExceeded")) {
+        throw new PublishPackageError(
+          "size_limit_exceeded",
+          "package total size limit exceeded",
+        );
       }
-      await fs.close(handleId, opts).catch(() => {});
+      throw err;
     }
   }
 

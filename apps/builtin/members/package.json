@@ -119,8 +119,8 @@
               ]
             },
             "reason": {
-              "en": "Serve read-only Space member rosters to authorized apps over /srv",
-              "zh": "通过 /srv 向已授权应用提供只读空间成员名册查询"
+              "en": "Share read-only Space member rosters with authorized apps",
+              "zh": "向已授权应用提供只读空间成员名册查询"
             }
           },
           {

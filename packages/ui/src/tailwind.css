@@ -57,6 +57,45 @@
 
   --font-sans: var(--ui-font-sans);
   --font-mono: var(--ui-font-mono);
+
+  --z-index-ui-popover: var(--ui-z-popover);
+  --z-index-ui-menu: var(--ui-z-menu);
+  --z-index-ui-dialog-scrim: var(--ui-z-dialog-scrim);
+  --z-index-ui-dialog: var(--ui-z-dialog);
+  --z-index-ui-modal-scrim: var(--ui-z-modal-scrim);
+  --z-index-ui-modal: var(--ui-z-modal);
+  --z-index-ui-select: var(--ui-z-select);
+  --z-index-ui-tooltip: var(--ui-z-tooltip);
+}
+
+@layer spacekernel.base {
+  :root {
+    --ui-warning: #d97706;
+    --ui-warning-container: #fef3c7;
+    --ui-on-warning-container: #92400e;
+    --ui-z-popover: 950;
+    --ui-z-menu: 960;
+    --ui-z-dialog-scrim: 998;
+    --ui-z-dialog: 999;
+    --ui-z-modal-scrim: 1000;
+    --ui-z-modal: 1001;
+    --ui-z-select: 1020;
+    --ui-z-tooltip: 1050;
+  }
+
+  :root[data-theme="dark"] {
+    --ui-warning: #f59e0b;
+    --ui-warning-container: #3a2a10;
+    --ui-on-warning-container: #fde68a;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ui-warning: #f59e0b;
+      --ui-warning-container: #3a2a10;
+      --ui-on-warning-container: #fde68a;
+    }
+  }
 }
 
 /* Shared Motion Primitives (Material 3 Expressive) */

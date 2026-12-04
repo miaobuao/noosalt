@@ -5,6 +5,7 @@ import {
 } from "@codemirror/language";
 import type { Extension } from "@codemirror/state";
 import {
+  getLanguageAliases,
   LANGUAGE_OPTIONS,
   type LanguageId,
 } from "./languageRegistry";
@@ -135,7 +136,12 @@ export function loadLanguageSupport(
   if (id === "plain") return Promise.resolve(null);
   const existing = languageCache.get(id);
   if (existing) return existing;
-  const loading = resolveLanguageSupport(id).catch(() => null);
+  const loading = resolveLanguageSupport(id).catch(() => {
+    if (languageCache.get(id) === loading) {
+      languageCache.delete(id);
+    }
+    return null;
+  });
   languageCache.set(id, loading);
   return loading;
 }
@@ -144,36 +150,6 @@ export async function loadLanguageExtension(id: LanguageId): Promise<Extension> 
   const support = await loadLanguageSupport(id);
   return support ?? [];
 }
-
-const FENCE_ALIASES: Record<Exclude<LanguageId, "plain">, string[]> = {
-  json: ["json", "jsonc"],
-  javascript: ["js", "javascript", "mjs", "cjs"],
-  jsx: ["jsx"],
-  typescript: ["ts", "typescript", "mts"],
-  tsx: ["tsx"],
-  rust: ["rs", "rust"],
-  python: ["py", "python"],
-  html: ["html", "htm"],
-  css: ["css"],
-  scss: ["scss"],
-  xml: ["xml", "svg"],
-  yaml: ["yaml", "yml"],
-  toml: ["toml"],
-  sql: ["sql"],
-  markdown: ["md", "markdown"],
-  shell: ["sh", "bash", "zsh", "shell"],
-  ini: ["ini", "conf", "env", "properties"],
-  dockerfile: ["dockerfile", "docker"],
-  go: ["go", "golang"],
-  c: ["c", "h"],
-  cpp: ["cpp", "c++", "cxx", "hpp"],
-  java: ["java"],
-  kotlin: ["kt", "kotlin"],
-  dart: ["dart"],
-  swift: ["swift"],
-  ruby: ["rb", "ruby"],
-  lua: ["lua"],
-};
 
 let cachedDescriptions: LanguageDescription[] | null = null;
 
@@ -188,7 +164,7 @@ export function getMarkdownCodeLanguages(): LanguageDescription[] {
   ).map((opt) =>
     LanguageDescription.of({
       name: opt.label,
-      alias: FENCE_ALIASES[opt.id],
+      alias: [...getLanguageAliases(opt.id)],
       load: async () => {
         const support = await loadLanguageSupport(opt.id);
         if (!support) {

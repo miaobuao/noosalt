@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  JsonSchemaCorruptError,
+  JsonVersionTooNewError,
+  SPACEKERNEL_ERROR_CODES,
   SpaceKernelError,
+  VALID_ERROR_CODES,
+  isSpaceKernelError,
   localizeError,
   localizeSpaceKernelErrorCode,
+  normalizeErrorCode,
 } from "../src/index.ts";
 
 test("localizeSpaceKernelErrorCode translates all kernel error codes to zh and en", () => {
@@ -58,4 +64,28 @@ test("localizeError maps AbortError and fetch network errors", () => {
 test("localizeError uses fallback for empty or non-Error values", () => {
   assert.equal(localizeError(null, "zh", "默认失败"), "默认失败");
   assert.equal(localizeError(new Error(""), "zh", "默认失败"), "默认失败");
+});
+
+test("SPACEKERNEL_ERROR_CODES is the single source of truth preserving storage and availability codes", () => {
+  assert.equal(VALID_ERROR_CODES.size, SPACEKERNEL_ERROR_CODES.length);
+  for (const code of [
+    "DiskFull",
+    "QuotaExceeded",
+    "IndeterminateCommit",
+    "Unavailable",
+  ]) {
+    assert.equal(VALID_ERROR_CODES.has(code), true, `${code} must be in VALID_ERROR_CODES`);
+    assert.equal(normalizeErrorCode(code), code, `${code} must not coerce to Internal`);
+    assert.ok(localizeSpaceKernelErrorCode(code, "en").length > 0);
+    assert.ok(localizeSpaceKernelErrorCode(code, "zh").length > 0);
+  }
+  assert.equal(normalizeErrorCode("TotallyUnknownCode"), "Internal");
+
+  const v2Err = new JsonVersionTooNewError("prefs", 2);
+  assert.equal(v2Err instanceof SpaceKernelError, true);
+  assert.equal(isSpaceKernelError(v2Err, "StorageVersionTooNew"), true);
+
+  const corruptErr = new JsonSchemaCorruptError("prefs", "bad json");
+  assert.equal(corruptErr instanceof SpaceKernelError, true);
+  assert.equal(isSpaceKernelError(corruptErr, "StorageCorrupt"), true);
 });

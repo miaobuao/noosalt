@@ -1,7 +1,7 @@
-import { createSignal, onMount } from "solid-js";
 import * as KobalteSelect from "@kobalte/core/select";
 import { Check, ChevronDown } from "lucide-solid";
 import { cn } from "./cn";
+import { useDialogPortalMount } from "./dialogPortalContext";
 
 export { KobalteSelect as Select };
 
@@ -26,14 +26,7 @@ export interface NsSelectProps<T extends string = string> {
 }
 
 export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
-  const [portalMount, setPortalMount] = createSignal<Node | undefined>(
-    undefined,
-  );
-  let triggerEl: HTMLButtonElement | undefined;
-  const resolvePortalMount = () => {
-    setPortalMount(triggerEl?.closest('[role="dialog"]') ?? undefined);
-  };
-  onMount(resolvePortalMount);
+  const portalMount = useDialogPortalMount();
   const selectedOption = () =>
     props.options.find((o) => o.value === props.value) ?? null;
 
@@ -42,9 +35,6 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
       value={selectedOption()}
       onChange={(next) => {
         if (next) props.onChange(next.value);
-      }}
-      onOpenChange={(open) => {
-        if (open) resolvePortalMount();
       }}
       options={[...props.options]}
       optionValue="value"
@@ -69,15 +59,6 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
       )}
     >
       <KobalteSelect.Trigger
-        ref={(el: HTMLButtonElement) => {
-          triggerEl = el;
-          // Mount the select dropdown inside any enclosing modal dialog so the dialog's
-          // `aria-hidden` and focus/pointer isolation do not hide the listbox options.
-          // Defer with queueMicrotask as well because Solid runs `ref` before attaching
-          // the trigger to its parent dialog node in the DOM.
-          resolvePortalMount();
-          queueMicrotask(resolvePortalMount);
-        }}
         id={props.id}
         aria-label={props["aria-label"]}
         data-testid={props["data-testid"]}
@@ -96,7 +77,7 @@ export function NsSelect<T extends string = string>(props: NsSelectProps<T>) {
       <KobalteSelect.Portal mount={portalMount()}>
         <KobalteSelect.Content
           class={cn(
-            "ns-anim-popover pointer-events-auto z-1020 max-h-72 min-w-[var(--kb-popper-anchor-width)] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-1 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
+            "ns-anim-popover pointer-events-auto z-[var(--ui-z-select,1020)] max-h-72 min-w-[var(--kb-popper-anchor-width)] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-1 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
             props.contentClass,
           )}
         >

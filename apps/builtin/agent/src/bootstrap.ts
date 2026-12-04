@@ -23,22 +23,20 @@ import {
 } from "./plugins/features/services/spaceServicesPlugin.ts";
 import { createSkillsPlugin } from "./plugins/features/skills/skillsPlugin.ts";
 import { createTokenSpeedPlugin } from "./plugins/features/tokenSpeedPlugin.ts";
-import {
-  createUserExtensionsPlugin,
-  type WorkerLike,
-} from "./plugins/features/userExtensionsPlugin.ts";
+import { createUserExtensionsPlugin } from "./plugins/features/userExtensionsPlugin.ts";
 import { loadToolsPlugin } from "./plugins/tools/loadToolsTool.ts";
 import { threadToolsPlugin } from "./plugins/tools/threadToolsPlugin.ts";
 import { createFsToolsPlugin } from "./plugins/tools/workspace/fs/fsToolsPlugin.ts";
 import { createShellToolsPlugin } from "./plugins/tools/workspace/shell/shellToolsPlugin.ts";
 import { createLiveStreamPlugin } from "./runtime/liveStreamHub.ts";
+import type { WorkerFactory } from "./runtime/workerSandbox.ts";
 
 export interface BootstrapAgentOptions {
   api: Pick<SpaceKernelApi, "fs" | "http" | "shell"> & SpaceServicesApiSubset;
   initialStorageMode?: SessionStorageMode;
   initialCodemodeMode?: CodemodeMode;
   maxConcurrentBackground?: number;
-  workerFactory?: (workerSource: string) => { worker: WorkerLike; cleanupUrl?: () => void };
+  workerFactory?: WorkerFactory;
   onConfigChange?: () => void;
   onSkillsChange?: () => void;
   onExtensionsChange?: () => void;

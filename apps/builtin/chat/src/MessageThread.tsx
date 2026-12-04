@@ -1352,6 +1352,8 @@ export function MessageThread(props: MessageThreadProps) {
                 {(att) =>
                   att.kind === "ready" ? (
                     <span class="ns-pill">{att.file.name}</span>
+                  ) : att.kind === "persisted" ? (
+                    <span class="ns-pill">{att.ref.name}</span>
                   ) : att.kind === "corrupt" ? (
                     <span class="ns-pill ns-pill-warn">
                       {att.name

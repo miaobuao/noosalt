@@ -287,6 +287,13 @@ function clearMediaElement(mediaEl: HTMLMediaElement, objectUrl: string | null):
   }
 }
 
+function toBlobPart(u8: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (u8.buffer instanceof ArrayBuffer) {
+    return u8 as Uint8Array<ArrayBuffer>;
+  }
+  return new Uint8Array(u8);
+}
+
 async function readAllRemainingToBlob(
   fs: StreamingMediaFs,
   handleId: number,
@@ -296,32 +303,26 @@ async function readAllRemainingToBlob(
   mediaEl: HTMLMediaElement,
   signal?: AbortSignal,
 ): Promise<StreamingMediaSession> {
-  const parts: Uint8Array[] = [];
+  const parts: Uint8Array<ArrayBuffer>[] = [];
   let offset = 0;
   if (firstChunk.byteLength > 0) {
-    parts.push(firstChunk);
+    parts.push(toBlobPart(firstChunk));
     offset = firstChunk.byteLength;
   }
   while (offset < totalSize) {
     checkAborted(signal);
     const chunk = await fs.readRange(handleId, offset, STREAM_CHUNK_BYTES, { signal });
     if (chunk.data.byteLength > 0) {
-      parts.push(new Uint8Array(chunk.data));
+      parts.push(toBlobPart(chunk.data));
       offset += chunk.data.byteLength;
     }
     if (chunk.eof || chunk.data.byteLength === 0) break;
   }
   checkAborted(signal);
 
-  const merged = new Uint8Array(offset);
-  let pos = 0;
-  for (const p of parts) {
-    merged.set(p, pos);
-    pos += p.byteLength;
-  }
-  const copy = new ArrayBuffer(merged.byteLength);
-  new Uint8Array(copy).set(merged);
-  const url = URL.createObjectURL(new Blob([copy], { type: mime }));
+  const blob = new Blob(parts, { type: mime });
+  parts.length = 0;
+  const url = URL.createObjectURL(blob);
   mediaEl.src = url;
 
   let disposed = false;
@@ -329,7 +330,6 @@ async function readAllRemainingToBlob(
     mode: "blob",
     totalSize: totalSize || offset,
     mime,
-    bytes: merged,
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -889,14 +889,18 @@ async function attachDirectMseStream(args: {
   let disposed = false;
   let reachedEof = false;
   let pumping = false;
+  let seekingInProgress = false;
+  let hasEvictedPrefix = false;
+  let seekGeneration = 0;
   let readCursor = 0;
   let firstPending: Uint8Array | null = firstChunk;
-  const readAbort = new AbortController();
+  let readAbort = new AbortController();
   const cleanupListeners: Array<() => void> = [];
 
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    seekGeneration++;
     readAbort.abort();
     for (const off of cleanupListeners.splice(0, cleanupListeners.length)) {
       off();
@@ -935,31 +939,48 @@ async function attachDirectMseStream(args: {
         sb.addEventListener("updateend", () => resolve(), { once: true });
       });
 
-    async function pump(): Promise<void> {
-      if (disposed || pumping || reachedEof) return;
-      pumping = true;
+    async function appendWithQuotaRecovery(copy: ArrayBuffer): Promise<boolean> {
       try {
-        while (!disposed && !reachedEof && mediaSource.readyState === "open") {
+        sb.appendBuffer(copy);
+        await waitUpdateEnd();
+        return true;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "QuotaExceededError") {
+          const cur = mediaEl.currentTime;
+          if (sb.buffered.length > 0 && Number.isFinite(cur) && cur > 4) {
+            const start = sb.buffered.start(0);
+            const removeEnd = cur - 2;
+            if (removeEnd > start + 0.5) {
+              sb.remove(start, removeEnd);
+              hasEvictedPrefix = true;
+              await waitUpdateEnd();
+              if (disposed || mediaSource.readyState !== "open") return false;
+              sb.appendBuffer(copy);
+              await waitUpdateEnd();
+              return true;
+            }
+          }
+        }
+        throw err;
+      }
+    }
+
+    async function pump(): Promise<void> {
+      if (disposed || pumping || reachedEof || seekingInProgress) return;
+      pumping = true;
+      const gen = seekGeneration;
+      try {
+        while (!disposed && !reachedEof && !seekingInProgress && gen === seekGeneration && mediaSource.readyState === "open") {
           if (mediaEl.readyState >= 2) {
             const ahead = bufferedAheadSeconds(mediaEl.buffered, mediaEl.currentTime);
             if (ahead >= LOOKAHEAD_SECONDS) break;
           }
 
           await waitUpdateEnd();
-          if (disposed || mediaSource.readyState !== "open") break;
+          if (disposed || gen !== seekGeneration || mediaSource.readyState !== "open") break;
 
-          // Evict trailing buffer > 30s behind playback position for O(1) memory.
-          const cur = mediaEl.currentTime;
-          if (sb.buffered.length > 0 && Number.isFinite(cur) && cur > EVICT_BEHIND_SECONDS + 2) {
-            const start = sb.buffered.start(0);
-            const removeEnd = cur - EVICT_BEHIND_SECONDS;
-            if (removeEnd > start + 1) {
-              sb.remove(start, removeEnd);
-              await waitUpdateEnd();
-              if (disposed || mediaSource.readyState !== "open") break;
-            }
-          }
-
+          // Keep the full prefix buffered in direct MSE mode (no container byte-offset seek index)
+          // so backward seeks remain instant; trailing eviction runs only on QuotaExceededError.
           let bytes: Uint8Array;
           let eof = false;
           if (firstPending) {
@@ -978,21 +999,22 @@ async function attachDirectMseStream(args: {
               Math.min(DIRECT_MSE_CHUNK_BYTES, totalSize - readCursor),
               { signal: readAbort.signal },
             );
+            if (disposed || gen !== seekGeneration) break;
             bytes = chunk.data;
             readCursor += bytes.byteLength;
             eof = chunk.eof || readCursor >= totalSize || bytes.byteLength === 0;
           }
 
-          if (bytes.byteLength > 0 && !disposed && mediaSource.readyState === "open") {
+          if (bytes.byteLength > 0 && !disposed && gen === seekGeneration && mediaSource.readyState === "open") {
             const copy = new ArrayBuffer(bytes.byteLength);
             new Uint8Array(copy).set(bytes);
-            sb.appendBuffer(copy);
-            await waitUpdateEnd();
+            const appended = await appendWithQuotaRecovery(copy);
+            if (!appended || disposed || gen !== seekGeneration) break;
           }
 
           if (eof) {
             reachedEof = true;
-            if (!disposed && mediaSource.readyState === "open" && !sb.updating) {
+            if (!disposed && gen === seekGeneration && mediaSource.readyState === "open" && !sb.updating) {
               try {
                 mediaSource.endOfStream();
               } catch {
@@ -1003,22 +1025,93 @@ async function attachDirectMseStream(args: {
           }
         }
       } catch (err) {
-        if (!disposed && !isAbortError(err)) {
+        if (!disposed && !isAbortError(err) && gen === seekGeneration) {
           onError?.(err instanceof Error ? err : new Error(String(err)));
         }
       } finally {
         pumping = false;
+        if (!disposed && !reachedEof && !seekingInProgress && gen === seekGeneration) {
+          if (mediaEl.readyState < 2 || bufferedAheadSeconds(mediaEl.buffered, mediaEl.currentTime) < LOOKAHEAD_SECONDS) {
+            queueMicrotask(() => {
+              void pump();
+            });
+          }
+        }
+      }
+    }
+
+    async function handleDirectSeeking(): Promise<void> {
+      if (disposed) return;
+      const targetTime = mediaEl.currentTime;
+      if (isTimeBuffered(mediaEl.buffered, targetTime)) {
+        void pump();
+        return;
+      }
+
+      const needsRewind =
+        hasEvictedPrefix &&
+        Number.isFinite(targetTime) &&
+        (sb.buffered.length === 0 || targetTime < sb.buffered.start(0));
+
+      if (!needsRewind) {
+        // Forward seek beyond current buffered tail: pump sequentially until target is buffered.
+        void pump();
+        return;
+      }
+
+      // Backward seek into a previously quota-evicted region: rewind to byte 0 and re-stream.
+      const gen = ++seekGeneration;
+      seekingInProgress = true;
+      reachedEof = false;
+      readAbort.abort();
+      readAbort = new AbortController();
+
+      try {
+        await waitUpdateEnd();
+        if (disposed || gen !== seekGeneration) return;
+        if (mediaSource.readyState === "open") {
+          try {
+            sb.abort();
+          } catch {
+            // Ignore benign abort errors.
+          }
+          if (sb.buffered.length > 0) {
+            const end = sb.buffered.end(sb.buffered.length - 1);
+            if (end > 0) {
+              sb.remove(0, end + 1);
+              await waitUpdateEnd();
+            }
+          }
+        }
+        if (disposed || gen !== seekGeneration) return;
+        hasEvictedPrefix = false;
+        readCursor = 0;
+        firstPending = firstChunk;
+      } catch (err) {
+        if (!disposed && gen === seekGeneration) {
+          onError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+      } finally {
+        if (gen === seekGeneration) {
+          seekingInProgress = false;
+          void pump();
+        }
       }
     }
 
     const trigger = () => {
       void pump();
     };
+    const onSeeking = () => {
+      void handleDirectSeeking();
+    };
     mediaEl.addEventListener("timeupdate", trigger);
     mediaEl.addEventListener("waiting", trigger);
+    mediaEl.addEventListener("seeking", onSeeking);
     cleanupListeners.push(
       () => mediaEl.removeEventListener("timeupdate", trigger),
       () => mediaEl.removeEventListener("waiting", trigger),
+      () => mediaEl.removeEventListener("seeking", onSeeking),
     );
 
     if (signal) {

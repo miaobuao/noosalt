@@ -31,7 +31,7 @@ export function CollabPresenceAvatars(props: CollabPresenceAvatarsProps) {
   return (
     <Show when={props.peers.length > 0}>
       <div
-        class={`shrink-0 items-center rounded-full bg-ui-surface-high/75 font-medium text-ui-ink-subtle ${
+        class={`shrink-0 items-center rounded-full bg-ui-surface-high/75 font-medium text-ui-muted ${
           props.compact ? "gap-1 px-1 py-px text-[10px]" : "gap-1.5 px-1.5 py-0.5 text-[11px]"
         } ${props.class ?? "inline-flex"}`}
         title={tooltipText()}

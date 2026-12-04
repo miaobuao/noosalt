@@ -48,6 +48,15 @@ export function BoardPreviewCard(props: BoardPreviewCardProps) {
   let io: IntersectionObserver | null = null;
   let ro: ResizeObserver | null = null;
   let pruneTimer: ReturnType<typeof setInterval> | null = null;
+  let rafId = 0;
+
+  function schedulePreviewDraw() {
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      drawPreview();
+    });
+  }
 
   const labels = (): BoardLabels => ({
     ...DEFAULT_BOARD_LABELS,
@@ -120,11 +129,9 @@ export function BoardPreviewCard(props: BoardPreviewCardProps) {
       io?.disconnect();
       io = new IntersectionObserver(
         (entries) => {
-          if (entries.some((entry) => entry.isIntersecting)) {
-            setVisible(true);
-            io?.disconnect();
-            io = null;
-          }
+          const latest = entries[entries.length - 1];
+          if (!latest) return;
+          setVisible(latest.isIntersecting);
         },
         { rootMargin: "160px" },
       );
@@ -139,11 +146,11 @@ export function BoardPreviewCard(props: BoardPreviewCardProps) {
     if (typeof ResizeObserver !== "undefined") {
       ro?.disconnect();
       ro = new ResizeObserver(() => {
-        drawPreview();
+        if (visible()) schedulePreviewDraw();
       });
       ro.observe(el);
     }
-    requestAnimationFrame(() => drawPreview());
+    schedulePreviewDraw();
   }
 
   createEffect(() => {
@@ -225,6 +232,8 @@ export function BoardPreviewCard(props: BoardPreviewCardProps) {
       if (activeAdapter === adapter) {
         activeAdapter = null;
       }
+      setRemoteCursors({});
+      setRemoteLiveStrokes({});
     });
   });
 
@@ -241,10 +250,15 @@ export function BoardPreviewCard(props: BoardPreviewCardProps) {
     void remoteCursors();
     void props.background;
     void props.isDark;
-    requestAnimationFrame(() => drawPreview());
+    if (!visible()) return;
+    schedulePreviewDraw();
   });
 
   onCleanup(() => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
     io?.disconnect();
     io = null;
     ro?.disconnect();

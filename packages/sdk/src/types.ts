@@ -1,4 +1,7 @@
 import type { LocalizedText } from "./localizedText.ts";
+import type { SpaceKernelErrorCode } from "./errors.ts";
+
+export type { SpaceKernelErrorCode };
 
 export type GrantableRole = "Manager" | "Editor" | "Viewer";
 export type MemberRole = "Owner" | GrantableRole;
@@ -184,38 +187,6 @@ export type StreamEvent =
 
 export type BindingScope = "Global" | "Space";
 export type BindingMatchKind = "Contract" | "Extension" | "MimeExact" | "MimeFamily";
-
-export type SpaceKernelErrorCode =
-  | "InvalidInput"
-  | "NotFound"
-  | "AlreadyExists"
-  | "DuplicateAccount"
-  | "PermissionDenied"
-  | "PermissionPromptRequired"
-  | "ResourceExhausted"
-  | "Timeout"
-  | "WrongPassword"
-  | "UnsupportedCardType"
-  | "KeyHostUnavailable"
-  | "StorageBusy"
-  | "StorageCorrupt"
-  | "StorageVersionTooNew"
-  | "DiskFull"
-  | "QuotaExceeded"
-  | "IndeterminateCommit"
-  | "StorageError"
-  | "MissingObject"
-  | "NetworkError"
-  | "DeviceRetired"
-  | "Conflict"
-  | "ReadOnly"
-  | "NotADirectory"
-  | "IsADirectory"
-  | "SessionInvalidated"
-  | "StaleFocusGrant"
-  | "Cancelled"
-  | "Unsupported"
-  | "Internal";
 
 export type InstanceId = string;
 export type SurfaceId = string;
@@ -1228,6 +1199,8 @@ export interface FsCopyStreamOptions extends CallOptions {
   chunkBytes?: number;
   expectedVersionHex?: string | null;
   totalSize?: number | null;
+  maxBytes?: number;
+  rejectEmptyNonEof?: boolean;
   onProgress?: (transferredBytes: number, totalBytes: number | null) => void;
 }
 

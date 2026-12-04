@@ -1,4 +1,4 @@
-import type { SpaceKernelErrorCode } from "./types.ts";
+import { SpaceKernelError } from "./errors.ts";
 
 export const SUPPORTED_JSON_SCHEMA_VERSION = 1 as const;
 
@@ -13,8 +13,7 @@ export function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export class JsonVersionTooNewError extends Error {
-  readonly code: SpaceKernelErrorCode = "StorageVersionTooNew";
+export class JsonVersionTooNewError extends SpaceKernelError {
   readonly documentName: string;
   readonly foundVersion: number;
   readonly supportedVersion: number;
@@ -25,22 +24,20 @@ export class JsonVersionTooNewError extends Error {
     supportedVersion: number = SUPPORTED_JSON_SCHEMA_VERSION,
   ) {
     super(
+      "StorageVersionTooNew",
       `${documentName} schema_version ${foundVersion} is newer than supported version ${supportedVersion}`,
     );
-    this.name = "SpaceKernelError";
     this.documentName = documentName;
     this.foundVersion = foundVersion;
     this.supportedVersion = supportedVersion;
   }
 }
 
-export class JsonSchemaCorruptError extends Error {
-  readonly code: SpaceKernelErrorCode = "StorageCorrupt";
+export class JsonSchemaCorruptError extends SpaceKernelError {
   readonly documentName: string;
 
   constructor(documentName: string, reason: string) {
-    super(`${documentName} corrupt JSON document: ${reason}`);
-    this.name = "SpaceKernelError";
+    super("StorageCorrupt", `${documentName} corrupt JSON document: ${reason}`);
     this.documentName = documentName;
   }
 }

@@ -9,8 +9,9 @@ import { resolveHomeBase } from "../../config/homeRoot.ts";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
 import {
-  createSealedWorkerScript,
+  createSealedWorkerBundle,
   spawnWorkerSandbox,
+  type SealedWorkerBundle,
   type WorkerFactory,
   type WorkerLike,
 } from "../../runtime/workerSandbox.ts";
@@ -63,7 +64,9 @@ export function prepareUserExtensionSource(rawSource: string): string {
   return code;
 }
 
-export function buildExtensionWorkerSource(preparedUserSource: string): string {
+export function buildExtensionWorkerBundle(
+  preparedUserSource: string,
+): SealedWorkerBundle {
   const runtimeBody = `
   const __handlers = new Map();
   const __commands = new Map();
@@ -310,12 +313,15 @@ export function buildExtensionWorkerSource(preparedUserSource: string): string {
   };
 `;
 
-  return createSealedWorkerScript({
+  return createSealedWorkerBundle({
     userSource: preparedUserSource,
     blockTimers: false,
     runtimeBody,
-    userWrapper: (src) =>
-      `function () {\n  let __piDefault = null;\n  ${src}\n  return __piDefault;\n}`,
+    userWrapper: {
+      async: false,
+      bodyPrelude: "  let __piDefault = null;",
+      bodyEpilogue: "  return __piDefault;",
+    },
   });
 }
 
@@ -414,14 +420,14 @@ export function createUserExtensionsPlugin(
         unloadOne(spec.id);
 
         const prepared = prepareUserExtensionSource(spec.rawSource);
-        const workerCode = buildExtensionWorkerSource(prepared);
+        const workerBundle = buildExtensionWorkerBundle(prepared);
 
         if (!opts?.workerFactory && (typeof Worker === "undefined" || typeof Blob === "undefined")) {
           throw new Error("Web Worker runtime unavailable for user extensions");
         }
 
         const sandbox = spawnWorkerSandbox({
-          source: workerCode,
+          source: workerBundle,
           workerFactory: opts?.workerFactory,
           label: `Extension "${spec.name}"`,
         });

@@ -122,59 +122,52 @@ const EXT_TO_LANG: Record<string, LanguageId> = {
   ".dockerfile": "dockerfile",
 };
 
-const ALIAS_TO_LANG: Record<string, LanguageId> = {
-  text: "plain",
-  txt: "plain",
-  plain: "plain",
-  md: "markdown",
-  markdown: "markdown",
-  json: "json",
-  jsonc: "json",
-  yaml: "yaml",
-  yml: "yaml",
-  toml: "toml",
-  ini: "ini",
-  conf: "ini",
-  env: "ini",
-  js: "javascript",
-  javascript: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  jsx: "jsx",
-  ts: "typescript",
-  typescript: "typescript",
-  tsx: "tsx",
-  rs: "rust",
-  rust: "rust",
-  py: "python",
-  python: "python",
-  go: "go",
-  golang: "go",
-  dart: "dart",
-  c: "c",
-  cpp: "cpp",
-  "c++": "cpp",
-  cxx: "cpp",
-  java: "java",
-  kt: "kotlin",
-  kotlin: "kotlin",
-  swift: "swift",
-  rb: "ruby",
-  ruby: "ruby",
-  lua: "lua",
-  sh: "shell",
-  bash: "shell",
-  zsh: "shell",
-  shell: "shell",
-  sql: "sql",
-  html: "html",
-  css: "css",
-  scss: "scss",
-  xml: "xml",
-  svg: "xml",
-  dockerfile: "dockerfile",
-  docker: "dockerfile",
+export const LANGUAGE_ALIASES: Readonly<Record<LanguageId, readonly string[]>> = {
+  plain: ["text", "txt", "plain"],
+  markdown: ["md", "markdown"],
+  json: ["json", "jsonc"],
+  yaml: ["yaml", "yml"],
+  toml: ["toml"],
+  ini: ["ini", "conf", "env", "properties"],
+  javascript: ["js", "javascript", "mjs", "cjs"],
+  jsx: ["jsx"],
+  typescript: ["ts", "typescript", "mts", "cts"],
+  tsx: ["tsx"],
+  rust: ["rs", "rust"],
+  python: ["py", "python"],
+  go: ["go", "golang"],
+  dart: ["dart"],
+  c: ["c", "h"],
+  cpp: ["cpp", "c++", "cxx", "hpp"],
+  java: ["java"],
+  kotlin: ["kt", "kotlin"],
+  swift: ["swift"],
+  ruby: ["rb", "ruby"],
+  lua: ["lua"],
+  shell: ["sh", "bash", "zsh", "shell"],
+  sql: ["sql"],
+  html: ["html", "htm"],
+  css: ["css"],
+  scss: ["scss"],
+  xml: ["xml", "svg"],
+  dockerfile: ["dockerfile", "docker"],
 };
+
+const ALIAS_TO_LANG: Record<string, LanguageId> = (() => {
+  const map: Record<string, LanguageId> = {};
+  for (const [langId, aliases] of Object.entries(LANGUAGE_ALIASES) as Array<
+    [LanguageId, readonly string[]]
+  >) {
+    for (const alias of aliases) {
+      map[alias] = langId;
+    }
+  }
+  return map;
+})();
+
+export function getLanguageAliases(id: LanguageId): readonly string[] {
+  return LANGUAGE_ALIASES[id];
+}
 
 const BASENAME_TO_LANG: Record<string, LanguageId> = {
   dockerfile: "dockerfile",
