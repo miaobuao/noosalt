@@ -3,6 +3,7 @@ import {
   Show,
   Suspense,
   batch,
+  createEffect,
   createMemo,
   createSignal,
   lazy,
@@ -356,6 +357,25 @@ export function App() {
   const activeSpaceHex = createMemo(
     () => activeSpace()?.spaceHex ?? env().spaceHex ?? "",
   );
+  let lastTouchedHotSpaceHex = "";
+  createEffect(() => {
+    const spHex = activeSpaceHex().trim().toLowerCase();
+    if (!spHex) {
+      lastTouchedHotSpaceHex = "";
+      return;
+    }
+    if (spHex === lastTouchedHotSpaceHex) return;
+    lastTouchedHotSpaceHex = spHex;
+    const ac = new AbortController();
+    onCleanup(() => ac.abort());
+    void spacekernel
+      .ready()
+      .then(() => {
+        if (ac.signal.aborted) return;
+        return spacekernel.spaces.touchHot(spHex, { signal: ac.signal });
+      })
+      .catch(() => {});
+  });
   const canWriteActiveSpace = createMemo(() => {
     const sp = activeSpace();
     return sp ? sp.canWrite : env().canWriteSpace;

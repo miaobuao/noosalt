@@ -226,6 +226,29 @@ function requireString(params: Record<string, unknown>, key: string): string {
   return val;
 }
 
+const MAX_BLIND_CACHE_MB = 8_589_934_591;
+const MAX_U32_PREF = 4_294_967_295;
+
+function parseOptionalBoundedInt(
+  rawNet: Record<string, unknown> | null,
+  field: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (!rawNet || rawNet[field] === undefined) {
+    return fallback;
+  }
+  const raw = rawNet[field];
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < min || raw > max) {
+    throw new HostClientError(
+      "InvalidInput",
+      `${field} must be an integer between ${min} and ${max}`,
+    );
+  }
+  return raw;
+}
+
 function optionalTrimmedString(val: unknown): string | null {
   if (typeof val !== "string") return null;
   const t = val.trim();
@@ -2784,11 +2807,61 @@ export async function dispatchKernelRpc(
         rawNet && typeof rawNet.assistOfflineSync === "boolean"
           ? rawNet.assistOfflineSync
           : cur.network.assistOfflineSync,
-      offlineSyncCacheMb:
-        rawNet && typeof rawNet.offlineSyncCacheMb === "number"
-          ? Math.max(64, Math.min(8192, Math.round(rawNet.offlineSyncCacheMb)))
-          : cur.network.offlineSyncCacheMb,
+      offlineSyncCacheMb: parseOptionalBoundedInt(
+        rawNet,
+        "offlineSyncCacheMb",
+        cur.network.offlineSyncCacheMb ?? 512,
+        64,
+        MAX_BLIND_CACHE_MB,
+      ),
+      offlineSyncPerMailboxMb: parseOptionalBoundedInt(
+        rawNet,
+        "offlineSyncPerMailboxMb",
+        cur.network.offlineSyncPerMailboxMb ?? 16,
+        1,
+        MAX_U32_PREF,
+      ),
+      blindFileCacheMb: parseOptionalBoundedInt(
+        rawNet,
+        "blindFileCacheMb",
+        cur.network.blindFileCacheMb ?? 2048,
+        0,
+        MAX_BLIND_CACHE_MB,
+      ),
+      perSourceFileCacheMb: parseOptionalBoundedInt(
+        rawNet,
+        "perSourceFileCacheMb",
+        cur.network.perSourceFileCacheMb ?? 64,
+        8,
+        MAX_U32_PREF,
+      ),
+      blindCustodianWhitelistOnly:
+        rawNet && typeof rawNet.blindCustodianWhitelistOnly === "boolean"
+          ? rawNet.blindCustodianWhitelistOnly
+          : (cur.network.blindCustodianWhitelistOnly ?? false),
+      autoBlindFileMaxMb: parseOptionalBoundedInt(
+        rawNet,
+        "autoBlindFileMaxMb",
+        cur.network.autoBlindFileMaxMb ?? 64,
+        0,
+        MAX_U32_PREF,
+      ),
+      blindDedicatedOnly:
+        rawNet && typeof rawNet.blindDedicatedOnly === "boolean"
+          ? rawNet.blindDedicatedOnly
+          : (cur.network.blindDedicatedOnly ?? false),
     };
+    if (
+      rawNet &&
+      (rawNet.offlineSyncCacheMb !== undefined ||
+        rawNet.offlineSyncPerMailboxMb !== undefined) &&
+      nextNetwork.offlineSyncPerMailboxMb > nextNetwork.offlineSyncCacheMb
+    ) {
+      throw new HostClientError(
+        "InvalidInput",
+        "offlineSyncPerMailboxMb cannot exceed offlineSyncCacheMb",
+      );
+    }
     const nextLocale = localeFromWire(params.locale) ?? cur.locale;
     const next: ClientPreferences = {
       themeMode:
@@ -2929,6 +3002,8 @@ export async function dispatchKernelRpc(
       "rename_account",
       "remove_account",
       "safe_mode",
+      "blind_dedicated_nodes",
+      "blind_access_tokens",
     ]);
     let secContract: string;
     let reqCap: string;
@@ -2950,6 +3025,17 @@ export async function dispatchKernelRpc(
     }
     const owner = requireInteractiveModalGate(ctx, pid);
     await ctx.uiModals.openSecurityAction(action, spaceHex, owner);
+    return null;
+  }
+
+  // --- Spaces ---
+  if (method === "spaces.touchHot") {
+    requireCapability(proc, "srv:connect:kernel.spaces.read@1");
+    const spaceHex = requireString(params, "spaceHex").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(spaceHex)) {
+      throw new HostClientError("InvalidInput", "spaceHex must be a 64-character hex string");
+    }
+    await bridge.invoke("touch_space_hot", { nodeId, callerPid: pid, spaceHex });
     return null;
   }
 
