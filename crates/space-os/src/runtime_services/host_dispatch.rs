@@ -482,6 +482,25 @@ struct PortalGrantSpaceSaveFileParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PortalRegisterExternalMountParams {
+    node_id: u64,
+    pid: u64,
+    handle_id: String,
+    writable: bool,
+    #[serde(default)]
+    source_label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PortalUnregisterExternalMountParams {
+    node_id: u64,
+    pid: u64,
+    handle_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SysResolveOpenParams {
     node_id: u64,
     caller_pid: u64,
@@ -1398,6 +1417,23 @@ async fn dispatch_process_and_srv(
                 p.file_name,
             )
             .await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "portal_register_external_mount" => {
+            let p: PortalRegisterExternalMountParams = parse_params(params)?;
+            let out = host::portal_register_external_mount(
+                p.node_id,
+                p.pid,
+                p.handle_id,
+                p.writable,
+                p.source_label,
+            )
+            .await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "portal_unregister_external_mount" => {
+            let p: PortalUnregisterExternalMountParams = parse_params(params)?;
+            let out = host::portal_unregister_external_mount(p.node_id, p.pid, p.handle_id).await?;
             Ok(Some(HostDispatchResponse::json(out)?))
         }
         "sys_resolve_open" => {

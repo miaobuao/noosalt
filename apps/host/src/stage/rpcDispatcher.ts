@@ -584,40 +584,6 @@ function applyPermissionUpdates(ctx: RpcHostContext, updates: PermissionCommitIn
   }
 }
 
-function mergeWebDevMounts(
-  ctx: RpcHostContext,
-  pid: number,
-  path: string,
-  bytes: Uint8Array,
-): Uint8Array {
-  if (
-    path.replace(/\/+$/, "") !== "/dev/mounts" ||
-    typeof ctx.webHostFiles.listMountsForPid !== "function"
-  ) {
-    return bytes;
-  }
-  const webMounts = ctx.webHostFiles.listMountsForPid(pid);
-  if (webMounts.length === 0) {
-    return bytes;
-  }
-  try {
-    const parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)) as {
-      schemaVersion?: number;
-      mounts?: Array<Record<string, unknown>>;
-    };
-    const merged = {
-      schemaVersion: typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : 1,
-      mounts: [
-        ...(Array.isArray(parsed.mounts) ? parsed.mounts : []),
-        ...mountsToWire(webMounts),
-      ],
-    };
-    return new TextEncoder().encode(JSON.stringify(merged));
-  } catch {
-    return bytes;
-  }
-}
-
 function buildWebShellFsBridge(ctx: RpcHostContext, pid: number): WebShellFsBridge {
   const { bridge, nodeId } = ctx;
   return {
@@ -634,7 +600,7 @@ function buildWebShellFsBridge(ctx: RpcHostContext, pid: number): WebShellFsBrid
     },
     async read(path) {
       const res = await bridge.invoke("fs_read", { nodeId, pid, path });
-      return mergeWebDevMounts(ctx, pid, path, res.binary ?? new Uint8Array(0));
+      return res.binary ?? new Uint8Array(0);
     },
     async write(path, bytes) {
       await bridge.invoke("fs_write", { nodeId, pid, path }, bytes);
@@ -806,7 +772,7 @@ export async function dispatchKernelRpc(
   }
   if (method === "fs.read") {
     const path = String(params.path ?? "/");
-    const rawBytes =
+    const bytes =
       typeof ctx.webHostFiles.isWebPath === "function" && ctx.webHostFiles.isWebPath(path)
         ? await ctx.webHostFiles.read(pid, path)
         : ((
@@ -816,7 +782,6 @@ export async function dispatchKernelRpc(
               path,
             })
           ).binary ?? new Uint8Array(0));
-    const bytes = mergeWebDevMounts(ctx, pid, path, rawBytes);
     const enc = String(params.encoding ?? "utf8");
     if (enc === "bytes") return { bytes };
     if (enc === "base64") return { base64: bytesToBase64(bytes) };
@@ -1728,9 +1693,14 @@ export async function dispatchKernelRpc(
     const target = parsePermissionTarget(params.target ?? params);
     if (target.kind === "handle" && ctx.webHostFiles.isWebHandleId(target.handleId)) {
       ctx.webHostFiles.revokeHandle(pid, target.handleId);
+      const nextMounts = (
+        await bridge.invoke<FsMountInfo[]>("portal_unregister_external_mount", {
+          nodeId,
+          pid,
+          handleId: target.handleId,
+        })
+      ).result;
       if (proc) {
-        const kernelMounts = proc.mounts.filter((m) => m.source !== "device-web");
-        const nextMounts = [...kernelMounts, ...ctx.webHostFiles.listMountsForPid(pid)];
         ctx.onProcessMountsUpdated(pid, nextMounts, proc.capabilities, false);
         const meta = ctx.buildSessionMetaForPid(pid);
         if (meta) ctx.pushEventToPid(pid, "host-update", { meta });
@@ -1841,7 +1811,7 @@ export async function dispatchKernelRpc(
         )
       ).result;
       handles.push(granted.handle);
-      latestMounts = [...granted.mounts, ...ctx.webHostFiles.listMountsForPid(pid)];
+      latestMounts = granted.mounts;
     } else if (picked.kind === "spaceSave") {
       const granted = (
         await bridge.invoke<{ handle: PickedHandleInfo; mounts: FsMountInfo[] }>(
@@ -1856,15 +1826,42 @@ export async function dispatchKernelRpc(
         )
       ).result;
       handles.push(granted.handle);
-      latestMounts = [...granted.mounts, ...ctx.webHostFiles.listMountsForPid(pid)];
+      latestMounts = granted.mounts;
     } else if (picked.kind === "deviceNative") {
       handles.push(...picked.handles);
       latestMounts = picked.mounts;
     } else {
       const granted = ctx.webHostFiles.grantTargets(pid, picked.targets);
-      handles.push(...granted);
-      const kernelMounts = (proc?.mounts ?? []).filter((m) => m.source !== "device-web");
-      latestMounts = [...kernelMounts, ...ctx.webHostFiles.listMountsForPid(pid)];
+      const registered: PickedHandleInfo[] = [];
+      try {
+        for (const handle of granted) {
+          latestMounts = (
+            await bridge.invoke<FsMountInfo[]>("portal_register_external_mount", {
+              nodeId,
+              pid,
+              handleId: handle.handleId,
+              writable: handle.writable,
+              sourceLabel: "device-web",
+            })
+          ).result;
+          registered.push(handle);
+        }
+      } catch (err) {
+        for (const handle of granted) {
+          ctx.webHostFiles.revokeHandle(pid, handle.handleId);
+        }
+        for (const handle of registered) {
+          await bridge
+            .invoke("portal_unregister_external_mount", {
+              nodeId,
+              pid,
+              handleId: handle.handleId,
+            })
+            .catch(() => {});
+        }
+        throw err;
+      }
+      handles.push(...registered);
     }
 
     if (latestMounts && proc) {

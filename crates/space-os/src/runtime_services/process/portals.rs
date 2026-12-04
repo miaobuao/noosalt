@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 
 use peer_fabric::SpaceId;
 use space_fs::{
-    FsBackend, FsError, FsNodeKind, FsPath, FsSegment, FsWritePolicy, MemoryBackend,
-    ReadOnlyBackend, SingleFileBackend,
+    FsBackend, FsDirEntry, FsError, FsNodeKind, FsPath, FsReadChunk, FsSegment, FsStat,
+    FsWritePolicy, MemoryBackend, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
 };
 
 use super::lifecycle::SpawnProcessOptions;
@@ -21,7 +21,7 @@ use crate::runtime_services::bindings::{
 use crate::runtime_services::content_type::sniff_content_type;
 use crate::runtime_services::grants::{
     HandleGrant, HandleResourceKind, HostGrantDecision, ResourceRef, derive_space_handle_id,
-    sanitize_handle_display_name,
+    sanitize_handle_display_name, validate_handle_id,
 };
 use crate::runtime_services::instances::{LaunchOrigin, SpecifiedTargetMeta};
 use crate::runtime_services::manifest::{
@@ -37,7 +37,129 @@ use crate::runtime_services::open::{
 };
 use crate::runtime_services::package::resolve_runnable_package;
 
+const EXTERNAL_WEB_HANDLE_PREFIX: &str = "web_h";
+
+/// Authoritative mount-table stub representing a host-bridged external handle (such as a browser
+/// File System Access API target under `/open/web_h*`). Direct Rust I/O fails closed with
+/// `FsError::Unsupported` while `Namespace` remains the single source of truth for `/dev/mounts`,
+/// `/open` directory listing, and `/dev/mounts` `fs.watch` notifications.
+struct ExternalMountStubBackend;
+
+impl FsBackend for ExternalMountStubBackend {
+    fn stat<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<FsStat, FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    fn readdir<'a>(
+        &'a self,
+        _path: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<Vec<FsDirEntry>, FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    fn read<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<Vec<u8>, FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        _path: &'a FsPath,
+        _offset: u64,
+        _len: u64,
+    ) -> ScopedFuture<'a, Result<FsReadChunk, FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        _path: &'a FsPath,
+        _data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    fn mkdir<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    fn remove<'a>(&'a self, _path: &'a FsPath) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        _from: &'a FsPath,
+        _to: &'a FsPath,
+    ) -> ScopedFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+}
+
 impl ProcessManager {
+    /// Registers a host-bridged external Web handle (`/open/web_h*`) in `pid`'s `Namespace` so
+    /// `/dev/mounts`, `readdir("/open")`, and `fs.watch("/dev/mounts")` stay authoritative in the
+    /// kernel without JS mount-table splicing.
+    pub fn register_external_mount(
+        &self,
+        pid: u64,
+        handle_id: &str,
+        writable: bool,
+        source_label: Option<&str>,
+    ) -> Result<Vec<FsMountInfo>, FsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_kernel_contract(KernelContract::PortalPick) {
+            return Err(FsError::PermissionDenied);
+        }
+        let valid_id = validate_handle_id(handle_id)?;
+        if !valid_id.starts_with(EXTERNAL_WEB_HANDLE_PREFIX) {
+            return Err(FsError::InvalidInput(format!(
+                "external mount handle id must start with '{EXTERNAL_WEB_HANDLE_PREFIX}'"
+            )));
+        }
+        let mount_root = FsPath::parse(&format!("/open/{valid_id}"))?;
+        let label = source_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("device-web")
+            .to_owned();
+        proc_ref.namespace.bind(
+            mount_root,
+            Arc::new(ExternalMountStubBackend),
+            writable,
+            label,
+        )?;
+        Ok(proc_ref
+            .namespace
+            .mounts()?
+            .into_iter()
+            .map(fs_mount_info_from)
+            .collect())
+    }
+
+    /// Unregisters a previously bound host-bridged external Web handle (`/open/web_h*`) from
+    /// `pid`'s `Namespace`, updating `/dev/mounts` and waking `/dev/mounts` watchers.
+    pub fn unregister_external_mount(
+        &self,
+        pid: u64,
+        handle_id: &str,
+    ) -> Result<Vec<FsMountInfo>, FsError> {
+        let proc_ref = self.process(pid)?;
+        let valid_id = validate_handle_id(handle_id)?;
+        if !valid_id.starts_with(EXTERNAL_WEB_HANDLE_PREFIX) {
+            return Err(FsError::InvalidInput(format!(
+                "external mount handle id must start with '{EXTERNAL_WEB_HANDLE_PREFIX}'"
+            )));
+        }
+        let mount_root = FsPath::parse(&format!("/open/{valid_id}"))?;
+        let _removed = proc_ref.namespace.unbind(&mount_root)?;
+        Ok(proc_ref
+            .namespace
+            .mounts()?
+            .into_iter()
+            .map(fs_mount_info_from)
+            .collect())
+    }
+
     async fn resolve_transfer_source(
         &self,
         sender_proc: &AppProcess,

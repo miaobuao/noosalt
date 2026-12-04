@@ -221,18 +221,42 @@ test("sys.open external URL confirmation resolves localized app display name for
   assert.equal(capturedAppName, "聊天");
 });
 
-test("fs.read /dev/mounts appends webHostFiles mounts to the kernel mount table", async () => {
-  const kernelDoc = JSON.stringify({
-    schemaVersion: 1,
-    mounts: [{ mountPoint: "/dev", writable: false, readonly: true, source: "dev" }],
-  });
+test("fs.read /dev/mounts passes kernel bytes through untouched while Web portal handles register and unregister in kernel Namespace", async () => {
+  const calls = [];
+  let currentMounts = [{ mountPoint: "/dev", readonly: true, source: "dev" }];
   const ctx = {
     bridge: {
       kind: "web",
       async invoke(cmd, args) {
-        assert.equal(cmd, "fs_read");
-        assert.equal(args.path, "/dev/mounts");
-        return { result: null, binary: new TextEncoder().encode(kernelDoc) };
+        calls.push({ cmd, args });
+        if (cmd === "portal_register_external_mount") {
+          currentMounts = [
+            ...currentMounts,
+            {
+              mountPoint: `/open/${args.handleId}`,
+              readonly: !args.writable,
+              source: args.sourceLabel ?? "device-web",
+            },
+          ];
+          return { result: currentMounts, binary: null };
+        }
+        if (cmd === "portal_unregister_external_mount") {
+          currentMounts = currentMounts.filter((m) => m.mountPoint !== `/open/${args.handleId}`);
+          return { result: currentMounts, binary: null };
+        }
+        if (cmd === "fs_read" && args.path === "/dev/mounts") {
+          const doc = JSON.stringify({
+            schemaVersion: 1,
+            mounts: currentMounts.map((m) => ({
+              mountPoint: m.mountPoint,
+              writable: !m.readonly,
+              readonly: m.readonly,
+              source: m.source,
+            })),
+          });
+          return { result: null, binary: new TextEncoder().encode(doc) };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
       },
     },
     nodeId: 1,
@@ -263,7 +287,8 @@ test("fs.read /dev/mounts appends webHostFiles mounts to the kernel mount table"
       pid,
       appId: "sys.files",
       name: { en: "Files" },
-      capabilities: [],
+      capabilities: ["srv:connect:kernel.portal.pick@1"],
+      mounts: currentMounts,
       personalSpaceHex: "0".repeat(64),
     }),
     buildSessionMetaForPid: () => null,
@@ -272,26 +297,64 @@ test("fs.read /dev/mounts appends webHostFiles mounts to the kernel mount table"
     onProcessMountsUpdated: () => {},
     onProcessesKilled: async () => {},
     onChildOpened: async () => {},
-    uiModals: {},
+    uiModals: {
+      async pickPortalHandles() {
+        return {
+          kind: "deviceWeb",
+          targets: [{ kind: "roFile", name: "report.pdf", file: new Blob(["ok"]) }],
+        };
+      },
+    },
     webShell: {},
     webHttpProxy: {},
     webAudio: {},
     webHostFiles: {
       isWebPath: () => false,
-      listMountsForPid: (pid) =>
-        pid === 9
-          ? [{ mountPoint: "/open/web-h1", readonly: true, source: "web-file:report.pdf" }]
-          : [],
+      isWebHandleId: (id) => id.startsWith("web_h"),
+      grantTargets: () => [
+        {
+          handleId: "web_h_test1",
+          kind: "file",
+          path: "/open/web_h_test1",
+          displayName: "report.pdf",
+          writable: false,
+          persistent: false,
+          spaceHex: null,
+          size: 2,
+        },
+      ],
+      revokeHandle: () => true,
     },
   };
 
-  const res = await dispatchKernelRpc(ctx, 9, "fs.read", { path: "/dev/mounts", encoding: "utf8" });
-  const parsed = JSON.parse(res.text);
-  assert.equal(parsed.schemaVersion, 1);
+  const picked = await dispatchKernelRpc(ctx, 9, "portal.pick", {
+    intent: "open",
+    kind: "file",
+    source: "device",
+  });
+  assert.equal(picked.length, 1);
+  assert.equal(picked[0].handleId, "web_h_test1");
+  assert.equal(calls[0].cmd, "portal_register_external_mount");
+  assert.equal(calls[0].args.handleId, "web_h_test1");
+
+  const readAfterPick = await dispatchKernelRpc(ctx, 9, "fs.read", {
+    path: "/dev/mounts",
+    encoding: "utf8",
+  });
+  const parsed = JSON.parse(readAfterPick.text);
   assert.equal(parsed.mounts.length, 2);
-  assert.equal(parsed.mounts[0].mountPoint, "/dev");
-  assert.equal(parsed.mounts[1].mountPoint, "/open/web-h1");
-  assert.equal(parsed.mounts[1].writable, false);
-  assert.equal(parsed.mounts[1].readonly, true);
-  assert.equal(parsed.mounts[1].source, "web-file:report.pdf");
+  assert.equal(parsed.mounts[1].mountPoint, "/open/web_h_test1");
+  assert.equal(parsed.mounts[1].source, "device-web");
+
+  await dispatchKernelRpc(ctx, 9, "permissions.revoke", {
+    target: { kind: "handle", handleId: "web_h_test1" },
+  });
+  assert.equal(calls[2].cmd, "portal_unregister_external_mount");
+  assert.equal(calls[2].args.handleId, "web_h_test1");
+
+  const readAfterRevoke = await dispatchKernelRpc(ctx, 9, "fs.read", {
+    path: "/dev/mounts",
+    encoding: "utf8",
+  });
+  assert.equal(JSON.parse(readAfterRevoke.text).mounts.length, 1);
 });
