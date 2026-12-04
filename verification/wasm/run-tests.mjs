@@ -100,7 +100,7 @@ export async function runParallelWasmTests({
     `[wasm-tests] Built ${artifacts.length} test binary(ies) in ${buildSec}s; running with concurrency ${workerCount} via ${runner}...`,
   );
   const runStart = Date.now();
-  const results = new Array(artifacts.length);
+  const results = Array.from({ length: artifacts.length });
   let nextIdx = 0;
   let failed = 0;
   async function runWorker() {

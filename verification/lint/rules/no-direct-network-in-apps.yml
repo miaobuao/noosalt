@@ -1,23 +1,49 @@
 id: no-direct-network-in-apps-ts
 language: TypeScript
 severity: error
-message: Apps must communicate strictly through @spacekernel/sdk, never direct fetch/WebSocket/XMLHttpRequest.
+message: Apps must communicate strictly through @spacekernel/sdk, never direct fetch/WebSocket/XMLHttpRequest/EventSource/sendBeacon/WebTransport.
 files:
   - apps/builtin/*/src/**
 rule:
   any:
     - pattern: fetch($$$)
+    - all:
+        - any:
+            - pattern: window.fetch
+            - pattern: globalThis.fetch
+            - pattern: self.fetch
+        - not:
+            inside:
+              kind: type_query
+              stopBy: end
     - pattern: new WebSocket($$$)
-    - pattern: new XMLHttpRequest()
+    - pattern: new XMLHttpRequest($$$)
+    - pattern: new EventSource($$$)
+    - pattern: navigator.sendBeacon($$$)
+    - pattern: window.navigator.sendBeacon($$$)
+    - pattern: new WebTransport($$$)
 ---
 id: no-direct-network-in-apps-tsx
 language: Tsx
 severity: error
-message: Apps must communicate strictly through @spacekernel/sdk, never direct fetch/WebSocket/XMLHttpRequest.
+message: Apps must communicate strictly through @spacekernel/sdk, never direct fetch/WebSocket/XMLHttpRequest/EventSource/sendBeacon/WebTransport.
 files:
   - apps/builtin/*/src/**
 rule:
   any:
     - pattern: fetch($$$)
+    - all:
+        - any:
+            - pattern: window.fetch
+            - pattern: globalThis.fetch
+            - pattern: self.fetch
+        - not:
+            inside:
+              kind: type_query
+              stopBy: end
     - pattern: new WebSocket($$$)
-    - pattern: new XMLHttpRequest()
+    - pattern: new XMLHttpRequest($$$)
+    - pattern: new EventSource($$$)
+    - pattern: navigator.sendBeacon($$$)
+    - pattern: window.navigator.sendBeacon($$$)
+    - pattern: new WebTransport($$$)

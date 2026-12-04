@@ -40,8 +40,12 @@ test("sandbox isolation, forged stage-attach nonce, capability denial, and neste
       origin: window.origin,
       parentDomBlocked: false,
       storageBlocked: false,
+      sdkMounted: false,
       procSpawnDenied: false,
+      procSpawnError: null,
       membersDenied: false,
+      domainsError: null,
+      directoryError: null,
     };
     try {
       void window.top?.document?.title;
@@ -49,44 +53,59 @@ test("sandbox isolation, forged stage-attach nonce, capability denial, and neste
       result.parentDomBlocked = true;
     }
     try {
-      window.localStorage.setItem("__noosalt_probe", "1");
+      window.localStorage.setItem("__sandbox_storage_probe", "1");
     } catch {
       result.storageBlocked = true;
     }
-    if (globalThis.spacekernel) {
-      try {
-        await globalThis.spacekernel.wm.launch({ appId: "sys.files", domainHex: "00".repeat(32) });
-      } catch {
-        result.procSpawnDenied = true;
-      }
-      let domainsDenied = false;
-      let directoryDenied = false;
-      try {
-        await globalThis.spacekernel.srv.connect({
-          kind: "contract",
-          contract: "kernel.domains.read@1",
-        });
-      } catch {
-        domainsDenied = true;
-      }
-      try {
-        await globalThis.spacekernel.srv.connect({
-          kind: "contract",
-          contract: "std.members.directory@1",
-        });
-      } catch {
-        directoryDenied = true;
-      }
-      result.membersDenied = domainsDenied && directoryDenied;
-    } else {
-      result.procSpawnDenied = true;
-      result.membersDenied = true;
+
+    const sdk = globalThis.spacekernel;
+    if (
+      !sdk ||
+      typeof sdk.wm?.launch !== "function" ||
+      typeof sdk.srv?.connect !== "function"
+    ) {
+      return result;
     }
+    result.sdkMounted = true;
+
+    try {
+      await sdk.wm.launch({ appId: "sys.files", domainHex: "00".repeat(32) });
+    } catch (err) {
+      result.procSpawnDenied = true;
+      result.procSpawnError = err instanceof Error ? err.message : String(err);
+    }
+
+    let domainsDenied = false;
+    let directoryDenied = false;
+    try {
+      await sdk.srv.connect({
+        kind: "contract",
+        contract: "kernel.domains.read@1",
+      });
+    } catch (err) {
+      domainsDenied = true;
+      result.domainsError = err instanceof Error ? err.message : String(err);
+    }
+    try {
+      await sdk.srv.connect({
+        kind: "contract",
+        contract: "std.members.directory@1",
+      });
+    } catch (err) {
+      directoryDenied = true;
+      result.directoryError = err instanceof Error ? err.message : String(err);
+    }
+    result.membersDenied = domainsDenied && directoryDenied;
     return result;
   });
   assert(
     probe.origin === "null" && probe.parentDomBlocked && probe.storageBlocked,
     `Child iframe broke opaque sandbox isolation: ${JSON.stringify(probe)}`,
+  );
+  assert.equal(
+    probe.sdkMounted,
+    true,
+    `Expected globalThis.spacekernel SDK to be mounted inside sandboxed child iframe: ${JSON.stringify(probe)}`,
   );
   assert(
     probe.procSpawnDenied && probe.membersDenied,

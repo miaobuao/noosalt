@@ -5,7 +5,6 @@ import {
   createIdentity,
   createSpaceAndSaveFile,
   exportRecoveryBackupFromSettings,
-  fillHostFieldByName,
   fillHostTextBox,
   getBaseUrl,
   openDevicesInTrustedSettings,
@@ -18,7 +17,7 @@ import {
   waitForWorkbenchReady,
 } from "../helpers.mjs";
 
-test.skip(process.env.NOOSALT_SKIP_RELAY_E2E === "1", "NOOSALT_SKIP_RELAY_E2E=1");
+test.skip(process.env.SKIP_RELAY_E2E === "1", "SKIP_RELAY_E2E=1");
 
 test("dual isolated browser pairing & encrypted Relay sync", async ({ browser }) => {
   const baseUrl = getBaseUrl();

@@ -13,6 +13,10 @@ const brand = JSON.parse(
 const PACKAGE_ID = brand.bundleId.android;
 const MAIN_ACTIVITY = `${PACKAGE_ID}/.MainActivity`;
 
+function escapeRegex(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function resolveDefaultApkPath() {
   const outRoot = path.join(
     repoRoot,
@@ -32,12 +36,12 @@ function resolveDefaultApkPath() {
 
 function parseArgs(argv) {
   const opts = {
-    apkPath: process.env.NOOSALT_APK_PATH || resolveDefaultApkPath(),
+    apkPath: process.env.APP_APK_PATH || resolveDefaultApkPath(),
     avdName: process.env.ANDROID_AVD || "",
     serial: process.env.ANDROID_SERIAL || "",
     screenshotsDir:
       process.env.ANDROID_SMOKE_SHOTS_DIR ||
-      path.join("/tmp", `noosalt-android-smoke-${Date.now()}`),
+      path.join("/tmp", `android-smoke-${Date.now()}`),
     keepEmulator: false,
     bootTimeoutSec: Number(process.env.ANDROID_BOOT_TIMEOUT_SEC || 180),
   };
@@ -173,15 +177,15 @@ function dumpUiXml(adbBin, serial) {
       "shell",
       "uiautomator",
       "dump",
-      "/sdcard/noosalt_ui_dump.xml",
+      "/sdcard/app_ui_dump.xml",
     ]);
-    return adb(adbBin, serial, ["shell", "cat", "/sdcard/noosalt_ui_dump.xml"]);
+    return adb(adbBin, serial, ["shell", "cat", "/sdcard/app_ui_dump.xml"]);
   } catch {
     return "";
   }
 }
 
-function parseUiNodes(xml) {
+export function parseUiNodes(xml) {
   const nodes = [];
   const regex = /<node\b([^>]+)\/?>/g;
   let match;
@@ -207,6 +211,7 @@ function parseUiNodes(xml) {
       text: getAttr("text"),
       contentDesc: getAttr("content-desc"),
       className: getAttr("class"),
+      packageName: getAttr("package"),
       clickable: getAttr("clickable") === "true",
       editable: getAttr("class").includes("EditText"),
       bounds,
@@ -215,32 +220,93 @@ function parseUiNodes(xml) {
   return nodes;
 }
 
-function findFatalLogLines(logcatText) {
-  const fatalPatterns = [
+export function findFatalLogLines(logcatText, packageId = PACKAGE_ID) {
+  const anrPattern = new RegExp(`ANR in ${escapeRegex(packageId)}\\b`, "i");
+  const nativeFatalPatterns = [
     /FATAL EXCEPTION/i,
     /AndroidRuntime.*FATAL/i,
     /Fatal signal \d+/i,
     /UnsatisfiedLinkError/i,
     /panicked at /i,
     /Abort message:/i,
-    /ANR in sys\.app/i,
+    anrPattern,
   ];
+  const webViewFatalPatterns = [
+    /\bCONSOLE\(\d+\)\].*(?:Uncaught|TypeError|ReferenceError|SyntaxError|RangeError|Unhandled promise rejection|FATAL)/i,
+    /Uncaught (?:Error|TypeError|ReferenceError|SyntaxError|RangeError|DOMException|EvalError|URIError)/i,
+    /WebView.*(?:RenderProcessGone|render process gone|Failed to load)/i,
+    /cr_AwContents.*(?:render process gone|crash)/i,
+  ];
+
   const hits = [];
   for (const line of logcatText.split(/\r?\n/)) {
-    if (
-      fatalPatterns.some((re) => re.test(line)) &&
-      (line.includes(PACKAGE_ID) ||
-        line.includes("space_host") ||
-        line.includes("tauri") ||
-        line.includes("WebView") ||
-        line.includes("AndroidRuntime") ||
-        line.includes("DEBUG") ||
-        line.includes("libc"))
-    ) {
+    const matchesNativeScope =
+      line.includes(packageId) ||
+      line.includes("space_host") ||
+      line.includes("tauri") ||
+      line.includes("WebView") ||
+      line.includes("AndroidRuntime") ||
+      line.includes("DEBUG") ||
+      line.includes("libc");
+    if (matchesNativeScope && nativeFatalPatterns.some((re) => re.test(line))) {
+      hits.push(line);
+      continue;
+    }
+
+    const matchesWebViewScope =
+      line.includes("chromium") ||
+      line.includes("WebView") ||
+      line.includes("cr_AwContents") ||
+      line.includes(packageId);
+    if (matchesWebViewScope && webViewFatalPatterns.some((re) => re.test(line))) {
       hits.push(line);
     }
   }
   return hits;
+}
+
+async function waitForRenderedUi(adbBin, serial, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastXml = "";
+  let lastNodes = [];
+  while (Date.now() < deadline) {
+    lastXml = dumpUiXml(adbBin, serial);
+    lastNodes = parseUiNodes(lastXml);
+    const appNodes = lastNodes.filter(
+      (n) => !n.packageName || n.packageName === PACKAGE_ID,
+    );
+    const labeled = appNodes.filter((n) => n.text || n.contentDesc);
+    if (appNodes.length > 0 && labeled.length > 0) {
+      return { xml: lastXml, nodes: lastNodes, appNodes, labeledNodes: labeled };
+    }
+    await sleep(1000);
+  }
+  return {
+    xml: lastXml,
+    nodes: lastNodes,
+    appNodes: lastNodes.filter((n) => !n.packageName || n.packageName === PACKAGE_ID),
+    labeledNodes: lastNodes.filter(
+      (n) => (!n.packageName || n.packageName === PACKAGE_ID) && (n.text || n.contentDesc),
+    ),
+  };
+}
+
+function findPrimaryCta(labeledNodes) {
+  const ctaPattern = /(create|continue|start|enter|创建|开始)/i;
+  return (
+    labeledNodes.find((n) => {
+      const label = `${n.text} ${n.contentDesc}`;
+      return n.bounds && ctaPattern.test(label);
+    }) ??
+    labeledNodes.find(
+      (n) =>
+        n.bounds &&
+        n.clickable &&
+        n.bounds.right > n.bounds.left &&
+        n.bounds.bottom > n.bounds.top,
+    ) ??
+    null
+  );
 }
 
 async function waitForEmulatorReady(
@@ -443,8 +509,8 @@ async function main() {
       `[android-smoke] Launched ${MAIN_ACTIVITY} (TotalTime=${launchTotalTimeMs ?? "?"}ms)`,
     );
 
-    // Wait for Tauri WebView + Rust host runtime + initial workbench frame to settle
-    await sleep(6000);
+    // Wait for Tauri WebView + Rust host runtime + initial rendered UI hierarchy
+    await sleep(4000);
 
     const pid1 = adb(adbBin, serial, ["shell", "pidof", PACKAGE_ID]).trim();
     if (!pid1) {
@@ -455,41 +521,56 @@ async function main() {
     const shot1 = path.join(opts.screenshotsDir, "01-launch.png");
     captureScreenshot(adbBin, serial, shot1);
 
-    const uiXml1 = dumpUiXml(adbBin, serial);
-    const uiNodes1 = parseUiNodes(uiXml1);
-    const labeledNodes1 = uiNodes1.filter((n) => n.text || n.contentDesc);
+    const { xml: uiXml1, nodes: uiNodes1, labeledNodes: labeledNodes1 } =
+      await waitForRenderedUi(adbBin, serial, 15_000);
     console.log(
       `[android-smoke] Launch UI hierarchy: ${uiNodes1.length} nodes (${labeledNodes1.length} labeled)`,
     );
+    if (uiNodes1.length === 0 || labeledNodes1.length === 0) {
+      throw new Error(
+        `Rendered WebView UI hierarchy is empty after launch (nodes=${uiNodes1.length}, labeled=${labeledNodes1.length}).`,
+      );
+    }
 
-    // Try interacting with onboarding / primary CTA if present on fresh launch
-    const ctaCandidate = labeledNodes1.find((n) => {
-      const label = `${n.text} ${n.contentDesc}`.toLowerCase();
-      return (
-        n.bounds &&
-        (label.includes("create") ||
-          label.includes("continue") ||
-          label.includes("start") ||
-          label.includes("enter") ||
-          label.includes("创建") ||
-          label.includes("开始"))
+    // Require an actual interactive CTA / control and assert that tapping it produces a UI update.
+    const ctaCandidate = findPrimaryCta(labeledNodes1);
+    if (!ctaCandidate?.bounds) {
+      const labelsPreview = labeledNodes1
+        .slice(0, 12)
+        .map((n) => n.text || n.contentDesc)
+        .join(", ");
+      throw new Error(
+        `No interactive primary CTA found in rendered WebView UI hierarchy (labels: ${labelsPreview}).`,
       );
-    });
-    if (ctaCandidate?.bounds) {
-      console.log(
-        `[android-smoke] Tapping UI element "${ctaCandidate.text || ctaCandidate.contentDesc}" at (${ctaCandidate.bounds.cx}, ${ctaCandidate.bounds.cy})`,
+    }
+
+    const ctaLabel = ctaCandidate.text || ctaCandidate.contentDesc;
+    console.log(
+      `[android-smoke] Tapping UI element "${ctaLabel}" at (${ctaCandidate.bounds.cx}, ${ctaCandidate.bounds.cy})`,
+    );
+    adb(adbBin, serial, [
+      "shell",
+      "input",
+      "tap",
+      String(ctaCandidate.bounds.cx),
+      String(ctaCandidate.bounds.cy),
+    ]);
+    await sleep(3000);
+
+    const pidAfterInteract = adb(adbBin, serial, ["shell", "pidof", PACKAGE_ID]).trim();
+    if (!pidAfterInteract) {
+      throw new Error(`App process died immediately after tapping "${ctaLabel}".`);
+    }
+
+    const uiXml2 = dumpUiXml(adbBin, serial);
+    const uiNodes2 = parseUiNodes(uiXml2);
+    if (uiNodes2.length === 0) {
+      throw new Error(`UI hierarchy became empty after tapping "${ctaLabel}".`);
+    }
+    if (uiXml2 === uiXml1) {
+      throw new Error(
+        `Tapping primary CTA "${ctaLabel}" at (${ctaCandidate.bounds.cx}, ${ctaCandidate.bounds.cy}) produced no UI state change.`,
       );
-      adb(adbBin, serial, [
-        "shell",
-        "input",
-        "tap",
-        String(ctaCandidate.bounds.cx),
-        String(ctaCandidate.bounds.cy),
-      ]);
-      await sleep(3000);
-    } else {
-      // Gentle center tap to confirm input responsiveness
-      await sleep(2000);
     }
 
     const shot2 = path.join(opts.screenshotsDir, "02-post-interact.png");
@@ -518,10 +599,10 @@ async function main() {
     const shot3 = path.join(opts.screenshotsDir, "03-resumed.png");
     captureScreenshot(adbBin, serial, shot3);
 
-    // Inspect logcat for any crash, unsatisfied native link, ANR, or Rust panic
+    // Inspect logcat for any native crash, unsatisfied link, ANR, Rust panic, or WebView JS error
     const logcat = adb(adbBin, serial, ["logcat", "-d"]);
     fs.writeFileSync(path.join(opts.screenshotsDir, "logcat.txt"), logcat, "utf8");
-    const fatals = findFatalLogLines(logcat);
+    const fatals = findFatalLogLines(logcat, PACKAGE_ID);
     if (fatals.length > 0) {
       throw new Error(
         `Fatal errors detected in logcat:\n${fatals.slice(0, 20).join("\n")}`,
@@ -539,6 +620,8 @@ async function main() {
       pidInitial: pid1,
       pidAfterResume: pid2,
       uiNodeCount: uiNodes1.length,
+      postInteractUiNodeCount: uiNodes2.length,
+      interactedCta: ctaLabel,
       screenshots: [shot1, shot2, shot3],
     };
     console.log("[android-smoke] PASS\n" + JSON.stringify(summary, null, 2));
@@ -561,7 +644,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[android-smoke] FAILED:", err?.message || err);
-  process.exit(1);
-});
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error("[android-smoke] FAILED:", err?.message || err);
+    process.exit(1);
+  });
+}

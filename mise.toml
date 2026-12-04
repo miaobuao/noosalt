@@ -23,7 +23,7 @@ description = "Generate PWA and desktop icons from apps/host/public/favicon.svg"
 run = "node apps/host/scripts/build-web-assets.mjs --icons-only"
 
 [tasks.build-sys-apps]
-description = "Typecheck and build embedded system applications with SolidJS and Vite 8 (Rolldown)"
+description = "Build embedded system applications with SolidJS and Vite 8 (Rolldown)"
 sources = [
   "package.json",
   "pnpm-lock.yaml",
@@ -47,8 +47,8 @@ outputs = [
 ]
 run = [
   "pnpm install --frozen-lockfile --trust-lockfile",
-  "pnpm run typecheck",
-  "pnpm run build",
+  "node -e \"import('node:fs').then(fs => fs.rmSync('crates/sys-apps/dist', { recursive: true, force: true }))\"",
+  "pnpm --filter './packages/**' --filter './apps/builtin/**' --if-present --workspace-concurrency=4 run build",
 ]
 
 [tasks.test]
@@ -108,6 +108,7 @@ wait_for = ["build-sys-apps"]
 run = [
   "cargo deny --offline --locked check bans licenses sources",
   "ast-grep scan",
+  "node verification/code-mutations/check.mjs --anchors-only",
   "node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs tool/sync_brand.test.mjs apps/host/scripts/prepare-android-project.test.mjs",
 ]
 

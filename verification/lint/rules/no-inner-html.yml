@@ -1,18 +1,7 @@
 id: no-inner-html-ts
 language: TypeScript
 severity: error
-message: Avoid direct innerHTML assignment in TypeScript; use DOM APIs like replaceChildren() or textContent.
-files:
-  - apps/builtin/*/src/**
-  - apps/host/src/**
-  - packages/**
-rule:
-  pattern: $EL.innerHTML = $VAL
----
-id: no-inner-html-tsx
-language: Tsx
-severity: error
-message: Avoid innerHTML / dangerouslySetInnerHTML in SolidJS/TSX; use structured JSX or textContent.
+message: Avoid direct innerHTML, outerHTML, or insertAdjacentHTML in TypeScript; use DOM APIs like replaceChildren() or textContent.
 files:
   - apps/builtin/*/src/**
   - apps/host/src/**
@@ -20,4 +9,24 @@ files:
 rule:
   any:
     - pattern: $EL.innerHTML = $VAL
+    - pattern: $EL.outerHTML = $VAL
+    - pattern: $EL.insertAdjacentHTML($$$)
+---
+id: no-inner-html-tsx
+language: Tsx
+severity: error
+message: Avoid innerHTML, outerHTML, insertAdjacentHTML, or dangerouslySetInnerHTML in SolidJS/TSX; use structured JSX or textContent.
+files:
+  - apps/builtin/*/src/**
+  - apps/host/src/**
+  - packages/**
+rule:
+  any:
+    - pattern: $EL.innerHTML = $VAL
+    - pattern: $EL.outerHTML = $VAL
+    - pattern: $EL.insertAdjacentHTML($$$)
     - pattern: dangerouslySetInnerHTML
+    - kind: jsx_attribute
+      has:
+        kind: property_identifier
+        regex: ^(innerHTML|outerHTML|dangerouslySetInnerHTML)$

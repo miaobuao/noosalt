@@ -17,7 +17,7 @@ test("Chat microphone least-privilege, WAV recording, AudioCard, reactions, and 
   page,
 }) => {
   const baseUrl = getBaseUrl();
-  const screenshotsDir = process.env.NOOSALT_SCREENSHOTS_DIR || "";
+  const screenshotsDir = process.env.PW_SCREENSHOTS_DIR || "";
   if (screenshotsDir) {
     fs.mkdirSync(screenshotsDir, { recursive: true });
   }

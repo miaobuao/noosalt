@@ -1,7 +1,7 @@
 id: no-eval-or-function-ts
 language: TypeScript
 severity: error
-message: Disallow dynamic code evaluation (eval / new Function) in host and sys-apps frontend.
+message: Disallow dynamic code evaluation (eval, indirect eval, Function, or new Function) in host and system app frontend code.
 files:
   - apps/builtin/*/src/**
   - apps/host/src/**
@@ -9,12 +9,23 @@ files:
 rule:
   any:
     - pattern: eval($$$)
+    - pattern: ($A, eval)($$$)
+    - pattern: globalThis.eval
+    - pattern: window.eval
+    - pattern: self.eval
     - pattern: new Function($$$)
+    - pattern: Function($$$)
+    - pattern: new globalThis.Function($$$)
+    - pattern: globalThis.Function($$$)
+    - pattern: new window.Function($$$)
+    - pattern: window.Function($$$)
+    - pattern: new self.Function($$$)
+    - pattern: self.Function($$$)
 ---
 id: no-eval-or-function-tsx
 language: Tsx
 severity: error
-message: Disallow dynamic code evaluation (eval / new Function) in host and sys-apps frontend.
+message: Disallow dynamic code evaluation (eval, indirect eval, Function, or new Function) in host and system app frontend code.
 files:
   - apps/builtin/*/src/**
   - apps/host/src/**
@@ -22,4 +33,15 @@ files:
 rule:
   any:
     - pattern: eval($$$)
+    - pattern: ($A, eval)($$$)
+    - pattern: globalThis.eval
+    - pattern: window.eval
+    - pattern: self.eval
     - pattern: new Function($$$)
+    - pattern: Function($$$)
+    - pattern: new globalThis.Function($$$)
+    - pattern: globalThis.Function($$$)
+    - pattern: new window.Function($$$)
+    - pattern: window.Function($$$)
+    - pattern: new self.Function($$$)
+    - pattern: self.Function($$$)
