@@ -81,8 +81,12 @@ function formatVoiceFileName(): string {
   );
 }
 
+export const MAX_AUDIO_CAPTURE_DURATION_MS = 5 * 60 * 1000;
+export const MAX_AUDIO_CAPTURE_SAMPLES = 48_000 * 60 * 5;
+
 export class WebAudioCaptureController {
   private capturePid: number | null = null;
+  private startingPid: number | null = null;
   private stream: MediaStream | null = null;
   private audioCtx: AudioContext | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
@@ -94,144 +98,27 @@ export class WebAudioCaptureController {
   private inputSampleRate = 48000;
   private startedAtMs = 0;
   private lastLevel = 0.18;
+  private limitReached = false;
+  private readonly pushEventToPid: (
+    pid: number,
+    eventName: string,
+    payload: Record<string, unknown>,
+  ) => void;
+  private readonly isSurfaceAlive: (pid: number) => boolean;
 
   constructor(
-    private readonly pushEventToPid: (
+    pushEventToPid: (
       pid: number,
       eventName: string,
       payload: Record<string, unknown>,
     ) => void,
-    private readonly isSurfaceAlive: (pid: number) => boolean,
-  ) {}
-
-  async start(pid: number): Promise<{ sampleRate: number }> {
-    this.teardown();
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new HostClientError(
-        "Unavailable",
-        "Microphone capture is unavailable in this browser context",
-      );
-    }
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) {
-      throw new HostClientError("Unavailable", "Web Audio API is unavailable in this browser");
-    }
-
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch (err) {
-      throw new HostClientError(
-        "PermissionDenied",
-        `Microphone permission denied or unavailable: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-
-    if (!this.isSurfaceAlive(pid)) {
-      for (const track of stream.getTracks()) track.stop();
-      throw new HostClientError("Cancelled", "surface closed");
-    }
-
-    const audioCtx = new AudioCtx();
-    if (audioCtx.state === "suspended") {
-      await audioCtx.resume().catch(() => {});
-    }
-    const source = audioCtx.createMediaStreamSource(stream);
-    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-    const muteGain = audioCtx.createGain();
-    muteGain.gain.value = 0;
-
-    this.capturePid = pid;
-    this.stream = stream;
-    this.audioCtx = audioCtx;
-    this.source = source;
-    this.processor = processor;
-    this.muteGain = muteGain;
-    this.chunks = [];
-    this.totalSamples = 0;
-    this.inputSampleRate = Math.round(audioCtx.sampleRate || 48000);
-    this.startedAtMs = Date.now();
-    this.lastLevel = 0.18;
-
-    processor.onaudioprocess = (ev) => {
-      if (this.capturePid !== pid) return;
-      const channel = ev.inputBuffer.getChannelData(0);
-      if (!channel || channel.length === 0) return;
-      const copy = new Float32Array(channel);
-      this.chunks.push(copy);
-      this.totalSamples += copy.length;
-      let sumSq = 0;
-      for (let i = 0; i < copy.length; i++) {
-        sumSq += copy[i]! * copy[i]!;
-      }
-      const rms = Math.sqrt(sumSq / copy.length);
-      const norm = Math.min(1, rms * 5.2);
-      this.lastLevel = Math.max(0.16, Math.min(1, 0.16 + Math.pow(norm, 0.72) * 0.84));
-    };
-
-    source.connect(processor);
-    processor.connect(muteGain);
-    muteGain.connect(audioCtx.destination);
-
-    this.levelTimer = window.setInterval(() => {
-      if (this.capturePid !== pid) return;
-      this.pushEventToPid(pid, "media-capture-level", {
-        elapsedMs: Date.now() - this.startedAtMs,
-        level: this.lastLevel,
-      });
-    }, 100);
-
-    return { sampleRate: 16000 };
+    isSurfaceAlive: (pid: number) => boolean,
+  ) {
+    this.pushEventToPid = pushEventToPid;
+    this.isSurfaceAlive = isSurfaceAlive;
   }
 
-  stop(pid: number): Record<string, unknown> | null {
-    if (this.capturePid !== pid) return null;
-    const chunks = this.chunks.slice();
-    const totalSamples = this.totalSamples;
-    const inputRate = this.inputSampleRate;
-    const elapsedMs = Date.now() - this.startedAtMs;
-    this.teardown();
-
-    if (totalSamples === 0) {
-      const fallbackSamples = Math.max(1600, Math.round((elapsedMs / 1000) * 16000));
-      const wavBytes = encodePcm16Wav([new Float32Array(fallbackSamples)], fallbackSamples, 16000);
-      return {
-        name: formatVoiceFileName(),
-        mime: "audio/wav",
-        sampleRate: 16000,
-        durationMs: Math.max(100, elapsedMs),
-        bytes: bytesToBase64(wavBytes),
-      };
-    }
-
-    const wavBytes = encodePcm16Wav(chunks, totalSamples, inputRate);
-    const downsampledFrames = Math.max(0, Math.floor((wavBytes.length - 44) / 2));
-    const durationMs = Math.max(100, Math.round((downsampledFrames / 16000) * 1000));
-    return {
-      name: formatVoiceFileName(),
-      mime: "audio/wav",
-      sampleRate: 16000,
-      durationMs,
-      bytes: bytesToBase64(wavBytes),
-    };
-  }
-
-  cancel(pid: number): void {
-    if (this.capturePid === pid) {
-      this.teardown();
-    }
-  }
-
-  teardown(): void {
+  private stopLiveCaptureHardware(): void {
     if (this.levelTimer !== null) {
       clearInterval(this.levelTimer);
       this.levelTimer = null;
@@ -275,8 +162,199 @@ export class WebAudioCaptureController {
       }
       this.stream = null;
     }
-    this.capturePid = null;
+  }
+
+  async start(pid: number): Promise<{ sampleRate: number }> {
+    if (
+      (this.capturePid !== null && this.capturePid !== pid) ||
+      (this.startingPid !== null && this.startingPid !== pid)
+    ) {
+      throw new HostClientError(
+        "Conflict",
+        "Microphone capture is already active for another process",
+      );
+    }
+    this.teardown();
+    this.startingPid = pid;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this.startingPid = null;
+      throw new HostClientError(
+        "Unavailable",
+        "Microphone capture is unavailable in this browser context",
+      );
+    }
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      this.startingPid = null;
+      throw new HostClientError("Unavailable", "Web Audio API is unavailable in this browser");
+    }
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch (err) {
+      if (this.startingPid === pid) this.startingPid = null;
+      throw new HostClientError(
+        "PermissionDenied",
+        `Microphone permission denied or unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (this.startingPid !== pid || !this.isSurfaceAlive(pid)) {
+      if (this.startingPid === pid) this.startingPid = null;
+      for (const track of stream.getTracks()) track.stop();
+      throw new HostClientError("Cancelled", "surface closed");
+    }
+
+    const audioCtx = new AudioCtx();
+    if (audioCtx.state === "suspended") {
+      await audioCtx.resume().catch(() => {});
+    }
+    const source = audioCtx.createMediaStreamSource(stream);
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    const muteGain = audioCtx.createGain();
+    muteGain.gain.value = 0;
+
+    this.startingPid = null;
+    this.capturePid = pid;
+    this.stream = stream;
+    this.audioCtx = audioCtx;
+    this.source = source;
+    this.processor = processor;
+    this.muteGain = muteGain;
     this.chunks = [];
     this.totalSamples = 0;
+    this.inputSampleRate = Math.round(audioCtx.sampleRate || 48000);
+    this.startedAtMs = Date.now();
+    this.lastLevel = 0.18;
+    this.limitReached = false;
+
+    const maxSamples = Math.min(
+      MAX_AUDIO_CAPTURE_SAMPLES,
+      Math.max(16_000, Math.round((this.inputSampleRate * MAX_AUDIO_CAPTURE_DURATION_MS) / 1000)),
+    );
+
+    processor.onaudioprocess = (ev) => {
+      if (this.capturePid !== pid || this.limitReached) return;
+      const channel = ev.inputBuffer.getChannelData(0);
+      if (!channel || channel.length === 0) return;
+      const elapsed = Date.now() - this.startedAtMs;
+      const remaining = maxSamples - this.totalSamples;
+      if (remaining <= 0 || elapsed >= MAX_AUDIO_CAPTURE_DURATION_MS) {
+        this.limitReached = true;
+        this.stopLiveCaptureHardware();
+        this.pushEventToPid(pid, "media-capture-limit", {
+          elapsedMs: Math.min(elapsed, MAX_AUDIO_CAPTURE_DURATION_MS),
+          maxDurationMs: MAX_AUDIO_CAPTURE_DURATION_MS,
+        });
+        return;
+      }
+      const take = Math.min(channel.length, remaining);
+      const copy = new Float32Array(take);
+      copy.set(channel.subarray(0, take));
+      this.chunks.push(copy);
+      this.totalSamples += copy.length;
+      let sumSq = 0;
+      for (let i = 0; i < copy.length; i++) {
+        sumSq += copy[i]! * copy[i]!;
+      }
+      const rms = Math.sqrt(sumSq / copy.length);
+      const norm = Math.min(1, rms * 5.2);
+      this.lastLevel = Math.max(0.16, Math.min(1, 0.16 + Math.pow(norm, 0.72) * 0.84));
+      if (this.totalSamples >= maxSamples) {
+        this.limitReached = true;
+        this.stopLiveCaptureHardware();
+        this.pushEventToPid(pid, "media-capture-limit", {
+          elapsedMs: Math.min(elapsed, MAX_AUDIO_CAPTURE_DURATION_MS),
+          maxDurationMs: MAX_AUDIO_CAPTURE_DURATION_MS,
+        });
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(muteGain);
+    muteGain.connect(audioCtx.destination);
+
+    this.levelTimer = window.setInterval(() => {
+      if (this.capturePid !== pid || this.limitReached) return;
+      const elapsed = Date.now() - this.startedAtMs;
+      if (elapsed >= MAX_AUDIO_CAPTURE_DURATION_MS) {
+        this.limitReached = true;
+        this.stopLiveCaptureHardware();
+        this.pushEventToPid(pid, "media-capture-limit", {
+          elapsedMs: MAX_AUDIO_CAPTURE_DURATION_MS,
+          maxDurationMs: MAX_AUDIO_CAPTURE_DURATION_MS,
+        });
+        return;
+      }
+      this.pushEventToPid(pid, "media-capture-level", {
+        elapsedMs: elapsed,
+        level: this.lastLevel,
+      });
+    }, 100);
+
+    return { sampleRate: 16000 };
+  }
+
+  stop(pid: number): Record<string, unknown> | null {
+    if (this.capturePid !== pid) return null;
+    const chunks = this.chunks.slice();
+    const totalSamples = this.totalSamples;
+    const inputRate = this.inputSampleRate;
+    const elapsedMs = Math.min(MAX_AUDIO_CAPTURE_DURATION_MS, Date.now() - this.startedAtMs);
+    this.teardown();
+
+    if (totalSamples === 0) {
+      const fallbackSamples = Math.min(
+        16_000 * 300,
+        Math.max(1600, Math.round((elapsedMs / 1000) * 16000)),
+      );
+      const wavBytes = encodePcm16Wav([new Float32Array(fallbackSamples)], fallbackSamples, 16000);
+      return {
+        name: formatVoiceFileName(),
+        mime: "audio/wav",
+        sampleRate: 16000,
+        durationMs: Math.max(100, elapsedMs),
+        bytes: bytesToBase64(wavBytes),
+      };
+    }
+
+    const wavBytes = encodePcm16Wav(chunks, totalSamples, inputRate);
+    const downsampledFrames = Math.max(0, Math.floor((wavBytes.length - 44) / 2));
+    const durationMs = Math.max(100, Math.round((downsampledFrames / 16000) * 1000));
+    return {
+      name: formatVoiceFileName(),
+      mime: "audio/wav",
+      sampleRate: 16000,
+      durationMs,
+      bytes: bytesToBase64(wavBytes),
+    };
+  }
+
+  cancel(pid: number): void {
+    if (this.startingPid === pid) {
+      this.startingPid = null;
+    }
+    if (this.capturePid === pid) {
+      this.teardown();
+    }
+  }
+
+  teardown(): void {
+    this.stopLiveCaptureHardware();
+    this.capturePid = null;
+    this.startingPid = null;
+    this.chunks = [];
+    this.totalSamples = 0;
+    this.limitReached = false;
   }
 }

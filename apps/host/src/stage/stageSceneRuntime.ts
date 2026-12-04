@@ -65,6 +65,79 @@ export interface StageSceneRuntime {
   dispose(): void;
 }
 
+export const WM_OVERLAY_Z_INDEX = 1000;
+const MAX_SURFACE_Z_ORDER = 400;
+const MAX_TRANSITION_DURATION_MS = 1000;
+const MAX_BORDER_RADIUS_PX = 64;
+const MAX_ARC_LIFT_PX = 240;
+
+const ALLOWED_EASING_KEYWORDS = new Set([
+  "linear",
+  "ease",
+  "ease-in",
+  "ease-out",
+  "ease-in-out",
+]);
+
+const CUBIC_BEZIER_RE =
+  /^cubic-bezier\(\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*\)$/i;
+
+export function clampSurfaceZOrder(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(MAX_SURFACE_Z_ORDER, Math.floor(n)));
+}
+
+export function computeSurfaceZIndex(rawZOrder: unknown): number {
+  return 10 + clampSurfaceZOrder(rawZOrder) * 2;
+}
+
+export function clampTransitionDurationMs(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(MAX_TRANSITION_DURATION_MS, Math.round(n));
+}
+
+export function clampBorderRadiusPx(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(MAX_BORDER_RADIUS_PX, n);
+}
+
+export function clampOpacity(raw: unknown): number | null {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(1, n));
+}
+
+export function sanitizeCssEasing(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const lower = trimmed.toLowerCase();
+  if (ALLOWED_EASING_KEYWORDS.has(lower)) {
+    return lower;
+  }
+  const match = CUBIC_BEZIER_RE.exec(trimmed);
+  if (!match) return fallback;
+  const x1 = Number(match[1]);
+  const y1 = Number(match[2]);
+  const x2 = Number(match[3]);
+  const y2 = Number(match[4]);
+  if (
+    !Number.isFinite(x1) ||
+    !Number.isFinite(y1) ||
+    !Number.isFinite(x2) ||
+    !Number.isFinite(y2)
+  ) {
+    return fallback;
+  }
+  if (x1 < 0 || x1 > 1 || x2 < 0 || x2 > 1 || y1 < -2 || y1 > 3 || y2 < -2 || y2 > 3) {
+    return fallback;
+  }
+  return `cubic-bezier(${x1}, ${y1}, ${x2}, ${y2})`;
+}
+
 export function createStageSceneRuntime(options: {
   stageRoot: HTMLElement | null;
   onInactiveSurfacePointer?: (surfaceId: string) => void;
@@ -133,12 +206,11 @@ export function createStageSceneRuntime(options: {
       iframe.style.clipPath = "";
       return;
     }
-    const radius = Number(styleSpec.borderRadius || 0);
-    iframe.style.borderRadius = Number.isFinite(radius) && radius > 0 ? `${radius.toFixed(1)}px` : "";
+    const radius = clampBorderRadiusPx(styleSpec.borderRadius);
+    iframe.style.borderRadius = radius > 0 ? `${radius.toFixed(1)}px` : "";
     iframe.style.boxShadow = elevationShadow(styleSpec.elevation);
-    const opacity = Number(styleSpec.opacity);
-    iframe.style.opacity =
-      Number.isFinite(opacity) && opacity >= 0 && opacity < 1 ? opacity.toFixed(3) : "";
+    const opacity = clampOpacity(styleSpec.opacity);
+    iframe.style.opacity = opacity !== null && opacity < 1 ? opacity.toFixed(3) : "";
 
     const clip = parsePositiveRect(styleSpec.clipRect);
     if (clip && rect) {
@@ -210,7 +282,10 @@ export function createStageSceneRuntime(options: {
   ): Keyframe[] {
     const dx0 = origin.cx - target.cx;
     const dy0 = origin.cy - target.cy;
-    const arcLift = Math.max(0, Number(spec.arcLiftPx || 0));
+    const rawArcLift = Number(spec.arcLiftPx || 0);
+    const arcLift = Number.isFinite(rawArcLift)
+      ? Math.max(0, Math.min(MAX_ARC_LIFT_PX, rawArcLift))
+      : 0;
     const ctrlX = dx0 * 0.5;
     const rawCtrlY = dy0 * 0.5 - arcLift;
     const minSafeCtrlY = Math.min(dy0, -target.height * 0.14);
@@ -222,7 +297,7 @@ export function createStageSceneRuntime(options: {
         Math.min(origin.width / Math.max(1, target.width), origin.height / Math.max(1, target.height)),
       ),
     );
-    const maxRadius = Math.max(0, Number(spec.borderRadiusPx || 0));
+    const maxRadius = clampBorderRadiusPx(spec.borderRadiusPx);
     const useElevation = Boolean(spec.elevation);
     const steps = 11;
     const frames: Keyframe[] = [];
@@ -280,7 +355,7 @@ export function createStageSceneRuntime(options: {
   ): void {
     cancelPendingClose(entry);
     if (!spec || spec.kind === "none") return;
-    const duration = Math.max(0, Number(spec.durationMs || 0));
+    const duration = clampTransitionDurationMs(spec.durationMs);
     if (duration <= 0) return;
     if (prefersReducedMotion()) {
       try {
@@ -291,8 +366,11 @@ export function createStageSceneRuntime(options: {
       return;
     }
     if (spec.kind === "fade_scale") {
-      const fromScale = Number(spec.fromScale || 0.975);
-      const radius = Math.max(0, Number(spec.borderRadiusPx || 0));
+      const rawScale = Number(spec.fromScale);
+      const fromScale = Number.isFinite(rawScale)
+        ? Math.max(0.25, Math.min(1.5, rawScale))
+        : 0.975;
+      const radius = clampBorderRadiusPx(spec.borderRadiusPx);
       try {
         entry.iframe.animate(
           [
@@ -309,7 +387,7 @@ export function createStageSceneRuntime(options: {
               ...(radius > 0 ? { borderRadius: "0px" } : {}),
             },
           ],
-          { duration, easing: String(spec.easing || "cubic-bezier(0.16, 1, 0.3, 1)") },
+          { duration, easing: sanitizeCssEasing(spec.easing, "cubic-bezier(0.16, 1, 0.3, 1)") },
         );
       } catch {
         // Ignore WAAPI errors.
@@ -322,7 +400,7 @@ export function createStageSceneRuntime(options: {
       try {
         entry.iframe.animate(buildArcKeyframes(origin, targetRect, spec, false), {
           duration,
-          easing: String(spec.easing || "cubic-bezier(0.22, 0.85, 0.32, 1)"),
+          easing: sanitizeCssEasing(spec.easing, "cubic-bezier(0.22, 0.85, 0.32, 1)"),
         });
       } catch {
         // Ignore WAAPI errors.
@@ -341,7 +419,7 @@ export function createStageSceneRuntime(options: {
       onComplete();
       return;
     }
-    const duration = Math.max(0, Number(spec.durationMs || 0));
+    const duration = clampTransitionDurationMs(spec.durationMs);
     if (duration <= 0) {
       onComplete();
       return;
@@ -353,12 +431,15 @@ export function createStageSceneRuntime(options: {
         if (origin) {
           anim = entry.iframe.animate(buildArcKeyframes(origin, fromRect, spec, true), {
             duration,
-            easing: String(spec.easing || "cubic-bezier(0.4, 0, 0.2, 1)"),
+            easing: sanitizeCssEasing(spec.easing, "cubic-bezier(0.4, 0, 0.2, 1)"),
           });
         }
       } else if (spec.kind === "fade_scale") {
-        const toScale = Number(spec.fromScale || 0.955);
-        const radius = Math.max(0, Number(spec.borderRadiusPx || 0));
+        const rawScale = Number(spec.fromScale);
+        const toScale = Number.isFinite(rawScale)
+          ? Math.max(0.25, Math.min(1.5, rawScale))
+          : 0.955;
+        const radius = clampBorderRadiusPx(spec.borderRadiusPx);
         anim = entry.iframe.animate(
           [
             {
@@ -374,7 +455,7 @@ export function createStageSceneRuntime(options: {
               ...(radius > 0 ? { borderRadius: `${radius.toFixed(1)}px` } : {}),
             },
           ],
-          { duration, easing: String(spec.easing || "cubic-bezier(0.32, 0, 0.67, 0)") },
+          { duration, easing: sanitizeCssEasing(spec.easing, "cubic-bezier(0.32, 0, 0.67, 0)") },
         );
       }
     } catch {
@@ -403,7 +484,7 @@ export function createStageSceneRuntime(options: {
   ): void {
     if (!spec || spec.kind !== "flip" || prefersReducedMotion()) return;
     if (!prevRect || !nextRect || rectsApproxEqual(prevRect, nextRect)) return;
-    const duration = Math.max(0, Number(spec.durationMs || 0));
+    const duration = clampTransitionDurationMs(spec.durationMs);
     if (duration <= 0) return;
     const dx = prevRect.x - nextRect.x;
     const dy = prevRect.y - nextRect.y;
@@ -418,7 +499,7 @@ export function createStageSceneRuntime(options: {
           },
           { transformOrigin: "0 0", transform: "translate(0px,0px) scale(1,1)" },
         ],
-        { duration, easing: String(spec.easing || "cubic-bezier(0.2, 0.9, 0.2, 1)") },
+        { duration, easing: sanitizeCssEasing(spec.easing, "cubic-bezier(0.2, 0.9, 0.2, 1)") },
       );
     } catch {
       // Ignore WAAPI errors.
@@ -460,7 +541,7 @@ export function createStageSceneRuntime(options: {
       const seatTarget = msg.seatTarget;
       const wmEntry = entries.get("wm");
       if (wmEntry) {
-        wmEntry.iframe.style.zIndex = shellLayer === "overlay" ? "1000" : "1";
+        wmEntry.iframe.style.zIndex = shellLayer === "overlay" ? String(WM_OVERLAY_Z_INDEX) : "1";
         wmEntry.iframe.style.display = "block";
         wmEntry.iframe.inert = false;
         wmEntry.visible = true;
@@ -510,7 +591,7 @@ export function createStageSceneRuntime(options: {
             width: Math.max(0, Math.round(Number(rect.width || 0))),
             height: Math.max(0, Math.round(Number(rect.height || 0))),
           });
-          const zIndex = 10 + Math.max(0, Number(spec.zOrder || 0)) * 2;
+          const zIndex = computeSurfaceZIndex(spec.zOrder);
           entry.iframe.inert = false;
           entry.iframe.style.display = "block";
           entry.iframe.style.left = `${Math.round(Number(rect.x || 0))}px`;

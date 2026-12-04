@@ -1,4 +1,5 @@
 import type { WebPickedTarget } from "../stage/webHostFiles.ts";
+import type { HostOperationOwner } from "./hostOperationController.ts";
 import type {
   GrantableRoleKind,
   OpenResolutionInfo,
@@ -39,6 +40,17 @@ export interface PackageApprovalRequest {
   summary: PackageSummary;
   isUpdate: boolean;
   personalSpaceHex: string | null;
+}
+
+export interface PackageActionConfirmRequest {
+  kind: "uninstall" | "bindings_set" | "bindings_clear";
+  callerAppName: string;
+  targetAppId?: string;
+  scope?: string;
+  matchKind?: string;
+  key?: string;
+  targetPackageId?: string;
+  isSystemContract?: boolean;
 }
 
 export interface PackageApprovalResult {
@@ -139,13 +151,45 @@ export interface ExternalUrlConfirmRequest {
 }
 
 export interface HostUiModalsDelegate {
-  requestPermissionPrompt(req: PermissionPromptRequest): Promise<PermissionPromptResult>;
-  confirmHostPermissionChange(req: HostPermissionConfirmRequest): Promise<boolean>;
-  showPackageApproval(req: PackageApprovalRequest): Promise<PackageApprovalResult | null>;
-  pickPortalHandles(req: PortalPickRequest): Promise<PortalPickResult | null>;
-  showOpenWithChooser(resolution: OpenResolutionInfo): Promise<OpenWithChoice | null>;
-  showTrustedInvite(req: TrustedInviteRequest): Promise<TrustedInviteResult | null>;
-  confirmGovernanceAction(req: GovernanceConfirmRequest): Promise<boolean>;
-  confirmExternalUrl(req: ExternalUrlConfirmRequest): Promise<boolean>;
-  openSecurityAction(action: string, spaceHex?: string): Promise<void>;
+  requestPermissionPrompt(
+    req: PermissionPromptRequest,
+    owner?: HostOperationOwner,
+  ): Promise<PermissionPromptResult>;
+  confirmHostPermissionChange(
+    req: HostPermissionConfirmRequest,
+    owner?: HostOperationOwner,
+  ): Promise<boolean>;
+  showPackageApproval(
+    req: PackageApprovalRequest,
+    owner?: HostOperationOwner,
+  ): Promise<PackageApprovalResult | null>;
+  confirmPackageAction(
+    req: PackageActionConfirmRequest,
+    owner?: HostOperationOwner,
+  ): Promise<boolean>;
+  pickPortalHandles(
+    req: PortalPickRequest,
+    owner?: HostOperationOwner,
+  ): Promise<PortalPickResult | null>;
+  showOpenWithChooser(
+    resolution: OpenResolutionInfo,
+    owner?: HostOperationOwner,
+  ): Promise<OpenWithChoice | null>;
+  showTrustedInvite(
+    req: TrustedInviteRequest,
+    owner?: HostOperationOwner,
+  ): Promise<TrustedInviteResult | null>;
+  confirmGovernanceAction(
+    req: GovernanceConfirmRequest,
+    owner?: HostOperationOwner,
+  ): Promise<boolean>;
+  confirmExternalUrl(
+    req: ExternalUrlConfirmRequest,
+    owner?: HostOperationOwner,
+  ): Promise<boolean>;
+  openSecurityAction(
+    action: string,
+    spaceHex?: string,
+    owner?: HostOperationOwner,
+  ): Promise<void>;
 }

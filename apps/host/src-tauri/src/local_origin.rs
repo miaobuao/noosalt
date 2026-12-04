@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,7 +23,7 @@ use space_os::runtime_services::model::{
     AppBundleFileInfo, FsMountInfo, LaunchedProcessInfo, OpenTargetInfo,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -36,11 +36,15 @@ use crate::http_proxy::{
 pub const SPACEKERNEL_FRAME_MIME: &str = "application/x-spacekernel-frame";
 pub const NATIVE_WORKER_SCRIPT_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; child-src 'none'; connect-src 'none';";
 const BOOT_ENTRY_PREFIX: &str = "/_spacekernel_boot_";
+const WORKER_BOOT_PREFIX: &str = "/_spacekernel/worker-boot/";
+const WORKER_PRELUDE_PREFIX: &str = "/_spacekernel/worker-prelude/";
+const WORKER_ENTRY_PREFIX: &str = "/_spacekernel/worker-entry/";
 const HOST_ASSET_ROUTE_PREFIX: &str = "/_spacekernel/host-asset/";
 const FS_MEDIA_ROUTE_PREFIX: &str = "/_spacekernel/fs-media/";
 const MAX_RPC_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RANGE_STREAM_CHUNK_BYTES: u64 = 1024 * 1024;
+const MAX_PENDING_SRV_EVENTS: usize = 4096;
 
 #[derive(Debug)]
 struct StreamBodyError(String);
@@ -55,9 +59,34 @@ impl std::error::Error for StreamBodyError {}
 
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, StreamBodyError>;
 
-pub type UiRpcFuture = Pin<Box<dyn Future<Output = Result<Value, ClientError>> + Send>>;
+#[derive(Clone, Debug)]
+pub struct UiRpcOutput {
+    pub value: Value,
+    pub binary_key: Option<String>,
+    pub binary: Option<Vec<u8>>,
+}
+
+impl UiRpcOutput {
+    pub fn json(value: Value) -> Self {
+        Self {
+            value,
+            binary_key: None,
+            binary: None,
+        }
+    }
+
+    pub fn with_binary(value: Value, binary_key: String, binary: Vec<u8>) -> Self {
+        Self {
+            value,
+            binary_key: Some(binary_key),
+            binary: Some(binary),
+        }
+    }
+}
+
+pub type UiRpcFuture = Pin<Box<dyn Future<Output = Result<UiRpcOutput, ClientError>> + Send>>;
 pub type UiRpcCallback =
-    Arc<dyn Fn(u64, String, Value, Option<String>) -> UiRpcFuture + Send + Sync>;
+    Arc<dyn Fn(u64, String, Value, Option<String>, Option<Vec<u8>>) -> UiRpcFuture + Send + Sync>;
 
 #[derive(Default)]
 struct AllowedLoopbackPortsInner {
@@ -96,6 +125,16 @@ impl AllowedLoopbackPorts {
             return false;
         };
         guard.active.contains(&port)
+    }
+
+    /// Returns true if `port` is currently active OR was ever registered (retired) in this
+    /// host session. Fails closed (`true`) if the lock is poisoned so the HTTP proxy always
+    /// rejects loopback ports when registry state is uncertain.
+    pub fn is_known_or_retired(&self, port: u16) -> bool {
+        let Ok(guard) = self.inner.read() else {
+            return true;
+        };
+        guard.active.contains(&port) || guard.retired.contains(&port)
     }
 
     pub fn is_allowed_navigation_url(&self, url: &Url) -> bool {
@@ -198,6 +237,7 @@ pub struct LocalOriginConfig {
     pub frame_ancestors: String,
     pub sdk_js_bytes: Vec<u8>,
     pub ui_kit_css_bytes: Option<Vec<u8>>,
+    pub worker_prelude_js: Option<Vec<u8>>,
     pub design: OriginDesignState,
     pub ui_rpc: UiRpcCallback,
     pub http_auth: TargetAuthorizer,
@@ -209,12 +249,46 @@ enum OriginWsEvent {
     Binary(Bytes),
 }
 
+#[derive(Default)]
+struct OrderedSrvHub {
+    subscribers: Vec<mpsc::UnboundedSender<OriginWsEvent>>,
+    pending_before_connect: VecDeque<OriginWsEvent>,
+}
+
+impl OrderedSrvHub {
+    fn push(&mut self, event: OriginWsEvent) {
+        self.subscribers.retain(|tx| !tx.is_closed());
+        if self.subscribers.is_empty() {
+            if self.pending_before_connect.len() >= MAX_PENDING_SRV_EVENTS {
+                drop(self.pending_before_connect.pop_front());
+            }
+            self.pending_before_connect.push_back(event);
+            return;
+        }
+        self.subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+    }
+
+    fn subscribe(&mut self) -> mpsc::UnboundedReceiver<OriginWsEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        while let Some(buffered) = self.pending_before_connect.pop_front() {
+            if tx.send(buffered).is_err() {
+                break;
+            }
+        }
+        self.subscribers.push(tx);
+        rx
+    }
+}
+
 struct ServerInner {
     node_id: u64,
     pid: u64,
     port: u16,
+    is_worker: bool,
+    ports: Arc<AllowedLoopbackPorts>,
     summary: LaunchedProcessSummary,
     launch_target: Option<OpenTargetInfo>,
+    entry_rel: String,
     entry_html: String,
     ui_kit: bool,
     capabilities: RwLock<Vec<String>>,
@@ -222,6 +296,9 @@ struct ServerInner {
     files_by_rel_path: HashMap<String, AppBundleFileInfo>,
     sdk_js_bytes: Vec<u8>,
     ui_kit_css_bytes: Option<Vec<u8>>,
+    worker_prelude_js: Option<Vec<u8>>,
+    worker_attach_nonce: Option<String>,
+    frame_ancestors: String,
     boot_secret: String,
     sdk_boot_secret: String,
     rpc_token: String,
@@ -230,6 +307,8 @@ struct ServerInner {
     boot_phase: Mutex<BootPhase>,
     design: RwLock<OriginDesignState>,
     events_tx: broadcast::Sender<OriginWsEvent>,
+    srv_hub: Mutex<OrderedSrvHub>,
+    pkg_manage_connections: Mutex<HashSet<String>>,
     ui_rpc: UiRpcCallback,
     http_auth: TargetAuthorizer,
     http_cancel_tx: Mutex<watch::Sender<bool>>,
@@ -241,6 +320,10 @@ pub struct LocalOriginServerHandle {
     pub port: u16,
     pub origin: String,
     pub launch_url: String,
+    pub is_worker: bool,
+    pub worker_prelude_url: Option<String>,
+    pub worker_entry_url: Option<String>,
+    pub worker_attach_nonce: Option<String>,
     pub summary: LaunchedProcessSummary,
     inner: Arc<ServerInner>,
     ports: Arc<AllowedLoopbackPorts>,
@@ -248,27 +331,191 @@ pub struct LocalOriginServerHandle {
     task: JoinHandle<()>,
 }
 
-impl LocalOriginServerHandle {
-    pub fn update_design(&self, design: OriginDesignState) {
-        let mut env = design.env.clone();
-        if let Some(obj) = env.as_object_mut() {
-            obj.insert(
-                "personalSpaceHex".to_owned(),
-                Value::String(self.inner.summary.personal_space_hex.clone()),
-            );
+const SAFE_DISPLAY_ENV_KEYS: &[&str] = &[
+    "locale",
+    "isDark",
+    "pointer",
+    "compactHost",
+    "uiScale",
+    "uiScaleMode",
+    "uiScalePct",
+    "viewportWidth",
+    "viewportHeight",
+];
+
+const SPACE_ENV_KEYS: &[&str] = &[
+    "activeSpace",
+    "spaceHex",
+    "spaceName",
+    "spaceRole",
+    "canWriteSpace",
+    "isPersonalSpace",
+];
+
+pub(crate) fn parse_fs_mounts(val: &Value) -> Option<Vec<FsMountInfo>> {
+    let arr = val.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        let mount_point = item
+            .get("mountPoint")
+            .or_else(|| item.get("mount_point"))
+            .and_then(Value::as_str)?
+            .to_owned();
+        let readonly = item
+            .get("readonly")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push(FsMountInfo {
+            mount_point,
+            readonly,
+            source,
+        });
+    }
+    Some(out)
+}
+
+pub(crate) fn filter_env_for_process(
+    raw_env: &Value,
+    caps: &[String],
+    mounts: &[FsMountInfo],
+    personal_space_hex: &str,
+) -> (Value, bool) {
+    let mut out = serde_json::Map::new();
+    let src = raw_env.as_object();
+    let has_cap = |cap: &str| caps.iter().any(|c| c == cap);
+
+    if let Some(map) = src {
+        for key in SAFE_DISPLAY_ENV_KEYS {
+            if let Some(v) = map.get(*key) {
+                out.insert((*key).to_owned(), v.clone());
+            }
         }
+    }
+
+    let can_read_spaces = has_cap("srv:connect:kernel.spaces.read@1")
+        || has_cap("srv:connect:kernel.domains.all.read@1");
+    if can_read_spaces {
+        if let Some(map) = src {
+            for key in SPACE_ENV_KEYS {
+                if let Some(v) = map.get(*key) {
+                    out.insert((*key).to_owned(), v.clone());
+                }
+            }
+        }
+    } else {
+        out.insert("activeSpace".to_owned(), Value::Null);
+    }
+
+    let can_read_identity = can_read_spaces
+        || has_cap("srv:connect:kernel.domains.read@1")
+        || has_cap("srv:connect:kernel.domains.governance@1")
+        || has_cap("srv:connect:kernel.host.node@1");
+    if can_read_identity && let Some(v) = src.and_then(|m| m.get("userHex")) {
+        out.insert("userHex".to_owned(), v.clone());
+    }
+
+    let has_space_mount = mounts
+        .iter()
+        .any(|m| m.mount_point == "/spaces" || m.mount_point.starts_with("/spaces/"));
+    let include_personal_space_hex =
+        (can_read_spaces || has_space_mount) && !personal_space_hex.is_empty();
+    if include_personal_space_hex {
+        out.insert(
+            "personalSpaceHex".to_owned(),
+            Value::String(personal_space_hex.to_owned()),
+        );
+    }
+
+    let can_read_prefs = has_cap("srv:connect:kernel.host.prefs.read@1")
+        || has_cap("srv:connect:kernel.host.prefs.write@1");
+    if can_read_prefs && let Some(v) = src.and_then(|m| m.get("surfacePrefs")) {
+        out.insert("surfacePrefs".to_owned(), v.clone());
+    }
+
+    let can_read_assets = has_cap("srv:connect:kernel.host.assets.read@1")
+        || has_cap("srv:connect:kernel.host.assets.write@1");
+    if can_read_assets {
+        if let Some(v) = src.and_then(|m| m.get("hostAssets")) {
+            out.insert("hostAssets".to_owned(), v.clone());
+        } else {
+            out.insert("hostAssets".to_owned(), json!({}));
+        }
+    } else {
+        out.insert("hostAssets".to_owned(), json!({}));
+    }
+
+    let can_read_storage = has_cap("srv:connect:kernel.host.storage@1")
+        || has_cap("srv:connect:kernel.host.prefs.read@1");
+    if can_read_storage && let Some(v) = src.and_then(|m| m.get("storagePersistence")) {
+        out.insert("storagePersistence".to_owned(), v.clone());
+    }
+
+    (Value::Object(out), include_personal_space_hex)
+}
+
+impl LocalOriginServerHandle {
+    pub fn capabilities(&self) -> Vec<String> {
+        self.inner
+            .capabilities
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn update_permissions(&self, mounts: Vec<FsMountInfo>, capabilities: Vec<String>) {
+        if let Ok(mut guard) = self.inner.mounts.write() {
+            *guard = mounts;
+        }
+        if let Ok(mut guard) = self.inner.capabilities.write() {
+            *guard = capabilities;
+        }
+    }
+
+    pub fn update_mounts(&self, mounts: Vec<FsMountInfo>) {
+        if let Ok(mut guard) = self.inner.mounts.write() {
+            *guard = mounts;
+        }
+    }
+
+    pub fn update_design(&self, design: OriginDesignState) {
+        let caps = self
+            .inner
+            .capabilities
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mounts = self
+            .inner
+            .mounts
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (filtered_env, _) = filter_env_for_process(
+            &design.env,
+            &caps,
+            &mounts,
+            &self.inner.summary.personal_space_hex,
+        );
         {
             let Ok(mut guard) = self.inner.design.write() else {
                 return;
             };
             *guard = design.clone();
         }
+        if self.is_worker {
+            return;
+        }
         self.push_event(
             "host-update",
             json!({
                 "meta": {
                     "tokens": design.tokens,
-                    "env": env,
+                    "env": filtered_env,
                 },
             }),
         );
@@ -304,6 +551,34 @@ impl LocalOriginServerHandle {
                     .events_tx
                     .send(OriginWsEvent::Binary(Bytes::from(frame))),
             );
+        }
+    }
+
+    /// Pushes an ordered `/srv` text event on a dedicated per-subscriber mpsc queue
+    /// separate from the lossy `fs-watch` broadcast ring so `/srv` streams never drop frames.
+    pub fn push_srv_event(&self, extra: Value) {
+        let mut obj = match extra {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("event".to_owned(), Value::String("srv-event".to_owned()));
+        if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
+            let mut hub = self.inner.srv_hub.lock().unwrap_or_else(|e| e.into_inner());
+            hub.push(OriginWsEvent::Text(encoded));
+        }
+    }
+
+    /// Pushes an ordered `/srv` binary event frame on the dedicated per-subscriber mpsc queue.
+    pub fn push_srv_binary_event(&self, extra: Value, binary_key: &str, payload: &[u8]) {
+        let mut obj = match extra {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("event".to_owned(), Value::String("srv-event".to_owned()));
+        obj.insert("binaryKey".to_owned(), Value::String(binary_key.to_owned()));
+        if let Ok(frame) = encode_spacekernel_frame(&Value::Object(obj), payload) {
+            let mut hub = self.inner.srv_hub.lock().unwrap_or_else(|e| e.into_inner());
+            hub.push(OriginWsEvent::Binary(Bytes::from(frame)));
         }
     }
 
@@ -423,23 +698,28 @@ fn find_head_close_after_open(html: &str, open_start: usize) -> Option<usize> {
 fn find_open_head_tag_end(raw_html: &str) -> Option<usize> {
     let lower = raw_html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("<head") {
-        let head_idx = search_from + rel;
-        let after_idx = head_idx + "<head".len();
-        let is_tag_boundary = bytes
-            .get(after_idx)
-            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'));
-        if is_tag_boundary {
-            let before = &lower[..head_idx];
-            if !before.contains("<!--")
-                && let Some(end) = find_head_close_after_open(raw_html, head_idx)
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel_lt = lower[pos..].find('<')?;
+        let idx = pos + rel_lt;
+        if lower[idx..].starts_with("<!--") {
+            let close_rel = lower[idx + 4..].find("-->")?;
+            pos = idx + 4 + close_rel + 3;
+            continue;
+        }
+        if lower[idx..].starts_with("<head") {
+            let after_idx = idx + "<head".len();
+            let is_tag_boundary = bytes
+                .get(after_idx)
+                .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'));
+            if is_tag_boundary
+                && let Some(end) = find_head_close_after_open(raw_html, idx)
                 && raw_html.as_bytes().get(end.saturating_sub(1)) != Some(&b'/')
             {
                 return Some(end);
             }
         }
-        search_from = after_idx;
+        pos = idx + 1;
     }
     None
 }
@@ -585,13 +865,22 @@ pub async fn start_local_origin_server(
     let (events_tx, _) = broadcast::channel(256);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (http_cancel_tx, _) = watch::channel(false);
+    let is_worker = config.worker_prelude_js.is_some();
+    let worker_attach_nonce = if is_worker {
+        Some(mint_random_256bit_hex()?)
+    } else {
+        None
+    };
 
     let inner = Arc::new(ServerInner {
         node_id: config.node_id,
         pid: config.process.pid,
         port,
+        is_worker,
+        ports: Arc::clone(&ports),
         summary: summary.clone(),
         launch_target: config.launch_target,
+        entry_rel: entry_rel.clone(),
         entry_html: config.process.entry_html,
         ui_kit: config.process.ui_kit,
         capabilities: RwLock::new(config.process.capabilities),
@@ -599,14 +888,19 @@ pub async fn start_local_origin_server(
         files_by_rel_path,
         sdk_js_bytes: config.sdk_js_bytes,
         ui_kit_css_bytes: config.ui_kit_css_bytes,
+        worker_prelude_js: config.worker_prelude_js,
+        worker_attach_nonce: worker_attach_nonce.clone(),
+        frame_ancestors: frame_ancestors.to_owned(),
         boot_secret: boot_secret.clone(),
-        sdk_boot_secret,
+        sdk_boot_secret: sdk_boot_secret.clone(),
         rpc_token,
         media_token,
         csp_header,
         boot_phase: Mutex::new(BootPhase::AwaitingEntry),
         design: RwLock::new(config.design),
         events_tx,
+        srv_hub: Mutex::new(OrderedSrvHub::default()),
+        pkg_manage_connections: Mutex::new(HashSet::new()),
         ui_rpc: config.ui_rpc,
         http_auth: config.http_auth,
         http_cancel_tx: Mutex::new(http_cancel_tx),
@@ -648,13 +942,38 @@ pub async fn start_local_origin_server(
     });
 
     let origin = format!("http://127.0.0.1:{port}");
-    let launch_url = format!("{origin}{BOOT_ENTRY_PREFIX}{boot_secret}");
+    let (launch_url, worker_prelude_url, worker_entry_url) = if is_worker {
+        let normalized_entry = if entry_rel.is_empty() {
+            "worker.js".to_owned()
+        } else {
+            entry_rel
+        };
+        (
+            format!("{origin}{WORKER_BOOT_PREFIX}{boot_secret}"),
+            Some(format!(
+                "{origin}{WORKER_PRELUDE_PREFIX}{sdk_boot_secret}.js"
+            )),
+            Some(format!(
+                "{origin}{WORKER_ENTRY_PREFIX}{sdk_boot_secret}/{normalized_entry}"
+            )),
+        )
+    } else {
+        (
+            format!("{origin}{BOOT_ENTRY_PREFIX}{boot_secret}"),
+            None,
+            None,
+        )
+    };
 
     Ok(LocalOriginServerHandle {
         pid: inner.pid,
         port,
         origin,
         launch_url,
+        is_worker,
+        worker_prelude_url,
+        worker_entry_url,
+        worker_attach_nonce,
         summary,
         inner,
         ports,
@@ -767,6 +1086,22 @@ async fn handle_request(inner: Arc<ServerInner>, req: Request<Incoming>) -> Resp
 
     let path = req.uri().path().to_owned();
 
+    if inner.is_worker {
+        if req.method() != Method::GET && req.method() != Method::HEAD {
+            return status_response(&inner, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(secret) = path.strip_prefix(WORKER_BOOT_PREFIX) {
+            return handle_worker_boot_document(&inner, req.method(), secret);
+        }
+        if let Some(rest) = path.strip_prefix(WORKER_PRELUDE_PREFIX) {
+            return handle_worker_prelude(&inner, req.method(), rest);
+        }
+        if let Some(rest) = path.strip_prefix(WORKER_ENTRY_PREFIX) {
+            return handle_worker_entry_module(&inner, req.method(), rest);
+        }
+        return status_response(&inner, StatusCode::NOT_FOUND, "not found");
+    }
+
     if path == "/_spacekernel/rpc" {
         return handle_rpc(inner, req).await;
     }
@@ -829,6 +1164,199 @@ async fn handle_request(inner: Arc<ServerInner>, req: Request<Incoming>) -> Resp
     }
 
     handle_static_asset(&inner, &req, &path)
+}
+
+fn handle_worker_boot_document(
+    inner: &ServerInner,
+    method: &Method,
+    provided_secret: &str,
+) -> Response<BoxBody> {
+    if method != Method::GET {
+        return status_response(inner, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    {
+        let Ok(mut phase) = inner.boot_phase.lock() else {
+            return status_response(
+                inner,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "boot phase lock poisoned",
+            );
+        };
+        if provided_secret.is_empty()
+            || provided_secret.contains('/')
+            || *phase != BootPhase::AwaitingEntry
+            || !constant_time_eq(provided_secret, &inner.boot_secret)
+        {
+            return status_response(inner, StatusCode::FORBIDDEN, "forbidden");
+        }
+        *phase = BootPhase::Ready;
+    }
+
+    let Ok(boot_nonce) = mint_random_256bit_hex() else {
+        return status_response(inner, StatusCode::INTERNAL_SERVER_ERROR, "nonce error");
+    };
+    let attach_nonce = inner.worker_attach_nonce.as_deref().unwrap_or("");
+    let attach_nonce_json =
+        serde_json::to_string(attach_nonce).unwrap_or_else(|_| "\"\"".to_owned());
+    let worker_boot_csp = format!(
+        "default-src 'none'; script-src 'nonce-{boot_nonce}'; worker-src 'self'; child-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {};",
+        inner.frame_ancestors
+    );
+    let html = format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"></head><body><script nonce="{boot_nonce}">
+(function(){{
+  const attachNonce = {attach_nonce_json};
+  const ch = new MessageChannel();
+  const ctrlPort = ch.port1;
+  let activeWorker = null;
+  ctrlPort.onmessage = function(ev) {{
+    const msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'spacekernel:worker-terminate') {{
+      if (activeWorker) {{
+        try {{ activeWorker.terminate(); }} catch (_) {{}}
+        activeWorker = null;
+      }}
+      try {{ ctrlPort.close(); }} catch (_) {{}}
+      return;
+    }}
+    if (msg.type === 'spacekernel:worker-start') {{
+      try {{
+        if (activeWorker) {{
+          try {{ activeWorker.terminate(); }} catch (_) {{}}
+        }}
+        if (typeof msg.preludeUrl !== 'string' || !msg.preludeUrl) {{
+          throw new Error('missing worker preludeUrl');
+        }}
+        const worker = new Worker(msg.preludeUrl, {{ type: 'module', name: 'spacekernel-worker' }});
+        activeWorker = worker;
+        worker.onerror = function(err) {{
+          try {{ ctrlPort.postMessage({{ type: 'spacekernel:worker-error', message: (err && err.message) || 'worker error' }}); }} catch (_) {{}}
+        }};
+        worker.postMessage({{
+          type: 'spacekernel:worker-init',
+          port: msg.rpcPort,
+          meta: msg.meta || {{}},
+          entryUrl: msg.entryUrl || '',
+        }}, [msg.rpcPort]);
+      }} catch (err) {{
+        try {{ ctrlPort.postMessage({{ type: 'spacekernel:worker-error', message: err && err.message ? err.message : String(err) }}); }} catch (_) {{}}
+      }}
+    }}
+  }};
+  ctrlPort.start();
+  window.parent.postMessage({{ type: 'spacekernel:worker-attach', attachNonce: attachNonce }}, '*', [ch.port2]);
+}})();
+</script></body></html>"#
+    );
+
+    let mut res = Response::new(full_body(html.into_bytes()));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    apply_security_headers(inner, res.headers_mut());
+    if let Ok(csp) = HeaderValue::from_str(&worker_boot_csp) {
+        res.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    res
+}
+
+fn handle_worker_prelude(inner: &ServerInner, method: &Method, rest: &str) -> Response<BoxBody> {
+    if method != Method::GET && method != Method::HEAD {
+        return status_response(inner, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let Some(secret) = rest.strip_suffix(".js") else {
+        return status_response(inner, StatusCode::NOT_FOUND, "not found");
+    };
+    if secret.contains('/') || !constant_time_eq(secret, &inner.sdk_boot_secret) {
+        return status_response(inner, StatusCode::FORBIDDEN, "forbidden");
+    }
+    let body = if method == Method::HEAD {
+        Vec::new()
+    } else {
+        inner.worker_prelude_js.clone().unwrap_or_default()
+    };
+    let mut res = Response::new(full_body(body));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    apply_security_headers(inner, res.headers_mut());
+    res.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(NATIVE_WORKER_SCRIPT_CSP),
+    );
+    res
+}
+
+fn handle_worker_entry_module(
+    inner: &ServerInner,
+    method: &Method,
+    rest: &str,
+) -> Response<BoxBody> {
+    if method != Method::GET && method != Method::HEAD {
+        return status_response(inner, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let Some((secret, rel_raw)) = rest.split_once('/') else {
+        return status_response(inner, StatusCode::NOT_FOUND, "not found");
+    };
+    if !constant_time_eq(secret, &inner.sdk_boot_secret) {
+        return status_response(inner, StatusCode::FORBIDDEN, "forbidden");
+    }
+    if rel_raw.is_empty() || rel_raw.contains("..") || rel_raw.contains('\0') {
+        return status_response(inner, StatusCode::NOT_FOUND, "not found");
+    }
+    let rel = rel_raw.trim_start_matches('/');
+    let expected_entry = if inner.entry_rel.is_empty() {
+        "worker.js"
+    } else {
+        inner.entry_rel.as_str()
+    };
+
+    let (bytes, mime): (Vec<u8>, String) = if rel == expected_entry {
+        (
+            inner.entry_html.as_bytes().to_vec(),
+            "text/javascript; charset=utf-8".to_owned(),
+        )
+    } else if let Some(file) = inner.files_by_rel_path.get(rel) {
+        let lower_mime = file.mime.to_ascii_lowercase();
+        if lower_mime.starts_with("text/html")
+            || lower_mime.starts_with("application/xhtml+xml")
+            || lower_mime.starts_with("image/svg+xml")
+        {
+            return status_response(inner, StatusCode::FORBIDDEN, "forbidden worker asset");
+        }
+        let mime = if file.mime.is_empty() {
+            if rel.ends_with(".wasm") {
+                "application/wasm".to_owned()
+            } else {
+                "text/javascript; charset=utf-8".to_owned()
+            }
+        } else {
+            file.mime.clone()
+        };
+        (file.bytes.clone(), mime)
+    } else {
+        return status_response(inner, StatusCode::NOT_FOUND, "not found");
+    };
+
+    let body = if method == Method::HEAD {
+        Vec::new()
+    } else {
+        bytes
+    };
+    let mut res = Response::new(full_body(body));
+    if let Ok(ct) = HeaderValue::from_str(&mime) {
+        res.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    apply_security_headers(inner, res.headers_mut());
+    res.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(NATIVE_WORKER_SCRIPT_CSP),
+    );
+    res
 }
 
 fn handle_boot_document(
@@ -916,13 +1444,12 @@ fn handle_boot_sdk(inner: &ServerInner, method: &Method, path: &str) -> Response
         );
     };
 
-    let mut env = design.env;
-    if let Some(obj) = env.as_object_mut() {
-        obj.insert(
-            "personalSpaceHex".to_owned(),
-            Value::String(inner.summary.personal_space_hex.clone()),
-        );
-    }
+    let (env, include_personal_space_hex) = filter_env_for_process(
+        &design.env,
+        &caps,
+        &mounts,
+        &inner.summary.personal_space_hex,
+    );
 
     let mut meta_obj = serde_json::Map::new();
     meta_obj.insert("abiVersion".to_owned(), json!(1));
@@ -933,10 +1460,12 @@ fn handle_boot_sdk(inner: &ServerInner, method: &Method, path: &str) -> Response
         "sourceSpaceHex".to_owned(),
         json!(inner.summary.source_space_hex),
     );
-    meta_obj.insert(
-        "personalSpaceHex".to_owned(),
-        json!(inner.summary.personal_space_hex),
-    );
+    if include_personal_space_hex {
+        meta_obj.insert(
+            "personalSpaceHex".to_owned(),
+            json!(inner.summary.personal_space_hex),
+        );
+    }
     meta_obj.insert("name".to_owned(), json!(inner.summary.name));
     meta_obj.insert("iconDataUrl".to_owned(), json!(inner.summary.icon_data_url));
     meta_obj.insert("kind".to_owned(), json!(inner.summary.kind));
@@ -1462,6 +1991,7 @@ async fn handle_http_proxy(inner: Arc<ServerInner>, req: Request<Incoming>) -> R
             body,
         },
         inner.http_auth.clone(),
+        Arc::clone(&inner.ports),
         cancel_rx,
     )
     .await
@@ -1569,6 +2099,10 @@ fn handle_events_ws(inner: Arc<ServerInner>, mut req: Request<Incoming>) -> Resp
         }
 
         let mut events_rx = ws_inner.events_tx.subscribe();
+        let mut srv_rx = {
+            let mut hub = ws_inner.srv_hub.lock().unwrap_or_else(|e| e.into_inner());
+            hub.subscribe()
+        };
         let mut shutdown_rx = ws_inner.shutdown_rx.clone();
         loop {
             tokio::select! {
@@ -1577,6 +2111,21 @@ fn handle_events_ws(inner: Arc<ServerInner>, mut req: Request<Incoming>) -> Resp
                     if changed.is_err() || *shutdown_rx.borrow() {
                         drop(ws.close(None).await);
                         break;
+                    }
+                }
+                srv_evt = srv_rx.recv() => {
+                    match srv_evt {
+                        Some(OriginWsEvent::Text(payload)) => {
+                            if ws.send(WsMessage::Text(payload.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(OriginWsEvent::Binary(payload)) => {
+                            if ws.send(WsMessage::Binary(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
                     }
                 }
                 evt = events_rx.recv() => {
@@ -1775,7 +2324,7 @@ enum NativeRpcOutput {
     Json(Value),
     Binary {
         scalar: Value,
-        binary_key: &'static str,
+        binary_key: String,
         payload: Vec<u8>,
     },
 }
@@ -1841,6 +2390,28 @@ async fn dispatch_native_origin_rpc(
         .filter(|s| !s.is_empty())
         && !is_srv_control_method(method)
     {
+        let is_pkg_manage_conn = inner
+            .pkg_manage_connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(conn_id);
+        if is_pkg_manage_conn && matches!(method, "uninstall" | "bindingsSet" | "bindingsClear") {
+            let out = (inner.ui_rpc)(pid, method.to_owned(), params, connection_id, binary).await?;
+            return Ok(match (out.binary_key, out.binary) {
+                (Some(key), Some(bytes)) => NativeRpcOutput::Binary {
+                    scalar: out.value,
+                    binary_key: key,
+                    payload: bytes,
+                },
+                (None, Some(bytes)) => NativeRpcOutput::Binary {
+                    scalar: out.value,
+                    binary_key: "bytes".to_owned(),
+                    payload: bytes,
+                },
+                _ => NativeRpcOutput::Json(out.value),
+            });
+        }
+        let original_params = params.clone();
         let mut forwarded = match params {
             Value::Object(map) => map,
             _ => serde_json::Map::new(),
@@ -1861,7 +2432,7 @@ async fn dispatch_native_origin_rpc(
                 "paramsJson": params_json,
                 "handles": handles,
             }),
-            binary,
+            binary.clone(),
         )
         .await?;
         if resp
@@ -1869,10 +2440,27 @@ async fn dispatch_native_origin_rpc(
             .get("pendingApproval")
             .is_some_and(|v| !v.is_null())
         {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "host confirmation required",
-            ));
+            let out = (inner.ui_rpc)(
+                pid,
+                method.to_owned(),
+                original_params,
+                connection_id,
+                binary,
+            )
+            .await?;
+            return Ok(match (out.binary_key, out.binary) {
+                (Some(key), Some(bytes)) => NativeRpcOutput::Binary {
+                    scalar: out.value,
+                    binary_key: key,
+                    payload: bytes,
+                },
+                (None, Some(bytes)) => NativeRpcOutput::Binary {
+                    scalar: out.value,
+                    binary_key: "bytes".to_owned(),
+                    payload: bytes,
+                },
+                _ => NativeRpcOutput::Json(out.value),
+            });
         }
         let result_json = resp
             .result
@@ -1888,15 +2476,9 @@ async fn dispatch_native_origin_rpc(
             resp.result.get("binaryKey").and_then(Value::as_str),
             resp.binary,
         ) {
-            let binary_key = match key {
-                "bytes" => "bytes",
-                "output" => "output",
-                "payload" => "payload",
-                _ => "data",
-            };
             return Ok(NativeRpcOutput::Binary {
                 scalar: decoded,
-                binary_key,
+                binary_key: key.to_owned(),
                 payload: bytes,
             });
         }
@@ -1941,7 +2523,7 @@ async fn dispatch_native_origin_rpc(
             return match encoding {
                 "bytes" => Ok(NativeRpcOutput::Binary {
                     scalar: json!({}),
-                    binary_key: "bytes",
+                    binary_key: "bytes".to_owned(),
                     payload: bytes,
                 }),
                 "base64" => Ok(NativeRpcOutput::Json(json!({
@@ -2014,7 +2596,7 @@ async fn dispatch_native_origin_rpc(
             .await?;
             return Ok(NativeRpcOutput::Binary {
                 scalar: resp.result,
-                binary_key: "data",
+                binary_key: "data".to_owned(),
                 payload: resp.binary.unwrap_or_default(),
             });
         }
@@ -2179,8 +2761,21 @@ async fn dispatch_native_origin_rpc(
             let contract = params
                 .get("contract")
                 .or_else(|| params.get("serviceId"))
+                .or_else(|| params.get("target").and_then(|t| t.get("contract")))
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("contract or serviceId is required"))?;
+            if contract == "kernel.pkg.manage@1" {
+                let out =
+                    (inner.ui_rpc)(pid, method.to_owned(), params, connection_id, binary).await?;
+                if let Some(conn_id) = out.value.get("connectionId").and_then(Value::as_str) {
+                    inner
+                        .pkg_manage_connections
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(conn_id.to_owned());
+                }
+                return Ok(NativeRpcOutput::Json(out.value));
+            }
             let target = if let Some(inst) = params.get("instanceId").and_then(Value::as_str) {
                 json!({ "kind": "instance", "contract": contract, "instanceId": inst })
             } else if let Some(app_id) = params.get("providerAppId").and_then(Value::as_str) {
@@ -2212,6 +2807,16 @@ async fn dispatch_native_origin_rpc(
                 .get("connectionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("connectionId is required"))?;
+            let was_pkg_manage = inner
+                .pkg_manage_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(conn_id);
+            if was_pkg_manage {
+                let out =
+                    (inner.ui_rpc)(pid, method.to_owned(), params, connection_id, binary).await?;
+                return Ok(NativeRpcOutput::Json(out.value));
+            }
             dispatch_host_command(
                 "srv_disconnect",
                 json!({ "nodeId": node_id, "pid": pid, "connectionId": conn_id }),
@@ -2229,6 +2834,30 @@ async fn dispatch_native_origin_rpc(
                 .get("method")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("method is required"))?;
+            let is_pkg_manage_conn = inner
+                .pkg_manage_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(conn_id);
+            if is_pkg_manage_conn
+                && matches!(call_method, "uninstall" | "bindingsSet" | "bindingsClear")
+            {
+                let out =
+                    (inner.ui_rpc)(pid, method.to_owned(), params, connection_id, binary).await?;
+                return Ok(match (out.binary_key, out.binary) {
+                    (Some(key), Some(bytes)) => NativeRpcOutput::Binary {
+                        scalar: out.value,
+                        binary_key: key,
+                        payload: bytes,
+                    },
+                    (None, Some(bytes)) => NativeRpcOutput::Binary {
+                        scalar: out.value,
+                        binary_key: "bytes".to_owned(),
+                        payload: bytes,
+                    },
+                    _ => NativeRpcOutput::Json(out.value),
+                });
+            }
             let call_params = params
                 .get("params")
                 .cloned()
@@ -2242,7 +2871,7 @@ async fn dispatch_native_origin_rpc(
                     "method": call_method,
                     "paramsJson": serde_json::to_string(&call_params).unwrap_or_else(|_| "{}".to_owned()),
                 }),
-                binary,
+                binary.clone(),
             )
             .await?;
             if resp
@@ -2250,10 +2879,21 @@ async fn dispatch_native_origin_rpc(
                 .get("pendingApproval")
                 .is_some_and(|v| !v.is_null())
             {
-                return Err(ClientError::new(
-                    ClientErrorCode::PermissionDenied,
-                    "host confirmation required",
-                ));
+                let out =
+                    (inner.ui_rpc)(pid, method.to_owned(), params, connection_id, binary).await?;
+                return Ok(match (out.binary_key, out.binary) {
+                    (Some(key), Some(bytes)) => NativeRpcOutput::Binary {
+                        scalar: out.value,
+                        binary_key: key,
+                        payload: bytes,
+                    },
+                    (None, Some(bytes)) => NativeRpcOutput::Binary {
+                        scalar: out.value,
+                        binary_key: "bytes".to_owned(),
+                        payload: bytes,
+                    },
+                    _ => NativeRpcOutput::Json(out.value),
+                });
             }
             let result_json = resp
                 .result
@@ -2269,14 +2909,9 @@ async fn dispatch_native_origin_rpc(
                 resp.result.get("binaryKey").and_then(Value::as_str),
                 resp.binary,
             ) {
-                let binary_key = match key {
-                    "bytes" => "bytes",
-                    "output" => "output",
-                    _ => "data",
-                };
                 return Ok(NativeRpcOutput::Binary {
                     scalar: decoded,
-                    binary_key,
+                    binary_key: key.to_owned(),
                     payload: bytes,
                 });
             }
@@ -2298,12 +2933,48 @@ async fn dispatch_native_origin_rpc(
                 None,
             )
             .await?;
+            let mut http_cap_revoked = false;
+            if let Some(updates) = resp.result.get("updates").and_then(Value::as_array) {
+                for item in updates {
+                    if item.get("pid").and_then(Value::as_u64) != Some(pid) {
+                        continue;
+                    }
+                    let next_caps: Vec<String> = item
+                        .get("capabilities")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let next_mounts = item
+                        .get("mounts")
+                        .and_then(parse_fs_mounts)
+                        .unwrap_or_default();
+                    {
+                        let mut caps_guard = inner
+                            .capabilities
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if caps_guard
+                            .iter()
+                            .filter(|c| c.starts_with("io:http:"))
+                            .any(|old| !next_caps.iter().any(|cur| cur == old))
+                        {
+                            http_cap_revoked = true;
+                        }
+                        *caps_guard = next_caps;
+                    }
+                    {
+                        let mut mounts_guard =
+                            inner.mounts.write().unwrap_or_else(|e| e.into_inner());
+                        *mounts_guard = next_mounts;
+                    }
+                }
+            }
             // Immediately sever live HTTP/SSE streams on self-revocation.
-            if params
-                .get("target")
-                .and_then(|t| t.get("kind"))
-                .and_then(Value::as_str)
-                == Some("httpEndpoint")
+            if http_cap_revoked
+                || params
+                    .get("target")
+                    .and_then(|t| t.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("httpEndpoint")
             {
                 // Revocation best-effort: always abort active streams even if lock was poisoned.
                 let mut guard = inner
@@ -2319,9 +2990,22 @@ async fn dispatch_native_origin_rpc(
         _ => {}
     }
 
-    // 2. Delegate UI, compositor, WM, modal-gated, and host-state RPCs to the SolidJS host shell.
-    let val = (inner.ui_rpc)(pid, method.to_owned(), params, connection_id).await?;
-    Ok(NativeRpcOutput::Json(val))
+    // 2. Delegate UI, compositor, WM, modal-gated, and host-state RPCs to the SolidJS host shell,
+    //    preserving binary payloads in both directions.
+    let out = (inner.ui_rpc)(pid, method.to_owned(), params, connection_id, binary).await?;
+    Ok(match (out.binary_key, out.binary) {
+        (Some(key), Some(bytes)) => NativeRpcOutput::Binary {
+            scalar: out.value,
+            binary_key: key,
+            payload: bytes,
+        },
+        (None, Some(bytes)) => NativeRpcOutput::Binary {
+            scalar: out.value,
+            binary_key: "bytes".to_owned(),
+            payload: bytes,
+        },
+        _ => NativeRpcOutput::Json(out.value),
+    })
 }
 
 #[cfg(test)]
@@ -2366,10 +3050,15 @@ mod tests {
     #[tokio::test]
     async fn local_origin_enforces_one_shot_boot_rpc_range_ws_and_live_http_abort() {
         let ports = Arc::new(AllowedLoopbackPorts::default());
-        let ui_rpc: UiRpcCallback = Arc::new(move |_pid, method, params, _conn| {
+        let ui_rpc: UiRpcCallback = Arc::new(move |_pid, method, params, _conn, bin| {
             Box::pin(async move {
                 match method.as_str() {
-                    "test.echo" => Ok(json!({ "echo": params })),
+                    "test.echo" => Ok(UiRpcOutput::json(json!({ "echo": params }))),
+                    "test.binEcho" => Ok(UiRpcOutput::with_binary(
+                        json!({ "len": bin.as_ref().map_or(0, Vec::len) }),
+                        "bytes".to_owned(),
+                        bin.unwrap_or_default(),
+                    )),
                     other => Err(ClientError::new(
                         ClientErrorCode::Unsupported,
                         format!("unexpected {other}"),
@@ -2405,6 +3094,7 @@ mod tests {
                 frame_ancestors: "tauri://localhost".to_owned(),
                 sdk_js_bytes: b"window.__sdkLoaded = true;".to_vec(),
                 ui_kit_css_bytes: None,
+                worker_prelude_js: None,
                 design: OriginDesignState {
                     tokens: BTreeMap::from([("--ui-bg".to_owned(), "#ffffff".to_owned())]),
                     is_dark: false,
@@ -2638,7 +3328,8 @@ mod tests {
     async fn local_origin_security_boundaries_csp_head_base64_host_origin_svg_ws_and_poison() {
         // 1. Invalid frame_ancestors (CRLF / CSP directive injection) fails closed at startup.
         let ports = Arc::new(AllowedLoopbackPorts::default());
-        let noop_rpc: UiRpcCallback = Arc::new(|_, _, _, _| Box::pin(async { Ok(Value::Null) }));
+        let noop_rpc: UiRpcCallback =
+            Arc::new(|_, _, _, _, _| Box::pin(async { Ok(UiRpcOutput::json(Value::Null)) }));
         let deny_http = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| {
             Err(ProxyError::Forbidden("denied".to_owned()))
         }));
@@ -2656,6 +3347,7 @@ mod tests {
                     frame_ancestors: bad_ancestors.to_owned(),
                     sdk_js_bytes: b"".to_vec(),
                     ui_kit_css_bytes: None,
+                    worker_prelude_js: None,
                     design: OriginDesignState {
                         tokens: BTreeMap::new(),
                         is_dark: false,
@@ -2714,6 +3406,7 @@ mod tests {
                 frame_ancestors: "tauri://localhost".to_owned(),
                 sdk_js_bytes: b"".to_vec(),
                 ui_kit_css_bytes: None,
+                worker_prelude_js: None,
                 design: OriginDesignState {
                     tokens: BTreeMap::new(),
                     is_dark: false,
@@ -2798,7 +3491,8 @@ mod tests {
     #[tokio::test]
     async fn boot_sdk_injects_launch_target_and_isolates_multi_node_same_pid_origins() {
         let ports = Arc::new(AllowedLoopbackPorts::default());
-        let noop_rpc: UiRpcCallback = Arc::new(|_, _, _, _| Box::pin(async { Ok(Value::Null) }));
+        let noop_rpc: UiRpcCallback =
+            Arc::new(|_, _, _, _, _| Box::pin(async { Ok(UiRpcOutput::json(Value::Null)) }));
         let deny_http = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| {
             Err(ProxyError::Forbidden("denied".to_owned()))
         }));
@@ -2821,6 +3515,7 @@ mod tests {
                 frame_ancestors: "tauri://localhost".to_owned(),
                 sdk_js_bytes: b"/*sdk*/".to_vec(),
                 ui_kit_css_bytes: None,
+                worker_prelude_js: None,
                 design: OriginDesignState {
                     tokens: BTreeMap::new(),
                     is_dark: false,
@@ -2842,6 +3537,7 @@ mod tests {
                 frame_ancestors: "tauri://localhost".to_owned(),
                 sdk_js_bytes: b"/*sdk*/".to_vec(),
                 ui_kit_css_bytes: None,
+                worker_prelude_js: None,
                 design: OriginDesignState {
                     tokens: BTreeMap::new(),
                     is_dark: false,
@@ -2995,7 +3691,7 @@ mod tests {
             .expect("write v1");
 
         let ports = Arc::new(AllowedLoopbackPorts::default());
-        let noop_ui: UiRpcCallback = Arc::new(|_pid, m, _p, _c| {
+        let noop_ui: UiRpcCallback = Arc::new(|_pid, m, _p, _c, _bin| {
             Box::pin(async move {
                 Err(ClientError::new(
                     ClientErrorCode::Unsupported,
@@ -3015,6 +3711,7 @@ mod tests {
                 frame_ancestors: "tauri://localhost".to_owned(),
                 sdk_js_bytes: b"".to_vec(),
                 ui_kit_css_bytes: None,
+                worker_prelude_js: None,
                 design: OriginDesignState {
                     tokens: BTreeMap::new(),
                     is_dark: false,
@@ -3108,5 +3805,261 @@ mod tests {
         handle.shutdown();
         let _ = host::close_node(node_id).await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn worker_origin_serves_boot_prelude_entry_with_strict_csp_and_ordered_srv_binary_rpc() {
+        // 1. HTML comment before <head> still injects inside <head>; unclosed comment fails closed.
+        let commented = "<!-- license header --><!doctype html><html><head><title>App</title></head><body>ok</body></html>";
+        let injected = inject_minimal_origin_head(commented, "sec-abc", false);
+        assert!(
+            injected.contains("<head><link "),
+            "comment preceding <head> should still inject into <head>: {injected}"
+        );
+        let unclosed = "<!-- unclosed <head><title>Fake</title></head>";
+        let wrapped = inject_minimal_origin_head(unclosed, "sec-abc", false);
+        assert!(
+            wrapped.starts_with("<!doctype html><html><head>"),
+            "unclosed comment must fail closed by wrapping document: {wrapped}"
+        );
+
+        // 2. Zero-capability surface gets strictly allowlisted env (no spaceHex/userHex/surfacePrefs leak).
+        let ports = Arc::new(AllowedLoopbackPorts::default());
+        let bin_rpc: UiRpcCallback = Arc::new(|_pid, method, _params, _conn, bin| {
+            Box::pin(async move {
+                if method == "custom.echoBytes" {
+                    let bytes = bin.unwrap_or_default();
+                    return Ok(UiRpcOutput::with_binary(
+                        json!({ "count": bytes.len() }),
+                        "bytes".to_owned(),
+                        bytes,
+                    ));
+                }
+                Ok(UiRpcOutput::json(Value::Null))
+            })
+        });
+        let deny_http = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| {
+            Err(ProxyError::Forbidden("denied".to_owned()))
+        }));
+        let gui = start_local_origin_server(
+            Arc::clone(&ports),
+            LocalOriginConfig {
+                node_id: 7,
+                process: dummy_process(vec![]),
+                launch_target: None,
+                frame_ancestors: "tauri://localhost".to_owned(),
+                sdk_js_bytes: b"/*sdk*/".to_vec(),
+                ui_kit_css_bytes: None,
+                worker_prelude_js: None,
+                design: OriginDesignState {
+                    tokens: BTreeMap::new(),
+                    is_dark: true,
+                    env: json!({
+                        "locale": "en",
+                        "isDark": true,
+                        "spaceHex": "deadbeef",
+                        "spaceName": "Secret Space",
+                        "spaceRole": "Owner",
+                        "canWriteSpace": true,
+                        "isPersonalSpace": false,
+                        "userHex": "cafebabe",
+                        "surfacePrefs": { "wallpaper": "secret" },
+                        "hostAssets": { "backdrop": { "revision": 1 } },
+                        "storagePersistence": "granted",
+                    }),
+                },
+                ui_rpc: bin_rpc.clone(),
+                http_auth: deny_http.clone(),
+            },
+        )
+        .await
+        .expect("start gui");
+
+        let client = reqwest::Client::new();
+        let boot = client.get(&gui.launch_url).send().await.expect("boot");
+        assert_eq!(boot.status(), StatusCode::OK);
+        let sdk_url = format!(
+            "{}/s/{}/spacekernel.js",
+            gui.origin, gui.inner.sdk_boot_secret
+        );
+        let sdk_text = client
+            .get(&sdk_url)
+            .send()
+            .await
+            .expect("sdk")
+            .text()
+            .await
+            .expect("sdk text");
+        assert!(sdk_text.contains("\"locale\":\"en\""));
+        assert!(!sdk_text.contains("Secret Space"));
+        assert!(!sdk_text.contains("deadbeef"));
+        assert!(!sdk_text.contains("cafebabe"));
+        assert!(!sdk_text.contains("\"surfacePrefs\""));
+        assert!(!sdk_text.contains("\"personalSpaceHex\""));
+
+        // 3. Fallback UI RPC preserves binary payloads in both directions via spacekernel-frame.
+        let req_frame = encode_spacekernel_frame(
+            &json!({ "method": "custom.echoBytes", "params": {} }),
+            &[1, 2, 3, 4, 5],
+        )
+        .expect("encode req frame");
+        let bin_res = client
+            .post(format!("{}/_spacekernel/rpc", gui.origin))
+            .header(header::ORIGIN, &gui.origin)
+            .header("x-spacekernel-token", &gui.inner.rpc_token)
+            .header(header::CONTENT_TYPE, SPACEKERNEL_FRAME_MIME)
+            .body(req_frame)
+            .send()
+            .await
+            .expect("bin rpc");
+        assert_eq!(bin_res.status(), StatusCode::OK);
+        assert_eq!(
+            bin_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(SPACEKERNEL_FRAME_MIME)
+        );
+        let resp_bytes = bin_res.bytes().await.expect("resp bytes");
+        let (resp_hdr, resp_tail) = decode_spacekernel_frame(&resp_bytes).expect("decode resp");
+        assert_eq!(resp_hdr["ok"], true);
+        assert_eq!(resp_hdr["binaryKey"], "bytes");
+        assert_eq!(resp_hdr["result"]["count"], 5);
+        assert_eq!(resp_tail, vec![1, 2, 3, 4, 5]);
+
+        // 4. Dedicated ordered /srv channel survives >300 fs-watch events without dropping /srv frames.
+        let ws_url = format!("ws://127.0.0.1:{}/_spacekernel/events", gui.port);
+        let ws_req = http::Request::builder()
+            .uri(&ws_url)
+            .header("Host", format!("127.0.0.1:{}", gui.port))
+            .header("Origin", &gui.origin)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+            .await
+            .expect("ws connect");
+        ws.send(WsMessage::Text(
+            json!({ "type": "auth", "token": gui.inner.rpc_token })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        for seq in 0u32..320 {
+            gui.push_event("fs-watch", json!({ "watchId": "w", "seq": seq }));
+        }
+        for seq in 0u8..5 {
+            gui.push_srv_binary_event(
+                json!({ "connectionId": "c1", "serviceId": "svc", "data": { "seq": u64::from(seq) } }),
+                "payload",
+                &[seq],
+            );
+        }
+        let mut seen_srv_seqs = Vec::new();
+        while seen_srv_seqs.len() < 5 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("ws frame timeout")
+                .expect("ws item")
+                .expect("ws ok");
+            if let WsMessage::Binary(raw) = msg {
+                let (hdr, payload) = decode_spacekernel_frame(&raw).expect("decode srv frame");
+                if hdr["event"] == "srv-event" {
+                    seen_srv_seqs.push((hdr["data"]["seq"].as_u64().unwrap(), payload));
+                }
+            }
+        }
+        assert_eq!(
+            seen_srv_seqs,
+            vec![
+                (0, vec![0]),
+                (1, vec![1]),
+                (2, vec![2]),
+                (3, vec![3]),
+                (4, vec![4]),
+            ]
+        );
+        gui.shutdown();
+
+        // 5. Worker-mode origin serves /_spacekernel/worker-boot, prelude, and entry with NATIVE_WORKER_SCRIPT_CSP.
+        let mut worker_proc = dummy_process(vec![]);
+        worker_proc.kind = ProcessKindInfo::Service;
+        worker_proc.entry_path = "worker.js".to_owned();
+        worker_proc.entry_html = "export const ok = true;".to_owned();
+        let worker = start_local_origin_server(
+            Arc::clone(&ports),
+            LocalOriginConfig {
+                node_id: 7,
+                process: worker_proc,
+                launch_target: None,
+                frame_ancestors: "tauri://localhost".to_owned(),
+                sdk_js_bytes: Vec::new(),
+                ui_kit_css_bytes: None,
+                worker_prelude_js: Some(b"/*worker-prelude*/".to_vec()),
+                design: OriginDesignState {
+                    tokens: BTreeMap::new(),
+                    is_dark: false,
+                    env: json!({}),
+                },
+                ui_rpc: bin_rpc,
+                http_auth: deny_http,
+            },
+        )
+        .await
+        .expect("start worker origin");
+        assert!(worker.is_worker);
+        assert!(worker.launch_url.contains("/_spacekernel/worker-boot/"));
+        let boot_res = client
+            .get(&worker.launch_url)
+            .send()
+            .await
+            .expect("worker boot");
+        assert_eq!(boot_res.status(), StatusCode::OK);
+        let boot_csp = boot_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(boot_csp.contains("worker-src 'self'"));
+        assert!(boot_csp.contains("connect-src 'none'"));
+        let boot_replay = client
+            .get(&worker.launch_url)
+            .send()
+            .await
+            .expect("worker boot replay");
+        assert_eq!(boot_replay.status(), StatusCode::FORBIDDEN);
+
+        let prelude_url = worker.worker_prelude_url.as_ref().expect("prelude url");
+        let prelude_res = client.get(prelude_url).send().await.expect("prelude");
+        assert_eq!(prelude_res.status(), StatusCode::OK);
+        assert_eq!(
+            prelude_res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(NATIVE_WORKER_SCRIPT_CSP)
+        );
+        assert_eq!(prelude_res.text().await.unwrap(), "/*worker-prelude*/");
+
+        let entry_url = worker.worker_entry_url.as_ref().expect("entry url");
+        let entry_res = client.get(entry_url).send().await.expect("entry");
+        assert_eq!(entry_res.status(), StatusCode::OK);
+        assert_eq!(
+            entry_res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(NATIVE_WORKER_SCRIPT_CSP)
+        );
+        assert_eq!(entry_res.text().await.unwrap(), "export const ok = true;");
+        worker.shutdown();
     }
 }

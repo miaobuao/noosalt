@@ -23,14 +23,23 @@ const HIGH_RISK_EXACT_CAPS = new Set([
   "io:shell",
   "io:media:microphone",
   "io:http:*",
+  "srv:connect:*",
+  "srv:connect:kernel.wm@1",
   "srv:connect:kernel.domains.governance@1",
   "srv:connect:kernel.pkg.manage@1",
+  "srv:connect:kernel.host.prefs.write@1",
   "srv:connect:kernel.host.storage@1",
   "srv:connect:kernel.host.assets.write@1",
+  "srv:connect:kernel.portal.security.account@1",
+  "srv:connect:kernel.portal.security.space@1",
+  "fs:mount:ro:/",
+  "fs:mount:rw:/",
 ]);
 
 export function isHighRiskCapability(cap: string): boolean {
-  return HIGH_RISK_EXACT_CAPS.has(cap);
+  if (HIGH_RISK_EXACT_CAPS.has(cap)) return true;
+  if (cap === "srv:connect:*" || cap.startsWith("srv:connect:*")) return true;
+  return false;
 }
 
 export function describeCapability(
@@ -60,7 +69,7 @@ export function describeCapability(
     const path = cap.replace(/^fs:mount:(?:ro|rw):/, "") || "/";
     if (path === "/") {
       return {
-        highRisk: rw,
+        highRisk: true,
         label: rw
           ? zh
             ? "读写空间全部文件"

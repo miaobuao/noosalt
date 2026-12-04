@@ -10,7 +10,7 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost; frame-src http://127.0.0.1:* http://localhost:* http://[::1]:*; connect-src 'self' ipc: http://ipc.localhost tauri: http://tauri.localhost https://tauri.localhost; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none';"
+      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost; frame-src http://127.0.0.1:* http://localhost:* http://[::1]:*; connect-src 'self' ipc: http://ipc.localhost tauri: http://tauri.localhost https://tauri.localhost; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none';"
     }
   },
   "bundle": {

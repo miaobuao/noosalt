@@ -12,6 +12,11 @@ interface PendingCall {
   reject: (reason: Error) => void;
 }
 
+interface PendingSubAck {
+  resolve: () => void;
+  reject: (reason: Error) => void;
+}
+
 const DEFAULT_MANIFEST: HostVersionManifest = {
   buildId: "dev",
   workerScript: "/host_worker.js",
@@ -57,6 +62,7 @@ export class WasmHostBridge implements HostBridge {
   private nextCallId = 1;
   private nextSubId = 1;
   private readonly pendingCalls = new Map<number, PendingCall>();
+  private readonly pendingSubAcks = new Map<number, PendingSubAck>();
   private readonly subscriptions = new Map<number, (batch: WatchBatch) => void>();
   private manifest: HostVersionManifest = DEFAULT_MANIFEST;
   private readonly versionListeners = new Set<(latestBuildId: string) => void>();
@@ -74,6 +80,33 @@ export class WasmHostBridge implements HostBridge {
     return this.initPromise;
   }
 
+  private failAllAndReset(code: ClientErrorCode, message: string, targetWorker?: Worker): void {
+    const err = new HostClientError(code, message);
+    for (const [, pending] of this.pendingCalls) {
+      pending.reject(err);
+    }
+    this.pendingCalls.clear();
+    for (const [, pendingSub] of this.pendingSubAcks) {
+      pendingSub.reject(err);
+    }
+    this.pendingSubAcks.clear();
+    this.subscriptions.clear();
+    const w = targetWorker ?? this.worker;
+    if (w) {
+      w.onerror = null;
+      w.onmessage = null;
+      try {
+        w.terminate();
+      } catch {
+        // Ignore termination failures on an already-crashed worker.
+      }
+    }
+    if (!targetWorker || this.worker === targetWorker) {
+      this.worker = null;
+      this.initPromise = null;
+    }
+  }
+
   private async bootWorker(): Promise<void> {
     const loaded = await fetchVersionManifest();
     if (loaded) {
@@ -88,11 +121,12 @@ export class WasmHostBridge implements HostBridge {
       let settled = false;
 
       worker.onerror = (ev) => {
-        const message = ev.message || "Web Worker crashed during initialization";
+        const message = ev.message || "Web Worker crashed";
         if (!settled) {
           settled = true;
           reject(new HostClientError("Internal", message));
         }
+        this.failAllAndReset("Internal", message, worker);
       };
 
       worker.onmessage = (ev: MessageEvent<unknown>) => {
@@ -113,6 +147,38 @@ export class WasmHostBridge implements HostBridge {
           if (!settled) {
             settled = true;
             reject(new HostClientError("Internal", message));
+          }
+          this.failAllAndReset("Internal", message, worker);
+          return;
+        }
+        if (type === "subscribe-ack") {
+          const subId = Number(rec.subId);
+          const pendingSub = this.pendingSubAcks.get(subId);
+          if (!pendingSub) return;
+          this.pendingSubAcks.delete(subId);
+          const resultJson = typeof rec.resultJson === "string" ? rec.resultJson : "";
+          try {
+            const parsed = JSON.parse(resultJson) as {
+              ok?: boolean;
+              code?: ClientErrorCode;
+              message?: string;
+            };
+            if (parsed.ok === false) {
+              this.subscriptions.delete(subId);
+              pendingSub.reject(
+                new HostClientError(
+                  parsed.code ?? "Internal",
+                  parsed.message ?? "event subscription failed",
+                ),
+              );
+            } else {
+              pendingSub.resolve();
+            }
+          } catch (err) {
+            this.subscriptions.delete(subId);
+            pendingSub.reject(
+              new HostClientError("Internal", `malformed subscribe-ack: ${String(err)}`),
+            );
           }
           return;
         }
@@ -260,22 +326,20 @@ export class WasmHostBridge implements HostBridge {
     }
     const subId = this.nextSubId++;
     this.subscriptions.set(subId, onBatch);
-    worker.postMessage({ type: "subscribe", subId, nodeId, cursor });
+    await new Promise<void>((resolve, reject) => {
+      this.pendingSubAcks.set(subId, { resolve, reject });
+      worker.postMessage({ type: "subscribe", subId, nodeId, cursor });
+    });
     return () => {
       this.subscriptions.delete(subId);
-      worker.postMessage({ type: "unsubscribe", subId });
+      if (this.worker === worker) {
+        worker.postMessage({ type: "unsubscribe", subId });
+      }
     };
   }
 
   releaseForHandover(): void {
-    for (const [, pending] of this.pendingCalls) {
-      pending.reject(new HostClientError("Cancelled", "workspace handed over to another tab"));
-    }
-    this.pendingCalls.clear();
-    this.subscriptions.clear();
-    this.worker?.terminate();
-    this.worker = null;
-    this.initPromise = null;
+    this.failAllAndReset("Cancelled", "workspace handed over to another tab");
   }
 
   dispose(): void {
@@ -287,7 +351,6 @@ export class WasmHostBridge implements HostBridge {
       window.removeEventListener("focus", this.focusHandler);
       this.focusHandler = null;
     }
-    this.worker?.terminate();
-    this.worker = null;
+    this.failAllAndReset("Cancelled", "host bridge disposed");
   }
 }

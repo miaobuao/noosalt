@@ -1,4 +1,5 @@
 import { resolveLocale } from "../i18n/index.ts";
+import type { HostOperationOwner } from "../modals/hostOperationController.ts";
 import type {
   CreatedInvitation,
   HostUiModalsDelegate,
@@ -77,6 +78,7 @@ export interface RpcHostContext {
   onHostAssetUpdated?: (slot: string, asset: HostAssetInfo | null) => void;
   onWorkerReady?: (pid: number) => void;
   onWorkerCallEnded?: (pid: number) => void;
+  assertInteractiveModalAllowed?: (pid: number) => void;
   uiModals: HostUiModalsDelegate;
   webShell: WebShellService;
   webHttpProxy: WebHostHttpProxy;
@@ -106,16 +108,48 @@ const SRV_CONTROL_METHODS = new Set([
  * so Members can trigger a trusted re-display modal without ever receiving `bundleHex`.
  */
 const hostInviteBundleCache = new Map<string, CreatedInvitation>();
+const connectedSrvContracts = new Map<string, string>();
 
 export function clearCachedInviteBundlesForNode(nodeId?: number): void {
   if (nodeId === undefined) {
     hostInviteBundleCache.clear();
+    connectedSrvContracts.clear();
     return;
   }
   const prefix = `${nodeId}:`;
   for (const key of Array.from(hostInviteBundleCache.keys())) {
     if (key.startsWith(prefix)) hostInviteBundleCache.delete(key);
   }
+  for (const key of Array.from(connectedSrvContracts.keys())) {
+    if (key.startsWith(prefix)) connectedSrvContracts.delete(key);
+  }
+}
+
+function srvConnectionKey(nodeId: number, pid: number, connectionId: string): string {
+  return `${nodeId}:${pid}:${connectionId}`;
+}
+
+function clearConnectedSrvContractsForPids(nodeId: number, pids: readonly number[]): void {
+  for (const pid of pids) {
+    const prefix = `${nodeId}:${pid}:`;
+    for (const key of Array.from(connectedSrvContracts.keys())) {
+      if (key.startsWith(prefix)) connectedSrvContracts.delete(key);
+    }
+  }
+}
+
+function requireInteractiveModalGate(ctx: RpcHostContext, pid: number): HostOperationOwner {
+  ctx.assertInteractiveModalAllowed?.(pid);
+  return { nodeId: ctx.nodeId, pid };
+}
+
+function isSystemSurfaceContractKey(key: string): boolean {
+  const clean = key.trim();
+  return (
+    clean === "sys.surface.wm@1" ||
+    clean === "sys.surface.files@1" ||
+    clean.startsWith("sys.surface.")
+  );
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -641,12 +675,16 @@ async function commitPackageApproval(args: {
   isUpdate: boolean;
   approvalId: string;
 }): Promise<Record<string, unknown>> {
+  const owner = requireInteractiveModalGate(args.ctx, args.pid);
   const proc = args.ctx.getProcessSummary(args.pid);
-  const approval = await args.ctx.uiModals.showPackageApproval({
-    summary: args.summary,
-    isUpdate: args.isUpdate,
-    personalSpaceHex: proc?.personalSpaceHex ?? null,
-  });
+  const approval = await args.ctx.uiModals.showPackageApproval(
+    {
+      summary: args.summary,
+      isUpdate: args.isUpdate,
+      personalSpaceHex: proc?.personalSpaceHex ?? null,
+    },
+    owner,
+  );
   if (!approval) {
     return { status: "cancelled" };
   }
@@ -667,6 +705,7 @@ async function commitPackageApproval(args: {
   )) as Record<string, unknown>;
   const killedPids = Array.isArray(committed.killedPids) ? committed.killedPids.map(Number) : [];
   if (killedPids.length > 0) {
+    clearConnectedSrvContractsForPids(args.ctx.nodeId, killedPids);
     await args.ctx.onProcessesKilled(killedPids);
   }
   return {
@@ -676,20 +715,388 @@ async function commitPackageApproval(args: {
   };
 }
 
-function resolveGovernableSpace(
-  ctx: RpcHostContext,
+export function resolveGovernableSpace(
+  ctx: Pick<RpcHostContext, "getSpaces">,
   requestedSpaceHex: string | null,
 ): SpaceInfo {
   const spaces = ctx.getSpaces();
   if (requestedSpaceHex) {
-    const found = spaces.find((s) => s.spaceHex.toLowerCase() === requestedSpaceHex.toLowerCase());
-    if (found) return found;
+    const target = requestedSpaceHex.trim().toLowerCase();
+    const found = spaces.find((s) => s.spaceHex.toLowerCase() === target);
+    if (!found) {
+      throw new HostClientError("NotFound", `target Space ${requestedSpaceHex} not found`);
+    }
+    return found;
   }
   const firstNonPersonal = spaces.find((s) => !s.isPersonal) ?? spaces[0];
   if (!firstNonPersonal) {
     throw new HostClientError("NotFound", "target Space not found");
   }
   return firstNonPersonal;
+}
+
+interface PendingApprovalPromptWire {
+  approvalId: string;
+  contract: string;
+  operation: string;
+  detailsJson: string;
+}
+
+function parsePendingApprovalWire(raw: unknown): PendingApprovalPromptWire | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const approvalId = optionalTrimmedString(rec.approvalId);
+  const contract = optionalTrimmedString(rec.contract);
+  const operation = optionalTrimmedString(rec.operation);
+  if (!approvalId || !contract || !operation) return null;
+  return {
+    approvalId,
+    contract,
+    operation,
+    detailsJson: typeof rec.detailsJson === "string" ? rec.detailsJson : "{}",
+  };
+}
+
+function decodeSrvCallResponse(
+  resultJson: string,
+  binaryKey: string | null | undefined,
+  binary: Uint8Array | null,
+): unknown {
+  const decoded: unknown = resultJson.trim() ? JSON.parse(resultJson) : null;
+  if (binaryKey && binary) {
+    const obj =
+      decoded && typeof decoded === "object" && !Array.isArray(decoded)
+        ? { ...(decoded as Record<string, unknown>) }
+        : {};
+    obj[binaryKey] = binary;
+    return obj;
+  }
+  return decoded;
+}
+
+async function confirmSensitivePackageAction(args: {
+  ctx: RpcHostContext;
+  pid: number;
+  proc: LaunchedProcessSummary | null;
+  kind: "uninstall" | "bindings_set" | "bindings_clear";
+  targetAppId?: string;
+  scope?: string;
+  matchKind?: string;
+  key?: string;
+  targetPackageId?: string;
+}): Promise<void> {
+  const owner = requireInteractiveModalGate(args.ctx, args.pid);
+  const callerAppName = resolveAppDisplayName(
+    args.proc,
+    args.pid,
+    resolveLocale(args.ctx.getPreferences().locale),
+  );
+  const isSystemContract = args.key ? isSystemSurfaceContractKey(args.key) : false;
+  const confirmed = await args.ctx.uiModals.confirmPackageAction(
+    {
+      kind: args.kind,
+      callerAppName,
+      targetAppId: args.targetAppId,
+      scope: args.scope,
+      matchKind: args.matchKind,
+      key: args.key,
+      targetPackageId: args.targetPackageId,
+      isSystemContract,
+    },
+    owner,
+  );
+  if (!confirmed) {
+    throw new HostClientError("Cancelled", `package ${args.kind} cancelled by user`);
+  }
+}
+
+async function invokeConnectedSrvCall(args: {
+  ctx: RpcHostContext;
+  pid: number;
+  proc: LaunchedProcessSummary | null;
+  connectionId: string;
+  method: string;
+  params: Record<string, unknown>;
+  handles: Array<Record<string, unknown>>;
+  binary: Uint8Array | null;
+}): Promise<unknown> {
+  const { ctx, pid, proc, connectionId, method, params, handles, binary } = args;
+  const { bridge, nodeId } = ctx;
+  const trackedContract = connectedSrvContracts.get(srvConnectionKey(nodeId, pid, connectionId));
+
+  if (trackedContract === "kernel.pkg.manage@1") {
+    if (method === "uninstall") {
+      await confirmSensitivePackageAction({
+        ctx,
+        pid,
+        proc,
+        kind: "uninstall",
+        targetAppId: requireString(params, "appId"),
+      });
+    } else if (method === "bindingsSet") {
+      await confirmSensitivePackageAction({
+        ctx,
+        pid,
+        proc,
+        kind: "bindings_set",
+        scope: String(params.scope ?? ""),
+        matchKind: String(params.matchKind ?? ""),
+        key: String(params.key ?? ""),
+        targetPackageId: String(params.targetPackageId ?? ""),
+      });
+    } else if (method === "bindingsClear") {
+      await confirmSensitivePackageAction({
+        ctx,
+        pid,
+        proc,
+        kind: "bindings_clear",
+        scope: String(params.scope ?? ""),
+        matchKind: String(params.matchKind ?? ""),
+        key: String(params.key ?? ""),
+      });
+    }
+  }
+
+  const res = await bridge.invoke<{
+    resultJson: string;
+    binaryKey?: string | null;
+    pendingApproval?: unknown;
+  }>(
+    "srv_call_with_handles",
+    {
+      nodeId,
+      pid,
+      connectionId,
+      method,
+      paramsJson: JSON.stringify(params),
+      handles,
+    },
+    binary,
+  );
+
+  const pending = parsePendingApprovalWire(res.result.pendingApproval);
+  if (!pending) {
+    return decodeSrvCallResponse(res.result.resultJson ?? "", res.result.binaryKey, res.binary);
+  }
+
+  const owner = requireInteractiveModalGate(ctx, pid);
+  let details: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = pending.detailsJson.trim() ? JSON.parse(pending.detailsJson) : {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      details = parsed as Record<string, unknown>;
+    }
+  } catch {
+    details = {};
+  }
+
+  if (pending.contract === "kernel.pkg.manage@1" && pending.operation === "installFromSource") {
+    const rawBody = res.result.resultJson?.trim()
+      ? (JSON.parse(res.result.resultJson) as Record<string, unknown>)
+      : {};
+    const rawSummary =
+      (details.summary as Record<string, unknown> | undefined) ??
+      (rawBody.summary as Record<string, unknown> | undefined) ??
+      {};
+    const summary = parsePackageSummary(rawSummary);
+    const approval = await ctx.uiModals.showPackageApproval(
+      {
+        summary,
+        isUpdate: method === "updateIfNotExpanded" || isUpdateInstallStatus(summary.installStatus),
+        personalSpaceHex: proc?.personalSpaceHex ?? null,
+      },
+      owner,
+    );
+    if (!approval) {
+      return { status: "cancelled" };
+    }
+    const sourcePath = String(params.sourcePath ?? "");
+    const sourceSpaceHex = optionalTrimmedString(params.sourceSpaceHex);
+    const committed = await bridge.invoke<{
+      resultJson: string;
+      binaryKey?: string | null;
+    }>(
+      "srv_call_with_handles",
+      {
+        nodeId,
+        pid,
+        connectionId,
+        method: "installFromSource",
+        paramsJson: JSON.stringify({
+          sourcePath,
+          ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
+          approvedCapabilities: approval.capabilities,
+          spaceBindings: approval.spaceBindings,
+          installedAtMs: Date.now(),
+          ...(summary.sourceHashHex ? { expectedSourceHashHex: summary.sourceHashHex } : {}),
+        }),
+        handles,
+        hostApprovalId: pending.approvalId,
+      },
+      null,
+    );
+    const decoded = decodeSrvCallResponse(
+      committed.result.resultJson ?? "",
+      committed.result.binaryKey,
+      committed.binary,
+    ) as Record<string, unknown> | null;
+    const killedPids =
+      decoded && Array.isArray(decoded.killedPids) ? decoded.killedPids.map(Number) : [];
+    if (killedPids.length > 0) {
+      clearConnectedSrvContractsForPids(nodeId, killedPids);
+      await ctx.onProcessesKilled(killedPids);
+    }
+    return decoded;
+  }
+
+  if (pending.contract === "kernel.domains.governance@1") {
+    const requestedSpaceHex =
+      optionalTrimmedString(details.spaceHex) ?? optionalTrimmedString(params.spaceHex);
+    const space = resolveGovernableSpace(ctx, requestedSpaceHex);
+
+    if (pending.operation === "createInvitation") {
+      const requestedRole = parseInviteRole(params.role ?? "Editor");
+      const audience = parseInviteAudience(params.audience);
+      const expiresAtUnixSecs =
+        typeof params.expiresAtUnixSecs === "number" && params.expiresAtUnixSecs > 0
+          ? Math.floor(params.expiresAtUnixSecs)
+          : null;
+      const result = await ctx.uiModals.showTrustedInvite(
+        {
+          spaceName: space.name,
+          requestedRole,
+          audience,
+          expiresAtUnixSecs,
+          onConfirm: async (role, aud, expAt) => {
+            const committed = await bridge.invoke<{ resultJson: string }>("srv_call_with_handles", {
+              nodeId,
+              pid,
+              connectionId,
+              method: "createInvitation",
+              paramsJson: JSON.stringify({
+                role,
+                audience:
+                  aud.kind === "targeted"
+                    ? { kind: "targeted", targetUserHex: aud.targetUserHex }
+                    : {
+                        kind: "open",
+                        ...(isPresent(aud.maxUses) ? { maxUses: aud.maxUses } : {}),
+                      },
+                ...(isPresent(expAt) ? { expiresAtUnixSecs: expAt } : {}),
+                ...(requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {}),
+                hintSpaceName: space.name,
+              }),
+              handles,
+              hostApprovalId: pending.approvalId,
+            });
+            const body = (
+              committed.result.resultJson?.trim() ? JSON.parse(committed.result.resultJson) : {}
+            ) as Record<string, unknown>;
+            const created: CreatedInvitation = {
+              invitationHex: String(body.invitationHex ?? ""),
+              domainHex: String(body.domainHex ?? ""),
+              bundleHex: String(body.bundleHex ?? ""),
+            };
+            if (created.invitationHex && created.bundleHex) {
+              hostInviteBundleCache.set(
+                `${nodeId}:${created.invitationHex.toLowerCase()}`,
+                created,
+              );
+            }
+            return created;
+          },
+        },
+        owner,
+      );
+      if (!result) return { status: "cancelled" };
+      return {
+        status: "created",
+        invitationHex: result.invitationHex,
+        domainHex: result.domainHex,
+        role: result.role,
+        restricted: result.restricted,
+      };
+    }
+
+    let confirmReq: Parameters<HostUiModalsDelegate["confirmGovernanceAction"]>[0] | null = null;
+    let revokeCacheKey: string | null = null;
+    let notifySpace = true;
+    if (pending.operation === "revokeGrant") {
+      const grantIdHex = requireString(params, "grantIdHex");
+      revokeCacheKey = `${nodeId}:${grantIdHex.trim().toLowerCase()}`;
+      confirmReq = { kind: "revoke_grant", spaceName: space.name, grantIdHex };
+      notifySpace = false;
+    } else if (pending.operation === "setRole") {
+      const userHex = requireString(params, "userHex");
+      const role = parseInviteRole(params.role);
+      confirmReq = {
+        kind: "set_role",
+        spaceName: space.name,
+        memberLabel: shortHex(userHex),
+        role,
+      };
+    } else if (pending.operation === "removeMember") {
+      const userHex = requireString(params, "userHex");
+      confirmReq = {
+        kind: "remove_member",
+        spaceName: space.name,
+        memberLabel: shortHex(userHex),
+      };
+    } else if (pending.operation === "transferOwnership") {
+      const newOwnerHex = requireString(params, "newOwnerHex");
+      confirmReq = {
+        kind: "transfer_ownership",
+        spaceName: space.name,
+        memberLabel: shortHex(newOwnerHex),
+      };
+    }
+    if (confirmReq) {
+      const confirmed = await ctx.uiModals.confirmGovernanceAction(confirmReq, owner);
+      if (!confirmed) return { status: "cancelled" };
+      const committed = await bridge.invoke<{
+        resultJson: string;
+        binaryKey?: string | null;
+      }>("srv_call_with_handles", {
+        nodeId,
+        pid,
+        connectionId,
+        method: pending.operation,
+        paramsJson: JSON.stringify(params),
+        handles,
+        hostApprovalId: pending.approvalId,
+      });
+      if (revokeCacheKey) {
+        hostInviteBundleCache.delete(revokeCacheKey);
+      }
+      if (notifySpace) {
+        await ctx.onSpacesDirty();
+      }
+      return decodeSrvCallResponse(
+        committed.result.resultJson ?? "",
+        committed.result.binaryKey,
+        committed.binary,
+      );
+    }
+  }
+
+  if (
+    (pending.contract === "kernel.portal.security.space@1" ||
+      pending.contract === "kernel.portal.security.account@1") &&
+    pending.operation === "check"
+  ) {
+    const action = optionalTrimmedString(details.action) ?? optionalTrimmedString(params.action);
+    if (!action) {
+      throw new HostClientError("InvalidInput", "security action is required");
+    }
+    const spaceHex = optionalTrimmedString(params.spaceHex)?.toLowerCase() ?? undefined;
+    await ctx.uiModals.openSecurityAction(action, spaceHex, owner);
+    return null;
+  }
+
+  throw new HostClientError(
+    "PermissionDenied",
+    `unsupported host confirmation operation ${pending.contract}/${pending.operation}`,
+  );
 }
 
 export async function dispatchKernelRpc(
@@ -708,37 +1115,16 @@ export async function dispatchKernelRpc(
     const handles = parseSrvHandleAttachments(forwarded.__srvHandles);
     delete forwarded.__srvHandles;
     const binary = extractOptionalBinaryAttachment(forwarded);
-    const res = await bridge.invoke<{
-      resultJson: string;
-      binaryKey?: string | null;
-      pendingApproval?: unknown;
-    }>(
-      "srv_call_with_handles",
-      {
-        nodeId,
-        pid,
-        connectionId: connectionId.trim(),
-        method,
-        paramsJson: JSON.stringify(forwarded),
-        handles,
-      },
+    return invokeConnectedSrvCall({
+      ctx,
+      pid,
+      proc,
+      connectionId: connectionId.trim(),
+      method,
+      params: forwarded,
+      handles,
       binary,
-    );
-    if (res.result.pendingApproval) {
-      throw new HostClientError("PermissionDenied", "native host confirmation required");
-    }
-    const decoded: unknown = res.result.resultJson.trim()
-      ? JSON.parse(res.result.resultJson)
-      : null;
-    if (res.result.binaryKey && res.binary) {
-      const obj =
-        decoded && typeof decoded === "object" && !Array.isArray(decoded)
-          ? { ...(decoded as Record<string, unknown>) }
-          : {};
-      obj[res.result.binaryKey] = res.binary;
-      return obj;
-    }
-    return decoded;
+    });
   }
 
   // --- FS ---
@@ -1092,20 +1478,29 @@ export async function dispatchKernelRpc(
     ).result;
   }
   if (method === "srv.connect" || method === "sys.connect") {
-    return (
-      await bridge.invoke("srv_connect_target", {
+    const target = parseSrvTargetInput(params);
+    const connected = (
+      await bridge.invoke<Record<string, unknown>>("srv_connect_target", {
         nodeId,
         pid,
-        target: parseSrvTargetInput(params),
+        target,
         versionRange: optionalTrimmedString(params.versionRange),
       })
     ).result;
+    const cid = typeof connected?.connectionId === "string" ? connected.connectionId : null;
+    const contract = typeof target.contract === "string" ? target.contract : null;
+    if (cid && contract) {
+      connectedSrvContracts.set(srvConnectionKey(nodeId, pid, cid), contract);
+    }
+    return connected;
   }
   if (method === "srv.disconnect" || method === "sys.disconnect") {
+    const cid = requireString(params, "connectionId");
+    connectedSrvContracts.delete(srvConnectionKey(nodeId, pid, cid));
     await bridge.invoke("srv_disconnect", {
       nodeId,
       pid,
-      connectionId: requireString(params, "connectionId"),
+      connectionId: cid,
     });
     return null;
   }
@@ -1136,37 +1531,16 @@ export async function dispatchKernelRpc(
     const binary =
       extractOptionalBinaryAttachment(outerCopy) ?? extractOptionalBinaryAttachment(callParams);
     const handles = parseSrvHandleAttachments(params.handles);
-    const res = await bridge.invoke<{
-      resultJson: string;
-      binaryKey?: string | null;
-      pendingApproval?: unknown;
-    }>(
-      "srv_call_with_handles",
-      {
-        nodeId,
-        pid,
-        connectionId: callConnId,
-        method: callMethod,
-        paramsJson: JSON.stringify(callParams),
-        handles,
-      },
+    return invokeConnectedSrvCall({
+      ctx,
+      pid,
+      proc,
+      connectionId: callConnId,
+      method: callMethod,
+      params: callParams,
+      handles,
       binary,
-    );
-    if (res.result.pendingApproval) {
-      throw new HostClientError("PermissionDenied", "native host confirmation required");
-    }
-    const decoded: unknown = res.result.resultJson.trim()
-      ? JSON.parse(res.result.resultJson)
-      : null;
-    if (res.result.binaryKey && res.binary) {
-      const obj =
-        decoded && typeof decoded === "object" && !Array.isArray(decoded)
-          ? { ...(decoded as Record<string, unknown>) }
-          : {};
-      obj[res.result.binaryKey] = res.binary;
-      return obj;
-    }
-    return decoded;
+    });
   }
   if (method === "srv.callChunk") {
     const copy = { ...params };
@@ -1351,12 +1725,22 @@ export async function dispatchKernelRpc(
     requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
     const appId = requireString(params, "appId");
     const sourceSpaceHex = optionalTrimmedString(params.sourceSpaceHex);
+    await confirmSensitivePackageAction({
+      ctx,
+      pid,
+      proc,
+      kind: "uninstall",
+      targetAppId: appId,
+    });
     const body = (await callKernelServiceJson(ctx, pid, "kernel.pkg.manage@1", "uninstall", {
       appId,
       ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
     })) as Record<string, unknown>;
     const killedPids = Array.isArray(body.killedPids) ? body.killedPids.map(Number) : [];
-    if (killedPids.length > 0) await ctx.onProcessesKilled(killedPids);
+    if (killedPids.length > 0) {
+      clearConnectedSrvContractsForPids(nodeId, killedPids);
+      await ctx.onProcessesKilled(killedPids);
+    }
     return { removed: body.removed === true, killedPids };
   }
   if (method === "bindings.list") {
@@ -1369,13 +1753,27 @@ export async function dispatchKernelRpc(
   }
   if (method === "bindings.set") {
     requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
+    const scope = String(params.scope ?? "");
+    const matchKind = String(params.matchKind ?? "");
+    const key = String(params.key ?? "");
+    const targetPackageId = String(params.targetPackageId ?? "");
     const targetSourceSpaceHex = optionalTrimmedString(params.targetSourceSpaceHex);
     const targetUnitId = optionalTrimmedString(params.targetUnitId);
+    await confirmSensitivePackageAction({
+      ctx,
+      pid,
+      proc,
+      kind: "bindings_set",
+      scope,
+      matchKind,
+      key,
+      targetPackageId,
+    });
     await callKernelServiceJson(ctx, pid, "kernel.pkg.manage@1", "bindingsSet", {
-      scope: String(params.scope ?? ""),
-      matchKind: String(params.matchKind ?? ""),
-      key: String(params.key ?? ""),
-      targetPackageId: String(params.targetPackageId ?? ""),
+      scope,
+      matchKind,
+      key,
+      targetPackageId,
       ...(targetSourceSpaceHex ? { targetSourceSpaceHex } : {}),
       ...(targetUnitId ? { targetUnitId } : {}),
     });
@@ -1383,10 +1781,22 @@ export async function dispatchKernelRpc(
   }
   if (method === "bindings.clear") {
     requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
+    const scope = String(params.scope ?? "");
+    const matchKind = String(params.matchKind ?? "");
+    const key = String(params.key ?? "");
+    await confirmSensitivePackageAction({
+      ctx,
+      pid,
+      proc,
+      kind: "bindings_clear",
+      scope,
+      matchKind,
+      key,
+    });
     await callKernelServiceJson(ctx, pid, "kernel.pkg.manage@1", "bindingsClear", {
-      scope: String(params.scope ?? ""),
-      matchKind: String(params.matchKind ?? ""),
-      key: String(params.key ?? ""),
+      scope,
+      matchKind,
+      key,
     });
     return null;
   }
@@ -1402,7 +1812,8 @@ export async function dispatchKernelRpc(
       typeof params.expiresAtUnixSecs === "number" && params.expiresAtUnixSecs > 0
         ? Math.floor(params.expiresAtUnixSecs)
         : null;
-    const hintSpaceName = optionalTrimmedString(params.hintSpaceName) ?? space.name;
+    const trustedSpaceName = space.name;
+    const owner = requireInteractiveModalGate(ctx, pid);
     const prep = await callKernelServiceRaw(
       ctx,
       pid,
@@ -1417,40 +1828,43 @@ export async function dispatchKernelRpc(
       );
     }
     const approvalId = prep.pendingApproval.approvalId;
-    const result = await ctx.uiModals.showTrustedInvite({
-      spaceName: hintSpaceName,
-      requestedRole,
-      audience,
-      expiresAtUnixSecs,
-      onConfirm: async (role, aud, expAt) => {
-        const body = (await callKernelServiceJson(
-          ctx,
-          pid,
-          "kernel.domains.governance@1",
-          "createInvitation",
-          {
-            role,
-            audience:
-              aud.kind === "targeted"
-                ? { kind: "targeted", targetUserHex: aud.targetUserHex }
-                : { kind: "open", ...(isPresent(aud.maxUses) ? { maxUses: aud.maxUses } : {}) },
-            ...(isPresent(expAt) ? { expiresAtUnixSecs: expAt } : {}),
-            ...(requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {}),
-            ...(hintSpaceName ? { hintSpaceName } : {}),
-          },
-          { hostApprovalId: approvalId },
-        )) as Record<string, unknown>;
-        const created: CreatedInvitation = {
-          invitationHex: String(body.invitationHex ?? ""),
-          domainHex: String(body.domainHex ?? ""),
-          bundleHex: String(body.bundleHex ?? ""),
-        };
-        if (created.invitationHex && created.bundleHex) {
-          hostInviteBundleCache.set(`${nodeId}:${created.invitationHex.toLowerCase()}`, created);
-        }
-        return created;
+    const result = await ctx.uiModals.showTrustedInvite(
+      {
+        spaceName: trustedSpaceName,
+        requestedRole,
+        audience,
+        expiresAtUnixSecs,
+        onConfirm: async (role, aud, expAt) => {
+          const body = (await callKernelServiceJson(
+            ctx,
+            pid,
+            "kernel.domains.governance@1",
+            "createInvitation",
+            {
+              role,
+              audience:
+                aud.kind === "targeted"
+                  ? { kind: "targeted", targetUserHex: aud.targetUserHex }
+                  : { kind: "open", ...(isPresent(aud.maxUses) ? { maxUses: aud.maxUses } : {}) },
+              ...(isPresent(expAt) ? { expiresAtUnixSecs: expAt } : {}),
+              ...(requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {}),
+              ...(trustedSpaceName ? { hintSpaceName: trustedSpaceName } : {}),
+            },
+            { hostApprovalId: approvalId },
+          )) as Record<string, unknown>;
+          const created: CreatedInvitation = {
+            invitationHex: String(body.invitationHex ?? ""),
+            domainHex: String(body.domainHex ?? ""),
+            bundleHex: String(body.bundleHex ?? ""),
+          };
+          if (created.invitationHex && created.bundleHex) {
+            hostInviteBundleCache.set(`${nodeId}:${created.invitationHex.toLowerCase()}`, created);
+          }
+          return created;
+        },
       },
-    });
+      owner,
+    );
     if (!result) return { status: "cancelled" };
     return {
       status: "created",
@@ -1507,15 +1921,19 @@ export async function dispatchKernelRpc(
       hostInviteBundleCache.delete(`${nodeId}:${grantIdHex}`);
       return { status: "unavailable" };
     }
-    await ctx.uiModals.showTrustedInvite({
-      spaceName: space.name,
-      requestedRole: parseInviteRole(match.role ?? "Editor"),
-      audience: parseInviteAudience(match.audience),
-      expiresAtUnixSecs:
-        typeof match.expiresAtUnixSecs === "number" ? match.expiresAtUnixSecs : null,
-      existingInvitation: cached,
-      onConfirm: async () => cached,
-    });
+    const owner = requireInteractiveModalGate(ctx, pid);
+    await ctx.uiModals.showTrustedInvite(
+      {
+        spaceName: space.name,
+        requestedRole: parseInviteRole(match.role ?? "Editor"),
+        audience: parseInviteAudience(match.audience),
+        expiresAtUnixSecs:
+          typeof match.expiresAtUnixSecs === "number" ? match.expiresAtUnixSecs : null,
+        existingInvitation: cached,
+        onConfirm: async () => cached,
+      },
+      owner,
+    );
     return { status: "shown" };
   }
   if (
@@ -1574,6 +1992,7 @@ export async function dispatchKernelRpc(
       ...payload,
       ...(requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {}),
     };
+    const owner = requireInteractiveModalGate(ctx, pid);
     const prep = await callKernelServiceRaw(
       ctx,
       pid,
@@ -1584,7 +2003,7 @@ export async function dispatchKernelRpc(
     if (!prep.pendingApproval) {
       throw new HostClientError("PermissionDenied", "kernel did not issue approval challenge");
     }
-    const confirmed = await ctx.uiModals.confirmGovernanceAction(confirmReq);
+    const confirmed = await ctx.uiModals.confirmGovernanceAction(confirmReq, owner);
     if (!confirmed) return { status: "cancelled" };
     const committed = await callKernelServiceJson(
       ctx,
@@ -1645,15 +2064,19 @@ export async function dispatchKernelRpc(
       }
     }
 
-    const promptResult = await ctx.uiModals.requestPermissionPrompt({
-      pid,
-      appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
-      target,
-      reason: optionalTrimmedString(params.reason) ?? prep.reason,
-      approvalId: prep.approvalId,
-      providers,
-      contract,
-    });
+    const owner = requireInteractiveModalGate(ctx, pid);
+    const promptResult = await ctx.uiModals.requestPermissionPrompt(
+      {
+        pid,
+        appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
+        target,
+        reason: optionalTrimmedString(params.reason) ?? prep.reason,
+        approvalId: prep.approvalId,
+        providers,
+        contract,
+      },
+      owner,
+    );
 
     if (
       contract &&
@@ -1728,12 +2151,16 @@ export async function dispatchKernelRpc(
     const target = parsePermissionTarget(params.target);
     const decision = parseDecisionKind(params.decision);
     const spaceBinding = parseSpaceBinding(params.spaceBinding);
-    const confirmed = await ctx.uiModals.confirmHostPermissionChange({
-      appName: packageRefKey,
-      target,
-      decision,
-      spaceBinding,
-    });
+    const owner = requireInteractiveModalGate(ctx, pid);
+    const confirmed = await ctx.uiModals.confirmHostPermissionChange(
+      {
+        appName: packageRefKey,
+        target,
+        decision,
+        spaceBinding,
+      },
+      owner,
+    );
     if (!confirmed) {
       throw new HostClientError("Cancelled", "permission update cancelled by user");
     }
@@ -1779,18 +2206,22 @@ export async function dispatchKernelRpc(
     const initialSpaceHex = optionalTrimmedString(params.initialSpaceHex);
     const suggestedName = optionalTrimmedString(params.suggestedName);
 
-    const picked = await ctx.uiModals.pickPortalHandles({
-      pid,
-      appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
-      intent: rawIntent,
-      kind: rawKind,
-      writable,
-      persistent,
-      multiple,
-      source,
-      initialSpaceHex,
-      suggestedName,
-    });
+    const owner = requireInteractiveModalGate(ctx, pid);
+    const picked = await ctx.uiModals.pickPortalHandles(
+      {
+        pid,
+        appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
+        intent: rawIntent,
+        kind: rawKind,
+        writable,
+        persistent,
+        multiple,
+        source,
+        initialSpaceHex,
+        suggestedName,
+      },
+      owner,
+    );
     if (!picked) return [];
 
     const handles: PickedHandleInfo[] = [];
@@ -1884,14 +2315,19 @@ export async function dispatchKernelRpc(
   }
 
   if (method === "sys.open") {
+    requireCapability(proc, "srv:connect:kernel.portal.open@1");
     if (typeof params.url === "string") {
       const validated = validateExternalUrl(params.url);
-      const confirmed = await ctx.uiModals.confirmExternalUrl({
-        appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
-        url: validated.url,
-        displayHost: validated.displayHost,
-        protocol: validated.protocol,
-      });
+      const owner = requireInteractiveModalGate(ctx, pid);
+      const confirmed = await ctx.uiModals.confirmExternalUrl(
+        {
+          appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
+          url: validated.url,
+          displayHost: validated.displayHost,
+          protocol: validated.protocol,
+        },
+        owner,
+      );
       if (!confirmed) {
         return { status: "cancelled" };
       }
@@ -1908,7 +2344,6 @@ export async function dispatchKernelRpc(
       };
     }
 
-    requireCapability(proc, "srv:connect:kernel.portal.open@1");
     const wbPid = ctx.getWorkbenchPid();
     if (wbPid === null) {
       throw new HostClientError("Unavailable", "workbench is not active");
@@ -1935,7 +2370,8 @@ export async function dispatchKernelRpc(
       targetAppId = resolution.decision.appId;
       targetSourceSpaceHex = resolution.decision.sourceSpaceHex;
     } else {
-      const choice = await ctx.uiModals.showOpenWithChooser(resolution);
+      const owner = requireInteractiveModalGate(ctx, pid);
+      const choice = await ctx.uiModals.showOpenWithChooser(resolution, owner);
       if (!choice) return { status: "cancelled" };
       targetAppId = choice.appId;
       targetSourceSpaceHex = choice.sourceSpaceHex;
@@ -2054,13 +2490,25 @@ export async function dispatchKernelRpc(
       if (prep.state !== "prompt" || !prep.approvalId) {
         return { allowed: false, denyReason: "HTTP target denied by user" };
       }
-      const promptRes = await ctx.uiModals.requestPermissionPrompt({
-        pid,
-        appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
-        target,
-        reason: prep.reason,
-        approvalId: prep.approvalId,
-      });
+      let owner: HostOperationOwner;
+      try {
+        owner = requireInteractiveModalGate(ctx, pid);
+      } catch (err) {
+        return {
+          allowed: false,
+          denyReason: err instanceof Error ? err.message : "interactive approval denied",
+        };
+      }
+      const promptRes = await ctx.uiModals.requestPermissionPrompt(
+        {
+          pid,
+          appName: resolveAppDisplayName(proc, pid, resolveLocale(ctx.getPreferences().locale)),
+          target,
+          reason: prep.reason,
+          approvalId: prep.approvalId,
+        },
+        owner,
+      );
       const committed = (
         await bridge.invoke<PermissionCommitInfo>("permissions_commit_approval", {
           nodeId,
@@ -2395,7 +2843,8 @@ export async function dispatchKernelRpc(
     if (action === "remove_space" && !spaceHex) {
       throw new HostClientError("InvalidInput", "spaceHex is required for remove_space");
     }
-    await ctx.uiModals.openSecurityAction(action, spaceHex);
+    const owner = requireInteractiveModalGate(ctx, pid);
+    await ctx.uiModals.openSecurityAction(action, spaceHex, owner);
     return null;
   }
 

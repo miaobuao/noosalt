@@ -1,12 +1,16 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { ChevronDown, ChevronRight, Package } from "lucide-solid";
+import { ChevronDown, ChevronRight, Package, ShieldAlert } from "lucide-solid";
 import type { HostMessageDict } from "../i18n/en.ts";
 import type {
   SpaceBindingInfo,
   SpaceInfo,
   SpaceMountBindingInput,
 } from "../transport/types.ts";
-import type { PackageApprovalRequest, PackageApprovalResult } from "./modalTypes.ts";
+import type {
+  PackageActionConfirmRequest,
+  PackageApprovalRequest,
+  PackageApprovalResult,
+} from "./modalTypes.ts";
 import { describeCapability, resolveLocalizedAppName } from "./permissionLabels.ts";
 import { TopLayerDialog } from "./TopLayerDialog.tsx";
 
@@ -351,6 +355,112 @@ export function PackageApprovalDialog(props: PackageApprovalDialogProps) {
                 </div>
               </Show>
             </div>
+          </div>
+        )}
+      </Show>
+    </TopLayerDialog>
+  );
+}
+
+export interface PackageActionConfirmDialogProps {
+  request: PackageActionConfirmRequest | null;
+  messages: HostMessageDict;
+  onResolve: (confirmed: boolean) => void;
+}
+
+export function PackageActionConfirmDialog(props: PackageActionConfirmDialogProps) {
+  const title = () => {
+    const req = props.request;
+    if (!req) return "";
+    if (req.kind === "uninstall") return props.messages.uninstallAppTitle;
+    if (req.kind === "bindings_set") return props.messages.setBindingTitle;
+    return props.messages.clearBindingTitle;
+  };
+
+  const body = () => {
+    const req = props.request;
+    if (!req) return "";
+    if (req.kind === "uninstall") {
+      return props.messages.uninstallAppBody
+        .replace("{caller}", req.callerAppName)
+        .replace("{app}", req.targetAppId ?? "");
+    }
+    if (req.kind === "bindings_set") {
+      return props.messages.setBindingBody
+        .replace("{caller}", req.callerAppName)
+        .replace("{key}", req.key ?? "")
+        .replace("{scope}", req.scope ?? "global")
+        .replace("{target}", req.targetPackageId ?? "");
+    }
+    return props.messages.clearBindingBody
+      .replace("{caller}", req.callerAppName)
+      .replace("{key}", req.key ?? "")
+      .replace("{scope}", req.scope ?? "global");
+  };
+
+  const confirmLabel = () => {
+    const req = props.request;
+    if (!req) return props.messages.confirmBindingAction;
+    return req.kind === "uninstall"
+      ? props.messages.uninstallAppAction
+      : props.messages.confirmBindingAction;
+  };
+
+  return (
+    <TopLayerDialog
+      open={props.request !== null}
+      dismissible={false}
+      testId="package-action-confirm-dialog"
+      title={title()}
+      footer={
+        <>
+          <button
+            type="button"
+            class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
+            style={{
+              "border-color": "var(--ui-border)",
+              background: "var(--ui-surface)",
+              color: "var(--ui-ink)",
+            }}
+            onClick={() => props.onResolve(false)}
+          >
+            {props.messages.cancel}
+          </button>
+          <button
+            type="button"
+            class="px-4 h-9 rounded-xl text-sm font-semibold cursor-pointer"
+            style={{
+              background:
+                props.request?.kind === "uninstall" || props.request?.isSystemContract
+                  ? "var(--ui-error)"
+                  : "var(--ui-primary)",
+              color: "var(--ui-on-primary)",
+            }}
+            onClick={() => props.onResolve(true)}
+          >
+            {confirmLabel()}
+          </button>
+        </>
+      }
+    >
+      <Show when={props.request}>
+        {(req) => (
+          <div class="space-y-3 text-sm">
+            <p class="leading-relaxed" style={{ color: "var(--ui-ink)" }}>
+              {body()}
+            </p>
+            <Show when={req().isSystemContract}>
+              <div
+                class="flex items-start gap-2.5 rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
+                style={{
+                  background: "var(--ui-error-container)",
+                  color: "var(--ui-on-error-container)",
+                }}
+              >
+                <ShieldAlert size={15} class="shrink-0 mt-0.5" />
+                <span>{props.messages.systemContractBindingWarning}</span>
+              </div>
+            </Show>
           </div>
         )}
       </Show>
