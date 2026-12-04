@@ -531,7 +531,12 @@ export function MediaInspector(props: MediaInspectorProps) {
                   </div>
                 )}
               </Show>
-              <Show when={props.kind === "video" && formatDuration(props.durationSec)}>
+              <Show
+                when={
+                  (props.kind === "video" || props.kind === "audio") &&
+                  formatDuration(props.durationSec)
+                }
+              >
                 {(dur) => (
                   <div class="mv-kv-row">
                     <dt>{props.dict.metaDuration}</dt>

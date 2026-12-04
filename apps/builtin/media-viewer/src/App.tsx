@@ -222,6 +222,45 @@ export function App() {
     setFlipX((cur) => !cur);
   }
 
+  async function renderTransformedImageBytes(
+    objectUrl: string,
+    mime: string,
+    deg: number,
+    flipped: boolean,
+  ): Promise<Uint8Array | null> {
+    if (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") {
+      return null;
+    }
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("image decode failed"));
+      el.src = objectUrl;
+    });
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (w <= 0 || h <= 0) return null;
+    const swap = deg === 90 || deg === 270;
+    const canvas = document.createElement("canvas");
+    canvas.width = swap ? h : w;
+    canvas.height = swap ? w : h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    if (deg !== 0) {
+      ctx.rotate((deg * Math.PI) / 180);
+    }
+    if (flipped) {
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(img, -w / 2, -h / 2);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, mime, mime === "image/png" ? undefined : 0.92),
+    );
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
   async function saveCurrentFile() {
     const t = target();
     if (!t) return;
@@ -234,8 +273,25 @@ export function App() {
       });
       const dst = picked[0];
       if (!dst || !dst.path) return;
-      if (activeBytes) {
-        await spacekernel.fs.writeBytes(dst.path, activeBytes);
+      const curState = state();
+      let outBytes: Uint8Array | null = activeBytes;
+      if (
+        curState.kind === "image" &&
+        activeObjectUrl &&
+        (rotationDeg() !== 0 || flipX())
+      ) {
+        const transformed = await renderTransformedImageBytes(
+          activeObjectUrl,
+          curState.mime,
+          rotationDeg(),
+          flipX(),
+        ).catch(() => null);
+        if (transformed) {
+          outBytes = transformed;
+        }
+      }
+      if (outBytes) {
+        await spacekernel.fs.writeBytes(dst.path, outBytes);
       } else {
         await spacekernel.fs.copyStream(t.path, dst.path);
       }
@@ -287,8 +343,10 @@ export function App() {
           wallpaperAppliedTimer = null;
         }, 2000);
       }
-    } catch {
-      // Host modal handles rejections cleanly.
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        setSaveError(localizeError(err, locale(), dict().saveFailed));
+      }
     } finally {
       setWallpaperBusy(false);
     }
@@ -371,7 +429,10 @@ export function App() {
               writable: dir.writable,
             };
           });
-        if (mediaItems.length === 0) return;
+        if (mediaItems.length === 0) {
+          setSaveError(dict().unsupported);
+          return;
+        }
         setGallery(mediaItems);
         setGalleryIndex(0);
         void loadTarget(mediaItems[0]!, { preserveGallery: true });
@@ -393,7 +454,10 @@ export function App() {
           writable: item.writable,
         });
       }
-      if (valid.length === 0) return;
+      if (valid.length === 0) {
+        setSaveError(dict().unsupported);
+        return;
+      }
       if (valid.length > 1) {
         setGallery(valid);
         setGalleryIndex(0);
@@ -604,11 +668,38 @@ export function App() {
         return;
       }
       const s = state();
-      if (
+      if (s.kind === "video" || s.kind === "audio") {
+        const mediaEl = document.querySelector<HTMLMediaElement>(
+          ".mv-stage video, .mv-stage audio",
+        );
+        if (e.key === " " && targetEl?.tagName !== "BUTTON") {
+          if (mediaEl && targetEl !== mediaEl) {
+            e.preventDefault();
+            if (mediaEl.paused) {
+              void mediaEl.play().catch(() => {});
+            } else {
+              mediaEl.pause();
+            }
+          }
+          return;
+        }
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          if (e.altKey && gallery().length > 1) {
+            e.preventDefault();
+            stepGallery(e.key === "ArrowLeft" ? -1 : 1);
+            return;
+          }
+          if (mediaEl && targetEl !== mediaEl) {
+            e.preventDefault();
+            const delta = e.key === "ArrowLeft" ? -5 : 5;
+            const dur = Number.isFinite(mediaEl.duration) ? mediaEl.duration : Infinity;
+            mediaEl.currentTime = Math.max(0, Math.min(dur, mediaEl.currentTime + delta));
+          }
+          return;
+        }
+      } else if (
         (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
-        gallery().length > 1 &&
-        targetEl?.tagName !== "VIDEO" &&
-        targetEl?.tagName !== "AUDIO"
+        gallery().length > 1
       ) {
         e.preventDefault();
         stepGallery(e.key === "ArrowLeft" ? -1 : 1);
@@ -995,6 +1086,18 @@ export function App() {
                   <InfoIcon size={14} />
                 </button>
               </Show>
+              <button
+                type="button"
+                class="mv-btn"
+                title={dict().openMedia}
+                aria-label={dict().openMedia}
+                data-testid="mv-open-file-btn"
+                onClick={() => {
+                  openViaPicker("file").catch(() => {});
+                }}
+              >
+                <ImageIcon size={14} />
+              </button>
               <button
                 type="button"
                 class="mv-btn"
