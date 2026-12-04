@@ -30,9 +30,11 @@ import {
 import {
   EMPTY_SELECTION,
   RemoveError,
+  allocateDuplicateCopyName,
   applySelectionClick,
   canDropInternalPathsOntoDir,
   extractFileExtension,
+  isDeleteSelectionShortcut,
   isProtectedRemovePath,
   isSameOrDescendantPath,
   moveSelectionByArrow,
@@ -893,4 +895,17 @@ test("internal drag-and-drop guards self/descendant drops, prunes nested paths, 
 
 test("files locales en.ts and zh.ts export identical top-level keys", () => {
   assert.deepEqual(Object.keys(filesZh).sort(), Object.keys(filesEn).sort());
+});
+
+test("bare Backspace does not trigger permanent delete, and same-folder copy allocates a unique duplicate name", async () => {
+  assert.equal(isDeleteSelectionShortcut({ key: "Backspace" }), false);
+  assert.equal(isDeleteSelectionShortcut({ key: "Backspace", metaKey: true }), true);
+  assert.equal(isDeleteSelectionShortcut({ key: "Delete" }), true);
+  assert.equal(isDeleteSelectionShortcut({ key: "Delete", ctrlKey: true }), false);
+
+  const existing = new Set(["budget.md", "budget (copy).md", "Notes", ".env"]);
+  assert.equal(allocateDuplicateCopyName("budget.md", existing), "budget (copy 2).md");
+  assert.equal(allocateDuplicateCopyName("Notes", existing), "Notes (copy)");
+  assert.equal(allocateDuplicateCopyName(".env", existing), ".env (copy)");
+  assert.equal(allocateDuplicateCopyName("new.txt", new Set(["new.txt"])), "new (copy).txt");
 });

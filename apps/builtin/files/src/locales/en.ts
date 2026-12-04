@@ -147,6 +147,25 @@ export const filesEn = {
     if (failed > 0) parts.push(`${failed} failed`);
     return parts.join(" · ");
   },
+  exportScanning: "Scanning items to export…",
+  exportingTitle: (done: number, total: number) => `Exporting ${done} / ${total}`,
+  exportDoneTitle: (files: number, dirs: number) => {
+    if (files > 0 && dirs > 0) {
+      return `Exported ${files} ${files === 1 ? "file" : "files"} in ${dirs} ${dirs === 1 ? "folder" : "folders"}`;
+    }
+    if (files > 0) {
+      return `Exported ${files} ${files === 1 ? "file" : "files"}`;
+    }
+    return `Exported ${dirs} ${dirs === 1 ? "folder" : "folders"}`;
+  },
+  exportCancelledTitle: (done: number, total: number) =>
+    `Export cancelled (${done}/${total})`,
+  exportFinishedWithIssues: (done: number, failed: number, skipped: number) => {
+    const parts = [`${done} exported`];
+    if (skipped > 0) parts.push(`${skipped} skipped`);
+    if (failed > 0) parts.push(`${failed} failed`);
+    return parts.join(" · ");
+  },
   uploadExpand: "Show tasks",
   uploadCollapse: "Hide tasks",
   uploadTaskQueued: "Waiting",
