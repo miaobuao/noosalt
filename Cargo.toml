@@ -8,6 +8,8 @@ members = [
   "crates/driver-storage",
   "crates/driver-keyhost",
   "crates/peer-fabric",
+  "crates/blind-push",
+  "crates/blind-push-sw-wasm",
   "crates/space-fs",
   "crates/space-shell",
   "crates/space-shell-wasm",
@@ -33,6 +35,8 @@ driver-iroh = { path = "crates/driver-iroh" }
 driver-storage = { path = "crates/driver-storage" }
 driver-keyhost = { path = "crates/driver-keyhost" }
 peer-fabric = { path = "crates/peer-fabric" }
+blind-push = { path = "crates/blind-push" }
+blind-push-sw-wasm = { path = "crates/blind-push-sw-wasm" }
 space-fs = { path = "crates/space-fs" }
 space-shell = { path = "crates/space-shell" }
 space-os = { path = "crates/space-os" }
@@ -58,6 +62,8 @@ bip39 = { version = "=3.0.0", default-features = false, features = ["alloc", "ze
 blake3 = "=1.8.7"
 fastcdc = { version = "=5.0.0", default-features = false }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
+p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pkcs8", "std"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
 getrandom = "=0.4.3"
 hex = "=0.4.3"

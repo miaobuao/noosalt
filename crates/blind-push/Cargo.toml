@@ -1,0 +1,54 @@
+[package]
+name = "blind-push"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["runtime"]
+runtime = [
+  "dep:aes-gcm",
+  "dep:base64",
+  "dep:bytes",
+  "dep:hkdf",
+  "dep:n0-future",
+  "dep:node-substrate",
+  "dep:p256",
+  "dep:peer-fabric",
+  "dep:reqwest",
+  "dep:sha2",
+  "dep:tokio",
+  "dep:url",
+]
+
+[dependencies]
+chacha20poly1305.workspace = true
+zeroize.workspace = true
+
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+node-substrate = { workspace = true, optional = true }
+peer-fabric = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+aes-gcm = { workspace = true, optional = true }
+hkdf = { workspace = true, optional = true }
+n0-future = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "rt", "time", "net", "macros"], optional = true }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dev-dependencies]
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
