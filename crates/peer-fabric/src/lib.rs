@@ -68,10 +68,10 @@ pub use wire::{
     DirectStreamMode, DirectStreamOpenV1, DropTtlMs, DurableAckV1, EphemeralChannel,
     EphemeralClass, EphemeralPayload, EphemeralTarget, FinalizeSyncResponsePayload, GossipFrameV1,
     HandoverRootSecret, MAX_DIRECT_STREAM_FRAME_BYTES, MAX_DROP_BUCKETS_PER_STREAM,
-    MAX_EPHEMERAL_CHANNEL_BYTES, MAX_EPHEMERAL_PAYLOAD_BYTES, MAX_GOSSIP_WANT_HAVE_CHUNKS,
-    ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp, PeerLinkServerHandshake, ProtocolFlags,
-    ProtocolMismatch, SPACEKERNEL_ALPN, SessionHandshakeAckV1, StorageClass, StreamOpenHeaderV1,
-    SyncControlsResponsePayload, VerifiedDurableAck, VerifiedFabricPeerLink,
+    MAX_EPHEMERAL_CHANNEL_BYTES, MAX_EPHEMERAL_PAYLOAD_BYTES, MAX_GOSSIP_PEER_QUERY_TARGETS,
+    ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp, PeerLinkServerHandshake, PeerQueryTargetV1,
+    ProtocolFlags, ProtocolMismatch, SPACEKERNEL_ALPN, SessionHandshakeAckV1, StorageClass,
+    StreamOpenHeaderV1, SyncControlsResponsePayload, VerifiedDurableAck, VerifiedFabricPeerLink,
 };
 
 /// Single unified peer-fabric ALPN registered on the peripheral network driver by the composition root

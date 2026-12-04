@@ -1,9 +1,7 @@
 //! Content-addressed Blob chunk backfill, pipelined single-stream `BulkTransfer` fetching,
-//! and domain-E2EE `BlobWant` / `BlobHave` provider discovery for on-demand range reads.
+//! and unified domain-E2EE `PeerQuery` / `PeerOffer` sparse discovery for on-demand range reads.
 
 use std::collections::BTreeSet;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
 
 use bytes::Bytes;
 use node_substrate::{
@@ -13,12 +11,12 @@ use node_substrate::{
 
 use crate::engine::{FETCH_CHUNKS_BATCH_SIZE, FabricError, FabricNode};
 use crate::wire::{
-    GossipFrameV1, MAX_GOSSIP_WANT_HAVE_CHUNKS, PeerLinkReq, PeerLinkResp, StorageClass,
+    MAX_GOSSIP_PEER_QUERY_TARGETS, PeerLinkReq, PeerLinkResp, PeerQueryTargetV1, StorageClass,
     StreamOpenHeaderV1,
 };
 
 const ON_DEMAND_BLOB_FETCH_MAX_PEERS: usize = 16;
-const BLOB_WANT_WAIT_MS: u64 = 150;
+const PEER_QUERY_WAIT_MS: u64 = 150;
 
 fn peer_blob_priority(storage_class: Option<StorageClass>) -> u8 {
     match storage_class {
@@ -105,7 +103,10 @@ impl FabricNode {
         let mut ranked: Vec<(u8, EndpointId)> = Vec::new();
         if let Ok(st) = self.state.lock() {
             for &cid in missing {
-                for ep in st.chunk_providers.get(domain, cid) {
+                for ep in st
+                    .sparse_peers
+                    .get(domain, &PeerQueryTargetV1::BlobChunk(cid))
+                {
                     if hinted.insert(ep) {
                         ranked.push((0, ep));
                     }
@@ -129,8 +130,8 @@ impl FabricNode {
 
     /// Reads a logical byte range from `blob`, transparently pulling ONLY the missing encrypted
     /// `ManifestBranch` nodes and leaf `DataChunk`s intersecting `[offset, offset + len)` on demand
-    /// from hinted `BlobHave` providers or connected peers (broadcasting `BlobWant` in the domain
-    /// E2EE topic when initial peers lack the needed chunks).
+    /// from hinted sparse peers or connected peers (issuing unified `PeerQuery` discovery in the
+    /// domain E2EE topic when initial peers lack the needed chunks).
     pub(crate) async fn read_blob_range_on_demand(
         &self,
         blob: &BlobRef,
@@ -180,48 +181,20 @@ impl FabricNode {
             }
             if !missing.is_empty() && !want_broadcasted {
                 want_broadcasted = true;
-                let want_ids: Vec<BlobChunkId> = missing
+                let query_targets: Vec<PeerQueryTargetV1> = missing
                     .iter()
                     .copied()
-                    .take(MAX_GOSSIP_WANT_HAVE_CHUNKS)
+                    .take(MAX_GOSSIP_PEER_QUERY_TARGETS)
+                    .map(PeerQueryTargetV1::BlobChunk)
                     .collect();
-                if !want_ids.is_empty() {
-                    let notified = self.blob_have_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
+                if !query_targets.is_empty() {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort domain E2EE BlobWant provider discovery broadcast"
+                        reason = "best-effort domain E2EE PeerQuery sparse discovery"
                     )]
                     let _ = self
-                        .broadcast_gossip_frame(
-                            domain,
-                            &GossipFrameV1::BlobWant {
-                                domain,
-                                chunk_ids: want_ids,
-                            },
-                        )
+                        .query_sparse_peers(domain, query_targets, PEER_QUERY_WAIT_MS)
                         .await;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "timeout expiry simply proceeds to retry newly discovered providers"
-                        )]
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(BLOB_WANT_WAIT_MS),
-                            notified,
-                        )
-                        .await;
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let env = self.node.env();
-                        tokio::select! {
-                            () = notified => {}
-                            () = env.sleep_ms(BLOB_WANT_WAIT_MS) => {}
-                        }
-                    }
                     continue;
                 }
             }

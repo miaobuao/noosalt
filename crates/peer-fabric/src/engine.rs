@@ -34,8 +34,8 @@ use crate::facade::FabricEvent;
 pub use crate::obligations::SyncObligationEntry;
 use crate::wire::{
     CeremonyKindV1, ConnectionPreambleV1, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
-    PeerLinkServerHandshake, ProtocolMismatch, SPACEKERNEL_ALPN, SessionHandshakeAckV1,
-    StreamOpenHeaderV1, VerifiedFabricPeerLink,
+    PeerLinkServerHandshake, PeerQueryTargetV1, ProtocolMismatch, SPACEKERNEL_ALPN,
+    SessionHandshakeAckV1, StreamOpenHeaderV1, VerifiedFabricPeerLink,
 };
 
 /// Exclusive `FabricKv` bucket partition IDs (prevents numeric collisions across subsystems).
@@ -89,9 +89,9 @@ const MAX_CONCURRENT_BULK_TRANSFER_PER_PEER: usize = 8;
 /// Pool for long-lived multiplexed `DropSubscribe` and `Direct` streams.
 const MAX_CONCURRENT_LONG_STREAMS: usize = 128;
 const MAX_CONCURRENT_LONG_STREAMS_PER_PEER: usize = 8;
-/// Bounded concurrency for jittered `BlobHave` gossip replies (blocks `BlobWant` flood spawn exhaustion).
+/// Bounded concurrency for jittered `PeerOffer` gossip replies (blocks `PeerQuery` flood spawn exhaustion).
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_CONCURRENT_BLOB_HAVE_REPLIES: usize = 16;
+const MAX_CONCURRENT_PEER_OFFER_REPLIES: usize = 16;
 
 pub(crate) const MAX_CONCURRENT_MESH_SYNCS: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
@@ -107,11 +107,14 @@ pub(crate) const RETIRING_TOPIC_DRAIN_MS: u64 = 2_000;
 pub(crate) const MAX_GOSSIP_BOOTSTRAP_PEERS: usize = 8;
 /// Hard cap on simultaneously active per-object gossip sub-topics per node.
 pub(crate) const MAX_ACTIVE_OBJECT_SUBTOPICS: usize = 256;
-/// Bounded LRU capacity for untrusted `BlobHave` chunk provider routing hints.
-pub(crate) const MAX_CHUNK_PROVIDER_ENTRIES: usize = 1_024;
-pub(crate) const MAX_PROVIDERS_PER_CHUNK: usize = 4;
-/// Suppression window for duplicate `BlobHave` gossip replies.
-pub(crate) const HAVE_SUPPRESSION_WINDOW_MS: u64 = 3_000;
+/// Bounded LRU capacity for untrusted `PeerOffer` sparse-peer routing hints.
+pub(crate) const MAX_SPARSE_PEER_ENTRIES: usize = 1_024;
+pub(crate) const MAX_PEERS_PER_SPARSE_TARGET: usize = 8;
+/// Suppression window for duplicate `PeerOffer` gossip replies.
+pub(crate) const OFFER_SUPPRESSION_WINDOW_MS: u64 = 3_000;
+/// Minimum outbound cooldown per `(domain, target)` between `PeerQuery` broadcasts.
+pub(crate) const PEER_QUERY_COOLDOWN_MS: u64 = 1_000;
+pub(crate) const MAX_RECENT_PEER_QUERIES: usize = 512;
 
 pub(crate) const MAX_SYNC_RECORDS_PER_ROUND: usize = 256;
 pub(crate) const MAX_SYNC_RECORDS_BYTES: usize = 3 * 1024 * 1024;
@@ -233,11 +236,18 @@ pub(crate) enum MeshFollowupAction {
         record_id: RecordId,
         chunk_ids: Vec<BlobChunkId>,
     },
-    ReplyBlobHave {
+    ReplyPeerOffer {
         domain: AccessDomainId,
-        chunk_ids: Vec<BlobChunkId>,
+        requester: EndpointId,
+        targets: Vec<PeerQueryTargetV1>,
         jitter_ms: u64,
     },
+    JoinObjectSubtopicPeers {
+        domain: AccessDomainId,
+        object: ObjectId,
+        peers: Vec<EndpointId>,
+    },
+    RefreshActiveObjectSubtopics,
 }
 
 /// Multi-topic gossip registry maintaining `(AccessDomainId, TopicScope) <-> TopicId`,
@@ -401,6 +411,13 @@ impl TopicRegistry {
             .collect()
     }
 
+    pub(crate) fn active_subscribed_objects(&self) -> Vec<(AccessDomainId, ObjectId)> {
+        self.object_sub_refcounts
+            .iter()
+            .filter_map(|(&(d, oid), &count)| (count > 0).then_some((d, oid)))
+            .collect()
+    }
+
     pub(crate) fn inc_object_sub(
         &mut self,
         domain: AccessDomainId,
@@ -466,49 +483,60 @@ impl TopicRegistry {
     }
 }
 
-/// Bounded LRU-ish provider hint cache populated from untrusted `GossipFrameV1::BlobHave` frames.
+/// Bounded LRU-ish routing hint cache populated from untrusted `PeerOffer` / `PeerQuery` /
+/// `NeighborUp` observations across all sparse discovery targets (`BlobChunk`, `ObjectSubtopic`,
+/// and `DirectListener`).
 #[derive(Default)]
-pub(crate) struct ChunkProviderCache {
-    providers: BTreeMap<(AccessDomainId, BlobChunkId), Vec<EndpointId>>,
-    order: VecDeque<(AccessDomainId, BlobChunkId)>,
+pub(crate) struct SparsePeerCache {
+    peers: BTreeMap<(AccessDomainId, PeerQueryTargetV1), Vec<EndpointId>>,
+    order: VecDeque<(AccessDomainId, PeerQueryTargetV1)>,
 }
 
-impl ChunkProviderCache {
-    pub(crate) fn record(&mut self, domain: AccessDomainId, chunk: BlobChunkId, peer: EndpointId) {
-        let key = (domain, chunk);
-        if let Some(list) = self.providers.get_mut(&key) {
+impl SparsePeerCache {
+    pub(crate) fn record(
+        &mut self,
+        domain: AccessDomainId,
+        target: PeerQueryTargetV1,
+        peer: EndpointId,
+    ) {
+        let key = (domain, target);
+        if let Some(list) = self.peers.get_mut(&key) {
             if !list.contains(&peer) {
-                if list.len() >= MAX_PROVIDERS_PER_CHUNK {
+                if list.len() >= MAX_PEERS_PER_SPARSE_TARGET {
                     list.remove(0);
                 }
                 list.push(peer);
             }
             return;
         }
-        while self.providers.len() >= MAX_CHUNK_PROVIDER_ENTRIES {
+        while self.peers.len() >= MAX_SPARSE_PEER_ENTRIES {
             let Some(evict) = self.order.pop_front() else {
                 break;
             };
-            self.providers.remove(&evict);
+            self.peers.remove(&evict);
         }
-        self.order.push_back(key);
-        self.providers.insert(key, vec![peer]);
+        self.order.push_back(key.clone());
+        self.peers.insert(key, vec![peer]);
     }
 
-    pub(crate) fn get(&self, domain: AccessDomainId, chunk: BlobChunkId) -> Vec<EndpointId> {
-        self.providers
-            .get(&(domain, chunk))
+    pub(crate) fn get(
+        &self,
+        domain: AccessDomainId,
+        target: &PeerQueryTargetV1,
+    ) -> Vec<EndpointId> {
+        self.peers
+            .get(&(domain, target.clone()))
             .cloned()
             .unwrap_or_default()
     }
 
     pub(crate) fn remove_domain(&mut self, domain: AccessDomainId) {
-        self.providers.retain(|(d, _), _| *d != domain);
+        self.peers.retain(|(d, _), _| *d != domain);
         self.order.retain(|(d, _)| *d != domain);
     }
 
     pub(crate) fn clear(&mut self) {
-        self.providers.clear();
+        self.peers.clear();
         self.order.clear();
     }
 }
@@ -757,9 +785,12 @@ pub(crate) struct FabricRuntimeState {
     pub(crate) peer_caps: BTreeMap<EndpointId, (DeviceRef, PeerCaps)>,
     pub(crate) topics: TopicRegistry,
     pub(crate) topic_bootstrapped_peers: BTreeMap<TopicId, BTreeSet<EndpointId>>,
-    pub(crate) chunk_providers: ChunkProviderCache,
-    /// Tracks `(window_start_ms, distinct_sender_endpoints)` for `BlobHave` storm suppression.
-    pub(crate) recent_blob_haves: BTreeMap<(AccessDomainId, BlobChunkId), (u64, Vec<EndpointId>)>,
+    pub(crate) sparse_peers: SparsePeerCache,
+    /// Tracks `(window_start_ms, distinct_sender_endpoints)` for `PeerOffer` storm suppression.
+    pub(crate) recent_peer_offers:
+        BTreeMap<(AccessDomainId, PeerQueryTargetV1), (u64, Vec<EndpointId>)>,
+    /// Tracks last outbound `PeerQuery` monotonic timestamp per `(domain, target)` for cooldown.
+    pub(crate) recent_peer_queries: BTreeMap<(AccessDomainId, PeerQueryTargetV1), u64>,
     pub(crate) aoi: BTreeMap<AccessDomainId, (u64, ObjectScope)>,
     pub(crate) converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
     pub(crate) last_emitted_digest: BTreeMap<AccessDomainId, EmittedDigestStamp>,
@@ -836,7 +867,7 @@ pub struct FabricNode {
     stream_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     #[cfg(not(target_arch = "wasm32"))]
     mesh_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
-    pub(crate) blob_have_notify: Arc<Notify>,
+    pub(crate) peer_offer_notify: Arc<Notify>,
     pub(crate) domain_control_gates: Mutex<BTreeMap<AccessDomainId, Arc<AsyncRwLock<()>>>>,
     peer_dial_locks: Mutex<BTreeMap<EndpointId, Arc<AsyncMutex<()>>>>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
@@ -853,7 +884,7 @@ pub struct FabricNode {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mesh_blob_semaphore: Arc<Semaphore>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) blob_have_semaphore: Arc<Semaphore>,
+    pub(crate) peer_offer_semaphore: Arc<Semaphore>,
     pub(crate) events_tx: broadcast::Sender<FabricEvent>,
 }
 
@@ -968,7 +999,7 @@ impl FabricNode {
             stream_task_aborts: Arc::new(Mutex::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
             mesh_task_aborts: Arc::new(Mutex::new(Vec::new())),
-            blob_have_notify: Arc::new(Notify::new()),
+            peer_offer_notify: Arc::new(Notify::new()),
             domain_control_gates: Mutex::new(BTreeMap::new()),
             peer_dial_locks: Mutex::new(BTreeMap::new()),
             drop_write_gate: AsyncMutex::new(()),
@@ -984,7 +1015,7 @@ impl FabricNode {
             #[cfg(not(target_arch = "wasm32"))]
             mesh_blob_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MESH_BLOB_FETCHES)),
             #[cfg(not(target_arch = "wasm32"))]
-            blob_have_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_HAVE_REPLIES)),
+            peer_offer_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PEER_OFFER_REPLIES)),
             events_tx,
         });
 
@@ -1535,8 +1566,9 @@ impl FabricNode {
             st.all_sessions.clear();
             st.preferred_sessions.clear();
             st.peer_caps.clear();
-            st.chunk_providers.clear();
-            st.recent_blob_haves.clear();
+            st.sparse_peers.clear();
+            st.recent_peer_offers.clear();
+            st.recent_peer_queries.clear();
             (sessions, endpoints)
         } else {
             (Vec::new(), BTreeSet::new())

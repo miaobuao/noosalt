@@ -1,5 +1,5 @@
 //! Wire Protocol Frames:
-//! - Plane A: E2EE Gossip topic frames (`RecordPush`, `StateDigest`, `Ephemeral`, `BlobWant`, `BlobHave`).
+//! - Plane A: E2EE Gossip topic frames (`RecordPush`, `StateDigest`, `Ephemeral`, `PeerQuery`, `PeerOffer`).
 //! - Plane B: Unified `spacekernel/1` connection preamble, stream-open headers (`ControlRpc`,
 //!   `BulkTransfer`, `DropSubscribe`, `Direct`), and RPC payloads (`Sync` + `Fetch` + `DropPut` + `DurableAckV1`).
 
@@ -24,8 +24,8 @@ const PURPOSE_DURABLE_ACK: &[u8] = b"spacekernel/durable-ack/v1";
 pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Hard UTF-8 byte cap for ephemeral and direct-stream channel names.
 pub const MAX_EPHEMERAL_CHANNEL_BYTES: usize = 128;
-/// Hard chunk-ID count cap for `GossipFrameV1::BlobWant` / `BlobHave`.
-pub const MAX_GOSSIP_WANT_HAVE_CHUNKS: usize = 16;
+/// Hard target count cap for `GossipFrameV1::PeerQuery` / `PeerOffer`.
+pub const MAX_GOSSIP_PEER_QUERY_TARGETS: usize = 16;
 /// Hard frame payload cap for generic non-persisted `Direct` streams (1 MiB).
 pub const MAX_DIRECT_STREAM_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum total mailboxes multiplexed on one custodian `BlindDrop::Subscribe` stream.
@@ -785,6 +785,58 @@ impl EphemeralPayload {
     }
 }
 
+/// Domain-scoped sparse resource target for unified `PeerQuery` / `PeerOffer` discovery.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PeerQueryTargetV1 {
+    /// Encrypted content-addressed blob chunk owned by `domain`.
+    BlobChunk(BlobChunkId),
+    /// Active per-object ephemeral gossip sub-topic (`TopicScope::Object(object)`).
+    ObjectSubtopic(ObjectId),
+    /// Active direct bidirectional stream listener anchored to `(domain, object, channel)`.
+    DirectListener {
+        object: Option<ObjectId>,
+        channel: EphemeralChannel,
+    },
+}
+
+impl WireValue for PeerQueryTargetV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::BlobChunk(cid) => {
+                encoder.array(2);
+                encoder.unsigned(0);
+                cid.encode(encoder);
+            }
+            Self::ObjectSubtopic(oid) => {
+                encoder.array(2);
+                encoder.unsigned(1);
+                oid.encode(encoder);
+            }
+            Self::DirectListener { object, channel } => {
+                encoder.array(3);
+                encoder.unsigned(2);
+                encoder.option(object.as_ref());
+                encoder.text(channel.as_str());
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(3)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 2) => Ok(Self::BlobChunk(BlobChunkId::decode(decoder)?)),
+            (1, 2) => Ok(Self::ObjectSubtopic(ObjectId::decode(decoder)?)),
+            (2, 3) => {
+                let object: Option<ObjectId> = decoder.option()?;
+                let channel = EphemeralChannel::new(decoder.text(MAX_EPHEMERAL_CHANNEL_BYTES)?)?;
+                Ok(Self::DirectListener { object, channel })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GossipFrameV1 {
     RecordPushFull(SignedRecordV1),
@@ -807,15 +859,17 @@ pub enum GossipFrameV1 {
         payload: EphemeralPayload,
         signature: Ed25519Signature,
     },
-    /// Domain-E2EE query asking peers in `domain` whether they hold specific encrypted blob chunks.
-    BlobWant {
+    /// Domain-E2EE sparse discovery query asking peers in `domain` whether they hold or host
+    /// specific sparse resources (blob chunks, active object sub-topics, or direct listeners).
+    PeerQuery {
         domain: AccessDomainId,
-        chunk_ids: Vec<BlobChunkId>,
+        targets: Vec<PeerQueryTargetV1>,
     },
-    /// Domain-E2EE untrusted routing hint advertising local possession of chunks owned by `domain`.
-    BlobHave {
+    /// Domain-E2EE untrusted routing hint advertising local possession or active hosting of
+    /// sparse resources scoped strictly to `domain`.
+    PeerOffer {
         domain: AccessDomainId,
-        chunk_ids: Vec<BlobChunkId>,
+        targets: Vec<PeerQueryTargetV1>,
     },
 }
 
@@ -927,24 +981,24 @@ impl WireValue for GossipFrameV1 {
                 encoder.bytes(payload.as_slice());
                 signature.encode(encoder);
             }
-            Self::BlobWant { domain, chunk_ids } => {
+            Self::PeerQuery { domain, targets } => {
                 encoder.array(4);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(4);
                 domain.encode(encoder);
-                encoder.array(chunk_ids.len() as u64);
-                for cid in chunk_ids {
-                    cid.encode(encoder);
+                encoder.array(targets.len() as u64);
+                for target in targets {
+                    target.encode(encoder);
                 }
             }
-            Self::BlobHave { domain, chunk_ids } => {
+            Self::PeerOffer { domain, targets } => {
                 encoder.array(4);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(5);
                 domain.encode(encoder);
-                encoder.array(chunk_ids.len() as u64);
-                for cid in chunk_ids {
-                    cid.encode(encoder);
+                encoder.array(targets.len() as u64);
+                for target in targets {
+                    target.encode(encoder);
                 }
             }
         }
@@ -993,27 +1047,27 @@ impl WireValue for GossipFrameV1 {
             }
             (4, 4) => {
                 let domain = AccessDomainId::decode(decoder)?;
-                let n = decoder.bounded_array_len_max(MAX_GOSSIP_WANT_HAVE_CHUNKS)?;
+                let n = decoder.bounded_array_len_max(MAX_GOSSIP_PEER_QUERY_TARGETS)?;
                 if n == 0 {
                     return Err(DecodeError::InvalidValue);
                 }
-                let mut chunk_ids = Vec::with_capacity(n);
+                let mut targets = Vec::with_capacity(n);
                 for _ in 0..n {
-                    chunk_ids.push(BlobChunkId::decode(decoder)?);
+                    targets.push(PeerQueryTargetV1::decode(decoder)?);
                 }
-                Ok(Self::BlobWant { domain, chunk_ids })
+                Ok(Self::PeerQuery { domain, targets })
             }
             (5, 4) => {
                 let domain = AccessDomainId::decode(decoder)?;
-                let n = decoder.bounded_array_len_max(MAX_GOSSIP_WANT_HAVE_CHUNKS)?;
+                let n = decoder.bounded_array_len_max(MAX_GOSSIP_PEER_QUERY_TARGETS)?;
                 if n == 0 {
                     return Err(DecodeError::InvalidValue);
                 }
-                let mut chunk_ids = Vec::with_capacity(n);
+                let mut targets = Vec::with_capacity(n);
                 for _ in 0..n {
-                    chunk_ids.push(BlobChunkId::decode(decoder)?);
+                    targets.push(PeerQueryTargetV1::decode(decoder)?);
                 }
-                Ok(Self::BlobHave { domain, chunk_ids })
+                Ok(Self::PeerOffer { domain, targets })
             }
             _ => Err(DecodeError::InvalidValue),
         }

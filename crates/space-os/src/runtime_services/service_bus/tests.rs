@@ -479,7 +479,69 @@ async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generatio
         "path-anchored subscriptions must never receive object-less domain-wide events"
     );
 
-    // 5. Revoking UNRELATED mount `/data/extra` keeps `/data/docs/note.md` alive WITHOUT pruning
+    // 5. Same-node local pubsub loopback: a SECOND local connection subscribed to the same
+    //    `(domain, object, channel)` receives locally published frames immediately, while the
+    //    publisher connection does NOT receive its own echo.
+    let conn_peer = bus
+        .insert(facade.as_ref(), pubsub_proc.pid, ServiceKind::Pubsub)
+        .expect("peer conn");
+    let peer_sub_resp = handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn_peer,
+        "subscribe",
+        &serde_json::json!({ "path": extra_fs_path, "channel": "collab" }).to_string(),
+        None,
+    )
+    .await
+    .expect("peer subscribe rw file");
+    let peer_sub_id =
+        serde_json::from_str::<Value>(&peer_sub_resp.result_json).expect("json")["subId"]
+            .as_str()
+            .expect("subId")
+            .to_owned();
+    let mut local_rx = bus.subscribe_local_events();
+    handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn,
+        "publish",
+        &serde_json::json!({ "path": extra_fs_path, "channel": "collab", "mode": "write" })
+            .to_string(),
+        Some(b"local-crdt-delta".to_vec()),
+    )
+    .await
+    .expect("publish write loopback");
+    let loopback_ev = local_rx
+        .try_recv()
+        .expect("peer local connection must receive loopback ephemeral event");
+    assert_eq!(loopback_ev.connection_id, conn_peer.connection_id);
+    assert_eq!(
+        loopback_ev.binary_payload.as_deref(),
+        Some(b"local-crdt-delta".as_slice())
+    );
+    let loopback_json: Value = serde_json::from_str(&loopback_ev.event_json).expect("json");
+    assert_eq!(loopback_json["subId"], peer_sub_id);
+    assert_eq!(loopback_json["mode"], "write");
+    assert!(
+        local_rx.try_recv().is_err(),
+        "publisher connection must NOT receive its own loopback echo"
+    );
+    handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn_peer,
+        "unsubscribe",
+        &serde_json::json!({ "subId": peer_sub_id }).to_string(),
+        None,
+    )
+    .await
+    .expect("peer unsubscribe");
+
+    // 6. Revoking UNRELATED mount `/data/extra` keeps `/data/docs/note.md` alive WITHOUT pruning
     //    because each mount tracks its own monotonic MountGeneration!
     pm.permissions_revoke_self(
         pubsub_proc.pid,

@@ -333,6 +333,7 @@ pub enum FabricEvent {
 pub trait FabricDataPlane: Send + Sync {
     // ── Identity & Runtime Context ──
     fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>>;
+    fn local_device_ref(&self) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
     fn wall_clock_ms(&self) -> u64;
     fn fill_random(&self, dst: &mut [u8]);
     fn store_id(&self) -> [u8; 32];

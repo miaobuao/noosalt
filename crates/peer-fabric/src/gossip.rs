@@ -1,8 +1,10 @@
 //! Multi-topic E2EE Gossip mesh management (`TopicScope::DomainRoot` + HKDF-separated
 //! `TopicScope::Object(ObjectId)` sub-topics), 2-second retiring-topic drain on benign rotation,
-//! domain-member-filtered bootstrap capping (`<= 8`), `BlobWant`/`BlobHave` with cross-domain
-//! oracle guard and storm suppression, and bounded concurrent mesh follow-up dispatch.
+//! domain-member-filtered bootstrap capping (`<= 8` for `DomainRoot`), unified sparse discovery
+//! (`PeerQuery`/`PeerOffer` with cross-domain oracle guards, storm suppression, and targeted
+//! object sub-topic weaving), and bounded concurrent mesh follow-up dispatch.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -17,9 +19,11 @@ use node_substrate::{
 };
 
 use crate::control_sync::domain_frontier_id;
+use crate::direct::DirectStreamFilter;
 use crate::engine::{
-    FabricError, FabricNode, HAVE_SUPPRESSION_WINDOW_MS, MAX_GOSSIP_BOOTSTRAP_PEERS,
-    MeshFollowupAction, RETIRING_TOPIC_DRAIN_MS,
+    FabricError, FabricNode, MAX_GOSSIP_BOOTSTRAP_PEERS, MAX_RECENT_PEER_QUERIES,
+    MeshFollowupAction, OFFER_SUPPRESSION_WINDOW_MS, PEER_QUERY_COOLDOWN_MS,
+    RETIRING_TOPIC_DRAIN_MS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::{
@@ -29,11 +33,13 @@ use crate::engine::{
 #[cfg(target_arch = "wasm32")]
 use crate::engine::{MAX_CONCURRENT_MESH_SYNCS, drive_concurrent_tasks};
 use crate::facade::{EphemeralMessage, FabricEvent};
-use crate::wire::{EphemeralTarget, GossipFrameV1, ObjectScope};
+use crate::wire::{
+    EphemeralTarget, GossipFrameV1, MAX_GOSSIP_PEER_QUERY_TARGETS, ObjectScope, PeerQueryTargetV1,
+};
 
-const HAVE_SUPPRESSION_THRESHOLD: u8 = 2;
-const BLOB_HAVE_MIN_JITTER_MS: u64 = 20;
-const BLOB_HAVE_JITTER_SPAN_MS: u64 = 130;
+const OFFER_SUPPRESSION_THRESHOLD: u8 = 2;
+const PEER_OFFER_MIN_JITTER_MS: u64 = 20;
+const PEER_OFFER_JITTER_SPAN_MS: u64 = 130;
 
 impl FabricNode {
     /// Immediately leaves ALL active & retiring topics (DomainRoot + Object sub-topics) for `domain`
@@ -45,7 +51,9 @@ impl FabricNode {
             .ok()
             .map(|mut st| {
                 st.last_emitted_digest.remove(&domain);
-                st.chunk_providers.remove_domain(domain);
+                st.sparse_peers.remove_domain(domain);
+                st.recent_peer_offers.retain(|(d, _), _| *d != domain);
+                st.recent_peer_queries.retain(|(d, _), _| *d != domain);
                 let removed = st.topics.remove_domain_all(domain);
                 for &t in &removed {
                     st.topic_bootstrapped_peers.remove(&t);
@@ -246,6 +254,10 @@ impl FabricNode {
 
         // Compute delta bootstrap peers WITHOUT mutating TopicRegistry yet so a failed `join_topic`
         // never poisons local topic state or bootstrap sets.
+        // - `DomainRoot` (dense mesh): select up to `MAX_GOSSIP_BOOTSTRAP_PEERS` (8) domain members.
+        // - `Object(oid)` (sparse mesh): NEVER blindly dial unrelated Space members; use ONLY
+        //   targeted peers discovered via `PeerQuery`/`PeerOffer` or observed on the sub-topic.
+        let self_ep = self.endpoint_id();
         let (already_joined, delta_peers) = {
             let st = self
                 .state
@@ -253,10 +265,28 @@ impl FabricNode {
                 .map_err(|_| FabricError::Transport("fabric state lock poisoned".into()))?;
             let prev = st.topics.get_by_scope(domain, scope).map(|(t, _, _)| t);
             let was_same_topic = prev == Some(topic_id);
-            let known: Vec<EndpointId> = st.known_peers.iter().copied().collect();
-            let empty = std::collections::BTreeSet::new();
+            let empty = BTreeSet::new();
             let seen = st.topic_bootstrapped_peers.get(&topic_id).unwrap_or(&empty);
-            let delta = self.select_domain_bootstrap_peers(domain, &known, &st.peer_caps, seen);
+            let delta = match scope {
+                TopicScope::DomainRoot => {
+                    let known: Vec<EndpointId> = st.known_peers.iter().copied().collect();
+                    self.select_domain_bootstrap_peers(domain, &known, &st.peer_caps, seen)
+                }
+                TopicScope::Object(oid) => {
+                    let budget = MAX_GOSSIP_BOOTSTRAP_PEERS.saturating_sub(seen.len());
+                    if budget == 0 {
+                        Vec::new()
+                    } else {
+                        let target = PeerQueryTargetV1::ObjectSubtopic(oid);
+                        st.sparse_peers
+                            .get(domain, &target)
+                            .into_iter()
+                            .filter(|ep| *ep != self_ep && !seen.contains(ep))
+                            .take(budget)
+                            .collect()
+                    }
+                }
+            };
             (was_same_topic, delta)
         };
         if already_joined && delta_peers.is_empty() {
@@ -357,13 +387,13 @@ impl FabricNode {
         match scope {
             TopicScope::DomainRoot => self.join_scoped_topic(domain, TopicScope::DomainRoot).await,
             TopicScope::Object(oid) => {
-                {
+                let refcount = {
                     let mut st = self
                         .state
                         .lock()
                         .map_err(|_| FabricError::Transport("fabric state lock poisoned".into()))?;
-                    let _ = st.topics.inc_object_sub(domain, oid)?;
-                }
+                    st.topics.inc_object_sub(domain, oid)?
+                };
                 if let Err(err) = self
                     .join_scoped_topic(domain, TopicScope::Object(oid))
                     .await
@@ -372,6 +402,15 @@ impl FabricNode {
                         let _ = st.topics.dec_object_sub(domain, oid);
                     }
                     return Err(err);
+                }
+                if refcount == 1 && !self.is_domain_barrier_active(domain)? {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort sparse PeerQuery discovery for newly subscribed object sub-topic"
+                    )]
+                    let _ = self
+                        .emit_peer_query(domain, vec![PeerQueryTargetV1::ObjectSubtopic(oid)], true)
+                        .await;
                 }
                 Ok(())
             }
@@ -620,61 +659,279 @@ impl FabricNode {
         }
     }
 
-    async fn emit_suppressed_blob_have(&self, domain: AccessDomainId, chunk_ids: Vec<BlobChunkId>) {
+    /// Incrementally weaves newly discovered peers into an already-subscribed `Object(oid)`
+    /// sub-topic via `RawNetPort::join_topic` (delegates to `sender.join_peers` in `driver-iroh`).
+    pub(crate) async fn join_object_subtopic_peers(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        peers: Vec<EndpointId>,
+    ) {
+        if peers.is_empty() {
+            return;
+        }
+        let self_ep = self.endpoint_id();
+        let join_plan = self.state.lock().ok().and_then(|st| {
+            if !st.topics.has_object_subscribers(domain, object) {
+                return None;
+            }
+            let (topic_id, _, _) = st.topics.get_by_scope(domain, TopicScope::Object(object))?;
+            let empty = BTreeSet::new();
+            let seen = st.topic_bootstrapped_peers.get(&topic_id).unwrap_or(&empty);
+            let budget = MAX_GOSSIP_BOOTSTRAP_PEERS.saturating_sub(seen.len());
+            if budget == 0 {
+                return None;
+            }
+            let mut dedup = BTreeSet::new();
+            let delta: Vec<EndpointId> = peers
+                .into_iter()
+                .filter(|ep| *ep != self_ep && !seen.contains(ep) && dedup.insert(*ep))
+                .take(budget)
+                .collect();
+            (!delta.is_empty()).then_some((topic_id, delta))
+        });
+        let Some((topic_id, delta_peers)) = join_plan else {
+            return;
+        };
+        if self
+            .node
+            .raw_net()
+            .join_topic(topic_id, delta_peers.clone())
+            .await
+            .is_ok()
+            && let Ok(mut st) = self.state.lock()
+            && st
+                .topics
+                .get_by_scope(domain, TopicScope::Object(object))
+                .is_some_and(|(active_t, _, _)| active_t == topic_id)
+        {
+            let seen = st.topic_bootstrapped_peers.entry(topic_id).or_default();
+            for ep in delta_peers {
+                seen.insert(ep);
+            }
+        }
+    }
+
+    /// Broadcasts one bounded `GossipFrameV1::PeerQuery` on `domain`'s `DomainRoot` topic,
+    /// optionally enforcing per-target outbound cooldown.
+    pub(crate) async fn emit_peer_query(
+        &self,
+        domain: AccessDomainId,
+        targets: Vec<PeerQueryTargetV1>,
+        respect_cooldown: bool,
+    ) -> Result<bool, FabricError> {
+        if self.is_domain_barrier_active(domain)? {
+            return Ok(false);
+        }
+        let unique: Vec<PeerQueryTargetV1> = targets
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_GOSSIP_PEER_QUERY_TARGETS)
+            .collect();
+        if unique.is_empty() {
+            return Ok(false);
+        }
+        let now_ms = self.node.env().monotonic_ms();
+        let to_send: Vec<PeerQueryTargetV1> = self
+            .state
+            .lock()
+            .ok()
+            .map(|mut st| {
+                if st.recent_peer_queries.len() >= MAX_RECENT_PEER_QUERIES {
+                    st.recent_peer_queries
+                        .retain(|_, ts| now_ms.saturating_sub(*ts) < PEER_QUERY_COOLDOWN_MS);
+                    if st.recent_peer_queries.len() >= MAX_RECENT_PEER_QUERIES {
+                        st.recent_peer_queries.clear();
+                    }
+                }
+                let mut out = Vec::with_capacity(unique.len());
+                for target in unique {
+                    let key = (domain, target.clone());
+                    let cooled_down = st
+                        .recent_peer_queries
+                        .get(&key)
+                        .is_none_or(|ts| now_ms.saturating_sub(*ts) >= PEER_QUERY_COOLDOWN_MS);
+                    if !respect_cooldown || cooled_down {
+                        st.recent_peer_queries.insert(key, now_ms);
+                        out.push(target);
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        if to_send.is_empty() {
+            return Ok(false);
+        }
+        self.broadcast_gossip_frame(
+            domain,
+            &GossipFrameV1::PeerQuery {
+                domain,
+                targets: to_send,
+            },
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Unified sparse peer discovery entry point across `BlobChunk`, `ObjectSubtopic`, and
+    /// `DirectListener`: checks `sparse_peers` hints, issues one domain-E2EE `PeerQuery` on
+    /// `DomainRoot` when requested, and awaits incoming `PeerOffer` notifications up to `wait_ms`.
+    pub async fn query_sparse_peers(
+        &self,
+        domain: AccessDomainId,
+        targets: Vec<PeerQueryTargetV1>,
+        wait_ms: u64,
+    ) -> Result<BTreeMap<PeerQueryTargetV1, Vec<EndpointId>>, FabricError> {
+        if self.is_domain_barrier_active(domain)? {
+            return Ok(BTreeMap::new());
+        }
+        let unique: Vec<PeerQueryTargetV1> = targets
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_GOSSIP_PEER_QUERY_TARGETS)
+            .collect();
+        if unique.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let notified = self.peer_offer_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let sent = self
+            .emit_peer_query(domain, unique.clone(), false)
+            .await
+            .unwrap_or(false);
+        if sent && wait_ms > 0 {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "timeout expiry returns whatever sparse peers arrived within the wait budget"
+                )]
+                let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let env = self.node.env();
+                tokio::select! {
+                    () = notified => {}
+                    () = env.sleep_ms(wait_ms) => {}
+                }
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        if let Ok(st) = self.state.lock() {
+            for target in unique {
+                let peers = st.sparse_peers.get(domain, &target);
+                if !peers.is_empty() {
+                    out.insert(target, peers);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn emit_suppressed_peer_offer(
+        &self,
+        domain: AccessDomainId,
+        requester: EndpointId,
+        targets: Vec<PeerQueryTargetV1>,
+    ) {
         let now_ms = self.node.env().monotonic_ms();
         let self_ep = self.endpoint_id();
-        let unsuppressed: Vec<BlobChunkId> =
-            self.state
-                .lock()
-                .ok()
-                .map(|mut st| {
-                    let mut out = Vec::new();
-                    for cid in chunk_ids {
-                        let suppressed = st.recent_blob_haves.get(&(domain, cid)).is_some_and(
-                            |(ts, senders)| {
-                                now_ms.saturating_sub(*ts) < HAVE_SUPPRESSION_WINDOW_MS
-                                    && (senders.len() >= usize::from(HAVE_SUPPRESSION_THRESHOLD)
+        let unsuppressed: Vec<PeerQueryTargetV1> = self
+            .state
+            .lock()
+            .ok()
+            .map(|mut st| {
+                let mut out = Vec::new();
+                for target in targets {
+                    let key = (domain, target.clone());
+                    let suppressed =
+                        st.recent_peer_offers
+                            .get(&key)
+                            .is_some_and(|(ts, senders)| {
+                                now_ms.saturating_sub(*ts) < OFFER_SUPPRESSION_WINDOW_MS
+                                    && (senders.len() >= usize::from(OFFER_SUPPRESSION_THRESHOLD)
                                         || senders.contains(&self_ep))
-                            },
-                        );
-                        if !suppressed {
-                            out.push(cid);
-                            let entry = st
-                                .recent_blob_haves
-                                .entry((domain, cid))
-                                .or_insert_with(|| (now_ms, Vec::new()));
-                            if now_ms.saturating_sub(entry.0) >= HAVE_SUPPRESSION_WINDOW_MS {
-                                entry.0 = now_ms;
-                                entry.1.clear();
-                            } else {
-                                entry.0 = now_ms;
-                            }
-                            if !entry.1.contains(&self_ep)
-                                && entry.1.len() < usize::from(HAVE_SUPPRESSION_THRESHOLD)
-                            {
-                                entry.1.push(self_ep);
-                            }
+                            });
+                    if !suppressed {
+                        out.push(target);
+                        let entry = st
+                            .recent_peer_offers
+                            .entry(key)
+                            .or_insert_with(|| (now_ms, Vec::new()));
+                        if now_ms.saturating_sub(entry.0) >= OFFER_SUPPRESSION_WINDOW_MS {
+                            entry.0 = now_ms;
+                            entry.1.clear();
+                        } else {
+                            entry.0 = now_ms;
+                        }
+                        if !entry.1.contains(&self_ep)
+                            && entry.1.len() < usize::from(OFFER_SUPPRESSION_THRESHOLD)
+                        {
+                            entry.1.push(self_ep);
                         }
                     }
-                    out
-                })
-                .unwrap_or_default();
+                }
+                out
+            })
+            .unwrap_or_default();
         if unsuppressed.is_empty() {
             return;
         }
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "best-effort domain E2EE BlobHave hint broadcast"
+            reason = "best-effort domain E2EE PeerOffer routing hint broadcast"
         )]
         let _ = self
             .broadcast_gossip_frame(
                 domain,
-                &GossipFrameV1::BlobHave {
+                &GossipFrameV1::PeerOffer {
                     domain,
-                    chunk_ids: unsuppressed,
+                    targets: unsuppressed.clone(),
                 },
             )
             .await;
+        // Only suppression winners proactively weave `requester` into matching active `Object(oid)`
+        // sub-topics, ensuring NAT symmetry while preventing N-to-1 inbound dial storms.
+        for target in unsuppressed {
+            if let PeerQueryTargetV1::ObjectSubtopic(oid) = target {
+                self.join_object_subtopic_peers(domain, oid, vec![requester])
+                    .await;
+            }
+        }
+    }
+
+    async fn refresh_active_object_subtopics_after_network_change(&self) {
+        let grouped: BTreeMap<AccessDomainId, Vec<PeerQueryTargetV1>> = self
+            .state
+            .lock()
+            .ok()
+            .map(|st| {
+                let mut by_dom: BTreeMap<AccessDomainId, Vec<PeerQueryTargetV1>> = BTreeMap::new();
+                for (dom, oid) in st.topics.active_subscribed_objects() {
+                    by_dom
+                        .entry(dom)
+                        .or_default()
+                        .push(PeerQueryTargetV1::ObjectSubtopic(oid));
+                }
+                by_dom
+            })
+            .unwrap_or_default();
+        for (domain, targets) in grouped {
+            for chunk in targets.chunks(MAX_GOSSIP_PEER_QUERY_TARGETS) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort sub-topic bridge PeerQuery on NetworkChanged"
+                )]
+                let _ = self.emit_peer_query(domain, chunk.to_vec(), true).await;
+            }
+        }
     }
 
     async fn run_mesh_followup(&self, action: MeshFollowupAction) {
@@ -709,16 +966,29 @@ impl FabricNode {
                     });
                 }
             }
-            MeshFollowupAction::ReplyBlobHave {
+            MeshFollowupAction::ReplyPeerOffer {
                 domain,
-                chunk_ids,
+                requester,
+                targets,
                 jitter_ms,
             } => {
                 #[cfg(target_arch = "wasm32")]
                 self.node.env().sleep_ms(jitter_ms).await;
                 #[cfg(not(target_arch = "wasm32"))]
                 let _ = jitter_ms;
-                self.emit_suppressed_blob_have(domain, chunk_ids).await;
+                self.emit_suppressed_peer_offer(domain, requester, targets)
+                    .await;
+            }
+            MeshFollowupAction::JoinObjectSubtopicPeers {
+                domain,
+                object,
+                peers,
+            } => {
+                self.join_object_subtopic_peers(domain, object, peers).await;
+            }
+            MeshFollowupAction::RefreshActiveObjectSubtopics => {
+                self.refresh_active_object_subtopics_after_network_change()
+                    .await;
             }
         }
     }
@@ -827,12 +1097,13 @@ impl FabricNode {
                 });
                 self.register_mesh_task(task.abort_handle());
             }
-            MeshFollowupAction::ReplyBlobHave {
+            MeshFollowupAction::ReplyPeerOffer {
                 domain,
-                chunk_ids,
+                requester,
+                targets,
                 jitter_ms,
             } => {
-                let Ok(permit) = Arc::clone(&self.blob_have_semaphore).try_acquire_owned() else {
+                let Ok(permit) = Arc::clone(&self.peer_offer_semaphore).try_acquire_owned() else {
                     return;
                 };
                 let weak = Arc::downgrade(self);
@@ -840,7 +1111,43 @@ impl FabricNode {
                     let _permit = permit;
                     tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
                     if let Some(fabric) = weak.upgrade() {
-                        fabric.emit_suppressed_blob_have(domain, chunk_ids).await;
+                        fabric
+                            .emit_suppressed_peer_offer(domain, requester, targets)
+                            .await;
+                    }
+                });
+                self.register_mesh_task(task.abort_handle());
+            }
+            MeshFollowupAction::JoinObjectSubtopicPeers {
+                domain,
+                object,
+                peers,
+            } => {
+                let Ok(permit) = Arc::clone(&self.peer_offer_semaphore).try_acquire_owned() else {
+                    return;
+                };
+                let weak = Arc::downgrade(self);
+                let task = tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(fabric) = weak.upgrade() {
+                        fabric
+                            .join_object_subtopic_peers(domain, object, peers)
+                            .await;
+                    }
+                });
+                self.register_mesh_task(task.abort_handle());
+            }
+            MeshFollowupAction::RefreshActiveObjectSubtopics => {
+                let Ok(permit) = Arc::clone(&self.peer_offer_semaphore).try_acquire_owned() else {
+                    return;
+                };
+                let weak = Arc::downgrade(self);
+                let task = tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(fabric) = weak.upgrade() {
+                        fabric
+                            .refresh_active_object_subtopics_after_network_change()
+                            .await;
                     }
                 });
                 self.register_mesh_task(task.abort_handle());
@@ -1044,9 +1351,9 @@ impl FabricNode {
                                     payload,
                                 }));
                     }
-                    GossipFrameV1::BlobWant {
+                    GossipFrameV1::PeerQuery {
                         domain: req_domain,
-                        chunk_ids,
+                        targets,
                     } => {
                         if scope != TopicScope::DomainRoot
                             || req_domain != domain
@@ -1054,77 +1361,152 @@ impl FabricNode {
                         {
                             return Ok(followups);
                         }
-                        let unique_ids: Vec<BlobChunkId> = chunk_ids
+                        let unique_targets: Vec<PeerQueryTargetV1> = targets
                             .into_iter()
-                            .collect::<std::collections::BTreeSet<_>>()
+                            .collect::<BTreeSet<_>>()
                             .into_iter()
+                            .take(MAX_GOSSIP_PEER_QUERY_TARGETS)
                             .collect();
-                        let present = self.node.has_blob_chunks(&unique_ids).await?;
-                        let mut owned_present = Vec::new();
-                        for cid in unique_ids {
-                            if !present.contains(&cid) {
-                                continue;
-                            }
-                            // Cross-domain chunk oracle guard: ONLY advertise chunks owned by `domain`!
-                            if self.node.domain_owns_blob_chunk_async(domain, cid).await? {
-                                owned_present.push(cid);
+                        let blob_ids: Vec<BlobChunkId> = unique_targets
+                            .iter()
+                            .filter_map(|t| match t {
+                                PeerQueryTargetV1::BlobChunk(cid) => Some(*cid),
+                                _ => None,
+                            })
+                            .collect();
+                        let present_blobs = if blob_ids.is_empty() {
+                            BTreeSet::new()
+                        } else {
+                            self.node.has_blob_chunks(&blob_ids).await?
+                        };
+                        let self_ep = self.endpoint_id();
+                        let mut matched_targets = Vec::new();
+                        for target in unique_targets {
+                            match target {
+                                PeerQueryTargetV1::BlobChunk(cid) => {
+                                    if !present_blobs.contains(&cid) {
+                                        continue;
+                                    }
+                                    // Cross-domain chunk oracle guard: ONLY advertise chunks owned by `domain`!
+                                    if self.node.domain_owns_blob_chunk_async(domain, cid).await? {
+                                        matched_targets.push(PeerQueryTargetV1::BlobChunk(cid));
+                                    }
+                                }
+                                PeerQueryTargetV1::ObjectSubtopic(oid) => {
+                                    // Cross-domain sub-topic guard: ONLY advertise if subscribed on `domain`!
+                                    let is_subscribed =
+                                        self.state.lock().ok().is_some_and(|mut st| {
+                                            if from != self_ep {
+                                                st.known_peers.insert(from);
+                                                st.sparse_peers.record(
+                                                    domain,
+                                                    PeerQueryTargetV1::ObjectSubtopic(oid),
+                                                    from,
+                                                );
+                                            }
+                                            st.topics.has_object_subscribers(domain, oid)
+                                        });
+                                    if is_subscribed {
+                                        matched_targets
+                                            .push(PeerQueryTargetV1::ObjectSubtopic(oid));
+                                    }
+                                }
+                                PeerQueryTargetV1::DirectListener { object, channel } => {
+                                    // Cross-domain listener guard: ONLY advertise listeners registered on `domain`!
+                                    let filter = DirectStreamFilter {
+                                        domain,
+                                        object,
+                                        channel: channel.clone(),
+                                    };
+                                    let has_listener = self
+                                        .direct_listeners
+                                        .lock()
+                                        .ok()
+                                        .is_some_and(|reg| reg.has_active_listener(&filter));
+                                    if has_listener {
+                                        matched_targets.push(PeerQueryTargetV1::DirectListener {
+                                            object,
+                                            channel,
+                                        });
+                                    }
+                                }
                             }
                         }
-                        if !owned_present.is_empty() {
+                        if !matched_targets.is_empty() {
                             let mut rnd = [0u8; 8];
                             self.node.env().fill_random(&mut rnd);
-                            let jitter_ms = BLOB_HAVE_MIN_JITTER_MS
-                                + (u64::from_le_bytes(rnd) % BLOB_HAVE_JITTER_SPAN_MS);
-                            followups.push(MeshFollowupAction::ReplyBlobHave {
+                            let jitter_ms = PEER_OFFER_MIN_JITTER_MS
+                                + (u64::from_le_bytes(rnd) % PEER_OFFER_JITTER_SPAN_MS);
+                            followups.push(MeshFollowupAction::ReplyPeerOffer {
                                 domain,
-                                chunk_ids: owned_present,
+                                requester: from,
+                                targets: matched_targets,
                                 jitter_ms,
                             });
                         }
                     }
-                    GossipFrameV1::BlobHave {
+                    GossipFrameV1::PeerOffer {
                         domain: adv_domain,
-                        chunk_ids,
+                        targets,
                     } => {
                         if scope != TopicScope::DomainRoot || adv_domain != domain {
                             return Ok(followups);
                         }
-                        let unique_ids: Vec<BlobChunkId> = chunk_ids
+                        let unique_targets: Vec<PeerQueryTargetV1> = targets
                             .into_iter()
-                            .collect::<std::collections::BTreeSet<_>>()
+                            .collect::<BTreeSet<_>>()
                             .into_iter()
+                            .take(MAX_GOSSIP_PEER_QUERY_TARGETS)
                             .collect();
                         let now_ms = self.node.env().monotonic_ms();
+                        let self_ep = self.endpoint_id();
+                        let mut subtopics_to_join = Vec::new();
                         if let Ok(mut st) = self.state.lock() {
-                            st.known_peers.insert(from);
-                            if st.recent_blob_haves.len() >= 1_024 {
-                                st.recent_blob_haves.retain(|_, (ts, _)| {
-                                    now_ms.saturating_sub(*ts) < HAVE_SUPPRESSION_WINDOW_MS
+                            if from != self_ep {
+                                st.known_peers.insert(from);
+                            }
+                            if st.recent_peer_offers.len() >= 1_024 {
+                                st.recent_peer_offers.retain(|_, (ts, _)| {
+                                    now_ms.saturating_sub(*ts) < OFFER_SUPPRESSION_WINDOW_MS
                                 });
-                                if st.recent_blob_haves.len() >= 1_024 {
-                                    st.recent_blob_haves.clear();
+                                if st.recent_peer_offers.len() >= 1_024 {
+                                    st.recent_peer_offers.clear();
                                 }
                             }
-                            for cid in unique_ids {
-                                st.chunk_providers.record(domain, cid, from);
+                            for target in unique_targets {
+                                if from != self_ep {
+                                    st.sparse_peers.record(domain, target.clone(), from);
+                                    if let PeerQueryTargetV1::ObjectSubtopic(oid) = target
+                                        && st.topics.has_object_subscribers(domain, oid)
+                                    {
+                                        subtopics_to_join.push(oid);
+                                    }
+                                }
                                 let entry = st
-                                    .recent_blob_haves
-                                    .entry((domain, cid))
+                                    .recent_peer_offers
+                                    .entry((domain, target))
                                     .or_insert_with(|| (now_ms, Vec::new()));
-                                if now_ms.saturating_sub(entry.0) >= HAVE_SUPPRESSION_WINDOW_MS {
+                                if now_ms.saturating_sub(entry.0) >= OFFER_SUPPRESSION_WINDOW_MS {
                                     entry.0 = now_ms;
                                     entry.1.clear();
                                 } else {
                                     entry.0 = now_ms;
                                 }
                                 if !entry.1.contains(&from)
-                                    && entry.1.len() < usize::from(HAVE_SUPPRESSION_THRESHOLD)
+                                    && entry.1.len() < usize::from(OFFER_SUPPRESSION_THRESHOLD)
                                 {
                                     entry.1.push(from);
                                 }
                             }
                         }
-                        self.blob_have_notify.notify_waiters();
+                        for oid in subtopics_to_join {
+                            followups.push(MeshFollowupAction::JoinObjectSubtopicPeers {
+                                domain,
+                                object: oid,
+                                peers: vec![from],
+                            });
+                        }
+                        self.peer_offer_notify.notify_waiters();
                     }
                 }
             }
@@ -1140,16 +1522,29 @@ impl FabricNode {
                     .and_then(|st| st.topics.get_by_topic(topic))
                 {
                     self.add_peer(peer);
-                    if scope == TopicScope::DomainRoot {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort neighbor-up digest hint"
-                        )]
-                        let _ = self.emit_state_digest_inner(domain, true).await;
-                        if let Some(fabric) = self.weak_self().upgrade() {
-                            drop(n0_future::task::spawn(async move {
-                                fabric.reconcile_volunteer_mesh().await;
-                            }));
+                    match scope {
+                        TopicScope::DomainRoot => {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort neighbor-up digest hint"
+                            )]
+                            let _ = self.emit_state_digest_inner(domain, true).await;
+                            if let Some(fabric) = self.weak_self().upgrade() {
+                                drop(n0_future::task::spawn(async move {
+                                    fabric.reconcile_volunteer_mesh().await;
+                                }));
+                            }
+                        }
+                        TopicScope::Object(oid) => {
+                            if peer != self.endpoint_id()
+                                && let Ok(mut st) = self.state.lock()
+                            {
+                                st.sparse_peers.record(
+                                    domain,
+                                    PeerQueryTargetV1::ObjectSubtopic(oid),
+                                    peer,
+                                );
+                            }
                         }
                     }
                 }
@@ -1184,8 +1579,12 @@ impl FabricNode {
                 }
             }
             MeshEvent::NetworkChanged => {
-                if let Ok(mut st) = self.state.lock() {
+                let has_active_subtopics = self.state.lock().ok().is_some_and(|mut st| {
                     st.last_emitted_digest.clear();
+                    !st.topics.active_subscribed_objects().is_empty()
+                });
+                if has_active_subtopics {
+                    followups.push(MeshFollowupAction::RefreshActiveObjectSubtopics);
                 }
             }
         }

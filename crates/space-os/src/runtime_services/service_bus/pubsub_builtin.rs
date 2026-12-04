@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, EphemeralChannel, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget,
-    FabricDataPlane, ObjectId, TopicScope,
+    AccessDomainId, EphemeralChannel, EphemeralMessage, EphemeralPayload, EphemeralPublishRequest,
+    EphemeralTarget, FabricDataPlane, ObjectId, TopicScope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -307,12 +307,22 @@ pub(super) async fn handle_pubsub_call(
             fabric
                 .publish_ephemeral(EphemeralPublishRequest {
                     domain,
-                    channel,
+                    channel: channel.clone(),
                     target,
-                    payload,
+                    payload: payload.clone(),
                 })
                 .await
                 .map_err(|e| ClientError::from_fabric("pubsub.publish", &e))?;
+            if let Ok(author) = fabric.local_device_ref().await {
+                let loopback = EphemeralMessage {
+                    domain,
+                    channel,
+                    target,
+                    author,
+                    payload,
+                };
+                service_bus.dispatch_local_ephemeral_loopback(&loopback, &conn.connection_id, pm);
+            }
             ok_typed(&PublishedWire { published: true })
         }
         other => Err(ClientError::not_found(format!(
