@@ -540,15 +540,17 @@ fn spawn_node_event_pump(
     watch_batches_tx: tokio::sync::broadcast::Sender<WatchBatch>,
     mut close_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    let pump_fut = async move {
-        if *close_rx.borrow() {
-            return;
-        }
-        let mut fabric_rx = fabric.watch();
-        let mut local_rx = service_bus.subscribe_local_events();
-        let mut directive_rx = service_bus.subscribe_directives();
-        let mut backend_watch_rx = fs_watches.subscribe_backend_events();
+    if *close_rx.borrow() {
+        return;
+    }
+    // Subscribe synchronously before spawning so events emitted immediately after `open_node`
+    // returns (e.g. initial cross-device sync or service directives) can never be missed.
+    let mut fabric_rx = fabric.watch();
+    let mut local_rx = service_bus.subscribe_local_events();
+    let mut directive_rx = service_bus.subscribe_directives();
+    let mut backend_watch_rx = fs_watches.subscribe_backend_events();
 
+    let pump_fut = async move {
         let publish_batch = |batch: WatchBatch| {
             #[expect(
                 clippy::let_underscore_must_use,
