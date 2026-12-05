@@ -30,6 +30,9 @@ object AndroidKeystoreHelper {
     external fun nativeInit(appContext: Context): Boolean
 
     @JvmStatic
+    fun isInitialized(): Boolean = initialized
+
+    @JvmStatic
     fun ensureInitialized(context: Context) {
         if (initialized) {
             return
