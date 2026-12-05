@@ -5963,7 +5963,9 @@ name = "space-host"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blind-push",
  "bytes",
+ "chacha20poly1305 0.10.1",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -5975,6 +5977,7 @@ dependencies = [
  "jni 0.21.1",
  "node-bootstrap",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5984,6 +5987,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "zeroize",
 ]
 
 [[package]]

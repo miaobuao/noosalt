@@ -9,6 +9,8 @@
 )]
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod android_push;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http_proxy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_origin;
@@ -707,6 +709,12 @@ mod native_app {
                         origin.update_mounts(next_mounts);
                     }
                 }
+                crate::android_push::handle_host_command_effect(
+                    &command,
+                    target_node_id,
+                    &resp.result,
+                )
+                .await;
                 encode_ipc_invoke_response(
                     &json!({
                         "ok": true,
@@ -1189,7 +1197,46 @@ mod native_app {
                 .unwrap_or_else(|e| e.into_inner());
             pending.clear();
         }
+        // 5. Immediately wipe Android preview keyring & Keystore key on account teardown.
+        crate::android_push::wipe_preview_ring_sync_now();
         wipe_res
+    }
+
+    #[tauri::command]
+    async fn android_push_list_distributors()
+    -> Result<crate::android_push::AndroidPushDistributorsStatus, String> {
+        crate::android_push::list_distributors().await
+    }
+
+    #[tauri::command]
+    async fn android_push_select_distributor(
+        distributor_package: String,
+        vapid_public_key: Option<String>,
+    ) -> Result<crate::android_push::AndroidPushActionResult, String> {
+        crate::android_push::select_distributor(distributor_package, vapid_public_key).await
+    }
+
+    #[tauri::command]
+    async fn android_push_unregister_distributor()
+    -> Result<crate::android_push::AndroidPushActionResult, String> {
+        crate::android_push::unregister_distributor().await
+    }
+
+    #[tauri::command]
+    async fn android_push_request_notification_permission()
+    -> Result<crate::android_push::AndroidPushPermissionResult, String> {
+        crate::android_push::request_notification_permission().await
+    }
+
+    #[tauri::command]
+    async fn android_push_open_battery_settings()
+    -> Result<crate::android_push::AndroidPushActionResult, String> {
+        crate::android_push::open_battery_settings().await
+    }
+
+    #[tauri::command]
+    fn android_push_take_pending_route() -> Option<String> {
+        crate::android_push::take_pending_notification_route()
     }
 
     #[tauri::command]
@@ -1653,8 +1700,15 @@ mod native_app {
                 host_rpc_ui_reply,
                 host_spawn_selftest_origin,
                 host_write_selftest_report,
+                android_push_list_distributors,
+                android_push_select_distributor,
+                android_push_unregister_distributor,
+                android_push_request_notification_permission,
+                android_push_open_battery_settings,
+                android_push_take_pending_route,
             ])
             .setup(move |app| {
+                crate::android_push::register_tauri_app_handle(app.handle().clone());
                 let window_title = app
                     .config()
                     .product_name
@@ -1679,7 +1733,7 @@ mod native_app {
                 #[cfg(not(desktop))]
                 let (init_w, init_h) = (1280.0, 800.0);
 
-                let mut win_builder = WebviewWindowBuilder::new(app, "main", initial_url)
+                let win_builder = WebviewWindowBuilder::new(app, "main", initial_url)
                     .title(window_title)
                     .inner_size(init_w, init_h)
                     .min_inner_size(360.0, 560.0)
@@ -1687,15 +1741,17 @@ mod native_app {
                     .on_new_window(|_url, _| tauri::webview::NewWindowResponse::Deny);
 
                 #[cfg(desktop)]
-                if let Some(ref g) = saved_geom
+                let win_builder = if let Some(ref g) = saved_geom
                     && let (Some(x), Some(y)) = (g.x, g.y)
                     && x.is_finite()
                     && y.is_finite()
                     && (-4000.0..=16_000.0).contains(&x)
                     && (-4000.0..=16_000.0).contains(&y)
                 {
-                    win_builder = win_builder.position(x, y);
-                }
+                    win_builder.position(x, y)
+                } else {
+                    win_builder
+                };
 
                 let win = win_builder.build()?;
                 #[cfg(desktop)]
@@ -1801,6 +1857,20 @@ mod android_jni {
     ) -> jni::sys::jboolean {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             if app_context.is_null() || class.is_null() {
+                return jni::sys::JNI_FALSE;
+            }
+            if crate::android_push::android_jni::init_android_push_runtime(
+                &mut env,
+                &class,
+                &app_context,
+            )
+            .is_err()
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort JNI exception clear before returning JNI_FALSE"
+                )]
+                let _ = env.exception_clear();
                 return jni::sys::JNI_FALSE;
             }
             match node_bootstrap::init_android_keyhost(&mut env, class) {
