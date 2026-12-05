@@ -16,6 +16,8 @@ pub mod http_proxy;
 pub mod local_origin;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_picker;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod updater;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_app {
@@ -1665,6 +1667,23 @@ mod native_app {
         }
     }
 
+    #[tauri::command]
+    fn host_app_update_env(app: AppHandle) -> crate::updater::AppUpdateEnvWire {
+        crate::updater::app_update_env(&app)
+    }
+
+    #[tauri::command]
+    async fn host_check_app_update(
+        app: AppHandle,
+    ) -> Result<crate::updater::NativeUpdateCheckWire, String> {
+        crate::updater::check_app_update(&app).await
+    }
+
+    #[tauri::command]
+    async fn host_install_desktop_update(app: AppHandle) -> Result<(), String> {
+        crate::updater::install_desktop_update(&app).await
+    }
+
     #[cfg_attr(mobile, tauri::mobile_entry_point)]
     pub fn run() {
         node_bootstrap::ensure_platform_driver_registered();
@@ -1678,8 +1697,12 @@ mod native_app {
 
         let initial_url = WebviewUrl::App(PathBuf::from("index.html"));
 
-        let builder = tauri::Builder::default()
-            .manage(state)
+        let builder = tauri::Builder::default().manage(state);
+
+        #[cfg(desktop)]
+        let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+        let builder = builder
             .invoke_handler(tauri::generate_handler![
                 host_init,
                 host_default_root_dir,
@@ -1706,6 +1729,9 @@ mod native_app {
                 android_push_request_notification_permission,
                 android_push_open_battery_settings,
                 android_push_take_pending_route,
+                host_app_update_env,
+                host_check_app_update,
+                host_install_desktop_update,
             ])
             .setup(move |app| {
                 crate::android_push::register_tauri_app_handle(app.handle().clone());

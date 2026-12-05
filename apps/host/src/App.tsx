@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
-import { RefreshCw } from "lucide-solid";
+import { RefreshCw, X } from "lucide-solid";
 import { getMessages, resolveLocale } from "./i18n/index.ts";
 import {
   AccountSwitcherDialog,
@@ -63,6 +63,7 @@ import {
   JoinSpaceDialog,
   RemoveSpaceDialog,
 } from "./modals/SpaceModals.tsx";
+import { UpdateModal } from "./modals/UpdateModal.tsx";
 import { extractColdStartNotificationRoute } from "./pwa/pushWorker.ts";
 import { type PwaUpdateHandle, registerHostServiceWorker } from "./pwa/registerSw.ts";
 import {
@@ -122,6 +123,14 @@ import {
   type PendingInvitationInfo,
   type SpaceInfo,
 } from "./transport/types.ts";
+import {
+  buildUpdateAvailabilityFromNativeCheck,
+  checkWebUpdate,
+  getBuiltAppVersion,
+  resolveWebBuildUpdate,
+  type UpdateAvailability,
+  type UpdateInstallProgress,
+} from "./update/appUpdater.ts";
 
 function detectInitialSafeMode(): boolean {
   try {
@@ -228,8 +237,16 @@ export function App() {
   const [storagePersistence, setStoragePersistence] = createSignal<
     "granted" | "denied" | "unsupported"
   >(bridge.kind === "web" ? "unsupported" : "granted");
-  const [updateAvailable, setUpdateAvailable] = createSignal(false);
+  const [pendingUpdate, setPendingUpdate] = createSignal<UpdateAvailability | null>(null);
+  const [dismissedUpdateKey, setDismissedUpdateKey] = createSignal<string | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = createSignal(false);
+  const [updateInstalling, setUpdateInstalling] = createSignal(false);
+  const [updateProgress, setUpdateProgress] = createSignal<UpdateInstallProgress | null>(null);
+  const [updateError, setUpdateError] = createSignal<string | null>(null);
   let pwaHandle: PwaUpdateHandle | null = null;
+  let updateCheckInFlight = false;
+  let lastUpdateCheckAtMs = 0;
+  let nativeUpdateSupportedCache: boolean | null = null;
 
   // Trusted Top-Layer Modal States (single-concurrency HostOperationController)
   const hostOps = new HostOperationController();
@@ -340,6 +357,9 @@ export function App() {
     setAccessTokensOpen(false);
     setPushCustomAgentOpen(false);
     setPushIssueInviteOpen(false);
+    if (!updateInstalling()) {
+      setUpdateModalOpen(false);
+    }
   };
 
   const cancelAllHostOperations = () => {
@@ -440,8 +460,114 @@ export function App() {
       accessTokensOpen() ||
       pushCustomAgentOpen() ||
       pushIssueInviteOpen() ||
-      pushPermissionPrompt() !== null,
+      pushPermissionPrompt() !== null ||
+      updateModalOpen(),
   );
+
+  const updateBannerVisible = createMemo(() => {
+    const upd = pendingUpdate();
+    return upd !== null && dismissedUpdateKey() !== upd.key;
+  });
+
+  const currentWebVersion = (): string =>
+    bridge.getManifest?.().version || getBuiltAppVersion();
+
+  const applyDetectedUpdate = (next: UpdateAvailability | null) => {
+    if (!next) return;
+    setPendingUpdate((prev) => {
+      if (prev && prev.key === next.key && prev.releases.length >= next.releases.length) {
+        return prev;
+      }
+      return next;
+    });
+  };
+
+  const runAppUpdateCheck = async (force = false): Promise<void> => {
+    if (updateCheckInFlight || updateInstalling()) return;
+    const now = Date.now();
+    if (!force && now - lastUpdateCheckAtMs < 15 * 60 * 1000) return;
+    updateCheckInFlight = true;
+    lastUpdateCheckAtMs = now;
+    try {
+      if (bridge.kind === "web") {
+        void pwaHandle?.checkForUpdate();
+        const found = await checkWebUpdate(currentWebVersion());
+        applyDetectedUpdate(found);
+      } else if (bridge.kind === "tauri" && bridge.checkNativeAppUpdate) {
+        if (nativeUpdateSupportedCache === null && bridge.getNativeUpdateEnv) {
+          try {
+            const env = await bridge.getNativeUpdateEnv();
+            nativeUpdateSupportedCache = env.updateConfigured;
+          } catch {
+            nativeUpdateSupportedCache = false;
+          }
+        }
+        if (nativeUpdateSupportedCache === false) return;
+        const result = await bridge.checkNativeAppUpdate();
+        const found = buildUpdateAvailabilityFromNativeCheck(result);
+        applyDetectedUpdate(found);
+      }
+    } catch {
+      // Update checks stay silent when offline or when no release metadata is published.
+    } finally {
+      updateCheckInFlight = false;
+    }
+  };
+
+  const handleOpenUpdateUrl = async (url: string): Promise<void> => {
+    try {
+      if (bridge.openExternalUrl) {
+        await bridge.openExternalUrl(url);
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : messages().updateModalInstallFailed);
+    }
+  };
+
+  const handleApplyUpdate = async (): Promise<void> => {
+    const upd = pendingUpdate();
+    if (!upd || updateInstalling()) return;
+    setUpdateError(null);
+
+    if (upd.actionMode === "web-reload") {
+      setUpdateInstalling(true);
+      if (pwaHandle) {
+        pwaHandle.applyUpdateAndReload();
+      } else {
+        window.location.reload();
+      }
+      return;
+    }
+
+    if (upd.actionMode === "desktop-auto" && bridge.installDesktopUpdate) {
+      setUpdateInstalling(true);
+      setUpdateProgress({ phase: "downloading", downloadedBytes: 0, totalBytes: null });
+      let unlisten: (() => void) | null = null;
+      try {
+        if (bridge.onUpdateProgress) {
+          unlisten = await bridge.onUpdateProgress((progress) => {
+            setUpdateProgress(progress);
+          });
+        }
+        await bridge.installDesktopUpdate();
+      } catch (err) {
+        setUpdateError(err instanceof Error ? err.message : messages().updateModalInstallFailed);
+        setUpdateInstalling(false);
+        setUpdateProgress(null);
+      } finally {
+        unlisten?.();
+      }
+      return;
+    }
+
+    const targetUrl = upd.downloadUrl ?? upd.releaseUrl;
+    if (targetUrl) {
+      await handleOpenUpdateUrl(targetUrl);
+      setUpdateModalOpen(false);
+    }
+  };
 
   createEffect(() => {
     applyTokensToDocument(tokens(), isDark());
@@ -1294,8 +1420,10 @@ export function App() {
     };
     window.addEventListener("resize", onResize);
 
-    const unsubVersion = bridge.onVersionMismatch?.(() => {
-      setUpdateAvailable(true);
+    const unsubVersion = bridge.onVersionMismatch?.((latestBuildId) => {
+      void resolveWebBuildUpdate(currentWebVersion(), latestBuildId).then((upd) => {
+        applyDetectedUpdate(upd);
+      });
     });
     const unsubUnauthorized = bridge.remoteAuth?.onUnauthorized(() => {
       webPushEpoch += 1;
@@ -1387,7 +1515,9 @@ export function App() {
         }
         pwaHandle = registerHostServiceWorker({
           onUpdateReady: () => {
-            setUpdateAvailable(true);
+            void resolveWebBuildUpdate(currentWebVersion(), "sw-waiting").then((upd) => {
+              applyDetectedUpdate(upd);
+            });
           },
           onNotificationClick: (routeRef) => {
             try {
@@ -1404,16 +1534,23 @@ export function App() {
           },
         });
       }
+      void runAppUpdateCheck(true);
     })();
+
+    const updatePollTimer = window.setInterval(() => {
+      void runAppUpdateCheck(false);
+    }, 30 * 60 * 1000);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void reconcileActiveWebPush();
+        void runAppUpdateCheck(false);
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     onCleanup(() => {
+      window.clearInterval(updatePollTimer);
       cancelAllHostOperations();
       delete (window as unknown as Record<string, unknown>).__spaceHostDebug;
       mediaQuery?.removeEventListener("change", onSchemeChange);
@@ -1464,36 +1601,55 @@ export function App() {
 
   return (
     <div class="w-full h-full relative" data-host-runtime={bridge.kind}>
-      <Show when={updateAvailable()}>
-        <div
-          data-testid="version-mismatch-banner"
-          class="fixed top-3 left-1/2 -translate-x-1/2 z-[9999] flex items-center gap-3 px-4 py-2 rounded-full border text-sm font-medium"
-          style={{
-            background: "var(--ui-surface-floating)",
-            "border-color": "var(--ui-border)",
-            "box-shadow": "var(--ui-shadow-md)",
-          }}
-        >
-          <span>{messages().updateAvailableTitle}</span>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 px-3 h-7 rounded-full text-xs font-semibold cursor-pointer"
+      <Show when={updateBannerVisible() && pendingUpdate()}>
+        {(upd) => (
+          <div
+            data-testid="version-mismatch-banner"
+            class="fixed top-3 left-1/2 -translate-x-1/2 z-[9999] flex items-center gap-2.5 pl-4 pr-2 py-1.5 rounded-full border text-sm font-medium max-w-[calc(100vw-1.5rem)]"
             style={{
-              background: "var(--ui-primary)",
-              color: "var(--ui-on-primary)",
-            }}
-            onClick={() => {
-              if (pwaHandle) {
-                pwaHandle.applyUpdateAndReload();
-              } else {
-                window.location.reload();
-              }
+              background: "var(--ui-surface-floating)",
+              "border-color": "var(--ui-border)",
+              color: "var(--ui-ink)",
+              "box-shadow": "var(--ui-shadow-md)",
             }}
           >
-            <RefreshCw size={12} />
-            <span>{messages().updateAvailableAction}</span>
-          </button>
-        </div>
+            <span class="truncate">
+              {upd().latestVersion
+                ? messages().updateAvailableVersionTitle.replace(
+                    "{version}",
+                    upd().latestVersion ?? "",
+                  )
+                : messages().updateAvailableTitle}
+            </span>
+            <button
+              type="button"
+              data-testid="app-update-open-modal"
+              class="inline-flex shrink-0 items-center gap-1.5 px-3 h-7 rounded-full text-xs font-semibold cursor-pointer"
+              style={{
+                background: "var(--ui-primary)",
+                color: "var(--ui-on-primary)",
+              }}
+              onClick={() => {
+                setUpdateError(null);
+                setUpdateModalOpen(true);
+              }}
+            >
+              <RefreshCw size={12} />
+              <span>{messages().updateAvailableAction}</span>
+            </button>
+            <button
+              type="button"
+              aria-label={messages().updateBannerDismiss}
+              class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer hover:bg-ui-surface-high"
+              style={{ color: "var(--ui-muted)" }}
+              onClick={() => {
+                setDismissedUpdateKey(upd().key);
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
       </Show>
 
       <Show when={bootState() === "loading"}>
@@ -2262,6 +2418,25 @@ export function App() {
         messages={messages()}
         onResolve={(permission) => {
           pushPermissionPrompt()?.resolve(permission);
+        }}
+      />
+
+      <UpdateModal
+        open={updateModalOpen()}
+        update={pendingUpdate()}
+        messages={messages()}
+        installing={updateInstalling()}
+        progress={updateProgress()}
+        error={updateError()}
+        onApply={() => {
+          void handleApplyUpdate();
+        }}
+        onOpenReleasePage={(url) => {
+          void handleOpenUpdateUrl(url);
+        }}
+        onClose={() => {
+          if (updateInstalling()) return;
+          setUpdateModalOpen(false);
         }}
       />
     </div>

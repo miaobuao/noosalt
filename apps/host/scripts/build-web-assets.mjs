@@ -232,7 +232,7 @@ const PUSH_SW_WASM_URL = ${JSON.stringify(pushSwWasmUrl)};
 const CORE_PRECACHE_URLS = ${JSON.stringify(corePrecacheUrls, null, 2)};
 const CORE_PRECACHE_SET = new Set(CORE_PRECACHE_URLS);
 const RUNTIME_CACHE_SET = new Set(${JSON.stringify(runtimeCacheUrls, null, 2)});
-const NON_SPA_PREFIXES = ['/pkg/', '/sys-apps/', '/assets/', '/icons/'];
+const NON_SPA_PREFIXES = ['/pkg/', '/sys-apps/', '/assets/', '/icons/', '/updates/'];
 
 const PRECACHE_CONCURRENCY = 6;
 
@@ -307,6 +307,11 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req, { cache: 'no-store' }).catch(() => caches.match('/version.json'))
     );
+    return;
+  }
+
+  if (url.pathname.startsWith('/updates/')) {
+    event.respondWith(fetch(req, { cache: 'no-store' }));
     return;
   }
 
@@ -533,9 +538,15 @@ async function main() {
 
   const pushWorkerBundleSource = await bundlePushWorkerSource();
 
-  // 6. Compute atomic buildId over all dist files
+  // 6. Compute atomic buildId over all dist files (excluding mutable release manifests under /updates/)
   const allUrls = walkRelativeUrls(distDir)
-    .filter((u) => u !== "/_headers" && u !== "/version.json" && u !== "/sw.js")
+    .filter(
+      (u) =>
+        u !== "/_headers" &&
+        u !== "/version.json" &&
+        u !== "/sw.js" &&
+        !u.startsWith("/updates/"),
+    )
     .sort();
   const buildHash = createHash("sha256");
   for (const url of allUrls) {
@@ -549,8 +560,25 @@ async function main() {
   buildHash.update(pushWorkerBundleSource);
   const buildId = buildHash.digest("hex").slice(0, 16);
 
+  const appVersion = (() => {
+    const envVer = (process.env.APP_VERSION ?? "").trim();
+    if (envVer.length > 0) return envVer;
+    try {
+      const conf = JSON.parse(
+        readFileSync(path.join(hostDir, "src-tauri", "tauri.conf.json"), "utf8"),
+      );
+      if (typeof conf?.version === "string" && conf.version.trim().length > 0) {
+        return conf.version.trim();
+      }
+    } catch {
+      // Fallback to default dev version.
+    }
+    return "0.1.0";
+  })();
+
   const pushSwWasmUrl = `/pkg/${pushSwBg.outName}`;
   const manifest = {
+    version: appVersion,
     buildId,
     workerScript: `/${workerHashed.outName}`,
     hostWasmJs: `/pkg/${hostJs.outName}`,

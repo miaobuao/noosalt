@@ -20,6 +20,9 @@
 /version.json
   Cache-Control: no-cache
 
+/updates/*
+  Cache-Control: no-cache
+
 /manifest.webmanifest
   Cache-Control: no-cache
 
