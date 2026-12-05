@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches:
@@ -196,7 +197,7 @@ jobs:
           cargo fetch --locked
           cargo deny --offline --locked check bans licenses sources
           ast-grep scan
-          node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs tool/sync_brand.test.mjs apps/host/scripts/prepare-android-project.test.mjs
+          node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs tool/sync_brand.test.mjs tool/release_meta.test.mjs apps/host/scripts/prepare-android-project.test.mjs
 
       - name: Run Rust clippy, workspace tests, and fuzz target compile check
         shell: bash

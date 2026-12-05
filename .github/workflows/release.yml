@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing git tag to build and release (e.g. v0.1.0)'
+        description: 'Existing git tag to build and release (e.g. v2026.01.1)'
         required: true
         type: string
 
@@ -26,11 +26,11 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
   CARGO_PROFILE_RELEASE_STRIP: "symbols"
   CARGO_PROFILE_RELEASE_PANIC: "abort"
-  # Optional compile-time custom Iroh relay overrides (falls back to default relays when unset)
-  CUSTOM_IROH_RELAY_URLS: ${{ vars.CUSTOM_IROH_RELAY_URLS }}
-  CUSTOM_IROH_RELAY_INCLUDE_DEFAULT: ${{ vars.CUSTOM_IROH_RELAY_INCLUDE_DEFAULT }}
   # Optional volunteer & relay discovery directory origin (serves /v1/volunteers.json + /v1/heartbeat)
   SPACE_VOLUNTEER_DIRECTORY_URL: ${{ vars.SPACE_VOLUNTEER_DIRECTORY_URL }}
+  # Unified app update metadata baked into release binaries
+  APP_UPDATE_REPOSITORY: ${{ github.repository }}
+  APP_UPDATE_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
 
 jobs:
   prepare:
@@ -41,6 +41,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       build_number: ${{ steps.meta.outputs.build_number }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      deploy_directory: ${{ steps.dir_changes.outputs.changed }}
       brand_name: ${{ steps.brand.outputs.brand_name }}
       brand_slug: ${{ steps.brand.outputs.brand_slug }}
       rust_version: ${{ steps.tools.outputs.rust }}
@@ -75,22 +76,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.resolve.outputs.tag }}"
-          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Tag '${TAG}' must follow semantic versioning (e.g. v0.1.0 or v0.1.0-rc.1)"
-            exit 1
+          node tool/release_meta.mjs parse-tag \
+            --tag="${{ steps.resolve.outputs.tag }}" \
+            --build-number="${GITHUB_RUN_NUMBER}" \
+            --github-output="$GITHUB_OUTPUT"
+
+      - name: Detect apps/directory changes since previous stable release
+        id: dir_changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          PREV_STABLE_TAG="$(git describe --tags --abbrev=0 --match='v*' --exclude='*-*' "${TAG}^" 2>/dev/null || true)"
+          if [ -z "$PREV_STABLE_TAG" ]; then
+            echo "No previous stable release tag found; scheduling apps/directory deployment."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "${PREV_STABLE_TAG}" "${TAG}" -- apps/directory; then
+            echo "No changes in apps/directory since ${PREV_STABLE_TAG}; skipping directory deployment."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Detected changes in apps/directory since ${PREV_STABLE_TAG}; scheduling directory deployment."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
-          VERSION="${TAG#v}"
-          IS_PRERELEASE="false"
-          if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
-            IS_PRERELEASE="true"
-          fi
-          {
-            echo "tag=${TAG}"
-            echo "version=${VERSION}"
-            echo "build_number=${GITHUB_RUN_NUMBER}"
-            echo "is_prerelease=${IS_PRERELEASE}"
-          } >> "$GITHUB_OUTPUT"
 
       - name: Parse pinned toolchain and Tauri CLI versions
         id: tools
@@ -167,6 +174,8 @@ jobs:
 
       - name: Build embedded system apps, icons, and host shell UI bundle
         shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile --trust-lockfile
@@ -219,6 +228,10 @@ jobs:
           set -euo pipefail
           mkdir -p release-notes
           mv CHANGELOG.md release-notes/CHANGELOG.md
+          node tool/release_meta.mjs build-changelog \
+            --input=release-notes/CHANGELOG.md \
+            --output=release-notes/changelog.json \
+            --latest-tag="${TAG}"
           printf '%s\n' "$CLIFF_NOTES" > release-notes/release-notes.md
 
           PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
@@ -300,11 +313,18 @@ jobs:
           TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          UPDATER_ARGS=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            UPDATER_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
           (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
             --bundles appimage \
             --features custom-protocol \
+            "${UPDATER_ARGS[@]}" \
             -- --locked)
 
           shopt -s nullglob
@@ -317,7 +337,10 @@ jobs:
           OUT="dist/${BRAND_SLUG}-${TAG}-linux-x86_64.AppImage"
           cp "${APPIMAGES[0]}" "$OUT"
           chmod +x "$OUT"
-          ls -lh "$OUT"
+          if [ -f "${APPIMAGES[0]}.sig" ]; then
+            cp "${APPIMAGES[0]}.sig" "${OUT}.sig"
+          fi
+          ls -lh dist/
 
       - name: Build standalone Linux CLI binary (x86_64)
         shell: bash
@@ -338,7 +361,7 @@ jobs:
         with:
           name: pkg-linux-x86_64
           path: |
-            dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-linux-x86_64.AppImage
+            dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-linux-x86_64.AppImage*
             dist/${{ needs.prepare.outputs.brand_slug }}-cli-${{ needs.prepare.outputs.tag }}-linux-x86_64
           retention-days: 1
 
@@ -383,19 +406,26 @@ jobs:
             --version="${{ needs.prepare.outputs.version }}" \
             --build-number="${{ needs.prepare.outputs.build_number }}"
 
-      - name: Build macOS universal app bundle and DMG
+      - name: Build macOS universal app bundle, updater archive, and DMG
         shell: bash
         env:
           TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
           BRAND_NAME: ${{ needs.prepare.outputs.brand_name }}
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          UPDATER_ARGS=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            UPDATER_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
           (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
             --target universal-apple-darwin \
             --bundles app \
             --features custom-protocol \
+            "${UPDATER_ARGS[@]}" \
             -- --locked)
 
           shopt -s nullglob
@@ -418,7 +448,16 @@ jobs:
             -ov \
             -format UDZO \
             "$OUT"
-          ls -lh "$OUT"
+
+          TARBALLS=(target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz)
+          if [ "${#TARBALLS[@]}" -eq 1 ]; then
+            UPD_OUT="dist/${BRAND_SLUG}-${TAG}-macos-universal.app.tar.gz"
+            cp "${TARBALLS[0]}" "$UPD_OUT"
+            if [ -f "${TARBALLS[0]}.sig" ]; then
+              cp "${TARBALLS[0]}.sig" "${UPD_OUT}.sig"
+            fi
+          fi
+          ls -lh dist/
 
       - name: Build standalone macOS Universal CLI binary
         shell: bash
@@ -444,11 +483,12 @@ jobs:
           name: pkg-macos-universal
           path: |
             dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-macos-universal.dmg
+            dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-macos-universal.app.tar.gz*
             dist/${{ needs.prepare.outputs.brand_slug }}-cli-${{ needs.prepare.outputs.tag }}-macos-universal
           retention-days: 1
 
   build-windows:
-    name: Build Windows Portable Executable (x86_64)
+    name: Build Windows Installer, Portable Executable & CLI (x86_64)
     needs: prepare
     runs-on: windows-2022
     steps:
@@ -492,23 +532,48 @@ jobs:
             --version="${{ needs.prepare.outputs.version }}" \
             --build-number="${{ needs.prepare.outputs.build_number }}"
 
-      - name: Build Windows portable release executable and CLI
+      - name: Build Windows NSIS installer, portable executable, and CLI
         shell: bash
+        env:
+          TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          cargo build -p space-host --release --features custom-protocol --locked
+          UPDATER_ARGS=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            UPDATER_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
+          (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
+            --bundles nsis \
+            --features custom-protocol \
+            "${UPDATER_ARGS[@]}" \
+            -- --locked)
           cargo build -p space-cli --release --locked
 
-      - name: Stage standalone portable Windows executables
+      - name: Stage Windows installer, portable executable, and CLI
         shell: pwsh
         env:
           BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $out = "dist/$($env:BRAND_SLUG)-$($env:TAG)-windows-x86_64.exe"
           Copy-Item -Force "target/release/space-host.exe" $out
           Get-Item $out | Format-List Name, Length
+
+          $nsisFiles = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" -File
+          if ($nsisFiles.Count -ne 1) {
+            throw "Expected exactly 1 Windows NSIS installer, found $($nsisFiles.Count)"
+          }
+          $setupOut = "dist/$($env:BRAND_SLUG)-$($env:TAG)-windows-x86_64-setup.exe"
+          Copy-Item -Force $nsisFiles[0].FullName $setupOut
+          Get-Item $setupOut | Format-List Name, Length
+          $sigPath = "$($nsisFiles[0].FullName).sig"
+          if (Test-Path $sigPath) {
+            Copy-Item -Force $sigPath "$setupOut.sig"
+          }
 
           $cliOut = "dist/$($env:BRAND_SLUG)-cli-$($env:TAG)-windows-x86_64.exe"
           Copy-Item -Force "target/release/space-cli.exe" $cliOut
@@ -520,6 +585,7 @@ jobs:
           name: pkg-windows-x86_64
           path: |
             dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-windows-x86_64.exe
+            dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-windows-x86_64-setup.exe*
             dist/${{ needs.prepare.outputs.brand_slug }}-cli-${{ needs.prepare.outputs.tag }}-windows-x86_64.exe
           retention-days: 1
 
@@ -777,6 +843,8 @@ jobs:
 
       - name: Build Web PWA bundle (reusing prepared icons and brand metadata)
         shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
         run: node apps/host/scripts/build-web-assets.mjs --skip-icons
 
       - name: Verify release Web bundle with Playwright E2E suite
@@ -829,6 +897,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout release metadata scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
       - name: Download release packages
         uses: actions/download-artifact@v4
         with:
@@ -842,13 +921,34 @@ jobs:
           name: release-notes
           path: release-notes
 
-      - name: Collect changelog and compute SHA256SUMS
+      - name: Assemble update manifests, changelog, and SHA256SUMS
         shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
         run: |
           set -euo pipefail
           cp release-notes/CHANGELOG.md release-assets/CHANGELOG.md
+          cp release-notes/changelog.json release-assets/changelog.json
+          node tool/release_meta.mjs build-latest \
+            --tag="${TAG}" \
+            --repository="${GITHUB_REPOSITORY}" \
+            --brand-slug="${BRAND_SLUG}" \
+            --assets-dir="release-assets" \
+            --notes-file="release-notes/release-notes.md" \
+            --output="release-assets/latest.json"
+          mkdir -p update-manifests
+          cp release-assets/latest.json update-manifests/latest.json
+          cp release-assets/changelog.json update-manifests/changelog.json
           (cd release-assets && sha256sum -- * | sort -k2 > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
+
+      - name: Upload update manifests for Web deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-manifests
+          path: update-manifests/
+          retention-days: 1
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -882,15 +982,26 @@ jobs:
         with:
           name: web-deploy-bundle
 
-      - name: Extract Web bundle and synced Wrangler config
+      - name: Download update manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: update-manifests
+          path: update-manifests
+
+      - name: Extract Web bundle, inject update manifests, and sync Wrangler config
         shell: bash
-        run: tar -xf web-deploy-bundle.tar && rm -f web-deploy-bundle.tar
+        run: |
+          set -euo pipefail
+          tar -xf web-deploy-bundle.tar && rm -f web-deploy-bundle.tar
+          mkdir -p apps/host/dist/updates
+          cp update-manifests/latest.json apps/host/dist/updates/latest.json
+          cp update-manifests/changelog.json apps/host/dist/updates/changelog.json
 
       - name: Deploy to Cloudflare Workers
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKER_DEPLOY_TOKEN }}
-          CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
@@ -901,3 +1012,51 @@ jobs:
             export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
           fi
           npx --yes "wrangler@${{ needs.prepare.outputs.wrangler_version }}" deploy
+
+  deploy-directory:
+    name: Deploy Directory to Cloudflare Workers
+    needs:
+      - prepare
+      - release
+    if: needs.prepare.outputs.is_prerelease != 'true' && needs.prepare.outputs.deploy_directory == 'true'
+    runs-on: ubuntu-24.04
+    environment: prod
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ needs.prepare.outputs.pnpm_version }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+          cache: pnpm
+
+      - name: Install workspace JS dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile --trust-lockfile
+
+      - name: Apply D1 migrations and deploy Directory Worker
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKER_DEPLOY_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_WORKER_DEPLOY_TOKEN is not configured in the 'prod' environment"
+            exit 1
+          fi
+          if [ -n "$CF_ACCOUNT_ID" ]; then
+            export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
+          fi
+          cd apps/directory
+          npx --yes "wrangler@${{ needs.prepare.outputs.wrangler_version }}" d1 migrations apply space-volunteer-directory --remote -c wrangler.jsonc
+          npx --yes "wrangler@${{ needs.prepare.outputs.wrangler_version }}" deploy -c wrangler.jsonc

@@ -9,8 +9,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { normalizeVersionString } from "./release_meta.mjs";
+
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const VALID_PLATFORMS = new Set(["android", "ios", "macos", "linux", "windows"]);
 
 function xmlEscape(value) {
@@ -50,12 +51,13 @@ export function parseSyncBrandArgs(argv) {
       options.root = path.resolve(arg.slice("--root=".length));
     } else if (arg.startsWith("--version=")) {
       const raw = arg.slice("--version=".length).trim();
-      if (!SEMVER_RE.test(raw)) {
+      try {
+        options.version = normalizeVersionString(raw);
+      } catch {
         throw new Error(
-          `Invalid --version value '${raw}': expected semantic version (e.g. 0.1.0 or 0.1.0-rc.1)`,
+          `Invalid --version value '${raw}': expected semantic version (e.g. 2026.01.1 or 0.1.0-rc.1)`,
         );
       }
-      options.version = raw;
     } else if (arg.startsWith("--build-number=")) {
       const raw = arg.slice("--build-number=".length).trim();
       if (!/^\d+$/.test(raw)) {
@@ -106,6 +108,7 @@ export function syncBrand({
   const descriptionEn = assertSingleLine("description.en", brand.description?.en);
   const bundleId = brand.bundleId ?? {};
 
+  const normalizedVersion = version ? normalizeVersionString(version) : null;
   const updatedFiles = [];
   function updateFile(relPath, transform) {
     const full = path.join(root, relPath);
@@ -205,8 +208,8 @@ export function syncBrand({
     if (selectedIdentifier) {
       json.identifier = assertSingleLine("bundleId", selectedIdentifier);
     }
-    if (version) {
-      json.version = version;
+    if (normalizedVersion) {
+      json.version = normalizedVersion;
     }
     if (Number.isInteger(buildNumber) && buildNumber >= 1) {
       json.bundle = json.bundle ?? {};
@@ -241,7 +244,7 @@ export function syncBrand({
     fs.appendFileSync(githubOutputPath, `${lines.join("\n")}\n`, "utf8");
   }
 
-  logger(`sync-brand: ok (${brandName}${version ? ` v${version}` : ""})`);
+  logger(`sync-brand: ok (${brandName}${normalizedVersion ? ` v${normalizedVersion}` : ""})`);
   return { brand, outputs, updatedFiles };
 }
 
