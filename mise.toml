@@ -125,7 +125,7 @@ run = [
   "cargo deny --offline --locked check bans licenses sources",
   "ast-grep scan",
   "node verification/code-mutations/check.mjs --anchors-only",
-  "node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs tool/sync_brand.test.mjs apps/host/scripts/prepare-android-project.test.mjs",
+  "node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs tool/sync_brand.test.mjs tool/release_meta.test.mjs apps/host/scripts/prepare-android-project.test.mjs",
 ]
 
 [tasks.check-rust]

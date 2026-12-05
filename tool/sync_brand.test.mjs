@@ -136,11 +136,11 @@ test("parseSyncBrandArgs rejects invalid versions, platforms, and unknown flags"
   assert.throws(() => parseSyncBrandArgs(["--platform=web"]), /Invalid --platform/);
   assert.throws(() => parseSyncBrandArgs(["--bogus"]), /Unknown sync_brand argument/);
   const parsed = parseSyncBrandArgs([
-    "--version=2.3.4-beta.1",
+    "--version=2026.01.03-rc.01",
     "--build-number=99",
     "--platform=linux",
   ]);
-  assert.equal(parsed.version, "2.3.4-beta.1");
+  assert.equal(parsed.version, "2026.1.3-rc.1");
   assert.equal(parsed.buildNumber, 99);
   assert.equal(parsed.platform, "linux");
 });
