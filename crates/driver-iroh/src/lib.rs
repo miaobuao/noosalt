@@ -55,10 +55,7 @@ pub use volunteer_directory::{
     parse_directory_snapshot_json, parse_volunteer_snapshot_json, validate_volunteer_directory_url,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use volunteer_directory::{
-    fetch_volunteer_cards_cbor, post_volunteer_heartbeat_cbor, read_cached_directory_snapshot,
-    write_cached_directory_snapshot,
-};
+pub use volunteer_directory::{fetch_volunteer_cards_cbor, post_volunteer_heartbeat_cbor};
 use zeroize::Zeroizing;
 
 /// Explicit `iroh-gossip` configured max message size (64 KiB).

@@ -19,13 +19,13 @@ mod push_runtime;
 ))]
 use blind_push::{BlindPushAgentComponent, NativeHttpPushDelivery};
 use blind_push::{PushClientComponent, PushClientConfig, PushClientStatus};
-use driver_iroh::{
-    IrohDriverConfig, IrohNetDriver, RelayPolicy, RelayUrl,
-    default_volunteer_directory_url_from_env, fetch_directory_snapshot,
-};
+use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
+use driver_iroh::post_volunteer_heartbeat_cbor;
 use driver_iroh::{
-    post_volunteer_heartbeat_cbor, read_cached_directory_snapshot, write_cached_directory_snapshot,
+    DirectorySnapshot, IrohDriverConfig, IrohNetDriver, RelayPolicy, RelayUrl,
+    default_volunteer_directory_url_from_env, fetch_directory_snapshot,
+    parse_directory_snapshot_json,
 };
 use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,7 +37,9 @@ use n0_future::{
 };
 use node_substrate::{
     DeviceIdentity, LocalNode,
-    hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
+    hal::{
+        EnvPort, HalError, HalFuture, KeyPort, KvNamespace, KvWriteOp, RawNetPort, RawStorePort,
+    },
 };
 use peer_fabric::{
     BlindClientRoutingPolicy, BlindCustodianAccessPolicy, BlindCustodianPolicy, BlindDhtNodeCardV1,
@@ -288,6 +290,50 @@ impl space_os::runtime_services::SysAssetFetcher for WebFetcher {
     }
 }
 
+/// Dedicated `KvNamespace::Service` partition for cross-platform directory snapshot caching
+/// (shared identically across SQLite on Native and IndexedDB on Web/WASM).
+const DIRECTORY_CACHE_SERVICE_NS: u8 = 2;
+const DIRECTORY_SNAPSHOT_KV_KEY: &[u8] = b"directory_snapshot_v1";
+const DIRECTORY_STEADY_POLL_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const DIRECTORY_RETRY_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300, 900, 1800];
+
+fn next_directory_poll_delay(consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return DIRECTORY_STEADY_POLL_INTERVAL;
+    }
+    let idx = usize::try_from(consecutive_failures.saturating_sub(1))
+        .unwrap_or(DIRECTORY_RETRY_BACKOFF_SECS.len().saturating_sub(1))
+        .min(DIRECTORY_RETRY_BACKOFF_SECS.len().saturating_sub(1));
+    Duration::from_secs(DIRECTORY_RETRY_BACKOFF_SECS[idx])
+}
+
+async fn load_cached_directory_snapshot(store: &dyn RawStorePort) -> Option<DirectorySnapshot> {
+    let raw = store
+        .get(
+            KvNamespace::Service(DIRECTORY_CACHE_SERVICE_NS),
+            DIRECTORY_SNAPSHOT_KV_KEY,
+        )
+        .await
+        .ok()??;
+    let text = std::str::from_utf8(raw.as_ref()).ok()?;
+    parse_directory_snapshot_json(text).ok()
+}
+
+async fn save_cached_directory_snapshot(
+    store: &dyn RawStorePort,
+    raw_json: &str,
+) -> Result<(), String> {
+    let _ = parse_directory_snapshot_json(raw_json)?;
+    store
+        .commit_batch(vec![KvWriteOp::Put {
+            ns: KvNamespace::Service(DIRECTORY_CACHE_SERVICE_NS),
+            key: DIRECTORY_SNAPSHOT_KV_KEY.to_vec(),
+            value: Bytes::copy_from_slice(raw_json.as_bytes()),
+        }])
+        .await
+        .map_err(|e| format!("persist directory snapshot cache: {e}"))
+}
+
 fn should_ingest_directory_dht_seeds(network: &NetworkPreferences) -> bool {
     !network.blind_dedicated_only
 }
@@ -377,19 +423,8 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
             .await
             .map_err(herr("seed"))?;
 
-            #[cfg(not(target_arch = "wasm32"))]
-            let directory_cache_path = req
-                .root_dir
-                .as_deref()
-                .map(|r| PathBuf::from(r).join("directory-snapshot-cache.json"));
-
-            #[cfg(not(target_arch = "wasm32"))]
-            let cached_directory = directory_cache_path
-                .as_deref()
-                .and_then(|path| read_cached_directory_snapshot(path).ok())
-                .flatten();
-            #[cfg(target_arch = "wasm32")]
-            let cached_directory: Option<driver_iroh::DirectorySnapshot> = None;
+            let store_for_dir = Arc::clone(&store);
+            let cached_directory = load_cached_directory_snapshot(store.as_ref()).await;
 
             let initial_directory_relays = cached_directory
                 .as_ref()
@@ -521,105 +556,117 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 let dir_relays_state = Arc::clone(&shared_directory_relays);
                 let dir_push_agents_state = Arc::clone(&shared_directory_push_agents);
                 let push_client_for_dir = Arc::clone(&push_client);
-                #[cfg(not(target_arch = "wasm32"))]
-                let dir_cache_path = directory_cache_path.clone();
                 node.bg_tasks.push(AbortOnDropHandle::new(spawn(async move {
+                    let mut consecutive_failures: u32 = 0;
                     loop {
                         let pre_fetch_net = net_prefs_for_dir
                             .read()
                             .map(|g| g.clone())
                             .unwrap_or_default();
-                        if should_fetch_directory_snapshot(&pre_fetch_net)
-                            && let Ok((raw_json, snapshot)) =
-                                fetch_directory_snapshot(&fetch_url).await
-                        {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(ref p) = dir_cache_path
-                                && write_cached_directory_snapshot(p, &raw_json).is_err()
-                            {
-                                // Keep in-memory update even if cache write fails transiently.
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            let _ = &raw_json;
+                        if should_fetch_directory_snapshot(&pre_fetch_net) {
+                            match fetch_directory_snapshot(&fetch_url).await {
+                                Ok((raw_json, snapshot)) => {
+                                    consecutive_failures = 0;
+                                    if save_cached_directory_snapshot(
+                                        store_for_dir.as_ref(),
+                                        &raw_json,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        // Keep in-memory update even if cache write fails transiently.
+                                    }
 
-                            let next_dir_relays = snapshot.relays;
-                            if let Ok(mut guard) = dir_relays_state.write() {
-                                *guard = next_dir_relays.clone();
-                            }
-                            let next_dir_push_agents =
-                                parse_directory_push_agents(&snapshot.push_agents);
-                            let effective_dir_push_agents = if !next_dir_push_agents.is_empty() {
-                                if let Ok(mut guard) = dir_push_agents_state.write() {
-                                    *guard = next_dir_push_agents.clone();
-                                }
-                                next_dir_push_agents
-                            } else {
-                                dir_push_agents_state
-                                    .read()
-                                    .map(|g| g.clone())
-                                    .unwrap_or_default()
-                            };
-                            let current_net = net_prefs_for_dir
-                                .read()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            let prev_dir_empty = push_client_for_dir
-                                .config()
-                                .public_directory_agents
-                                .is_empty();
-                            let allow_dir_agents = should_use_directory_push_agents(&current_net);
-                            let has_next_dir_agents =
-                                allow_dir_agents && !effective_dir_push_agents.is_empty();
-                            if allow_dir_agents {
-                                push_client_for_dir.set_directory_agents(effective_dir_push_agents);
-                            } else {
-                                push_client_for_dir.set_directory_agents(Vec::new());
-                            }
-                            let client_cfg = push_client_for_dir.config();
-                            if client_cfg.enabled
-                                && client_cfg.delivery_target.is_some()
-                                && client_cfg.custom_agent.is_none()
-                                && has_next_dir_agents
-                                && (prev_dir_empty
-                                    || matches!(
-                                        push_client_for_dir.status(),
-                                        PushClientStatus::Unconfigured
-                                    ))
-                            {
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "best-effort cold-start push registration on directory discovery"
-                                )]
-                                let _ = push_client_for_dir.sync_registration().await;
-                            }
-                            if let Some(ref iroh_drv) = iroh_for_dir
-                                && current_net.use_official_relays
-                            {
-                                let extra_relays =
-                                    directory_extra_relays(&current_net, &next_dir_relays);
-                                if let Ok(policy) =
-                                    resolve_relay_policy_for_network(&current_net, &extra_relays)
-                                    && let Ok(urls) = policy.resolved_relay_urls()
-                                    && !urls.is_empty()
-                                    && iroh_drv.reconcile_relays(&urls).await.is_err()
-                                {
-                                    // Keep existing active relays on transient reconcile error.
-                                }
-                            }
+                                    let next_dir_relays = snapshot.relays;
+                                    if let Ok(mut guard) = dir_relays_state.write() {
+                                        *guard = next_dir_relays.clone();
+                                    }
+                                    let next_dir_push_agents =
+                                        parse_directory_push_agents(&snapshot.push_agents);
+                                    let effective_dir_push_agents =
+                                        if !next_dir_push_agents.is_empty() {
+                                            if let Ok(mut guard) = dir_push_agents_state.write() {
+                                                *guard = next_dir_push_agents.clone();
+                                            }
+                                            next_dir_push_agents
+                                        } else {
+                                            dir_push_agents_state
+                                                .read()
+                                                .map(|g| g.clone())
+                                                .unwrap_or_default()
+                                        };
+                                    let current_net = net_prefs_for_dir
+                                        .read()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default();
+                                    let prev_dir_empty = push_client_for_dir
+                                        .config()
+                                        .public_directory_agents
+                                        .is_empty();
+                                    let allow_dir_agents =
+                                        should_use_directory_push_agents(&current_net);
+                                    let has_next_dir_agents =
+                                        allow_dir_agents && !effective_dir_push_agents.is_empty();
+                                    if allow_dir_agents {
+                                        push_client_for_dir
+                                            .set_directory_agents(effective_dir_push_agents);
+                                    } else {
+                                        push_client_for_dir.set_directory_agents(Vec::new());
+                                    }
+                                    let client_cfg = push_client_for_dir.config();
+                                    if client_cfg.enabled
+                                        && client_cfg.delivery_target.is_some()
+                                        && client_cfg.custom_agent.is_none()
+                                        && has_next_dir_agents
+                                        && (prev_dir_empty
+                                            || matches!(
+                                                push_client_for_dir.status(),
+                                                PushClientStatus::Unconfigured
+                                            ))
+                                    {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "best-effort cold-start push registration on directory discovery"
+                                        )]
+                                        let _ = push_client_for_dir.sync_registration().await;
+                                    }
+                                    if let Some(ref iroh_drv) = iroh_for_dir
+                                        && current_net.use_official_relays
+                                    {
+                                        let extra_relays =
+                                            directory_extra_relays(&current_net, &next_dir_relays);
+                                        if let Ok(policy) = resolve_relay_policy_for_network(
+                                            &current_net,
+                                            &extra_relays,
+                                        ) && let Ok(urls) = policy.resolved_relay_urls()
+                                            && !urls.is_empty()
+                                            && iroh_drv.reconcile_relays(&urls).await.is_err()
+                                        {
+                                            // Keep existing active relays on transient reconcile error.
+                                        }
+                                    }
 
-                            if should_ingest_directory_dht_seeds(&current_net) {
-                                let decoded: Vec<BlindDhtNodeCardV1> = snapshot
-                                    .volunteer_cards_cbor
-                                    .into_iter()
-                                    .filter_map(|raw| {
-                                        BlindDhtNodeCardV1::from_canonical_bytes(&raw).ok()
-                                    })
-                                    .collect();
-                                if !decoded.is_empty() {
-                                    let _ =
-                                        fabric_for_fetch.ingest_external_dht_cards(decoded).await;
+                                    if should_ingest_directory_dht_seeds(&current_net) {
+                                        let decoded: Vec<BlindDhtNodeCardV1> = snapshot
+                                            .volunteer_cards_cbor
+                                            .into_iter()
+                                            .filter_map(|raw| {
+                                                BlindDhtNodeCardV1::from_canonical_bytes(&raw).ok()
+                                            })
+                                            .collect();
+                                        if !decoded.is_empty() {
+                                            let _ = fabric_for_fetch
+                                                .ingest_external_dht_cards(decoded)
+                                                .await;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    consecutive_failures = consecutive_failures.saturating_add(1);
                                 }
                             }
+                        } else {
+                            consecutive_failures = 0;
                         }
                         // Periodic push lease renewal runs unconditionally (including custom agents
                         // with `blind_dedicated_only` or during transient directory CDN outages).
@@ -644,7 +691,7 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                                 let _ = push_client_for_dir.sync_registration().await;
                             }
                         }
-                        sleep(Duration::from_secs(6 * 60 * 60)).await;
+                        sleep(next_directory_poll_delay(consecutive_failures)).await;
                     }
                 })));
 
@@ -909,14 +956,72 @@ pub fn embedded_sys_apps_available() -> bool {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod purge_tests {
+    use std::time::Duration;
+
+    use node_substrate::mem_hal::InMemoryRawStore;
     use space_os::runtime_services::{
         NetworkPreferences, PlatformRuntimeDriver, build_blind_custodian_policy,
     };
 
     use super::{
-        BootstrapPlatformDriver, should_fetch_directory_snapshot,
+        BootstrapPlatformDriver, load_cached_directory_snapshot, next_directory_poll_delay,
+        save_cached_directory_snapshot, should_fetch_directory_snapshot,
         should_ingest_directory_dht_seeds, should_post_directory_heartbeat,
     };
+
+    #[test]
+    fn directory_poll_delay_backs_off_on_failures_and_resets_on_success() {
+        assert_eq!(
+            next_directory_poll_delay(0),
+            Duration::from_secs(6 * 60 * 60)
+        );
+        assert_eq!(next_directory_poll_delay(1), Duration::from_secs(15));
+        assert_eq!(next_directory_poll_delay(2), Duration::from_secs(30));
+        assert_eq!(next_directory_poll_delay(3), Duration::from_secs(60));
+        assert_eq!(next_directory_poll_delay(4), Duration::from_secs(120));
+        assert_eq!(next_directory_poll_delay(5), Duration::from_secs(300));
+        assert_eq!(next_directory_poll_delay(6), Duration::from_secs(900));
+        assert_eq!(next_directory_poll_delay(7), Duration::from_secs(1800));
+        assert_eq!(next_directory_poll_delay(99), Duration::from_secs(1800));
+    }
+
+    #[tokio::test]
+    async fn unified_kv_directory_cache_round_trips_and_rejects_malformed_snapshots() {
+        let store = InMemoryRawStore::default();
+        assert!(load_cached_directory_snapshot(&store).await.is_none());
+
+        let valid_json = r#"{
+            "version": 1,
+            "generatedAtMs": 1,
+            "ttlSeconds": 300,
+            "relays": ["https://relay.example.com:8443"],
+            "pushAgents": [],
+            "volunteers": []
+        }"#;
+        save_cached_directory_snapshot(&store, valid_json)
+            .await
+            .expect("save valid directory snapshot");
+
+        let restored = load_cached_directory_snapshot(&store)
+            .await
+            .expect("load cached directory snapshot");
+        assert_eq!(restored.relays.len(), 1);
+        assert_eq!(
+            restored.relays[0].as_str(),
+            "https://relay.example.com:8443/"
+        );
+
+        // Invalid snapshot fails closed without clobbering existing cached relays.
+        assert!(
+            save_cached_directory_snapshot(&store, r#"{"version": 99, "volunteers": []}"#)
+                .await
+                .is_err()
+        );
+        let still_intact = load_cached_directory_snapshot(&store)
+            .await
+            .expect("existing valid cache survives failed overwrite");
+        assert_eq!(still_intact.relays.len(), 1);
+    }
 
     #[test]
     fn directory_guards_enforce_whitelist_only_and_dedicated_only() {
