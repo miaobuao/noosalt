@@ -412,4 +412,52 @@ export const zhMessages: HostMessageDict = {
   accessTokensQuotaInputPlaceholder: "留空即不限制",
   accessTokensRevokeAction: "吊销",
   accessTokensConfirmRevokeAction: "确认吊销",
+
+  // Notification relay modals
+  pushCustomRelayTitle: "连接自定义通知中继",
+  pushCustomRelaySubtitle:
+    "通过私密邀请链接或公开地址链接，将你的账号连接到自建或指定的通知中继。",
+  pushCustomRelaySyncHint:
+    "你的通知中继设置会自动加密同步到名下其他设备，邀请链接仅在此受信任窗口中处理。",
+  pushCustomRelayActiveHeading: "当前自定义中继",
+  pushCustomRelayActiveFallback: "自定义通知中继",
+  pushCustomRelayPrivateBadge: "私密邀请",
+  pushCustomRelayPublicBadge: "公开地址",
+  pushCustomRelayResetAction: "恢复自动选择",
+  pushCustomRelayConfirmResetAction: "确认恢复自动",
+  pushCustomRelayResetPrivateHint:
+    "恢复自动将从账号中移除此一次性私密邀请链接，后续如需重连需重新获取邀请。",
+  pushCustomRelayResetting: "正在切换…",
+  pushCustomRelayUriLabel: "中继链接",
+  pushCustomRelayUriPlaceholder: "push-invite://v1/... 或 push-agent://v1/...",
+  pushCustomRelayConnectAction: "连接中继",
+  pushCustomRelayConnecting: "正在连接…",
+  pushCustomRelayInvalidUri:
+    "请输入以 push-invite://v1/ 或 push-agent://v1/ 开头的有效链接。",
+  pushCustomRelayScanAction: "扫码输入",
+
+  pushPermissionModalTitle: "允许浏览器通知",
+  pushPermissionModalSubtitle:
+    "在此浏览器中开启通知权限，即使关闭应用也能收到新消息提醒。",
+  pushPermissionModalBody:
+    "继续后浏览器将弹出通知权限确认框，请允许以接收后台消息提醒。",
+  pushPermissionModalAllowAction: "允许通知",
+  pushPermissionModalRequesting: "正在请求…",
+
+  pushIssueInviteTitle: "创建私密通知中继邀请",
+  pushIssueInviteSubtitle:
+    "生成一次性邀请链接或二维码，让你的手机或浏览器通过这台桌面设备接收后台通知。",
+  pushIssueInviteOffNotice:
+    "当前设备的通知中继服务处于关闭状态，请在通知设置中切换为「私密」或「公开」模式以开始转发通知。",
+  pushIssueInviteUnsupportedNotice: "仅桌面设备支持运行通知中继服务。",
+  pushIssueInviteLabelField: "设备或接收者备注",
+  pushIssueInviteLabelPlaceholder: "例如：个人手机或工作平板",
+  pushIssueInviteCreateAction: "生成邀请",
+  pushIssueInviteCreating: "正在生成…",
+  pushIssueInviteLabelRequired: "请输入简短备注以便区分此邀请。",
+  pushIssueInviteOneTimeTitle: "请立即复制或扫码使用",
+  pushIssueInviteOneTimeWarning:
+    "出于安全考虑，此私密邀请链接仅展示这一次，关闭后无法再次查看。",
+  pushIssueInviteCopyAction: "复制邀请链接",
+  pushIssueInviteQrAlt: "私密通知中继邀请二维码",
 };

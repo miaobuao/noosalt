@@ -430,6 +430,55 @@ export const enMessages = {
   accessTokensQuotaInputPlaceholder: "Blank = unlimited",
   accessTokensRevokeAction: "Revoke",
   accessTokensConfirmRevokeAction: "Confirm Revoke",
+
+  // Notification relay modals
+  pushCustomRelayTitle: "Connect Custom Notification Relay",
+  pushCustomRelaySubtitle:
+    "Paste an invite or relay link to connect a private or self-hosted notification relay.",
+  pushCustomRelaySyncHint:
+    "Your relay choice syncs encrypted across your devices. Relay links stay inside this trusted dialog.",
+  pushCustomRelayActiveHeading: "Current Custom Relay",
+  pushCustomRelayActiveFallback: "Custom relay",
+  pushCustomRelayPrivateBadge: "Private invite",
+  pushCustomRelayPublicBadge: "Public address",
+  pushCustomRelayResetAction: "Use Automatic",
+  pushCustomRelayConfirmResetAction: "Confirm Reset",
+  pushCustomRelayResetPrivateHint:
+    "Switching back to automatic removes this one-time private invite link from your account.",
+  pushCustomRelayResetting: "Switching…",
+  pushCustomRelayUriLabel: "Relay link",
+  pushCustomRelayUriPlaceholder: "push-invite://v1/... or push-agent://v1/...",
+  pushCustomRelayConnectAction: "Connect Relay",
+  pushCustomRelayConnecting: "Connecting…",
+  pushCustomRelayInvalidUri:
+    "Enter a valid link starting with push-invite://v1/ or push-agent://v1/.",
+  pushCustomRelayScanAction: "Scan QR",
+
+  pushPermissionModalTitle: "Allow Browser Notifications",
+  pushPermissionModalSubtitle:
+    "Turn on notifications in this browser so alerts arrive even when this app is closed.",
+  pushPermissionModalBody:
+    "Your browser will ask to confirm notification access when you continue.",
+  pushPermissionModalAllowAction: "Allow Notifications",
+  pushPermissionModalRequesting: "Requesting…",
+
+  pushIssueInviteTitle: "Create Private Relay Invite",
+  pushIssueInviteSubtitle:
+    "Generate a one-time invite link or QR code so another device can receive background notifications through this desktop.",
+  pushIssueInviteOffNotice:
+    "This device's notification relay service is currently off. Switch it to Private or Public in Notifications settings to forward alerts.",
+  pushIssueInviteUnsupportedNotice:
+    "Running a notification relay service is only available on desktop devices.",
+  pushIssueInviteLabelField: "Device or recipient label",
+  pushIssueInviteLabelPlaceholder: "e.g. Personal iPhone or work tablet",
+  pushIssueInviteCreateAction: "Create Invite",
+  pushIssueInviteCreating: "Creating…",
+  pushIssueInviteLabelRequired: "Enter a short label to identify this invite.",
+  pushIssueInviteOneTimeTitle: "Save or scan this invite now",
+  pushIssueInviteOneTimeWarning:
+    "For your security, this private invite link is shown only once and cannot be viewed again after closing.",
+  pushIssueInviteCopyAction: "Copy Invite Link",
+  pushIssueInviteQrAlt: "Private notification relay invite QR code",
 } as const;
 
 export type HostMessageKey = keyof typeof enMessages;

@@ -50,6 +50,11 @@ import {
   PortalPickerDialog,
   triggerDevicePick,
 } from "./modals/PickerModals.tsx";
+import {
+  PushCustomAgentModal,
+  PushIssueInviteModal,
+  PushPermissionModal,
+} from "./modals/PushAgentModals.tsx";
 import { RecoveryExportModal } from "./modals/RecoveryExportModal.tsx";
 import { RemoteAuthScreen } from "./modals/RemoteAuthScreen.tsx";
 import { SafeModeView } from "./modals/SafeModeView.tsx";
@@ -58,7 +63,25 @@ import {
   JoinSpaceDialog,
   RemoveSpaceDialog,
 } from "./modals/SpaceModals.tsx";
+import { extractColdStartNotificationRoute } from "./pwa/pushWorker.ts";
 import { type PwaUpdateHandle, registerHostServiceWorker } from "./pwa/registerSw.ts";
+import {
+  clearReconciledWebPushCache,
+  getNotificationPermissionState,
+  getWebPushEnvSnapshot,
+  type NotificationPermissionState,
+  reconcileWebPushOnForeground,
+  resolveTargetRelayKeyHex,
+  subscribeWebPush,
+  unsubscribeWebPush,
+} from "./pwa/webPush.ts";
+import {
+  invokePushGetClientStatus,
+  invokePushSetMutedDomain,
+  invokePushSetPreferences,
+  invokePushTriggerSync,
+  invokePushUpdateDeviceSubscription,
+} from "./transport/pushClient.ts";
 import {
   checkDesktopSelftestEnabled,
   runDesktopIsolationSelftest,
@@ -164,6 +187,13 @@ const DEFAULT_PREFS: ClientPreferences = {
     blindCustodianWhitelistOnly: false,
     autoBlindFileMaxMb: 64,
     blindDedicatedOnly: false,
+    pushAgentMode: "off",
+    pushAgentAllowedRules: [],
+    pushAgentMaxMailboxesPerClient: 64,
+    pushAgentAllowPreviewForwarding: true,
+    pushAgentAllowPrivateLanTargets: false,
+    pushAgentVapidSubject: "mailto:push@spacekernel.invalid",
+    androidForegroundSyncEnabled: false,
   },
 };
 
@@ -252,7 +282,43 @@ export function App() {
   const [exportRecoveryOpen, setExportRecoveryOpen] = createSignal(false);
   const [dedicatedNodesOpen, setDedicatedNodesOpen] = createSignal(false);
   const [accessTokensOpen, setAccessTokensOpen] = createSignal(false);
+  const [pushCustomAgentOpen, setPushCustomAgentOpen] = createSignal(false);
+  const [pushIssueInviteOpen, setPushIssueInviteOpen] = createSignal(false);
+  const [pushPermissionPrompt, setPushPermissionPrompt] = createSignal<{
+    resolve: (permission: NotificationPermissionState) => void;
+  } | null>(null);
+  const [notificationRoute, setNotificationRoute] = createSignal<{
+    seq: number;
+    routeRef: string;
+  } | null>(null);
+  let notificationRouteSeq = 0;
+  let webPushEpoch = 0;
+  let webPushQueue: Promise<unknown> = Promise.resolve();
   let activeSecurityDialogFinish: (() => void) | null = null;
+
+  const enqueueWebPushOp = <T,>(op: () => Promise<T>): Promise<T> => {
+    const run = webPushQueue.then(op, op);
+    webPushQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  const isWebPushCurrent = (epoch: number, targetNodeId: number): boolean =>
+    epoch === webPushEpoch && nodeId() === targetNodeId;
+
+  const teardownWebPushForAccountChange = async (prevNodeId: number | null) => {
+    webPushEpoch += 1;
+    clearReconciledWebPushCache();
+    if (bridge.kind !== "web") return;
+    await enqueueWebPushOp(async () => {
+      await unsubscribeWebPush().catch(() => {});
+      if (prevNodeId !== null) {
+        await invokePushUpdateDeviceSubscription(bridge, prevNodeId, null).catch(() => {});
+      }
+    });
+  };
 
   const finishActiveSecurityDialog = () => {
     const done = activeSecurityDialogFinish;
@@ -272,9 +338,12 @@ export function App() {
     setExportRecoveryOpen(false);
     setDedicatedNodesOpen(false);
     setAccessTokensOpen(false);
+    setPushCustomAgentOpen(false);
+    setPushIssueInviteOpen(false);
   };
 
   const cancelAllHostOperations = () => {
+    setNotificationRoute(null);
     hostOps.cancelAll();
     resetAllSecurityDialogs();
   };
@@ -368,7 +437,10 @@ export function App() {
       devicesPairingOpen() ||
       exportRecoveryOpen() ||
       dedicatedNodesOpen() ||
-      accessTokensOpen(),
+      accessTokensOpen() ||
+      pushCustomAgentOpen() ||
+      pushIssueInviteOpen() ||
+      pushPermissionPrompt() !== null,
   );
 
   createEffect(() => {
@@ -550,6 +622,9 @@ export function App() {
             await bridge.invoke("close_node", { nodeId: activeId }).catch(() => {});
           }
         } finally {
+          webPushEpoch += 1;
+          clearReconciledWebPushCache();
+          setNotificationRoute(null);
           bridge.releaseForHandover?.();
           setNodeId(null);
           setNodeStatus(null);
@@ -673,7 +748,9 @@ export function App() {
   };
 
   const handleSwitchAccount = async (accountId: string) => {
+    const prevNodeId = nodeId();
     cancelAllHostOperations();
+    await teardownWebPushForAccountChange(prevNodeId);
     clearCachedInviteBundlesForNode();
     clearTrackedSpaceMetaCache();
     clearPendingJoinProfilesCache();
@@ -692,7 +769,9 @@ export function App() {
   };
 
   const handleAddAccount = async () => {
+    const prevNodeId = nodeId();
     cancelAllHostOperations();
+    await teardownWebPushForAccountChange(prevNodeId);
     clearCachedInviteBundlesForNode();
     clearTrackedSpaceMetaCache();
     clearPendingJoinProfilesCache();
@@ -733,7 +812,9 @@ export function App() {
     const wasActive = workspace()?.activeAccountId === accountId;
     clearPendingJoinProfilesCache(accountId);
     if (wasActive) {
+      const prevNodeId = nodeId();
       cancelAllHostOperations();
+      await teardownWebPushForAccountChange(prevNodeId);
       clearCachedInviteBundlesForNode();
       clearTrackedSpaceMetaCache();
       await bridge.teardownForAccountSwitch?.().catch(() => {});
@@ -1013,9 +1094,192 @@ export function App() {
           },
           cancelValue: undefined,
         });
+        return;
+      }
+      if (action === "push_custom_agent") {
+        await hostOps.runModal<void>({
+          kind: "security_push_custom_agent",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setPushCustomAgentOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setPushCustomAgentOpen(false);
+          },
+          cancelValue: undefined,
+        });
+        return;
+      }
+      if (action === "push_issue_invite") {
+        await hostOps.runModal<void>({
+          kind: "security_push_issue_invite",
+          owner: opOwner,
+          open: (resolve) => {
+            activeSecurityDialogFinish = () => resolve(undefined);
+            setPushIssueInviteOpen(true);
+          },
+          closeUi: () => {
+            activeSecurityDialogFinish = null;
+            setPushIssueInviteOpen(false);
+          },
+          cancelValue: undefined,
+        });
       }
     },
   };
+
+  const buildPushEnv = () => {
+    const web = getWebPushEnvSnapshot();
+    return {
+      runtimeKind: bridge.kind,
+      webPushSupported: bridge.kind === "web" && web.supported,
+      iosBrowserNotInstalledPwa: bridge.kind === "web" && web.iosBrowserNotInstalledPwa,
+      notificationPermission: bridge.kind === "web" ? web.permission : ("unsupported" as const),
+    };
+  };
+
+  const reconcileActiveWebPush = async () => {
+    if (bridge.kind !== "web") return;
+    const activeId = nodeId();
+    const st = nodeStatus();
+    if (activeId === null || !st || st.identity.kind !== "unlocked") return;
+    const epoch = webPushEpoch;
+    await enqueueWebPushOp(async () => {
+      if (!isWebPushCurrent(epoch, activeId)) return;
+      try {
+        const clientStatus = await invokePushGetClientStatus(bridge, activeId);
+        if (!isWebPushCurrent(epoch, activeId)) return;
+        await reconcileWebPushOnForeground(bridge, activeId, clientStatus, {
+          isStillCurrent: () => isWebPushCurrent(epoch, activeId),
+        });
+      } catch {
+        // Best-effort foreground reconciliation; never interrupt the UI.
+      }
+    });
+  };
+
+  const requestWebPushPermissionViaModal = (
+    owner?: HostOperationOwner,
+  ): Promise<NotificationPermissionState> =>
+    hostOps.runModal<NotificationPermissionState>({
+      kind: "push_notification_permission",
+      owner: owner ?? defaultOwner(),
+      open: (resolve) => setPushPermissionPrompt({ resolve }),
+      closeUi: () => setPushPermissionPrompt(null),
+      cancelValue: getNotificationPermissionState(),
+    });
+
+  const makePushControl = (activeNodeId: number) => ({
+    getStatus: async () => {
+      const epoch = webPushEpoch;
+      return enqueueWebPushOp(async () => {
+        let client = await invokePushGetClientStatus(bridge, activeNodeId);
+        if (bridge.kind === "web" && client.enabled && isWebPushCurrent(epoch, activeNodeId)) {
+          client = await reconcileWebPushOnForeground(bridge, activeNodeId, client, {
+            isStillCurrent: () => isWebPushCurrent(epoch, activeNodeId),
+          });
+        }
+        return { client, env: buildPushEnv() };
+      });
+    },
+    setPreferences: async (
+      patch: {
+        enabled?: boolean;
+        previewEnabled?: boolean;
+        includePersonalOnThirdParty?: boolean;
+      },
+      owner?: HostOperationOwner,
+      assertModalAllowed?: () => void,
+    ) => {
+      const epoch = webPushEpoch;
+      if (bridge.kind === "web" && patch.enabled === true) {
+        const webEnv = getWebPushEnvSnapshot();
+        if (webEnv.iosBrowserNotInstalledPwa) {
+          throw new HostClientError(
+            "Unsupported",
+            "Add this app to your Home Screen first to enable notifications on iOS.",
+          );
+        }
+        if (!webEnv.supported) {
+          throw new HostClientError(
+            "Unsupported",
+            "Background notifications are not supported in this browser.",
+          );
+        }
+        let permission = getNotificationPermissionState();
+        if (permission === "default") {
+          // Open a top-level host modal so `Notification.requestPermission()` runs inside
+          // a genuine top-level user gesture (required by iOS Safari 16.4+ PWAs and Firefox).
+          assertModalAllowed?.();
+          permission = await requestWebPushPermissionViaModal(owner);
+        }
+        if (permission !== "granted") {
+          const current = await invokePushGetClientStatus(bridge, activeNodeId);
+          return { client: current, env: buildPushEnv() };
+        }
+      }
+
+      return enqueueWebPushOp(async () => {
+        if (!isWebPushCurrent(epoch, activeNodeId)) {
+          const current = await invokePushGetClientStatus(bridge, activeNodeId);
+          return { client: current, env: buildPushEnv() };
+        }
+        if (bridge.kind === "web" && patch.enabled === false) {
+          clearReconciledWebPushCache(activeNodeId);
+          await unsubscribeWebPush();
+          if (!isWebPushCurrent(epoch, activeNodeId)) {
+            const current = await invokePushGetClientStatus(bridge, activeNodeId);
+            return { client: current, env: buildPushEnv() };
+          }
+          try {
+            await invokePushUpdateDeviceSubscription(bridge, activeNodeId, null);
+          } catch {
+            // Proceed to disable preferences even if push runtime was already unconfigured.
+          }
+        }
+
+        let client = await invokePushSetPreferences(bridge, activeNodeId, patch);
+
+        if (bridge.kind === "web" && client.enabled && isWebPushCurrent(epoch, activeNodeId)) {
+          const targetKeyHex = resolveTargetRelayKeyHex(client);
+          if (targetKeyHex) {
+            try {
+              const target = await subscribeWebPush(targetKeyHex, { skipPermissionPrompt: true });
+              if (isWebPushCurrent(epoch, activeNodeId)) {
+                client = await invokePushUpdateDeviceSubscription(bridge, activeNodeId, target);
+              }
+            } catch {
+              // Keep enabled preference persisted; foreground reconciliation retries once ready.
+            }
+          }
+        }
+        return { client, env: buildPushEnv() };
+      });
+    },
+    setMutedDomain: async (domainId: string, muted: boolean) => {
+      const client = await invokePushSetMutedDomain(bridge, activeNodeId, domainId, muted);
+      return { client, env: buildPushEnv() };
+    },
+    triggerSync: async () => {
+      const epoch = webPushEpoch;
+      return enqueueWebPushOp(async () => {
+        let client = await invokePushGetClientStatus(bridge, activeNodeId);
+        if (bridge.kind === "web" && client.enabled && isWebPushCurrent(epoch, activeNodeId)) {
+          client = await reconcileWebPushOnForeground(bridge, activeNodeId, client, {
+            isStillCurrent: () => isWebPushCurrent(epoch, activeNodeId),
+          });
+        }
+        try {
+          client = await invokePushTriggerSync(bridge, activeNodeId);
+        } catch {
+          // Return latest status snapshot if sync is temporarily unreachable.
+        }
+        return { client, env: buildPushEnv() };
+      });
+    },
+  });
 
   onMount(() => {
     const mediaQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -1034,6 +1298,8 @@ export function App() {
       setUpdateAvailable(true);
     });
     const unsubUnauthorized = bridge.remoteAuth?.onUnauthorized(() => {
+      webPushEpoch += 1;
+      clearReconciledWebPushCache();
       cancelAllHostOperations();
       setNodeId(null);
       setNodeStatus(null);
@@ -1095,6 +1361,22 @@ export function App() {
       }
       await bootWorkspace();
       if (bridge.kind === "web") {
+        // Handle cold-start navigation from Service Worker `clients.openWindow(routeRef)`,
+        // skipping static host entry paths and preserving host-owned query params + hash.
+        const coldStart = extractColdStartNotificationRoute(
+          window.location.pathname,
+          window.location.search,
+          window.location.hash,
+        );
+        if (coldStart) {
+          notificationRouteSeq += 1;
+          setNotificationRoute({ seq: notificationRouteSeq, routeRef: coldStart.routeRef });
+          try {
+            window.history.replaceState(window.history.state, "", coldStart.normalizedUrl);
+          } catch {
+            // Ignore history restrictions in constrained contexts.
+          }
+        }
         if (typeof navigator !== "undefined" && navigator.storage?.persisted) {
           try {
             const persisted = await navigator.storage.persisted();
@@ -1103,17 +1385,40 @@ export function App() {
             setStoragePersistence("unsupported");
           }
         }
-        pwaHandle = registerHostServiceWorker(() => {
-          setUpdateAvailable(true);
+        pwaHandle = registerHostServiceWorker({
+          onUpdateReady: () => {
+            setUpdateAvailable(true);
+          },
+          onNotificationClick: (routeRef) => {
+            try {
+              window.focus();
+            } catch {
+              // Ignore window focus restrictions.
+            }
+            notificationRouteSeq += 1;
+            setNotificationRoute({ seq: notificationRouteSeq, routeRef });
+          },
+          onPushSubscriptionChanged: () => {
+            clearReconciledWebPushCache();
+            void reconcileActiveWebPush();
+          },
         });
       }
     })();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void reconcileActiveWebPush();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     onCleanup(() => {
       cancelAllHostOperations();
       delete (window as unknown as Record<string, unknown>).__spaceHostDebug;
       mediaQuery?.removeEventListener("change", onSchemeChange);
       window.removeEventListener("resize", onResize);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unsubVersion?.();
       unsubUnauthorized?.();
       pwaHandle?.dispose();
@@ -1125,6 +1430,13 @@ export function App() {
   const isIdentityUnlocked = createMemo(() => identityKind() === "unlocked");
   const isIdentityUninitialized = createMemo(() => identityKind() === "uninitialized");
   const isIdentityLocked = createMemo(() => identityKind() === "locked");
+
+  createEffect(() => {
+    const activeId = nodeId();
+    const unlocked = isIdentityUnlocked();
+    if (bridge.kind !== "web" || activeId === null || !unlocked) return;
+    void reconcileActiveWebPush();
+  });
 
   const handleExitSafeMode = () => {
     setSafeMode(false);
@@ -1257,6 +1569,7 @@ export function App() {
                 class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
                 style={{ "border-color": "var(--ui-border)" }}
                 onClick={() => {
+                  setNotificationRoute(null);
                   setSafeMode(true);
                   setBootState("ready");
                 }}
@@ -1311,6 +1624,7 @@ export function App() {
           messages={messages()}
           onExitSafeMode={handleExitSafeMode}
           onEnterRescueSession={() => {
+            setNotificationRoute(null);
             setSafeMode(false);
             setRescueSession(true);
           }}
@@ -1380,7 +1694,10 @@ export function App() {
                 type="button"
                 class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
                 style={{ "border-color": "var(--ui-border)" }}
-                onClick={() => setSafeMode(true)}
+                onClick={() => {
+                  setNotificationRoute(null);
+                  setSafeMode(true);
+                }}
               >
                 {messages().openSafeMode}
               </button>
@@ -1515,6 +1832,11 @@ export function App() {
                 }}
                 onCancelPidOperations={(opNodeId, pid) => {
                   hostOps.cancelForPid(opNodeId, pid);
+                }}
+                pushControl={makePushControl(activeNodeId)}
+                notificationRoute={notificationRoute()}
+                onNotificationRouteHandled={(seq) => {
+                  setNotificationRoute((cur) => (cur && cur.seq === seq ? null : cur));
                 }}
                 uiModals={uiModals}
               />
@@ -1880,6 +2202,66 @@ export function App() {
           if (nid !== null) {
             void refreshNodeState(nid).catch(() => {});
           }
+        }}
+      />
+
+      <PushCustomAgentModal
+        open={pushCustomAgentOpen()}
+        bridge={bridge}
+        nodeId={nodeId()}
+        messages={messages()}
+        onChanged={async (updated) => {
+          const nid = nodeId();
+          if (nid !== null) {
+            const epoch = webPushEpoch;
+            await enqueueWebPushOp(async () => {
+              if (!isWebPushCurrent(epoch, nid)) return;
+              clearReconciledWebPushCache(nid);
+              if (bridge.kind === "web" && updated.enabled) {
+                await reconcileWebPushOnForeground(bridge, nid, updated, {
+                  isStillCurrent: () => isWebPushCurrent(epoch, nid),
+                });
+              }
+            });
+            await refreshNodeState(nid);
+          }
+        }}
+        onClose={() => {
+          setPushCustomAgentOpen(false);
+          finishActiveSecurityDialog();
+          const nid = nodeId();
+          if (nid !== null) {
+            void refreshNodeState(nid).catch(() => {});
+          }
+        }}
+      />
+
+      <PushIssueInviteModal
+        open={pushIssueInviteOpen()}
+        bridge={bridge}
+        nodeId={nodeId()}
+        messages={messages()}
+        onChanged={async () => {
+          const nid = nodeId();
+          if (nid !== null) {
+            await refreshNodeState(nid);
+          }
+        }}
+        onClose={() => {
+          setPushIssueInviteOpen(false);
+          finishActiveSecurityDialog();
+          const nid = nodeId();
+          if (nid !== null) {
+            void refreshNodeState(nid).catch(() => {});
+          }
+        }}
+      />
+
+      <PushPermissionModal
+        open={pushPermissionPrompt() !== null}
+        messages={messages()}
+        onResolve={(permission) => {
+          pushPermissionPrompt()?.resolve(permission);
         }}
       />
     </div>

@@ -48,6 +48,86 @@ export type MemberRole = "Owner" | "Manager" | "Editor" | "Viewer";
 export type GrantableRoleKind = "Manager" | "Editor" | "Viewer";
 export type HostAssetMediaKind = "image" | "video";
 
+export type PushAgentModeKind = "off" | "private" | "public";
+
+export type PushRegistrationStateKind =
+  | "unconfigured"
+  | "idle"
+  | "registered"
+  | "rejected"
+  | "error";
+
+export interface DirectoryPushAgentSummary {
+  endpointHex: string;
+  addrs: string[];
+  vapidPublicKeyHex: string;
+  label: string | null;
+}
+
+export interface PushAgentPublicStatusInfo {
+  mode: PushAgentModeKind;
+  endpointHex: string;
+  addrs: string[];
+  vapidPublicKeyHex: string | null;
+  publicUri: string | null;
+  allowedRules: string[];
+  maxMailboxesPerClient: number;
+  allowPreviewForwarding: boolean;
+  allowPrivateLanTargets: boolean;
+  activeRegistrations: number;
+  activeWatchedMailboxes: number;
+  deliveredCount: number;
+  vapidAuthRejectedCount: number;
+  platformSupported: boolean;
+}
+
+export interface IssuedPushInviteInfo {
+  tokenIdHex: string;
+  label: string;
+  inviteUri: string;
+  vapidPublicKeyHex: string;
+  createdAtMs: number;
+}
+
+export interface PushClientStatusInfo {
+  enabled: boolean;
+  previewEnabled: boolean;
+  activeAgentEndpointHex: string | null;
+  activeAgentLabel: string | null;
+  activeAgentVapidPublicKeyHex: string | null;
+  isCustomAgent: boolean;
+  customAgentHasToken: boolean;
+  hasDeviceSubscription: boolean;
+  registrationState: PushRegistrationStateKind;
+  acceptedMailboxCount: number;
+  truncatedCount: number;
+  leaseExpiresAtWallMs: number | null;
+  lastError: string | null;
+  directoryAgentsCount: number;
+  directoryAgents: DirectoryPushAgentSummary[];
+  mutedDomainIds: string[];
+  includePersonalOnThirdParty: boolean;
+}
+
+export interface PushDeviceTargetInput {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  useVapid?: boolean;
+}
+
+export interface PushEnvironmentInfo {
+  runtimeKind: "tauri" | "web" | "remote";
+  webPushSupported: boolean;
+  iosBrowserNotInstalledPwa: boolean;
+  notificationPermission: "granted" | "denied" | "default" | "unsupported";
+}
+
+export interface PushStatusSnapshot {
+  client: PushClientStatusInfo;
+  env: PushEnvironmentInfo;
+}
+
 export interface NetworkPreferences {
   useOfficialRelays: boolean;
   customRelayUrls: string[];
@@ -60,6 +140,13 @@ export interface NetworkPreferences {
   blindCustodianWhitelistOnly: boolean;
   autoBlindFileMaxMb: number;
   blindDedicatedOnly: boolean;
+  pushAgentMode?: PushAgentModeKind;
+  pushAgentAllowedRules?: string[];
+  pushAgentMaxMailboxesPerClient?: number;
+  pushAgentAllowPreviewForwarding?: boolean;
+  pushAgentAllowPrivateLanTargets?: boolean;
+  pushAgentVapidSubject?: string;
+  androidForegroundSyncEnabled?: boolean;
 }
 
 export type BlindCustodianModeKind = "off" | "active" | "draining";
@@ -495,6 +582,7 @@ export interface HostVersionManifest {
   hostWasmBg: string;
   shellWasmJs?: string;
   shellWasmBg?: string;
+  pushSwWasmBg?: string;
 }
 
 export type SpaceBindingInfo =

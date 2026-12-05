@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { build as viteBuild } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const hostDir = path.resolve(__dirname, "..");
@@ -186,10 +187,48 @@ function emitHashedAsset(srcPath, targetDir, stem, ext) {
   return { outName, outPath, hash };
 }
 
-function generateServiceWorker(buildId, corePrecacheUrls, runtimeCacheUrls) {
+async function bundlePushWorkerSource() {
+  const entry = path.join(hostDir, "src", "pwa", "pushWorker.ts");
+  const result = await viteBuild({
+    configFile: false,
+    logLevel: "silent",
+    build: {
+      write: false,
+      target: "es2022",
+      minify: true,
+      sourcemap: false,
+      lib: {
+        entry,
+        name: "__spacekernelPushWorker",
+        formats: ["iife"],
+        fileName: () => "push-worker.js",
+      },
+    },
+  });
+  const outputs = Array.isArray(result) ? result : [result];
+  for (const out of outputs) {
+    if (out && typeof out === "object" && "output" in out && Array.isArray(out.output)) {
+      const chunk = out.output.find((item) => item.type === "chunk" && typeof item.code === "string");
+      if (chunk) {
+        return chunk.code;
+      }
+    }
+  }
+  throw new Error("Failed to bundle apps/host/src/pwa/pushWorker.ts");
+}
+
+function generateServiceWorker(
+  buildId,
+  corePrecacheUrls,
+  runtimeCacheUrls,
+  pushSwWasmUrl,
+  pushSwGlueSource,
+  pushWorkerBundleSource,
+) {
   const swSource = `'use strict';
 const BUILD_ID = ${JSON.stringify(buildId)};
 const CACHE_NAME = 'space-host-' + BUILD_ID;
+const PUSH_SW_WASM_URL = ${JSON.stringify(pushSwWasmUrl)};
 const CORE_PRECACHE_URLS = ${JSON.stringify(corePrecacheUrls, null, 2)};
 const CORE_PRECACHE_SET = new Set(CORE_PRECACHE_URLS);
 const RUNTIME_CACHE_SET = new Set(${JSON.stringify(runtimeCacheUrls, null, 2)});
@@ -298,6 +337,19 @@ self.addEventListener('fetch', (event) => {
     );
   }
 });
+
+// --- Push Notification Decryptor Glue & Service Worker Handlers ---
+${pushSwGlueSource}
+if (typeof __spacekernelPushSwWasm !== 'undefined') {
+  self.__spacekernelPushSwWasm = __spacekernelPushSwWasm;
+}
+${pushWorkerBundleSource}
+if (typeof __spacekernelPushWorker !== 'undefined' && typeof __spacekernelPushWorker.installPushWorkerListeners === 'function') {
+  __spacekernelPushWorker.installPushWorkerListeners(self, {
+    cacheName: CACHE_NAME,
+    pushSwWasmUrl: PUSH_SW_WASM_URL,
+  });
+}
 `;
   writeFileSync(path.join(distDir, "sw.js"), swSource, "utf8");
 }
@@ -326,7 +378,7 @@ function discoverCoreSysAppPrefixes(sysAppsDir) {
   return prefixes.sort();
 }
 
-function main() {
+async function main() {
   const iconsOnly = process.argv.includes("--icons-only");
   if (iconsOnly) {
     generateIcons();
@@ -337,7 +389,7 @@ function main() {
   // 1. Build SolidJS host bundle
   run("pnpm", ["--filter", "@spacekernel/host", "run", "build"]);
 
-  // 2. Build host-wasm + space-shell-wasm in wasm-release profile
+  // 2. Build host-wasm + space-shell-wasm + blind-push-sw-wasm in wasm-release profile
   run("cargo", [
     "build",
     "-p",
@@ -354,6 +406,16 @@ function main() {
     "build",
     "-p",
     "space-shell-wasm",
+    "--target",
+    "wasm32-unknown-unknown",
+    "--profile",
+    "wasm-release",
+    "--locked",
+  ]);
+  run("cargo", [
+    "build",
+    "-p",
+    "blind-push-sw-wasm",
     "--target",
     "wasm32-unknown-unknown",
     "--profile",
@@ -397,13 +459,29 @@ function main() {
     "space_shell_wasm",
     path.join(targetDir, "wasm32-unknown-unknown", "wasm-release", "space_shell_wasm.wasm"),
   ]);
+  run("wasm-bindgen", [
+    "--target",
+    "no-modules",
+    "--no-modules-global",
+    "__spacekernelPushSwWasm",
+    "--no-typescript",
+    "--out-dir",
+    tmpPkgDir,
+    "--out-name",
+    "blind_push_sw_wasm",
+    path.join(targetDir, "wasm32-unknown-unknown", "wasm-release", "blind_push_sw_wasm.wasm"),
+  ]);
 
   if (hasCommand("wasm-opt")) {
-    for (const wasmName of ["host_wasm_bg.wasm", "space_shell_wasm_bg.wasm"]) {
+    for (const [wasmName, level] of [
+      ["host_wasm_bg.wasm", "-Os"],
+      ["space_shell_wasm_bg.wasm", "-Os"],
+      ["blind_push_sw_wasm_bg.wasm", "-Oz"],
+    ]) {
       const wasmPath = path.join(tmpPkgDir, wasmName);
       const optPath = `${wasmPath}.opt`;
       run("wasm-opt", [
-        "-Os",
+        level,
         "--enable-bulk-memory",
         "--enable-sign-ext",
         "--enable-mutable-globals",
@@ -439,11 +517,21 @@ function main() {
     "space_shell_wasm_bg",
     ".wasm",
   );
+  const pushSwGluePath = path.join(tmpPkgDir, "blind_push_sw_wasm.js");
+  const pushSwGlueSource = readFileSync(pushSwGluePath, "utf8");
+  const pushSwBg = emitHashedAsset(
+    path.join(tmpPkgDir, "blind_push_sw_wasm_bg.wasm"),
+    distPkgDir,
+    "blind-push-sw",
+    ".wasm",
+  );
   rmSync(tmpPkgDir, { recursive: true, force: true });
 
   const workerSrc = path.join(distDir, "host_worker.js");
   const workerHashed = emitHashedAsset(workerSrc, distDir, "host_worker", ".js");
   rmSync(workerSrc, { force: true });
+
+  const pushWorkerBundleSource = await bundlePushWorkerSource();
 
   // 6. Compute atomic buildId over all dist files
   const allUrls = walkRelativeUrls(distDir)
@@ -457,8 +545,11 @@ function main() {
       buildHash.update(readFileSync(filePath));
     }
   }
+  buildHash.update(pushSwGlueSource);
+  buildHash.update(pushWorkerBundleSource);
   const buildId = buildHash.digest("hex").slice(0, 16);
 
+  const pushSwWasmUrl = `/pkg/${pushSwBg.outName}`;
   const manifest = {
     buildId,
     workerScript: `/${workerHashed.outName}`,
@@ -466,12 +557,13 @@ function main() {
     hostWasmBg: `/pkg/${hostBg.outName}`,
     shellWasmJs: `/pkg/${shellJs.outName}`,
     shellWasmBg: `/pkg/${shellBg.outName}`,
+    pushSwWasmBg: pushSwWasmUrl,
   };
   writeFileSync(path.join(distDir, "version.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
   // 7. Emit split PWA Service Worker: compact atomic core shell precache (derived from
-  //    sys-apps manifest `role: "layer"` metadata plus shared SDK assets) and on-demand
-  //    runtime caching for lazy windowed /sys-apps/* and space_shell_wasm chunks.
+  //    sys-apps manifest `role: "layer"` metadata plus shared SDK assets and push decryptor WASM)
+  //    and on-demand runtime caching for lazy windowed /sys-apps/* and space_shell_wasm chunks.
   const coreSysAppPrefixes = discoverCoreSysAppPrefixes(distSysAppsDir);
   const isLazyRuntimeUrl = (u) =>
     (u.startsWith("/sys-apps/") &&
@@ -480,11 +572,21 @@ function main() {
   const allCacheable = Array.from(new Set(["/", "/version.json", ...allUrls])).sort();
   const corePrecacheUrls = allCacheable.filter((u) => !isLazyRuntimeUrl(u));
   const runtimeCacheUrls = allCacheable.filter((u) => isLazyRuntimeUrl(u));
-  generateServiceWorker(buildId, corePrecacheUrls, runtimeCacheUrls);
+  generateServiceWorker(
+    buildId,
+    corePrecacheUrls,
+    runtimeCacheUrls,
+    pushSwWasmUrl,
+    pushSwGlueSource,
+    pushWorkerBundleSource,
+  );
 
   console.log(
-    `Built Web PWA host bundle (${buildId}): ${corePrecacheUrls.length} core precached + ${runtimeCacheUrls.length} runtime-cached assets.`,
+    `Built Web PWA host bundle (${buildId}): ${corePrecacheUrls.length} core precached + ${runtimeCacheUrls.length} runtime-cached assets (push SW WASM: ${pushSwBg.outName}).`,
   );
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -999,3 +999,245 @@ test("host.openSecurityAction authorizes blind_dedicated_nodes and blind_access_
   }
   assert.deepEqual(backgroundOpened, []);
 });
+
+test("host.openSecurityAction authorizes push_custom_agent and push_issue_invite under kernel.portal.security.account@1", async () => {
+  const checkedContracts = [];
+  const srvCalls = [];
+  const openedActions = [];
+
+  const deniedCtx = makeBaseRpcCtx({
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "com.untrusted.app",
+      name: { en: "Untrusted" },
+      capabilities: ["srv:connect:kernel.portal.security.space@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+
+  for (const action of ["push_custom_agent", "push_issue_invite"]) {
+    await assert.rejects(
+      () => dispatchKernelRpc(deniedCtx, 51, "host.openSecurityAction", { action }),
+      (err) => err instanceof HostClientError && err.code === "PermissionDenied",
+    );
+  }
+
+  const allowedCtx = makeBaseRpcCtx({
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        if (cmd === "srv_connect_target") {
+          checkedContracts.push(args.target.contract);
+          return { result: { connectionId: "conn-push-sec" }, binary: null };
+        }
+        if (cmd === "srv_call") {
+          srvCalls.push({ method: args.method, params: JSON.parse(args.paramsJson) });
+          return { result: { resultJson: "{}" }, binary: null };
+        }
+        if (cmd === "srv_disconnect") {
+          return { result: null, binary: null };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.settings",
+      name: { en: "Settings" },
+      capabilities: ["srv:connect:kernel.portal.security.account@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+    uiModals: {
+      ...makeBaseRpcCtx().uiModals,
+      openSecurityAction: async (action) => {
+        openedActions.push(action);
+      },
+    },
+  });
+
+  await dispatchKernelRpc(allowedCtx, 52, "host.openSecurityAction", {
+    action: "push_custom_agent",
+  });
+  await dispatchKernelRpc(allowedCtx, 52, "host.openSecurityAction", {
+    action: "push_issue_invite",
+  });
+
+  assert.deepEqual(checkedContracts, [
+    "kernel.portal.security.account@1",
+    "kernel.portal.security.account@1",
+  ]);
+  assert.deepEqual(srvCalls, [
+    { method: "check", params: { action: "push_custom_agent" } },
+    { method: "check", params: { action: "push_issue_invite" } },
+  ]);
+  assert.deepEqual(openedActions, ["push_custom_agent", "push_issue_invite"]);
+});
+
+test("host push RPCs enforce capabilities, validate domainId, and merge pushAgent network preferences", async () => {
+  let storedPrefs = makeBaseRpcCtx().getPreferences();
+  const bridgeCalls = [];
+
+  const readOnlyCtx = makeBaseRpcCtx({
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.readonly",
+      name: { en: "ReadOnly" },
+      capabilities: ["srv:connect:kernel.host.prefs.read@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+
+  for (const [method, params] of [
+    ["host.setPushPreferences", { enabled: true }],
+    ["host.setPushMutedDomain", { domainId: "a".repeat(64), muted: true }],
+    ["host.triggerPushSync", {}],
+    ["host.getPushAgentStatus", {}],
+  ]) {
+    await assert.rejects(
+      () => dispatchKernelRpc(readOnlyCtx, 61, method, params),
+      (err) => err instanceof HostClientError && err.code === "PermissionDenied",
+    );
+  }
+
+  const settingsCtx = makeBaseRpcCtx({
+    getPreferences: () => storedPrefs,
+    updatePreferences: async (next) => {
+      storedPrefs = next;
+      return next;
+    },
+    bridge: {
+      kind: "web",
+      async invoke(cmd, args) {
+        bridgeCalls.push({ cmd, args });
+        if (cmd === "push_agent_public_status") {
+          return { result: { mode: "private", platformSupported: true }, binary: null };
+        }
+        return {
+          result: { enabled: true, previewEnabled: false, mutedDomainIds: [] },
+          binary: null,
+        };
+      },
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.settings",
+      name: { en: "Settings" },
+      capabilities: [
+        "srv:connect:kernel.host.prefs.read@1",
+        "srv:connect:kernel.host.prefs.write@1",
+        "srv:connect:kernel.host.node@1",
+      ],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+
+  // Invalid domainId fails closed.
+  await assert.rejects(
+    () =>
+      dispatchKernelRpc(settingsCtx, 62, "host.setPushMutedDomain", {
+        domainId: "not-hex",
+        muted: true,
+      }),
+    (err) => err instanceof HostClientError && err.code === "InvalidInput",
+  );
+
+  // Clearing a custom relay MUST NOT be exposed as an unconfirmed prefs.write RPC.
+  await assert.rejects(
+    () => dispatchKernelRpc(settingsCtx, 62, "host.clearCustomPushAgent", {}),
+    (err) => err instanceof HostClientError && err.code === "NotFound",
+  );
+
+  // Valid push RPCs dispatch cleanly.
+  const statusSnap = await dispatchKernelRpc(settingsCtx, 62, "host.getPushStatus", {});
+  assert.equal(statusSnap.client.enabled, true);
+  await dispatchKernelRpc(settingsCtx, 62, "host.setPushPreferences", {
+    enabled: true,
+    previewEnabled: true,
+  });
+  await dispatchKernelRpc(settingsCtx, 62, "host.setPushMutedDomain", {
+    domainId: "A".repeat(64),
+    muted: true,
+  });
+  await dispatchKernelRpc(settingsCtx, 62, "host.triggerPushSync", {});
+  const agentStatus = await dispatchKernelRpc(settingsCtx, 62, "host.getPushAgentStatus", {});
+  assert.equal(agentStatus.mode, "private");
+
+  assert.deepEqual(
+    bridgeCalls.map((c) => c.cmd),
+    [
+      "push_get_client_status",
+      "push_set_preferences",
+      "push_set_muted_domain",
+      "push_trigger_sync",
+      "push_agent_public_status",
+    ],
+  );
+  assert.equal(bridgeCalls[2].args.domainId, "a".repeat(64));
+
+  // Verify pushControl.setPreferences receives caller owner + interactive modal gate callback.
+  let modalGateCalls = 0;
+  let capturedOwner = null;
+  const modalGatedCtx = makeBaseRpcCtx({
+    assertInteractiveModalAllowed: () => {
+      modalGateCalls += 1;
+    },
+    pushControl: {
+      getStatus: async () => ({ client: { enabled: false }, env: { runtimeKind: "web" } }),
+      setPreferences: async (_patch, owner, assertModalAllowed) => {
+        capturedOwner = owner;
+        assertModalAllowed?.();
+        return { client: { enabled: true }, env: { runtimeKind: "web" } };
+      },
+      setMutedDomain: async () => ({ client: { enabled: false }, env: { runtimeKind: "web" } }),
+      triggerSync: async () => ({ client: { enabled: false }, env: { runtimeKind: "web" } }),
+    },
+    getProcessSummary: (pid) => ({
+      pid,
+      appId: "sys.settings",
+      name: { en: "Settings" },
+      capabilities: ["srv:connect:kernel.host.prefs.write@1"],
+      mounts: [],
+      personalSpaceHex: "0".repeat(64),
+    }),
+  });
+  await dispatchKernelRpc(modalGatedCtx, 77, "host.setPushPreferences", { enabled: true });
+  assert.deepEqual(capturedOwner, { nodeId: 1, pid: 77 });
+  assert.equal(modalGateCalls, 1);
+
+  // NetworkPreferences update merges pushAgent* fields and validates bounds.
+  const updated = await dispatchKernelRpc(settingsCtx, 62, "host.updatePreferences", {
+    network: {
+      pushAgentMode: "private",
+      pushAgentAllowedRules: ["ntfy.example.com/up*"],
+      pushAgentMaxMailboxesPerClient: 128,
+      pushAgentAllowPreviewForwarding: false,
+      pushAgentAllowPrivateLanTargets: true,
+      pushAgentVapidSubject: "mailto:ops@example.com",
+    },
+  });
+  assert.equal(updated.network.pushAgentMode, "private");
+  assert.deepEqual(updated.network.pushAgentAllowedRules, ["ntfy.example.com/up*"]);
+  assert.equal(updated.network.pushAgentMaxMailboxesPerClient, 128);
+  assert.equal(updated.network.pushAgentAllowPreviewForwarding, false);
+  assert.equal(updated.network.pushAgentAllowPrivateLanTargets, true);
+  assert.equal(updated.network.pushAgentVapidSubject, "mailto:ops@example.com");
+
+  await assert.rejects(
+    () =>
+      dispatchKernelRpc(settingsCtx, 62, "host.updatePreferences", {
+        network: { pushAgentMode: "invalid" },
+      }),
+    (err) => err instanceof HostClientError && err.code === "InvalidInput",
+  );
+  await assert.rejects(
+    () =>
+      dispatchKernelRpc(settingsCtx, 62, "host.updatePreferences", {
+        network: { pushAgentMaxMailboxesPerClient: 2048 },
+      }),
+    (err) => err instanceof HostClientError && err.code === "InvalidInput",
+  );
+});

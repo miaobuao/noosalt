@@ -3327,6 +3327,26 @@ export function createRuntimeCore(options?: RuntimeCoreOptions): RuntimeCoreHand
         call("host.commitAssetFromFs", { slot, path }, undefined, opts),
       clearAsset: (slot, opts) =>
         call<void>("host.clearAsset", { slot }, undefined, opts),
+      getPushStatus: (opts) => call("host.getPushStatus", {}, undefined, opts),
+      getPushAgentStatus: (opts) => call("host.getPushAgentStatus", {}, undefined, opts),
+      setPushPreferences: (patch, opts) =>
+        call(
+          "host.setPushPreferences",
+          {
+            ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+            ...(patch.previewEnabled !== undefined
+              ? { previewEnabled: patch.previewEnabled }
+              : {}),
+            ...(patch.includePersonalOnThirdParty !== undefined
+              ? { includePersonalOnThirdParty: patch.includePersonalOnThirdParty }
+              : {}),
+          },
+          undefined,
+          opts,
+        ),
+      setPushMutedDomain: (domainId, muted, opts) =>
+        call("host.setPushMutedDomain", { domainId, muted: Boolean(muted) }, undefined, opts),
+      triggerPushSync: (opts) => call("host.triggerPushSync", {}, undefined, opts),
     },
     shell: {
       exec: (cwd, command, opts) =>
