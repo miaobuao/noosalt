@@ -312,6 +312,46 @@ export class TauriHostBridge implements HostBridge {
     await tauriInvoke("open_external_url", { url });
   }
 
+  async getNativeUpdateEnv(): Promise<{
+    currentVersion: string;
+    platform: "desktop" | "android" | "ios";
+    updateConfigured: boolean;
+    autoInstallConfigured: boolean;
+    releasePageUrl: string | null;
+  }> {
+    return tauriInvoke("host_app_update_env");
+  }
+
+  async checkNativeAppUpdate(): Promise<{
+    currentVersion: string;
+    platform: "desktop" | "android" | "ios";
+    manifest: unknown;
+    changelog: unknown;
+    autoInstallReady: boolean;
+  }> {
+    return tauriInvoke("host_check_app_update");
+  }
+
+  async installDesktopUpdate(): Promise<void> {
+    await tauriInvoke("host_install_desktop_update");
+  }
+
+  async onUpdateProgress(
+    handler: (progress: {
+      phase: "downloading" | "installing";
+      downloadedBytes?: number;
+      totalBytes?: number | null;
+    }) => void,
+  ): Promise<() => void> {
+    return tauriListen<{
+      phase: "downloading" | "installing";
+      downloadedBytes?: number;
+      totalBytes?: number | null;
+    }>("host://update-progress", (ev) => {
+      handler(ev.payload);
+    });
+  }
+
   async teardownForAccountSwitch(): Promise<void> {
     await tauriInvoke("host_switch_account_teardown");
   }

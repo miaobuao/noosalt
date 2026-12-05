@@ -6,6 +6,7 @@ import {
 
 export interface PwaUpdateHandle {
   applyUpdateAndReload: () => void;
+  checkForUpdate: () => Promise<void>;
   dispose: () => void;
 }
 
@@ -14,6 +15,8 @@ export interface RegisterHostServiceWorkerCallbacks {
   onNotificationClick?: (routeRef: string) => void;
   onPushSubscriptionChanged?: () => void;
 }
+
+const SW_WAIT_INSTALL_TIMEOUT_MS = 4000;
 
 /**
  * Registers the atomic build-versioned PWA Service Worker on Web deployments.
@@ -27,14 +30,20 @@ export function registerHostServiceWorker(
   const opts: RegisterHostServiceWorkerCallbacks =
     typeof callbacks === "function" ? { onUpdateReady: callbacks } : callbacks;
 
+  let registration: ServiceWorkerRegistration | null = null;
   let waitingWorker: ServiceWorker | null = null;
   let userRequestedReload = false;
   let reloading = false;
 
-  const onControllerChange = () => {
-    if (!userRequestedReload || reloading) return;
+  const triggerReloadOnce = () => {
+    if (reloading) return;
     reloading = true;
     window.location.reload();
+  };
+
+  const onControllerChange = () => {
+    if (!userRequestedReload || reloading) return;
+    triggerReloadOnce();
   };
 
   const onServiceWorkerMessage = (event: MessageEvent<unknown>) => {
@@ -51,6 +60,7 @@ export function registerHostServiceWorker(
   if (typeof window === "undefined" || !("serviceWorker" in navigator)) {
     return {
       applyUpdateAndReload: () => window.location.reload(),
+      checkForUpdate: async () => {},
       dispose: () => {},
     };
   }
@@ -64,6 +74,7 @@ export function registerHostServiceWorker(
         scope: "/",
         updateViaCache: "none",
       });
+      registration = reg;
       if (reg.waiting && navigator.serviceWorker.controller) {
         waitingWorker = reg.waiting;
         opts.onUpdateReady();
@@ -85,13 +96,58 @@ export function registerHostServiceWorker(
 
   void register();
 
+  const activateOrReload = async () => {
+    userRequestedReload = true;
+    if (waitingWorker) {
+      waitingWorker.postMessage({ type: "SKIP_WAITING" });
+      window.setTimeout(triggerReloadOnce, 1500);
+      return;
+    }
+
+    if (registration) {
+      try {
+        await registration.update();
+        if (registration.waiting) {
+          waitingWorker = registration.waiting;
+          waitingWorker.postMessage({ type: "SKIP_WAITING" });
+          window.setTimeout(triggerReloadOnce, 1500);
+          return;
+        }
+        const installing = registration.installing;
+        if (installing) {
+          const readyWorker = await new Promise<ServiceWorker | null>((resolve) => {
+            const timer = window.setTimeout(() => resolve(null), SW_WAIT_INSTALL_TIMEOUT_MS);
+            installing.addEventListener("statechange", () => {
+              if (installing.state === "installed" || installing.state === "redundant") {
+                window.clearTimeout(timer);
+                resolve(installing.state === "installed" ? installing : null);
+              }
+            });
+          });
+          if (readyWorker) {
+            waitingWorker = readyWorker;
+            readyWorker.postMessage({ type: "SKIP_WAITING" });
+            window.setTimeout(triggerReloadOnce, 1500);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to full page reload when SW update check fails.
+      }
+    }
+
+    triggerReloadOnce();
+  };
+
   return {
     applyUpdateAndReload: () => {
-      userRequestedReload = true;
-      if (waitingWorker) {
-        waitingWorker.postMessage({ type: "SKIP_WAITING" });
-      } else {
-        window.location.reload();
+      void activateOrReload();
+    },
+    checkForUpdate: async () => {
+      try {
+        await registration?.update();
+      } catch {
+        // Offline or restricted SW environment — stay silent.
       }
     },
     dispose: () => {

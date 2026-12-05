@@ -40,6 +40,7 @@ async function fetchVersionManifest(): Promise<HostVersionManifest | null> {
       typeof rec.hostWasmBg === "string"
     ) {
       return {
+        version: typeof rec.version === "string" ? rec.version : undefined,
         buildId: rec.buildId,
         workerScript: rec.workerScript,
         hostWasmJs: rec.hostWasmJs,

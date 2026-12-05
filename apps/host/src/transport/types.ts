@@ -576,6 +576,7 @@ export interface NativeUiRpcRequest {
 }
 
 export interface HostVersionManifest {
+  version?: string;
   buildId: string;
   workerScript: string;
   hostWasmJs: string;
@@ -833,6 +834,28 @@ export interface HostBridge {
   }): Promise<void>;
   clearOriginData?(origin: string): Promise<void>;
   openExternalUrl?(url: string): Promise<void>;
+  getNativeUpdateEnv?(): Promise<{
+    currentVersion: string;
+    platform: "desktop" | "android" | "ios";
+    updateConfigured: boolean;
+    autoInstallConfigured: boolean;
+    releasePageUrl: string | null;
+  }>;
+  checkNativeAppUpdate?(): Promise<{
+    currentVersion: string;
+    platform: "desktop" | "android" | "ios";
+    manifest: unknown;
+    changelog: unknown;
+    autoInstallReady: boolean;
+  }>;
+  installDesktopUpdate?(): Promise<void>;
+  onUpdateProgress?(
+    handler: (progress: {
+      phase: "downloading" | "installing";
+      downloadedBytes?: number;
+      totalBytes?: number | null;
+    }) => void,
+  ): Promise<() => void>;
   teardownForAccountSwitch?(): Promise<void>;
   replyNativeUiRpc?(args: {
     requestId: string;
