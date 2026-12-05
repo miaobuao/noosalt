@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use space_os::runtime_services::error::{ClientError, ClientErrorCode};
 use space_os::runtime_services::host_dispatch::{HostDispatchResponse, dispatch_host_command};
 
+pub mod push_preview_ring;
+
 /// Ensures the platform runtime driver (`node-bootstrap`) is registered once.
 pub fn ensure_initialized() {
     node_bootstrap::ensure_platform_driver_registered();
@@ -36,10 +38,24 @@ pub async fn invoke_json(
         serde_json::from_str(trimmed)
             .map_err(|e| ClientError::invalid_input(format!("invalid params JSON: {e}")))
     };
+    let command_meta = parsed
+        .as_ref()
+        .ok()
+        .map(push_preview_ring::PreviewCommandMeta::from_params)
+        .unwrap_or_default();
+    let start_gen = push_preview_ring::current_generation();
     let outcome = match parsed {
         Ok(params) => dispatch_host_command(command, params, binary).await,
         Err(err) => Err(err),
     };
+    if let Some(planned) = push_preview_ring::plan_command_lifecycle(
+        command,
+        start_gen,
+        &command_meta,
+        outcome.as_ref().ok().map(|resp| &resp.result),
+    ) {
+        push_preview_ring::apply_planned_action(planned).await;
+    }
     encode_outcome(outcome)
 }
 
@@ -79,7 +95,7 @@ mod wasm_api {
     use space_os::runtime_services::host;
     use wasm_bindgen::prelude::*;
 
-    use super::{ensure_initialized, invoke_json};
+    use super::{ensure_initialized, invoke_json, push_preview_ring};
 
     fn js_number_to_u64(raw: f64, field: &str) -> Result<u64, String> {
         if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 || raw > 9_007_199_254_740_991.0 {
@@ -147,6 +163,7 @@ mod wasm_api {
         };
         let wrapped = SendWrapper::new(on_batch);
         match host::subscribe_events(node_id, cursor, move |mut batch| {
+            let planned_preview = push_preview_ring::plan_watch_batch_lifecycle(node_id, &batch);
             let binaries = Array::new();
             let mut has_binary = false;
             for (idx, sev) in batch.service_events.iter_mut().enumerate() {
@@ -168,10 +185,15 @@ mod wasm_api {
             } else {
                 JsValue::NULL
             };
-            match wrapped.call2(&JsValue::NULL, &JsValue::from_str(&encoded), &bin_arg) {
-                Ok(val) => val.as_bool().unwrap_or(true),
-                Err(_) => false,
+            let keep_subscribed =
+                match wrapped.call2(&JsValue::NULL, &JsValue::from_str(&encoded), &bin_arg) {
+                    Ok(val) => val.as_bool().unwrap_or(true),
+                    Err(_) => false,
+                };
+            if keep_subscribed && let Some(planned) = planned_preview {
+                wasm_bindgen_futures::spawn_local(push_preview_ring::apply_planned_action(planned));
             }
+            keep_subscribed
         }) {
             Ok(()) => json!({ "ok": true }).to_string(),
             Err(err) => json!({

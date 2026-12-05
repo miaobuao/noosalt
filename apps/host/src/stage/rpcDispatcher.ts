@@ -25,6 +25,10 @@ import {
   type PermissionRequestOutcomeInfo,
   type PermissionTargetInput,
   type PickedHandleInfo,
+  type PushAgentModeKind,
+  type PushAgentPublicStatusInfo,
+  type PushClientStatusInfo,
+  type PushStatusSnapshot,
   type ServiceProviderCandidateInfo,
   type SpaceBindingInfo,
   type SpaceInfo,
@@ -79,6 +83,20 @@ export interface RpcHostContext {
   onWorkerReady?: (pid: number) => void;
   onWorkerCallEnded?: (pid: number) => void;
   assertInteractiveModalAllowed?: (pid: number) => void;
+  pushControl?: {
+    getStatus: () => Promise<PushStatusSnapshot>;
+    setPreferences: (
+      patch: {
+        enabled?: boolean;
+        previewEnabled?: boolean;
+        includePersonalOnThirdParty?: boolean;
+      },
+      owner?: HostOperationOwner,
+      assertModalAllowed?: () => void,
+    ) => Promise<PushStatusSnapshot>;
+    setMutedDomain: (domainId: string, muted: boolean) => Promise<PushStatusSnapshot>;
+    triggerSync: () => Promise<PushStatusSnapshot>;
+  };
   uiModals: HostUiModalsDelegate;
   webShell: WebShellService;
   webHttpProxy: WebHostHttpProxy;
@@ -2851,6 +2869,67 @@ export async function dispatchKernelRpc(
           ? rawNet.blindDedicatedOnly
           : (cur.network.blindDedicatedOnly ?? false),
     };
+    const nextPushAgentMode = (() => {
+      if (rawNet && rawNet.pushAgentMode !== undefined) {
+        if (
+          rawNet.pushAgentMode === "off" ||
+          rawNet.pushAgentMode === "private" ||
+          rawNet.pushAgentMode === "public"
+        ) {
+          return rawNet.pushAgentMode as PushAgentModeKind;
+        }
+        throw new HostClientError(
+          "InvalidInput",
+          "pushAgentMode must be 'off', 'private', or 'public'",
+        );
+      }
+      return cur.network.pushAgentMode;
+    })();
+    if (nextPushAgentMode !== undefined) {
+      nextNetwork.pushAgentMode = nextPushAgentMode;
+    }
+    if (rawNet && rawNet.pushAgentAllowedRules !== undefined) {
+      if (!Array.isArray(rawNet.pushAgentAllowedRules)) {
+        throw new HostClientError("InvalidInput", "pushAgentAllowedRules must be an array");
+      }
+      nextNetwork.pushAgentAllowedRules = rawNet.pushAgentAllowedRules.map((r) => String(r));
+    } else if (cur.network.pushAgentAllowedRules !== undefined) {
+      nextNetwork.pushAgentAllowedRules = cur.network.pushAgentAllowedRules;
+    }
+    if (rawNet && rawNet.pushAgentMaxMailboxesPerClient !== undefined) {
+      nextNetwork.pushAgentMaxMailboxesPerClient = parseOptionalBoundedInt(
+        rawNet,
+        "pushAgentMaxMailboxesPerClient",
+        cur.network.pushAgentMaxMailboxesPerClient ?? 64,
+        1,
+        1024,
+      );
+    } else if (cur.network.pushAgentMaxMailboxesPerClient !== undefined) {
+      nextNetwork.pushAgentMaxMailboxesPerClient = cur.network.pushAgentMaxMailboxesPerClient;
+    }
+    if (rawNet && typeof rawNet.pushAgentAllowPreviewForwarding === "boolean") {
+      nextNetwork.pushAgentAllowPreviewForwarding = rawNet.pushAgentAllowPreviewForwarding;
+    } else if (cur.network.pushAgentAllowPreviewForwarding !== undefined) {
+      nextNetwork.pushAgentAllowPreviewForwarding = cur.network.pushAgentAllowPreviewForwarding;
+    }
+    if (rawNet && typeof rawNet.pushAgentAllowPrivateLanTargets === "boolean") {
+      nextNetwork.pushAgentAllowPrivateLanTargets = rawNet.pushAgentAllowPrivateLanTargets;
+    } else if (cur.network.pushAgentAllowPrivateLanTargets !== undefined) {
+      nextNetwork.pushAgentAllowPrivateLanTargets = cur.network.pushAgentAllowPrivateLanTargets;
+    }
+    if (rawNet && rawNet.pushAgentVapidSubject !== undefined) {
+      if (typeof rawNet.pushAgentVapidSubject !== "string") {
+        throw new HostClientError("InvalidInput", "pushAgentVapidSubject must be a string");
+      }
+      nextNetwork.pushAgentVapidSubject = rawNet.pushAgentVapidSubject;
+    } else if (cur.network.pushAgentVapidSubject !== undefined) {
+      nextNetwork.pushAgentVapidSubject = cur.network.pushAgentVapidSubject;
+    }
+    if (rawNet && typeof rawNet.androidForegroundSyncEnabled === "boolean") {
+      nextNetwork.androidForegroundSyncEnabled = rawNet.androidForegroundSyncEnabled;
+    } else if (cur.network.androidForegroundSyncEnabled !== undefined) {
+      nextNetwork.androidForegroundSyncEnabled = cur.network.androidForegroundSyncEnabled;
+    }
     if (
       rawNet &&
       (rawNet.offlineSyncCacheMb !== undefined ||
@@ -2992,6 +3071,130 @@ export async function dispatchKernelRpc(
     ctx.onHostAssetUpdated?.(slot, null);
     return null;
   }
+  if (method === "host.getPushStatus") {
+    requireAnyCapability(proc, [
+      "srv:connect:kernel.host.prefs.read@1",
+      "srv:connect:kernel.host.prefs.write@1",
+      "srv:connect:kernel.host.node@1",
+    ]);
+    if (ctx.pushControl) {
+      return ctx.pushControl.getStatus();
+    }
+    const client = (
+      await bridge.invoke<PushClientStatusInfo>("push_get_client_status", { nodeId })
+    ).result;
+    return {
+      client,
+      env: {
+        runtimeKind: bridge.kind,
+        webPushSupported: false,
+        iosBrowserNotInstalledPwa: false,
+        notificationPermission: "unsupported",
+      },
+    } satisfies PushStatusSnapshot;
+  }
+  if (method === "host.getPushAgentStatus") {
+    requireCapability(proc, "srv:connect:kernel.host.node@1");
+    return (
+      await bridge.invoke<PushAgentPublicStatusInfo>("push_agent_public_status", { nodeId })
+    ).result;
+  }
+  if (method === "host.setPushPreferences") {
+    requireCapability(proc, "srv:connect:kernel.host.prefs.write@1");
+    const patch: {
+      enabled?: boolean;
+      previewEnabled?: boolean;
+      includePersonalOnThirdParty?: boolean;
+    } = {};
+    if (params.enabled !== undefined) {
+      if (typeof params.enabled !== "boolean") {
+        throw new HostClientError("InvalidInput", "enabled must be a boolean");
+      }
+      patch.enabled = params.enabled;
+    }
+    if (params.previewEnabled !== undefined) {
+      if (typeof params.previewEnabled !== "boolean") {
+        throw new HostClientError("InvalidInput", "previewEnabled must be a boolean");
+      }
+      patch.previewEnabled = params.previewEnabled;
+    }
+    if (params.includePersonalOnThirdParty !== undefined) {
+      if (typeof params.includePersonalOnThirdParty !== "boolean") {
+        throw new HostClientError(
+          "InvalidInput",
+          "includePersonalOnThirdParty must be a boolean",
+        );
+      }
+      patch.includePersonalOnThirdParty = params.includePersonalOnThirdParty;
+    }
+    if (ctx.pushControl) {
+      return ctx.pushControl.setPreferences(patch, { nodeId, pid }, () => {
+        requireInteractiveModalGate(ctx, pid);
+      });
+    }
+    const client = (
+      await bridge.invoke<PushClientStatusInfo>("push_set_preferences", {
+        nodeId,
+        ...patch,
+      })
+    ).result;
+    return {
+      client,
+      env: {
+        runtimeKind: bridge.kind,
+        webPushSupported: false,
+        iosBrowserNotInstalledPwa: false,
+        notificationPermission: "unsupported",
+      },
+    } satisfies PushStatusSnapshot;
+  }
+  if (method === "host.setPushMutedDomain") {
+    requireCapability(proc, "srv:connect:kernel.host.prefs.write@1");
+    const domainId = requireString(params, "domainId").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(domainId)) {
+      throw new HostClientError("InvalidInput", "domainId must be a 64-character hex string");
+    }
+    if (typeof params.muted !== "boolean") {
+      throw new HostClientError("InvalidInput", "muted must be a boolean");
+    }
+    if (ctx.pushControl) {
+      return ctx.pushControl.setMutedDomain(domainId, params.muted);
+    }
+    const client = (
+      await bridge.invoke<PushClientStatusInfo>("push_set_muted_domain", {
+        nodeId,
+        domainId,
+        muted: params.muted,
+      })
+    ).result;
+    return {
+      client,
+      env: {
+        runtimeKind: bridge.kind,
+        webPushSupported: false,
+        iosBrowserNotInstalledPwa: false,
+        notificationPermission: "unsupported",
+      },
+    } satisfies PushStatusSnapshot;
+  }
+  if (method === "host.triggerPushSync") {
+    requireCapability(proc, "srv:connect:kernel.host.prefs.write@1");
+    if (ctx.pushControl) {
+      return ctx.pushControl.triggerSync();
+    }
+    const client = (
+      await bridge.invoke<PushClientStatusInfo>("push_trigger_sync", { nodeId })
+    ).result;
+    return {
+      client,
+      env: {
+        runtimeKind: bridge.kind,
+        webPushSupported: false,
+        iosBrowserNotInstalledPwa: false,
+        notificationPermission: "unsupported",
+      },
+    } satisfies PushStatusSnapshot;
+  }
   if (method === "host.openSecurityAction") {
     const action = requireString(params, "action").trim();
     const spaceActions = new Set(["create_space", "join_space", "remove_space"]);
@@ -3004,6 +3207,8 @@ export async function dispatchKernelRpc(
       "safe_mode",
       "blind_dedicated_nodes",
       "blind_access_tokens",
+      "push_custom_agent",
+      "push_issue_invite",
     ]);
     let secContract: string;
     let reqCap: string;

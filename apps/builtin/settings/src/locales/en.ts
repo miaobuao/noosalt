@@ -4,6 +4,7 @@ export const settingsEn = {
   navAccount: "Account",
   navDevices: "Devices & Pairing",
   navSpaces: "Spaces",
+  navNotifications: "Notifications",
   navNetwork: "Network",
   navPermissions: "Permissions",
   navStorage: "Storage",
@@ -363,6 +364,104 @@ export const settingsEn = {
   networkSaveError: "Unable to save network settings. Check the entered URLs and try again.",
   networkSaveErrorRequireRelay:
     "In a web browser, keep default relays enabled or add at least one custom relay server.",
+
+  // Notifications
+  notificationsTitle: "Notifications",
+  notificationsStatusConnected: "Connected",
+  notificationsStatusWaiting: "Waiting",
+  notificationsStatusPaused: "Paused",
+  notificationsStatusAttention: "Needs attention",
+  notificationsChannelsCount: (n: number) =>
+    n === 1 ? "1 channel active" : `${n} channels active`,
+  notificationsRefreshAction: "Sync",
+  notificationsRefreshingAction: "Syncing…",
+  notificationsIosInstallTitle: "Add to Home Screen on iOS",
+  notificationsIosInstallBody:
+    "Install Space to your Home Screen in Safari to receive background notifications on this device.",
+  notificationsIosInstallStep1: "Tap the Share button in Safari.",
+  notificationsIosInstallStep2: "Select \"Add to Home Screen\".",
+  notificationsIosInstallStep3: "Open Space from your Home Screen and turn on notifications here.",
+  notificationsEnabledLabel: "Background notifications",
+  notificationsEnabledHint:
+    "Receive alerts for new messages even when this app is closed.",
+  notificationsPermissionBlocked:
+    "Notifications are blocked by your browser. Allow them in your browser site settings and try again.",
+  notificationsPermissionNeededTitle: "Allow notifications on this browser",
+  notificationsPermissionNeededBody:
+    "Background notifications are enabled on your account, but this browser has not granted permission yet.",
+  notificationsPermissionNeededAction: "Allow on this browser",
+  notificationsUnsupportedBrowser:
+    "This browser does not support background notifications.",
+  notificationsPreviewLabel: "Message previews on lock screen",
+  notificationsPreviewHint:
+    "Unlock sender names and short excerpts locally on this device. Preview keys clear automatically when you lock or switch accounts.",
+  notificationsPersonalPublicLabel: "Personal Space alerts on public relays",
+  notificationsPersonalPublicHint:
+    "Allow alerts for your Personal Space when using an automatic public relay.",
+  notificationsRelayTitle: "Notification relay",
+  notificationsRelayAutomatic: "Automatic",
+  notificationsRelayAutomaticCount: (n: number) =>
+    n === 1 ? "Automatic · 1 public relay available" : `Automatic · ${n} public relays available`,
+  notificationsRelayAutomaticWaiting: "Automatic · Searching for relays",
+  notificationsRelayCustomFallback: "Custom relay",
+  notificationsRelayPrivateBadge: "Private invite",
+  notificationsRelayPublicBadge: "Custom address",
+  notificationsRelayUseCustomAction: "Use custom relay…",
+  notificationsRelayChangeCustomAction: "Manage custom relay…",
+  notificationsMutedSpacesTitle: "Space alerts",
+  notificationsMutedSpacesHint:
+    "Mute individual Spaces to stop background alerts from them across your devices.",
+  notificationsMutedSpacesEmpty: "No Spaces joined yet.",
+  notificationsSpaceMutedBadge: "Muted",
+  notificationsSpaceActiveBadge: "Alerts on",
+  notificationsMuteToggleLabel: (name: string) => `Alerts for ${name}`,
+  notificationsUpdateError: "Unable to update notification settings right now.",
+
+  // Desktop Notification Relay Service
+  notificationsServiceTitle: "Notification Relay Service",
+  notificationsServiceHint:
+    "Forward background alerts for your own devices or invited peers while this desktop is online.",
+  notificationsServiceModeLabel: "Relay mode",
+  notificationsServiceModeOff: "Off",
+  notificationsServiceModePrivate: "Private",
+  notificationsServiceModePublic: "Public",
+  notificationsServiceStatsClients: (n: number) =>
+    n === 1 ? "1 device" : `${n} devices`,
+  notificationsServiceStatsChannels: (n: number) =>
+    n === 1 ? "1 watched channel" : `${n} watched channels`,
+  notificationsServiceStatsDelivered: (n: number) => `${n} delivered`,
+  notificationsServicePublicAddressTitle: "Public relay address",
+  notificationsServicePublicAddressHint:
+    "Share this address so other devices can route alerts through this desktop.",
+  notificationsServiceCopyAddressAction: "Copy Address",
+  notificationsServicePrivateInviteTitle: "Private device invites",
+  notificationsServicePrivateInviteHint:
+    "Create a one-time link or QR code for your phone, browser, or a trusted collaborator.",
+  notificationsServiceCreateInviteAction: "Create private invite…",
+  notificationsServiceMaxChannelsLabel: "Max watched channels per device",
+  notificationsServiceMaxChannelsHint:
+    "Limits how many channels each connected device can register (1 to 1024).",
+  notificationsServiceMaxChannelsError: "Enter a whole number between 1 and 1024.",
+  notificationsServiceForwardPreviewsLabel: "Forward encrypted message previews",
+  notificationsServiceForwardPreviewsHint:
+    "Allow connected devices to include encrypted preview text alongside wake alerts.",
+  notificationsServiceRulesTitle: "Allowed push services",
+  notificationsServiceRulesHint:
+    "Optional host rules (for example: ntfy.example.com/up*). Leave empty to use standard browser and mobile push services.",
+  notificationsServiceRulesPlaceholder: "push.example.com/up*",
+  notificationsServiceRulesAddAction: "Add",
+  notificationsServiceRulesRemoveLabel: "Remove rule",
+  notificationsServiceRulesEmpty: "Using default browser and mobile push services.",
+  notificationsServiceRulesErrorInvalid:
+    "Enter a hostname rule without https:// (for example: push.example.com/up*).",
+  notificationsServiceRulesErrorDuplicate: "This push service rule is already added.",
+  notificationsServiceRulesErrorLimit: "You can configure up to 32 push service rules.",
+  notificationsServiceSaveAction: "Save Relay Settings",
+  notificationsServiceSavingAction: "Saving…",
+  notificationsServiceSavedStatus: "Relay settings saved",
+  notificationsServiceUnsavedStatus: "Unsaved relay changes",
+  notificationsServiceSaveError:
+    "Unable to save relay settings. Check the entered rules and try again.",
 };
 
 export type SettingsDict = typeof settingsEn;

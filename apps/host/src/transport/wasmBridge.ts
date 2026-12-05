@@ -46,6 +46,7 @@ async function fetchVersionManifest(): Promise<HostVersionManifest | null> {
         hostWasmBg: rec.hostWasmBg,
         shellWasmJs: typeof rec.shellWasmJs === "string" ? rec.shellWasmJs : undefined,
         shellWasmBg: typeof rec.shellWasmBg === "string" ? rec.shellWasmBg : undefined,
+        pushSwWasmBg: typeof rec.pushSwWasmBg === "string" ? rec.pushSwWasmBg : undefined,
       };
     }
   } catch {

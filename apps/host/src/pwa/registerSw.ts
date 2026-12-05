@@ -1,6 +1,18 @@
+import {
+  NOTIFICATION_CLICK_MSG_TYPE,
+  PUSH_SUBSCRIPTION_CHANGED_MSG_TYPE,
+  sanitizeLocalRouteRef,
+} from "./pushWorker.ts";
+
 export interface PwaUpdateHandle {
   applyUpdateAndReload: () => void;
   dispose: () => void;
+}
+
+export interface RegisterHostServiceWorkerCallbacks {
+  onUpdateReady: () => void;
+  onNotificationClick?: (routeRef: string) => void;
+  onPushSubscriptionChanged?: () => void;
 }
 
 /**
@@ -10,8 +22,11 @@ export interface PwaUpdateHandle {
  * explicitly triggers `applyUpdateAndReload()`.
  */
 export function registerHostServiceWorker(
-  onUpdateReady: () => void,
+  callbacks: (() => void) | RegisterHostServiceWorkerCallbacks,
 ): PwaUpdateHandle {
+  const opts: RegisterHostServiceWorkerCallbacks =
+    typeof callbacks === "function" ? { onUpdateReady: callbacks } : callbacks;
+
   let waitingWorker: ServiceWorker | null = null;
   let userRequestedReload = false;
   let reloading = false;
@@ -22,6 +37,17 @@ export function registerHostServiceWorker(
     window.location.reload();
   };
 
+  const onServiceWorkerMessage = (event: MessageEvent<unknown>) => {
+    const data = event.data;
+    if (!data || typeof data !== "object") return;
+    const msg = data as { type?: unknown; routeRef?: unknown };
+    if (msg.type === NOTIFICATION_CLICK_MSG_TYPE) {
+      opts.onNotificationClick?.(sanitizeLocalRouteRef(msg.routeRef));
+    } else if (msg.type === PUSH_SUBSCRIPTION_CHANGED_MSG_TYPE) {
+      opts.onPushSubscriptionChanged?.();
+    }
+  };
+
   if (typeof window === "undefined" || !("serviceWorker" in navigator)) {
     return {
       applyUpdateAndReload: () => window.location.reload(),
@@ -30,6 +56,7 @@ export function registerHostServiceWorker(
   }
 
   navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+  navigator.serviceWorker.addEventListener("message", onServiceWorkerMessage);
 
   const register = async () => {
     try {
@@ -39,7 +66,7 @@ export function registerHostServiceWorker(
       });
       if (reg.waiting && navigator.serviceWorker.controller) {
         waitingWorker = reg.waiting;
-        onUpdateReady();
+        opts.onUpdateReady();
       }
       reg.addEventListener("updatefound", () => {
         const installing = reg.installing;
@@ -47,7 +74,7 @@ export function registerHostServiceWorker(
         installing.addEventListener("statechange", () => {
           if (installing.state === "installed" && navigator.serviceWorker.controller) {
             waitingWorker = installing;
-            onUpdateReady();
+            opts.onUpdateReady();
           }
         });
       });
@@ -69,6 +96,7 @@ export function registerHostServiceWorker(
     },
     dispose: () => {
       navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+      navigator.serviceWorker.removeEventListener("message", onServiceWorkerMessage);
     },
   };
 }

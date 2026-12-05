@@ -527,7 +527,9 @@ export type HostSecurityAction =
   | "remove_account"
   | "safe_mode"
   | "blind_dedicated_nodes"
-  | "blind_access_tokens";
+  | "blind_access_tokens"
+  | "push_custom_agent"
+  | "push_issue_invite";
 
 export type HostKeySecurityTier =
   | "softwareMemory"
@@ -584,6 +586,77 @@ export interface HostDeviceSummary {
   status: "active" | "management_host" | "retired";
 }
 
+export type HostPushAgentMode = "off" | "private" | "public";
+
+export type HostPushRegistrationState =
+  | "unconfigured"
+  | "idle"
+  | "registered"
+  | "rejected"
+  | "error";
+
+export interface HostDirectoryPushAgentSummary {
+  endpointHex: string;
+  addrs: string[];
+  vapidPublicKeyHex: string;
+  label: string | null;
+}
+
+export interface HostPushClientStatus {
+  enabled: boolean;
+  previewEnabled: boolean;
+  activeAgentEndpointHex: string | null;
+  activeAgentLabel: string | null;
+  activeAgentVapidPublicKeyHex: string | null;
+  isCustomAgent: boolean;
+  customAgentHasToken: boolean;
+  hasDeviceSubscription: boolean;
+  registrationState: HostPushRegistrationState;
+  acceptedMailboxCount: number;
+  truncatedCount: number;
+  leaseExpiresAtWallMs: number | null;
+  lastError: string | null;
+  directoryAgentsCount: number;
+  directoryAgents: HostDirectoryPushAgentSummary[];
+  mutedDomainIds: string[];
+  includePersonalOnThirdParty: boolean;
+}
+
+export interface HostPushAgentPublicStatus {
+  mode: HostPushAgentMode;
+  endpointHex: string;
+  addrs: string[];
+  vapidPublicKeyHex: string | null;
+  publicUri: string | null;
+  allowedRules: string[];
+  maxMailboxesPerClient: number;
+  allowPreviewForwarding: boolean;
+  allowPrivateLanTargets: boolean;
+  activeRegistrations: number;
+  activeWatchedMailboxes: number;
+  deliveredCount: number;
+  vapidAuthRejectedCount: number;
+  platformSupported: boolean;
+}
+
+export interface HostPushEnvironmentInfo {
+  runtimeKind: "tauri" | "web" | "remote";
+  webPushSupported: boolean;
+  iosBrowserNotInstalledPwa: boolean;
+  notificationPermission: "granted" | "denied" | "default" | "unsupported";
+}
+
+export interface HostPushStatusSnapshot {
+  client: HostPushClientStatus;
+  env: HostPushEnvironmentInfo;
+}
+
+export interface HostPushPreferencesPatch {
+  enabled?: boolean;
+  previewEnabled?: boolean;
+  includePersonalOnThirdParty?: boolean;
+}
+
 export interface HostNetworkPreferences {
   useOfficialRelays: boolean;
   customRelayUrls: string[];
@@ -596,6 +669,13 @@ export interface HostNetworkPreferences {
   blindCustodianWhitelistOnly: boolean;
   autoBlindFileMaxMb: number;
   blindDedicatedOnly: boolean;
+  pushAgentMode?: HostPushAgentMode;
+  pushAgentAllowedRules?: string[];
+  pushAgentMaxMailboxesPerClient?: number;
+  pushAgentAllowPreviewForwarding?: boolean;
+  pushAgentAllowPrivateLanTargets?: boolean;
+  pushAgentVapidSubject?: string;
+  androidForegroundSyncEnabled?: boolean;
 }
 
 export interface HostNetworkPreferencesPatch {
@@ -610,6 +690,13 @@ export interface HostNetworkPreferencesPatch {
   blindCustodianWhitelistOnly?: boolean;
   autoBlindFileMaxMb?: number;
   blindDedicatedOnly?: boolean;
+  pushAgentMode?: HostPushAgentMode;
+  pushAgentAllowedRules?: string[];
+  pushAgentMaxMailboxesPerClient?: number;
+  pushAgentAllowPreviewForwarding?: boolean;
+  pushAgentAllowPrivateLanTargets?: boolean;
+  pushAgentVapidSubject?: string;
+  androidForegroundSyncEnabled?: boolean;
 }
 
 export type HostBlindCustodianMode = "off" | "active" | "draining";
@@ -2008,6 +2095,18 @@ export interface SpaceKernelApi {
       opts?: CallOptions,
     ) => Promise<HostAssetSnapshot>;
     clearAsset: (slot: string, opts?: CallOptions) => Promise<void>;
+    getPushStatus: (opts?: CallOptions) => Promise<HostPushStatusSnapshot>;
+    getPushAgentStatus: (opts?: CallOptions) => Promise<HostPushAgentPublicStatus>;
+    setPushPreferences: (
+      patch: HostPushPreferencesPatch,
+      opts?: CallOptions,
+    ) => Promise<HostPushStatusSnapshot>;
+    setPushMutedDomain: (
+      domainId: string,
+      muted: boolean,
+      opts?: CallOptions,
+    ) => Promise<HostPushStatusSnapshot>;
+    triggerPushSync: (opts?: CallOptions) => Promise<HostPushStatusSnapshot>;
   };
   shell: {
     exec: (

@@ -16,10 +16,14 @@ import {
   resolveHostAssetMedia,
   type HostAssetInfo,
   type HostNetworkPreferences,
+  type HostNetworkPreferencesPatch,
   type HostNodeStatus,
   type HostPermissionDecision,
   type HostPreferencesPatch,
   type HostPreferencesState,
+  type HostPushAgentPublicStatus,
+  type HostPushPreferencesPatch,
+  type HostPushStatusSnapshot,
   type HostSecurityAction,
   type HostStorageOverview,
   type HostStorageReclaimResult,
@@ -59,6 +63,7 @@ import {
 } from "@spacekernel/ui";
 import { getSettingsDict } from "./locales";
 import { NetworkSection } from "./components/NetworkSection";
+import { NotificationsSection } from "./components/NotificationsSection";
 import { PermissionsSection } from "./components/PermissionsSection";
 import { StorageSection, type StorageSubView } from "./components/StorageSection";
 
@@ -67,6 +72,7 @@ type SectionId =
   | "account"
   | "devices"
   | "spaces"
+  | "notifications"
   | "network"
   | "permissions"
   | "storage";
@@ -127,6 +133,11 @@ export function App() {
   const [storageOverview, setStorageOverview] = createSignal<HostStorageOverview | null>(null);
   const [storageLoading, setStorageLoading] = createSignal(false);
   const [storageSubView, setStorageSubView] = createSignal<StorageSubView>({ kind: "main" });
+  const [pushStatus, setPushStatus] = createSignal<HostPushStatusSnapshot | null>(null);
+  const [pushAgentStatus, setPushAgentStatus] = createSignal<HostPushAgentPublicStatus | null>(
+    null,
+  );
+  const [pushLoading, setPushLoading] = createSignal(false);
   const [permissionsList, setPermissionsList] = createSignal<SubjectPermissions[]>([]);
   const [permissionsLoading, setPermissionsLoading] = createSignal(false);
   const [permissionsBusyKey, setPermissionsBusyKey] = createSignal<string | null>(null);
@@ -157,6 +168,7 @@ export function App() {
   let prefsRefreshSeq = 0;
   let nodeRefreshSeq = 0;
   let storageRefreshSeq = 0;
+  let pushRefreshSeq = 0;
   let profileRefreshSeq = 0;
   let wallpaperLoadSeq = 0;
   let wallpaperLoadAbort: AbortController | null = null;
@@ -339,12 +351,56 @@ export function App() {
     return result;
   }
 
+  async function refreshPushState(triggerSync = false): Promise<void> {
+    const seq = ++pushRefreshSeq;
+    setPushLoading(true);
+    try {
+      const [statusSnap, agentSnap] = await Promise.all([
+        triggerSync ? api.host.triggerPushSync() : api.host.getPushStatus(),
+        api.host.getPushAgentStatus().catch(() => null),
+      ]);
+      if (seq !== pushRefreshSeq) return;
+      setPushStatus(statusSnap);
+      setPushAgentStatus(agentSnap);
+    } catch {
+      // Keep cached push status snapshot on transient failure.
+    } finally {
+      if (seq === pushRefreshSeq) {
+        setPushLoading(false);
+      }
+    }
+  }
+
+  async function updatePushPrefs(patch: HostPushPreferencesPatch): Promise<void> {
+    const next = await api.host.setPushPreferences(patch);
+    setPushStatus(next);
+  }
+
+  async function setPushDomainMuted(domainId: string, muted: boolean): Promise<void> {
+    const next = await api.host.setPushMutedDomain(domainId, muted);
+    setPushStatus(next);
+  }
+
+  async function savePushRelayService(patch: HostNetworkPreferencesPatch): Promise<void> {
+    const res = await api.host.updatePreferences({ network: patch });
+    setPrefs((prev) =>
+      prev
+        ? {
+            ...prev,
+            network: res.network,
+          }
+        : prev,
+    );
+    await refreshPushState(false);
+  }
+
   async function refreshAll(): Promise<void> {
     await Promise.all([
       refreshPreferences(),
       refreshBackdropMeta(),
       refreshNodeStatus(),
       refreshSelfProfile(),
+      ...(section() === "notifications" ? [refreshPushState(false)] : []),
       ...(section() === "storage" ? [refreshStorageOverview()] : []),
       api.spaces
         .list()
@@ -628,6 +684,9 @@ export function App() {
           "/sys/node",
           () => {
             void refreshNodeStatus();
+            if (section() === "notifications") {
+              void refreshPushState(false);
+            }
           },
           { signal: watchAbort.signal },
         )
@@ -730,6 +789,7 @@ export function App() {
       badge: nodeStatus()?.pendingPairingsCount ?? 0,
     },
     { id: "spaces", label: dict().navSpaces },
+    { id: "notifications", label: dict().navNotifications },
     { id: "network", label: dict().navNetwork },
     { id: "permissions", label: dict().navPermissions },
     { id: "storage", label: dict().navStorage },
@@ -808,6 +868,10 @@ export function App() {
                     setSection(item.id);
                     if (item.id === "devices") {
                       void refreshNodeStatus();
+                    } else if (item.id === "notifications") {
+                      void refreshPreferences();
+                      void refreshNodeStatus();
+                      void refreshPushState(false);
                     } else if (item.id === "network") {
                       void refreshPreferences();
                       void refreshNodeStatus();
@@ -2081,7 +2145,46 @@ export function App() {
             </section>
           </Show>
 
-          {/* 5. Network */}
+          {/* 5. Notifications */}
+          <Show when={section() === "notifications"}>
+            <Show
+              when={prefs()}
+              fallback={
+                <div class="py-12 text-center text-xs text-ui-muted">
+                  {dict().loading}
+                </div>
+              }
+            >
+              {(s) => (
+                <NotificationsSection
+                  dict={dict()}
+                  locale={locale()}
+                  network={s().network}
+                  nodeStatus={nodeStatus()}
+                  spaces={spaces()}
+                  pushStatus={pushStatus()}
+                  agentStatus={pushAgentStatus()}
+                  loading={pushLoading()}
+                  copiedKey={copiedKey()}
+                  onCopy={(key, val) => void copyValue(key, val)}
+                  onRefresh={() => refreshPushState(true)}
+                  onUpdatePushPreferences={updatePushPrefs}
+                  onSetMutedDomain={setPushDomainMuted}
+                  onOpenCustomRelayModal={async () => {
+                    await invokeSecurityAction("push_custom_agent");
+                    await refreshPushState(false);
+                  }}
+                  onOpenIssueInviteModal={async () => {
+                    await invokeSecurityAction("push_issue_invite");
+                    await refreshPushState(false);
+                  }}
+                  onSaveRelayService={savePushRelayService}
+                />
+              )}
+            </Show>
+          </Show>
+
+          {/* 6. Network */}
           <Show when={section() === "network"}>
             <Show
               when={prefs()}

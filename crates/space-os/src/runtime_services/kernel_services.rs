@@ -1541,6 +1541,8 @@ pub(crate) async fn handle_portal_security_call(
                 | "safe_mode"
                 | "blind_dedicated_nodes"
                 | "blind_access_tokens"
+                | "push_custom_agent"
+                | "push_issue_invite"
         ),
         _ => false,
     };

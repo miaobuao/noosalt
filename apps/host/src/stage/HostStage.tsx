@@ -1,4 +1,4 @@
-import { createEffect, onCleanup, onMount } from "solid-js";
+import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import type { HostUiModalsDelegate } from "../modals/modalTypes.ts";
 import { renderDesignTokensCss } from "../theme/designTokens.ts";
 import {
@@ -71,6 +71,9 @@ export interface HostStageProps {
   onHostAssetUpdated: (slot: string, asset: HostAssetInfo | null) => void;
   onSafeModeTriggered: () => void;
   onCancelPidOperations?: (nodeId: number, pid: number) => void;
+  pushControl?: RpcHostContext["pushControl"];
+  notificationRoute?: { seq: number; routeRef: string } | null;
+  onNotificationRouteHandled?: (seq: number) => void;
   uiModals: HostUiModalsDelegate;
 }
 
@@ -178,6 +181,7 @@ export function HostStage(props: HostStageProps) {
   const initialTargetBySurfaceId = new Map<string, OpenTargetInfo>();
 
   let workbenchPid: number | null = null;
+  const [workbenchReadyPid, setWorkbenchReadyPid] = createSignal<number | null>(null);
   let wmSeq = 0;
   let disposed = false;
   let lastObservedActiveElement: Element | null = null;
@@ -1124,6 +1128,7 @@ export function HostStage(props: HostStageProps) {
       onWorkerReady: (pid) => workerPool.markReady(pid),
       onWorkerCallEnded: (pid) => workerPool.endCall(pid),
       assertInteractiveModalAllowed,
+      pushControl: props.pushControl,
       uiModals: props.uiModals,
       webShell,
       webHttpProxy,
@@ -1992,6 +1997,7 @@ export function HostStage(props: HostStageProps) {
     if (workbenchPid !== null) {
       await unmountSurface(CompositorStateMachine.SEAT_WM);
       workbenchPid = null;
+      setWorkbenchReadyPid(null);
     }
     compositor.activateNewWm();
     const targetKind = props.safeMode ? "sessionRescue" : "sessionGraphical";
@@ -2012,6 +2018,7 @@ export function HostStage(props: HostStageProps) {
       });
       if (!mounted) return;
       workbenchPid = spawned.process.pid;
+      setWorkbenchReadyPid(spawned.process.pid);
     } else {
       const wb = (
         await props.bridge.invoke<LaunchedProcessInfo>("proc_spawn_workbench", {
@@ -2027,8 +2034,49 @@ export function HostStage(props: HostStageProps) {
       });
       if (!mounted) return;
       workbenchPid = wb.pid;
+      setWorkbenchReadyPid(wb.pid);
     }
   }
+
+  let lastHandledNotificationSeq = 0;
+  createEffect(() => {
+    const nav = props.notificationRoute;
+    const wbPid = workbenchReadyPid();
+    if (!nav || nav.seq <= lastHandledNotificationSeq) return;
+    if (wbPid === null || disposed) return;
+    lastHandledNotificationSeq = nav.seq;
+    props.onNotificationRouteHandled?.(nav.seq);
+    const routeRef = nav.routeRef;
+    const spaceChatMatch = /^\/space\/([0-9a-f]{64})\/chat(?:[/?]|$)/i.exec(routeRef);
+    const isChatRoute = Boolean(spaceChatMatch) || /^\/chat(?:[/?]|$)/i.test(routeRef);
+    if (isChatRoute) {
+      const targetSpaceHex = spaceChatMatch?.[1]?.toLowerCase() ?? undefined;
+      void handleWmLaunch(wbPid, {
+        appId: "sys.chat",
+        ...(targetSpaceHex ? { domainHex: targetSpaceHex } : {}),
+      })
+        .then((launched) => {
+          const instance = launched.instance as
+            | { lifecycle?: { state?: string; pid?: number }; surfaceId?: string }
+            | undefined;
+          const chatPid =
+            instance?.lifecycle?.state === "Running" && typeof instance.lifecycle.pid === "number"
+              ? instance.lifecycle.pid
+              : null;
+          if (chatPid !== null) {
+            pushEventToPid(chatPid, "notification-route", { routeRef });
+          }
+          if (typeof instance?.surfaceId === "string" && instance.surfaceId) {
+            focusSurfaceDom(instance.surfaceId);
+          }
+        })
+        .catch(() => {
+          // Best-effort notification navigation; keep host responsive.
+        });
+    } else {
+      pushEventToPid(wbPid, "notification-route", { routeRef });
+    }
+  });
 
   createEffect(() => {
     const active = props.inert;

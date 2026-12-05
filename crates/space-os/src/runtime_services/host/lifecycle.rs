@@ -762,6 +762,17 @@ fn spawn_node_event_pump(
                             Ok(true)
                         ) {
                             pm.notify_sys_topic(SysWatchTopic::Node);
+                            let cur = cursor_counter
+                                .fetch_add(1, Ordering::Relaxed)
+                                .wrapping_add(1);
+                            watch_events.push(WatchEvent {
+                                cursor: cur,
+                                kind: WatchEventKind::HostChanged,
+                                domain_hex: None,
+                                space_hex: None,
+                                resource_hex: None,
+                                detail: "push_preferences".to_owned(),
+                            });
                             need_push_resync = true;
                         }
                     }
@@ -816,6 +827,17 @@ fn spawn_node_event_pump(
                             Ok(true)
                         ) {
                             pm.notify_sys_topic(SysWatchTopic::Node);
+                            let cur = cursor_counter
+                                .fetch_add(1, Ordering::Relaxed)
+                                .wrapping_add(1);
+                            watch_events.push(WatchEvent {
+                                cursor: cur,
+                                kind: WatchEventKind::HostChanged,
+                                domain_hex: None,
+                                space_hex: None,
+                                resource_hex: None,
+                                detail: "push_preferences".to_owned(),
+                            });
                             need_push_resync = true;
                         }
                         pm.notify_space_watches_lagged();
@@ -856,18 +878,30 @@ fn spawn_node_event_pump(
                     ) {
                         pm.notify_sys_topic(SysWatchTopic::Node);
                     }
+                    let mut watch_events = Vec::new();
                     if matches!(
                         sync_push_preferences_from_personal_space(&fabric, push_runtime.as_ref())
                             .await,
                         Ok(true)
                     ) {
                         pm.notify_sys_topic(SysWatchTopic::Node);
+                        let cur = cursor_counter
+                            .fetch_add(1, Ordering::Relaxed)
+                            .wrapping_add(1);
+                        watch_events.push(WatchEvent {
+                            cursor: cur,
+                            kind: WatchEventKind::HostChanged,
+                            domain_hex: None,
+                            space_hex: None,
+                            resource_hex: None,
+                            detail: "push_preferences".to_owned(),
+                        });
                     }
                     spawn_best_effort_push_resync(push_runtime.as_ref());
                     pm.notify_space_watches_lagged();
                     let fs_watch_events = fs_watches.emit_lagged_for_all_valid(&pm);
                     publish_batch(WatchBatch {
-                        events: Vec::new(),
+                        events: watch_events,
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
                         fs_watch_events,
