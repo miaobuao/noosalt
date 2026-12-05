@@ -13,6 +13,7 @@ web-lazy-sys-apps = ["sys-apps/web-lazy-assets"]
 base64.workspace = true
 blake3.workspace = true
 blind-push.workspace = true
+bytes.workspace = true
 driver-iroh.workspace = true
 driver-keyhost.workspace = true
 driver-storage.workspace = true
@@ -31,7 +32,6 @@ zeroize.workspace = true
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-bytes.workspace = true
 chacha20.workspace = true
 protocol-core.workspace = true
 replica-kernel.workspace = true

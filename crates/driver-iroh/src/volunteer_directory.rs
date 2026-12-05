@@ -5,8 +5,8 @@
 //!   canonical CBOR `BlindDhtNodeCardV1` verified by the caller via Ed25519 + S/Kademlia BLAKE3 PoW
 //!   + TOFU-pinned `card_vk`.
 //! - Relays fetched from the directory are validated (`https://`, or loopback `http://` in tests),
-//!   cached on disk for offline resilience (native), and only merged when `use_official_relays` is
-//!   enabled by the user.
+//!   cached in the cross-platform KV store for offline resilience, and only merged when
+//!   `use_official_relays` is enabled by the user.
 //! - Only opt-in desktop/CLI volunteers post heartbeats (~45 min interval + on mode change).
 //! - Mobile/Web clients only perform read-only CDN-cached `GET /v1/volunteers.json` fetches.
 
@@ -858,37 +858,6 @@ pub async fn fetch_volunteer_cards_cbor(base_url: &str) -> Result<Vec<Vec<u8>>, 
     fetch_directory_snapshot(base_url)
         .await
         .map(|(_, snap)| snap.volunteer_cards_cbor)
-}
-
-/// Reads and validates a cached directory snapshot JSON file from disk for offline resilience.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_cached_directory_snapshot(
-    path: &std::path::Path,
-) -> Result<Option<DirectorySnapshot>, String> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("read cached directory snapshot: {e}")),
-    };
-    parse_directory_snapshot_json(&raw).map(Some)
-}
-
-/// Atomically persists a validated directory snapshot JSON document to disk.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn write_cached_directory_snapshot(
-    path: &std::path::Path,
-    raw_json: &str,
-) -> Result<(), String> {
-    let _ = parse_directory_snapshot_json(raw_json)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create directory snapshot cache parent: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, raw_json.as_bytes())
-        .map_err(|e| format!("write directory snapshot cache temp: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("commit directory snapshot cache: {e}"))?;
-    Ok(())
 }
 
 /// Posts a signed canonical `BlindDhtNodeCardV1` CBOR payload to `POST <base>/v1/heartbeat`.
