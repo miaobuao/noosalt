@@ -38,6 +38,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Fast PR compile checks (skip LTO and heavy codegen passes; full size optimization runs in release.yml)
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
   prepare:
@@ -380,10 +384,6 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.run_android == 'true'
     runs-on: ubuntu-24.04
-    env:
-      CARGO_PROFILE_ANDROID_RELEASE_OPT_LEVEL: "1"
-      CARGO_PROFILE_ANDROID_RELEASE_LTO: "false"
-      CARGO_PROFILE_ANDROID_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - name: Free runner disk space (keep Android SDK)
         shell: bash
@@ -450,8 +450,8 @@ jobs:
           set -euo pipefail
           if [ "$ANDROID_FULL_ABIS" = "true" ]; then
             cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -- \
-              build -p space-host --lib --profile android-release --features custom-protocol --locked
+              build -p space-host --lib --release --features custom-protocol --locked
           else
             cargo ndk -t arm64-v8a -- \
-              build -p space-host --lib --profile android-release --features custom-protocol --locked
+              build -p space-host --lib --release --features custom-protocol --locked
           fi

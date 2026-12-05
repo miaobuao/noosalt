@@ -20,6 +20,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Release-only size optimization (applies uniformly to cargo, tauri build, and tauri android build)
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+  CARGO_PROFILE_RELEASE_LTO: "thin"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  CARGO_PROFILE_RELEASE_PANIC: "abort"
   # Optional compile-time custom Iroh relay overrides (falls back to default relays when unset)
   CUSTOM_IROH_RELAY_URLS: ${{ vars.CUSTOM_IROH_RELAY_URLS }}
   CUSTOM_IROH_RELAY_INCLUDE_DEFAULT: ${{ vars.CUSTOM_IROH_RELAY_INCLUDE_DEFAULT }}
